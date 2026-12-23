@@ -1,4 +1,4 @@
-"""Admin's read-only view of platform-provided public keys. Never open the UI mount."""
+"""Platform key names and paths. Admin reads only the public mount."""
 from __future__ import annotations
 
 import os
@@ -12,8 +12,59 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
 _MAX_BYTES = 16384
+_MANUAL_MAX_BYTES = 64 * 1024
+_MANUAL_INVALID = "Cannot verify the selected SSH key file in Admin."
 _NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
 _INVALID = "External SSH key unavailable or invalid. Refresh the key list and check the platform public keys."
+
+
+def _legacy_platform_key(name: str, managed: Path, public: str, runtime: str) -> bool:
+    # Managed keys live beside config.yaml in Admin and under /run/ssh in
+    # the UI. An existing entry or an inconclusive lookup must win over a guess.
+    if not _NAME.fullmatch(name) or name.endswith(".pub"):
+        return False
+    for path in (managed / name, Path("/run/ssh") / name):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    # Admin only knows the public mount. The UI need not mount it.
+    if public:
+        keys = ExternalSSHKeys(managed, PurePosixPath("/run/ssh"))
+        return any(key["name"] == name for key in keys.entries([]))
+    root = Path(runtime)
+    if not root.is_absolute() or ".." in root.parts or not root.name:
+        return False
+    try:
+        with _directory(root) as directory:
+            return stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode)
+    except (ValueError, OSError):
+        return False
+
+
+def platform_key_binding(key_id: str | None, path: str, *, managed: Path | None = None) -> tuple[str | None, str]:
+    """Map explicit paths; only infer legacy bindings for known, unambiguous keys."""
+    runtime = os.getenv("KEY_LIBRARY_EXTERNAL_RUNTIME_DIR", "").strip()
+    public = os.getenv("KEY_LIBRARY_EXTERNAL_DIR", "").strip()
+    if not key_id and path and (runtime or public):
+        candidate = PurePosixPath(path)
+        if public and candidate.parent == PurePosixPath(public):
+            key_id = candidate.name.removesuffix(".pub")
+        elif runtime and candidate.parent == PurePosixPath(runtime):
+            key_id = candidate.name
+        elif (managed is not None and candidate.parent == PurePosixPath("/run/ssh")
+              and _legacy_platform_key(candidate.name, managed, public, runtime)):
+            key_id = candidate.name
+    if not key_id:
+        return None, path
+    root = PurePosixPath(runtime)
+    if (not root.is_absolute() or not root.name or ".." in root.parts
+            or not _NAME.fullmatch(key_id) or key_id.endswith(".pub")):
+        return key_id, ""  # Keep the failed binding, never the lower-priority path.
+    return key_id, str(root / key_id)
 
 
 @contextmanager
@@ -31,6 +82,26 @@ def _directory(path: Path) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+def open_platform_key(name: str) -> int:
+    """Open the UI's private key relative to its pinned mount. Caller closes the fd."""
+    _, path = platform_key_binding(name, "")
+    if not path:
+        raise ValueError(_INVALID)
+    with _directory(Path(path).parent) as directory:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(_INVALID)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise ValueError(_INVALID)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
 
 def _public_line(directory: int, filename: str) -> tuple[str, str]:
@@ -135,22 +206,27 @@ class ExternalSSHKeys:
 
     def read_manual(self, path: Path) -> bytes:
         """Recheck the actual open file before the legacy reader consumes it."""
-        if not (self.public or self.runtime):
-            return path.read_bytes()
         try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(_MANUAL_INVALID)
             flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
             with os.fdopen(os.open(path, flags), "rb") as stream:
                 fd = stream.fileno()
                 opened = os.fstat(fd)
-                target = os.readlink(f"/proc/self/fd/{fd}")
-                if not stat.S_ISREG(opened.st_mode) or not os.path.isabs(target):
-                    raise ValueError(_INVALID)
-                self.check_path(target)
-                if not os.path.samestat(opened, os.stat(target)):
-                    raise ValueError(_INVALID)
-                return stream.read()
+                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                    raise ValueError(_MANUAL_INVALID)
+                if self.public or self.runtime:
+                    target = os.readlink(f"/proc/self/fd/{fd}")
+                    if not os.path.isabs(target) or not os.path.samestat(opened, os.stat(target)):
+                        raise ValueError(_MANUAL_INVALID)
+                    self.check_path(target)
+                content = stream.read(_MANUAL_MAX_BYTES + 1)
+                if len(content) > _MANUAL_MAX_BYTES:
+                    raise ValueError("The selected SSH key file exceeds 64 KiB.")
+                return content
         except OSError:
-            raise ValueError("Cannot verify the selected SSH key file in Admin.") from None
+            raise ValueError(_MANUAL_INVALID) from None
 
     def resolve(self, name: str | None, expected: str | None) -> tuple[str, str]:
         # Resolve only a validated name in the current directory snapshot. A
@@ -161,4 +237,5 @@ class ExternalSSHKeys:
                     if expected and expected != key["public_key"]:
                         raise ValueError("The platform key changed. Refresh the key list and verify its fingerprint.")
                     return key["public_key"], f"platform key {name}"
+            raise ValueError(f"Platform SSH key '{name}' is unavailable. Check SSH Key Source and the platform public keys.")
         raise ValueError(_INVALID)

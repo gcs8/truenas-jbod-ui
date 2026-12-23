@@ -16206,7 +16206,11 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
             service._cache_until["node-a"] = datetime.now(timezone.utc) - timedelta(seconds=1)
             service._build_snapshot = AsyncMock(return_value=incomplete_snapshot)
 
-            returned = await service.get_snapshot(selected_enclosure_id="node-a")
+            from app.services.inventory_snapshot_reads import inventory_reply
+
+            internal = await service.get_snapshot(selected_enclosure_id="node-a")
+            self.assertIs(internal, trusted_snapshot)
+            returned = inventory_reply(service, internal)
 
             # The answer keeps the trusted facts and their read time but says
             # the latest refresh was incomplete (#1208); the cache is unchanged.
@@ -19014,49 +19018,78 @@ Enclosure Status diagnostic page:
             pass
 
         class DummySSHProbe:
-            def __init__(self) -> None:
+            def __init__(self, bay_count: int) -> None:
                 self.commands: list[str] = []
+                self.leds: dict[int, bool] = {idx: False for idx in range(bay_count)}
+                self.stuck_set_fault = False
 
             async def run_command(self, command: str) -> SSHCommandResult:
                 self.commands.append(command)
-                return SSHCommandResult(command=command, ok=True, stdout="", exit_code=0)
+                marker = "sata_led_sm.set_fault("
+                if marker in command:
+                    args = command.split(marker, 1)[1].split(")", 1)[0]
+                    slot_text, toggle_text = (part.strip() for part in args.split(",", 1))
+                    if not self.stuck_set_fault:
+                        self.leds[int(slot_text) - 1] = toggle_text == "True"
+                    return SSHCommandResult(command=command, ok=True, stdout="", exit_code=0)
+                if command == "cat /sys/kernel/debug/gpio":
+                    lines = []
+                    for idx, is_on in sorted(self.leds.items()):
+                        lines.append(f" gpio-{480 + idx} (                    |hdd@{idx}               ) out hi")
+                        lines.append(f" gpio-{492 + idx} (                    |hdd@{idx}               ) out {'hi' if is_on else 'lo'}")
+                    return SSHCommandResult(command=command, ok=True, stdout="\n".join(lines) + "\n", exit_code=0)
+                raise AssertionError(f"Unexpected command {command!r}")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            settings = Settings()
-            system = SystemConfig(
-                id="unvr",
-                default_profile_id=UNIFI_UNVR_FRONT_4_PROFILE_ID,
-                truenas=TrueNASConfig(platform="linux"),
-                ssh=SSHConfig(enabled=True, user="root"),
-            )
-            service = build_inventory_service(
-                settings,
-                system,
-                DummyTrueNASClient(),
-                DummySSHProbe(),
-                temp_dir,
-            )
-            slot = SlotView(
-                slot=0,
-                slot_label="00",
-                row_index=0,
-                column_index=0,
-                led_supported=True,
-                led_backend="unifi_fault",
-                raw_status={"vendor_slot_number": 1},
-            )
+        for profile_id, bay_count in (
+            (UNIFI_UNVR_FRONT_4_PROFILE_ID, 4),
+            (UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID, 7),
+        ):
+            with self.subTest(profile_id=profile_id), tempfile.TemporaryDirectory() as temp_dir:
+                system = SystemConfig(
+                    id="unvr" if bay_count == 4 else "unvr-pro",
+                    default_profile_id=profile_id,
+                    truenas=TrueNASConfig(platform="linux"),
+                    ssh=SSHConfig(enabled=True, user="root"),
+                )
+                service = build_inventory_service(
+                    Settings(), system, DummyTrueNASClient(), DummySSHProbe(bay_count), temp_dir
+                )
+                bay1 = SlotView(
+                    slot=0, slot_label="01", row_index=0, column_index=0,
+                    led_supported=True, led_backend="unifi_fault",
+                    raw_status={"vendor_slot": 0, "vendor_slot_number": 1},
+                )
+                last_bay = SlotView(
+                    slot=bay_count - 1, slot_label=f"{bay_count:02d}", row_index=0, column_index=0,
+                    led_supported=True, led_backend="unifi_fault",
+                    raw_status={"vendor_slot": bay_count - 1, "vendor_slot_number": bay_count},
+                )
 
-            await service._set_unifi_slot_led_over_ssh(slot, LedAction.identify)
-            await service._set_unifi_slot_led_over_ssh(slot, LedAction.clear)
+                lit1 = await service._set_unifi_slot_led_over_ssh(bay1, LedAction.identify)
+                self.assertIn("python3 -c 'from ustd.hwmon import sata_led_sm; sata_led_sm.set_fault(1, True)'", service.ssh_probe.commands)
+                self.assertEqual(lit1, {"identify_active": True, "confirmed": True, "readback_supported": True, "paths": [{"vendor_slot_number": 1, "identify_active": True}]})
 
-            self.assertIn(
-                "python3 -c 'from ustd.hwmon import sata_led_sm; sata_led_sm.set_fault(1, True)'",
-                service.ssh_probe.commands,
-            )
-            self.assertIn(
-                "python3 -c 'from ustd.hwmon import sata_led_sm; sata_led_sm.set_fault(1, False)'",
-                service.ssh_probe.commands,
-            )
+                lit_last = await service._set_unifi_slot_led_over_ssh(last_bay, LedAction.identify)
+                self.assertIn(f"python3 -c 'from ustd.hwmon import sata_led_sm; sata_led_sm.set_fault({bay_count}, True)'", service.ssh_probe.commands)
+                self.assertTrue(lit_last["identify_active"])
+                self.assertTrue(lit_last["confirmed"])
+
+                service.ssh_probe.leds[1] = True
+                cleared1 = await service._set_unifi_slot_led_over_ssh(bay1, LedAction.clear)
+                self.assertIn("python3 -c 'from ustd.hwmon import sata_led_sm; sata_led_sm.set_fault(1, False)'", service.ssh_probe.commands)
+                self.assertIs(cleared1["identify_active"], False)
+                self.assertTrue(cleared1["confirmed"])
+
+                service.ssh_probe.stuck_set_fault = True
+                stuck1 = await service._set_unifi_slot_led_over_ssh(bay1, LedAction.identify)
+                self.assertIs(stuck1["identify_active"], False)
+                self.assertFalse(stuck1["confirmed"])
+
+                service.ssh_probe.stuck_set_fault = False
+                cleared_last = await service._set_unifi_slot_led_over_ssh(last_bay, LedAction.clear)
+                self.assertIn(f"python3 -c 'from ustd.hwmon import sata_led_sm; sata_led_sm.set_fault({bay_count}, False)'", service.ssh_probe.commands)
+                self.assertIs(cleared_last["identify_active"], False)
+                self.assertTrue(cleared_last["confirmed"])
 
     async def test_scale_sg_ses_led_control_uses_slot_number(self) -> None:
         class DummyTrueNASClient:
@@ -22564,15 +22597,19 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
             update={"binding": StorageViewBindingConfig(mode="pool", pool_names=["  "])}
         )
 
-        with patch.object(service, "_candidate_match_reasons", return_value=["serial", "device"]):
-            self.assertFalse(service._candidate_matches_storage_view(pool_view, {}))
-            self.assertTrue(service._candidate_matches_storage_view(auto_view, {}))
-            self.assertTrue(service._candidate_matches_storage_view(unnamed_pool_view, {}))
-        with patch.object(service, "_candidate_match_reasons", return_value=["pool", "serial"]):
-            self.assertTrue(service._candidate_matches_storage_view(pool_view, {}))
-        with patch.object(service, "_candidate_match_reasons", return_value=[]):
-            self.assertFalse(service._candidate_matches_storage_view(pool_view, {}))
-            self.assertFalse(service._candidate_matches_storage_view(unnamed_pool_view, {}))
+        saved = {"serials": ["SER-A"], "device_names": ["ada1"]}
+        views = [
+            view.model_copy(update={"binding": view.binding.model_copy(update=saved)})
+            for view in (pool_view, auto_view, unnamed_pool_view)
+        ]
+        for drive, expected in (
+            ({"serial": "ser-a", "device_names": ["/dev/ada1"], "pool_name": "other"}, [False, True, True]),
+            ({"serial": "SER-A", "pool_name": "tank"}, [True, True, True]),
+            ({"serial": "SER-B", "pool_name": "tank"}, [True, False, False]),
+            ({"serial": "SER-B"}, [False, False, False]),
+        ):
+            with self.subTest(drive=drive):
+                self.assertEqual([service._candidate_matches_storage_view(view, drive) for view in views], expected)
 
     @staticmethod
     def _core_ssh_only_service(temp_dir: str, ssh_outputs: dict[str, str], **system_overrides) -> InventoryService:
@@ -23497,7 +23534,7 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                             and target.slice.value in {"mapping_source", "mapping_resolution_source"}
                         ):
                             values |= leaves(node.value)
-                elif isinstance(node, ast.FunctionDef) and node.name == "_resolve_disk_for_slot":
+                elif isinstance(node, ast.FunctionDef) and node.name in {"_resolve_disk_for_slot", "bay_readings"}:
                     for inner in ast.walk(node):
                         if isinstance(inner, ast.Assign) and any(
                             isinstance(target, ast.Name) and target.id == "source" for target in inner.targets
@@ -23518,6 +23555,7 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
         root = Path(__file__).resolve().parents[1]
         backend = (
             emitted(root / "app/services/inventory.py")
+            | emitted(root / "app/services/bay_lights.py")
             | emitted(root / "app/services/inventory_projection.py")
             | emitted(root / "app/services/public_demo_fixture.py")
         )

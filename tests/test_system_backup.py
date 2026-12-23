@@ -2608,7 +2608,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             status_file=status_file,
             passphrase_file=passphrase_file,
             included_groups=selected_groups,
-            retention_count=3,
+            retention_count=3, apply_retention=False,
             app_gid=status_dir.stat().st_gid,
         )
 
@@ -6970,6 +6970,51 @@ sys.stdout.flush()
                         SSH_KEYS_KEY,
                     ],
                 )
+
+    def test_known_hosts_round_trip_uses_only_configured_in_root_files(self) -> None:
+        config = self.temp_dir / "config" / "config.yaml"
+        default = self.temp_dir / "data" / "known_hosts"
+        custom = default.parent / "pins" / "first"
+        other = config.parent / "first"
+        covered = config.parent / "ssh" / "known_hosts"
+        covered.parent.mkdir(parents=True)
+        custom.parent.mkdir(parents=True)
+        paths = (default, custom, other, covered)
+        for index, path in enumerate(paths):
+            path.write_text(str(index))
+        systems = [
+            {"id": f"node-{i}", "ssh": {"known_hosts_path": str(path)}}
+            for i, path in enumerate((custom, other, custom, covered, self.known_hosts_path))
+        ]
+        write_yaml(config, {"systems": systems})
+        options: dict[str, Any] = dict(
+            encrypt=True, passphrase="synthetic", included_paths=[KNOWN_HOSTS_KEY, SSH_KEYS_KEY],
+        )
+        with (
+            patch.dict(os.environ, {"APP_CONFIG_PATH": str(config)}),
+            patch.object(self.backup_service, "_run_7z_command", side_effect=self._fake_7z_command),
+        ):
+            artifact = self.backup_service.export_bundle(**options)
+            debug = self.backup_service.export_debug_bundle(scrub_secrets=False, **options)
+            for manifest in (artifact.manifest, debug.manifest):
+                self.assertCountEqual([f["source_path"] for f in manifest["files"]], list(map(str, paths)))
+                self.assertIn("outside", manifest["warnings"][0])
+                self.assertIn(str(self.known_hosts_path), manifest["warnings"][0])
+            for path in paths:
+                path.unlink()
+            write_yaml(config, {"systems": systems[:1]})
+            with self.assertRaisesRegex(ValueError, "not configured"):
+                self.backup_service.import_bundle(artifact.content, passphrase="synthetic")
+            self.assertFalse(any(path.exists() for path in paths))
+            write_yaml(config, {"systems": systems})
+            self.backup_service.import_bundle(artifact.content, passphrase="synthetic")
+            self.assertEqual([path.read_text() for path in paths], ["0", "1", "2", "3"])
+            custom.unlink()
+            custom.parent.rmdir()
+            custom.parent.symlink_to(config.parent, target_is_directory=True)
+            manifest = self.backup_service.export_bundle(**options).manifest
+            self.assertTrue(any(str(custom) in warning and "symlink" in warning for warning in manifest["warnings"]))
+            self.assertCountEqual([f["source_path"] for f in manifest["files"]], [str(default), str(other), str(covered)])
 
     def test_encrypted_backup_round_trip_restores_locked_secret_paths(self) -> None:
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False):

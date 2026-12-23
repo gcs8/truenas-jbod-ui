@@ -260,6 +260,11 @@ def prepare(force):
     for n in ('config', 'config/ssh', 'secrets'):
         ensure_directory(DEST / n)
     reconfirmed_leaf = False
+    base_config = unpinned_config = None
+    storage_leaf = None
+    storage_pinned = False
+    managed_ca = DEST / '.managed-storage-ca.sha256'
+    managed_ca_digest = None
     if plan['trust'] == 'first':
         spec = importlib.util.spec_from_file_location('storage_trust', ROOT / 'setup/storage_trust.py')
         if not spec or not spec.loader:
@@ -268,18 +273,34 @@ def prepare(force):
         spec.loader.exec_module(trust)
         witness = DEST / '.accepted-storage.pem'
         cached = regular(witness, private=True) if os.path.lexists(witness) else None
-        if cached is None and not sys.stdin.isatty():
-            refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
+        managed_ca_digest = regular(managed_ca, private=True) if os.path.lexists(managed_ca) else None
+        base_config = output['config/config.yaml']
+        unpinned_config = b''.join(
+            line for line in base_config.splitlines(keepends=True)
+            if line.strip() != b'tls_pin_leaf: true'
+        )
+        pins_leaf = base_config != unpinned_config
+
+        def prompt_answer():
+            if not sys.stdin.isatty():
+                refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
+            return input()
+
         try:
-            leaf = trust.confirm_leaf(plan['storage'], cached, input, sys.stderr)
+            storage_leaf, storage_pinned = trust.confirm_leaf(
+                plan['storage'], cached, prompt_answer, sys.stderr, pins_leaf=pins_leaf,
+            )
         except ValueError as exc:
             if cached is not None:
                 refuse(f'{exc} If you have independently confirmed a legitimate rotation, delete only '
                        'installation/.accepted-storage.pem and rerun ./install.sh to review the new fingerprint.')
             raise
         reconfirmed_leaf = cached is None
-        output['config/storage-ca.pem'] = leaf
-        output[witness.name] = leaf
+        output['config/storage-ca.pem'] = storage_leaf
+        if storage_pinned:
+            output[witness.name] = storage_leaf
+        else:
+            output['config/config.yaml'] = unpinned_config
     # Decide all conflicts before changing any managed file. Never replace state or a backup passphrase.
     writes = {}
     for name, data in output.items():
@@ -288,7 +309,15 @@ def prepare(force):
             previous = regular(target, private=name.startswith('secrets/') or name == SSH_KEY)
             if (data is None and previous) or previous == data:
                 continue
-            if not force and not (name == 'config/storage-ca.pem' and reconfirmed_leaf):
+            installer_config_change = (
+                name == 'config/config.yaml' and reconfirmed_leaf
+                and previous == (base_config if managed_ca_digest is None else unpinned_config)
+            )
+            installer_ca_change = (
+                name == 'config/storage-ca.pem' and reconfirmed_leaf
+                and (managed_ca_digest is None or hashlib.sha256(previous).hexdigest().encode('ascii') == managed_ca_digest)
+            )
+            if not force and not installer_config_change and not installer_ca_change:
                 refuse('An installed file has changed. Keep it, or run ./install.sh --force to restore files from this same package.')
         writes[name] = data
     for n, data in writes.items():
@@ -296,6 +325,13 @@ def prepare(force):
             data = prompt({'truenas_api_key':'Enter your storage API key', 'truenas_api_password':'Enter your storage API password',
                            'admin_auth_password':'Choose a UI login password'}[Path(n).name])
         publish(DEST / n, data)
+    if plan['trust'] == 'first':
+        if storage_pinned:
+            managed_ca.unlink(missing_ok=True)
+        else:
+            digest = hashlib.sha256(storage_leaf).hexdigest().encode('ascii')
+            if managed_ca_digest != digest:
+                publish(managed_ca, digest)
     if plan['backup']:
         backups(plan['gid'])
     print(f'Your enclosure UI is ready. Open {url} and look for your disks.')

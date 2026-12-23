@@ -5,8 +5,6 @@ import json
 import logging
 import math
 import os
-import re
-import sqlite3
 import stat
 import threading
 import time
@@ -17,12 +15,14 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from history_service.config import HistorySettings
 from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.scope_enumeration import (
+    SCOPE_SKIP_REASONS,
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
@@ -30,8 +30,14 @@ from history_service.scope_enumeration import (
     can_reuse_root_snapshot,
     fresh_read_key,
     scope_skip_reason,
+    skip_entry,
+    skipped_scope_entry,
 )
 from history_service.diagnostics import (
+    COLLECTION_FAILURE_CONTEXT_ATTRIBUTE,
+    COLLECTION_FAILURE_EVENT,  # noqa: F401
+    COLLECTION_FAILURE_STAGES,  # noqa: F401
+    HISTORY_METRICS_SERVICE_NAME,
     RETENTION_FAILURE_SENTENCES,
     RETENTION_RAN_WITHOUT_BACKUP,
     RETENTION_SKIP_ANCHOR_UNAVAILABLE,
@@ -40,13 +46,16 @@ from history_service.diagnostics import (
     classify_backup_failure,
     classify_collection_failure,
     classify_retention_failure,
+    collection_failure_log_fields,
 )
 from app.models.domain import slot_occupancy
 from app.request_context import request_id_headers
+from app.services.file_lock import HeldFileLock
 from app.metrics import (
     observe_history_collection_run,
     observe_history_retention_run,
     set_history_collection_schedule_overrun,
+    set_history_collection_status,
     set_history_collector_running,
 )
 from history_service.domain import (
@@ -58,6 +67,7 @@ from history_service.domain import (
     utcnow,
 )
 from history_service.backup_scheduler.service import read_archive_status
+from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.store import (
     HistoryIndexBuildCancelled,
@@ -69,7 +79,6 @@ from history_service.store import (
 
 logger = logging.getLogger(__name__)
 STORAGE_VIEW_SCOPE_PREFIX = "storage-view:"
-HISTORY_METRICS_SERVICE_NAME = "enclosure-history"
 
 FAST_METRIC_FIELDS = ("temperature_c",)
 CACHED_SMART_REQUEST_TIMEOUT_SECONDS = 5
@@ -105,17 +114,6 @@ TOPOLOGY_FIELDS = ("pool_name", "vdev_name", "topology_label")
 TOPOLOGY_CHANGE_CONFIRMATION_COUNT = 2
 MASS_TOPOLOGY_DEGRADATION_MIN_SLOTS = 4
 MASS_TOPOLOGY_DEGRADATION_RATIO = 0.25
-# Why a scan read a scope's inventory but did not record it (#927). The codes
-# and sentences are the only skip text /healthz and the dashboard publish.
-SCOPE_SKIP_REASONS: dict[str, str] = {
-    "api_untrusted": "The platform API was unreachable or returned degraded data.",
-    "ssh_required_failed": "SSH commands needed for the bay map failed.",
-    "bmc_untrusted": "The BMC could not be read.",
-    "topology_incomplete": "The storage topology was incomplete.",
-    "inventory_unavailable": "The inventory could not be read.",
-    "storage_views_unavailable": "The storage views could not be read.",
-    "untrusted": "The inventory was degraded or untrusted.",
-}
 SMART_FAILURE_STATUSES = {
     "BAD",
     "CRITICAL",
@@ -151,6 +149,27 @@ class HistoryCollectionAlreadyRunning(RuntimeError):
     pass
 
 
+HISTORY_COLLECTOR_STANDBY_NOTICE = (
+    "This copy of History is not collecting because another one is."
+)
+HISTORY_NOT_COLLECTED_REASON = (
+    "Another copy of History should be collecting, but has not finished a collection for too long."
+)
+# What a waiting copy repeats from the copy that collects, so that its status,
+# its metrics and the alerts on them follow the readings in the database.
+SHARED_PASS_FIELDS = (
+    "last_success_at",
+    "last_inventory_at",
+    "last_fast_metrics_at",
+    "last_slow_metrics_at",
+    "last_smart_failure_evidence_disks",
+    "last_smart_failure_evidence_at",
+    "last_max_temperature_celsius",
+    "last_temperature_evidence_at",
+    "last_smart_evidence_at",
+)
+
+
 class HistoryCollectionStopping(RuntimeError):
     pass
 
@@ -159,7 +178,7 @@ class HistoryCollectionPaused(RuntimeError):
     """Collection refuses to write because the database was found damaged (#417)."""
 
 
-COLLECTION_PAUSED_REASON = "The history database is damaged; collection is paused to protect it."
+COLLECTION_PAUSED_REASON = "History found its database damaged and paused collection. Restore a backup with History in Admin."
 # A metric pass that read no SMART data is not a successful collection (#1205).
 SMART_METRICS_UNAVAILABLE_REASON = "No history SMART metrics could be collected; every SMART request failed."
 SMART_METRICS_PARTIAL_REASON = "Some history SMART metric requests failed; metric collection was partial."
@@ -192,109 +211,6 @@ def _is_missing_route(exc: HistorySourceError) -> bool:
     """True when the main UI answered that it has no such route (an older build)."""
 
     return exc.kind == "source_rejected" and exc.status_code in {404, 405}
-
-
-# Structured fields for the "History collection pass failed" record (#1170).
-# The safe formatters keep only the exception class, never its message, so the
-# record names the failing stage and a coarse error class from fixed values.
-COLLECTION_FAILURE_EVENT = "history_collection_failed"
-COLLECTION_FAILURE_STAGES = frozenset(
-    {
-        "pass_start",
-        "inventory_read",
-        "scope_enumeration",
-        "slot_state_write",
-        "smart_read",
-        "metric_write",
-        "backup",
-        "retention",
-        "completion",
-        "post_pass_status",
-    }
-)
-COLLECTION_FAILURE_CONTEXT_ATTRIBUTE = "_history_collection_failure_context"
-_SQLITE_PRIMARY_CODE_CLASSES = {
-    sqlite3.SQLITE_BUSY: "busy_locked",
-    sqlite3.SQLITE_LOCKED: "busy_locked",
-    sqlite3.SQLITE_FULL: "full",
-    sqlite3.SQLITE_IOERR: "io",
-    sqlite3.SQLITE_CORRUPT: "corrupt",
-    sqlite3.SQLITE_NOTADB: "corrupt",
-}
-# Only for errors raised without SQLite's codes; the message itself is never logged.
-_SQLITE_MESSAGE_CLASSES = (
-    ("database is locked", "busy_locked"),
-    ("database table is locked", "busy_locked"),
-    ("database or disk is full", "full"),
-    ("disk i/o error", "io"),
-    ("database disk image is malformed", "corrupt"),
-    ("file is not a database", "corrupt"),
-)
-_SAFE_SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
-_SAFE_SQLITE_ERRORNAME = re.compile(r"SQLITE_[A-Z_]{1,48}")
-_SAFE_SOURCE_ERROR_KIND = re.compile(r"[a-z][a-z_]{0,47}")
-_FAILURE_CHAIN_LIMIT = 16
-
-
-def _failure_chain(exc: BaseException) -> list[BaseException]:
-    chain: list[BaseException] = []
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen and len(chain) < _FAILURE_CHAIN_LIMIT:
-        seen.add(id(current))
-        chain.append(current)
-        current = current.__cause__ or current.__context__
-    return chain
-
-
-def _sqlite_error_class(error: sqlite3.Error, code: int | None) -> str:
-    if code is not None:
-        return _SQLITE_PRIMARY_CODE_CLASSES.get(code & 0xFF, "other")
-    message = str(error).lower()
-    for fragment, error_class in _SQLITE_MESSAGE_CLASSES:
-        if fragment in message:
-            return error_class
-    return "other"
-
-
-def collection_failure_log_fields(
-    exc: BaseException,
-    *,
-    stage: str | None,
-    scope_id: str | None,
-) -> dict[str, str | int]:
-    """Allowlisted log fields for a failed collection pass.
-
-    Every value is an int, a fixed vocabulary word, or an identifier matching
-    a narrow pattern. Exception messages, SQL text, paths and host names never
-    leave this function.
-    """
-
-    fields: dict[str, str | int] = {
-        "event": COLLECTION_FAILURE_EVENT,
-        "component": HISTORY_METRICS_SERVICE_NAME,
-        "failure_stage": stage if stage in COLLECTION_FAILURE_STAGES else "unknown",
-    }
-    if isinstance(scope_id, str) and _SAFE_SCOPE_ID.fullmatch(scope_id):
-        fields["scope_id"] = scope_id
-    chain = _failure_chain(exc)
-    source_error = next((item for item in chain if isinstance(item, HistorySourceError)), None)
-    if source_error is not None:
-        kind = getattr(source_error, "kind", None)
-        if isinstance(kind, str) and _SAFE_SOURCE_ERROR_KIND.fullmatch(kind):
-            fields["source_error_kind"] = kind
-    sqlite_error = next((item for item in chain if isinstance(item, sqlite3.Error)), None)
-    if sqlite_error is not None:
-        code = getattr(sqlite_error, "sqlite_errorcode", None)
-        if isinstance(code, bool) or not isinstance(code, int):
-            code = None
-        name = getattr(sqlite_error, "sqlite_errorname", None)
-        if code is not None:
-            fields["sqlite_errorcode"] = code
-        if isinstance(name, str) and _SAFE_SQLITE_ERRORNAME.fullmatch(name):
-            fields["sqlite_errorname"] = name
-        fields["sqlite_error_class"] = _sqlite_error_class(sqlite_error, code)
-    return fields
 
 
 class HistoryCollector:
@@ -384,6 +300,15 @@ class HistoryCollector:
             tuple[tuple[str | None, str | None, str | None], int],
         ] = {}
         self._run_lock = threading.Lock()
+        collector_lock_path = (
+            None
+            if self.settings.sqlite_path == ":memory:"
+            else Path(self.settings.sqlite_path).with_name(f".{Path(self.settings.sqlite_path).name}.collector.lock")
+        )
+        self._collector_lock = HeldFileLock(collector_lock_path)
+        # The collecting copy's note this copy last took over; see _follow_collecting_copy.
+        self._collector_note = ""
+        self._collection_yielded_logged = False
         # Fresh/forced reads that timed out here but that the main UI may still
         # be working on, keyed by request scope: (abandoned_at, hold_until) on
         # time.monotonic(). No second fresh read of a scope starts before then
@@ -525,8 +450,7 @@ class HistoryCollector:
         smart_failure_evidence: set[str] = set()
         smart_temperatures: dict[str, float] = {}
         smart_evidence_unread: set[str] = set()
-        trusted_smart_scope_observed = False
-        smart_scope_unavailable = False
+        storcli_unread: set[str] = set()
         smart_scopes_succeeded = 0
         smart_scopes_failed = 0
         force_inventory = self._should_force_inventory_for_collection(
@@ -548,14 +472,21 @@ class HistoryCollector:
         # tiers alone cannot prove that a degraded SSH bay map kept its disks.
         skip_reasons = [self._scope_history_skip_reason(scope) for scope in scopes]
         untrusted_scopes = [scope for scope, reason in zip(scopes, skip_reasons, strict=True) if reason is not None]
-        self._publish_skipped_scopes(
-            scopes, skip_reasons, root_only=bool(enumerate_kwargs.get("cached_root_only"))
-        )
+        root_only = bool(enumerate_kwargs.get("cached_root_only"))
+        self._publish_skipped_scopes(scopes, skip_reasons, root_only=root_only)
         for scope in untrusted_scopes:
             self._clear_pending_topology_changes_for_scope(scope.system_id, scope.enclosure_id)
+        # Missing StorCLI leaves a known scope unread. Other failures and
+        # root-only scans still cannot establish fleet-wide SMART evidence.
+        enumeration_failed = any(reason not in (None, "storcli_missing") for reason in skip_reasons) or (
+            not self._scope_enumeration_complete and not root_only
+        )
+        has_trusted_scopes = len(untrusted_scopes) < len(scopes)
+        update_smart_evidence = (
+            (collect_fast or collect_slow) and has_trusted_scopes and not enumeration_failed and not root_only
+        )
         if untrusted_scopes:
             self._scope_enumeration_complete = False
-        smart_scope_unavailable = not self._scope_enumeration_complete
         self._raise_if_stopping()
         self._record_collection_stage(
             "enumerate.scopes",
@@ -564,12 +495,8 @@ class HistoryCollector:
             scope_count=len(scopes),
         )
         self.last_scope_count = len(scopes)
-        # A deliberately selected cached root is not a failed fleet census.
-        enumeration_failed = bool(untrusted_scopes) or (
-            not self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only")
-        )
         if enumeration_failed:
-            if len(untrusted_scopes) == len(scopes):
+            if not has_trusted_scopes:
                 self._scope_collection_degraded_reason = "No trusted history inventory scopes were available."
                 raise HistorySourceError.error_reply(self._scope_collection_degraded_reason)
             self._scope_collection_degraded_reason = (
@@ -584,9 +511,15 @@ class HistoryCollector:
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
-                smart_scope_unavailable = True
-                logger.warning(
-                    "Skipping history capture for %s%s because the inventory snapshot is degraded or untrusted: %s",
+                if skip_reason == "storcli_missing" and not root_only:
+                    recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
+                    storcli_unread.update(
+                        self._smart_evidence_disk_key(disk)
+                        for disk in recorded.values() if slot_occupancy(disk) == "present"
+                    )
+                logger.log(
+                    logging.INFO if skip_reason == "storcli_missing" else logging.WARNING,
+                    "Skipping history capture for %s%s: %s",
                     scope.system_id,
                     f" enclosure {scope.enclosure_id}" if scope.enclosure_id else "",
                     SCOPE_SKIP_REASONS[skip_reason],
@@ -602,7 +535,6 @@ class HistoryCollector:
                     reason=skip_reason,
                 )
                 continue
-            trusted_smart_scope_observed = True
             slot_records = [
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
@@ -773,7 +705,7 @@ class HistoryCollector:
                 },
             )
 
-        if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
+        if self._scope_enumeration_complete and not root_only:
             # A complete census is authoritative: a scope that left it owes nothing.
             census_keys = {(scope.system_id, scope.enclosure_id) for scope in scopes}
             for pending_key in list(self._pending_smart_metric_bays):
@@ -791,16 +723,12 @@ class HistoryCollector:
         elif smart_scopes_succeeded or collect_fast or collect_slow:
             self._smart_metric_degraded_reason = SMART_METRICS_PARTIAL_REASON
 
-        if (
-            (collect_fast or collect_slow)
-            and trusted_smart_scope_observed
-            and not smart_scope_unavailable
-        ):
+        if update_smart_evidence:
             # Failure and temperature are separate readings with their own
             # times: a summary may carry one without the other.
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
             temperature_at = dict.fromkeys(smart_temperature_observed, observed_at)
-            for key in smart_evidence_unread - smart_evidence_expected:
+            for key in (smart_evidence_unread | storcli_unread) - smart_evidence_expected:
                 if (failure := self._smart_failure_by_disk.get(key)) is not None:
                     smart_failure_health_observed.add(key)
                     if failure[0]:
@@ -810,7 +738,8 @@ class HistoryCollector:
                     smart_temperature_observed.add(key)
                     smart_temperatures[key] = temperature[0]
                     temperature_at[key] = temperature[1]
-            if smart_evidence_expected.issubset(smart_failure_health_observed):
+            evidence_disks = smart_evidence_expected | storcli_unread
+            if evidence_disks.issubset(smart_failure_health_observed):
                 self._smart_failure_by_disk = {
                     key: (key in smart_failure_evidence, failure_at[key]) for key in smart_failure_health_observed
                 }
@@ -818,7 +747,7 @@ class HistoryCollector:
                 self.last_smart_failure_evidence_at = min(
                     [observed_at, *(at for _failed, at in self._smart_failure_by_disk.values())]
                 )
-            if smart_evidence_expected.issubset(smart_temperature_observed):
+            if evidence_disks.issubset(smart_temperature_observed):
                 self._smart_temperature_by_disk = {
                     key: (value, temperature_at[key])
                     for key, value in smart_temperatures.items()
@@ -925,18 +854,29 @@ class HistoryCollector:
                     )
         self._raise_if_stopping()
         self._enter_failure_stage("retention")
-        self._run_retention_if_due(
-            run_started,
-            backup_succeeded=backup_succeeded,
-            backup_at=retention_backup_at,
-        )
+        # Only slow passes check the segmented FULL status. A fast pass has
+        # no new evidence and must not start a missing-backup warning.
+        if collect_slow or self.settings.segment_catalog_path is None:
+            self._run_retention_if_due(
+                run_started,
+                backup_succeeded=backup_succeeded,
+                backup_at=retention_backup_at,
+            )
         self._enter_failure_stage("completion")
+        if not root_only:
+            if not has_trusted_scopes and untrusted_scopes:
+                self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
+            elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
+                self._scope_collection_degraded_reason = (
+                    "Some history inventory scopes were unavailable; collection was partial."
+                )
+            elif not enumeration_failed:
+                self._scope_collection_degraded_reason = None
         self.last_success_at = observed_at
-        if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
-            self._scope_collection_degraded_reason = None
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()
+        self._collector_lock.write_note(json.dumps({name: getattr(self, name) for name in SHARED_PASS_FIELDS}))
 
     @property
     def _pending_smart_metric_scopes(self) -> dict[tuple[str, str | None], frozenset[str]]:
@@ -953,8 +893,9 @@ class HistoryCollector:
 
         Degraded means one of: the last background collection pass failed, an
         inventory sweep had unavailable scopes, SMART metrics could not be read
-        for some or all scopes, the history database is read-only, or cleanup
-        failed twice in a row. Other manual refresh failures alone do not count;
+        for some or all scopes, the history database is read-only, cleanup
+        failed twice in a row, or segmented cleanup is overdue for a FULL
+        backup. Other manual refresh failures alone do not count;
         they are shown in "Last error" and cleared by the next successful pass.
         Inventory degradation clears after a complete sweep; SMART degradation
         clears once every failed scope has been read again or left the census.
@@ -964,10 +905,22 @@ class HistoryCollector:
             return COLLECTION_PAUSED_REASON
         if self.background_consecutive_failures > 0:
             return "The last background collection failed."
+        waiting_since = self._collector_lock.waiting_since
+        # Two missed intervals plus the longest pause after failures.
+        limit = 2 * self.settings.poll_interval_seconds + self.settings.failure_backoff_max_seconds
+        if waiting_since is not None and time.monotonic() - waiting_since > limit:
+            return HISTORY_NOT_COLLECTED_REASON
         if self.last_retention_error_kind == "database_read_only":
             return "The history database is read-only."
         if self.retention_consecutive_failures >= 2:
             return "History cleanup has failed twice in a row."
+        deadline = self.last_retention_skip_until
+        if (
+            self.settings.segment_catalog_path is not None
+            and deadline is not None
+            and utcnow() >= datetime.fromisoformat(deadline)
+        ):
+            return self.last_retention_skip_reason
         if self._index_build_failures > 0 and self._index_build_waiting_for_space:
             return INDEX_BUILD_SPACE_DEGRADED_REASON
         if self._index_build_failures > INDEX_BUILD_QUICK_RETRIES:
@@ -1049,6 +1002,11 @@ class HistoryCollector:
             "last_skipped_scopes": None if self.last_skipped_scopes is None else list(self.last_skipped_scopes),
             "source_base_url": self.settings.source_base_url,
             "sqlite_path": self.settings.sqlite_path,
+            "collector_standby_notice": (
+                HISTORY_COLLECTOR_STANDBY_NOTICE
+                if self._collector_lock.held_elsewhere
+                else None
+            ),
             # Quarantine recovery is durable state, not collector state: a fresh
             # database created by recovery has to keep saying so after a restart
             # instead of looking like a first installation (#417).
@@ -1060,7 +1018,7 @@ class HistoryCollector:
         """Whether damage paused collection, and since when (#417).
 
         The marker file is the source of truth, so the pause survives a
-        restart and lifts as soon as `history_service.recovery acknowledge`
+        restart and lifts as soon as a restore or `recovery acknowledge`
         removes it. If writing the marker failed, this process stays paused
         in memory until it restarts.
         """
@@ -1094,8 +1052,8 @@ class HistoryCollector:
             self._paused_in_memory_at = now
         logger.error(
             "History database is damaged (%s); collection is paused and nothing more is "
-            "written until the database is recovered and `python -m history_service.recovery "
-            "acknowledge` is run. Reads stay available.",
+            "written until a backup with History is restored in Admin. After replacing it by hand, run "
+            "`python -m history_service.recovery acknowledge`. Reads stay available.",
             type(exc).__name__,
         )
 
@@ -1240,20 +1198,75 @@ class HistoryCollector:
             self.current_collection_activity = None
             self._run_lock.release()
 
+    def _poll_interval(self) -> float:
+        base = min(self.settings.poll_interval_seconds, 30) if self.last_success_at is None else self.settings.poll_interval_seconds
+        return max(1.0, float(base))
+
+    async def _wait_stopping(self, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(self._stopping.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
     async def _run_loop(self) -> None:
+        try:
+            await self._run_loop_body()
+        finally:
+            self._collector_lock.release()
+
+    def _follow_collecting_copy(self) -> None:
+        """Repeat what the collecting copy last read, and drop this copy's own old failures.
+
+        Only once another copy has finished a pass since: while none of them can
+        collect, each keeps its failure, so health and the alerts still say so.
+        """
+        note = self._collector_lock.read_note()
+        if note not in ("", self._collector_note) and not self.collection_running:
+            try:
+                values = {name: json.loads(note).get(name) for name in SHARED_PASS_FIELDS}
+            except (ValueError, AttributeError):
+                return  # Half written; the next check reads it again.
+            self._collector_note = note
+            if self._collector_lock.held_elsewhere:
+                self._collector_lock.waiting_since = time.monotonic()
+            for name, value in values.items():
+                setattr(self, name, value)
+            self.clear_failure_diagnostics()
+            self._clear_background_failure_backoff()
+            self.next_collection_at = None
+            self._scope_collection_degraded_reason = self._smart_metric_degraded_reason = None
+            self._pending_smart_metric_bays = {}
+            self.last_retention_error = self.last_retention_error_kind = self.last_retention_skip_until = None
+            self.retention_consecutive_failures = self._index_build_failures = 0
+            self._index_build_waiting_for_space = False
+        elif not self._collector_lock.held_elsewhere:
+            return
+        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status())
+
+    async def _run_loop_body(self) -> None:
         if self.settings.startup_grace_seconds > 0:
             self._starting = True
             try:
-                await asyncio.wait_for(
-                    self._stopping.wait(),
-                    timeout=self.settings.startup_grace_seconds,
-                )
-            except asyncio.TimeoutError:
-                pass
+                await self._wait_stopping(self.settings.startup_grace_seconds)
             finally:
                 self._starting = False
 
         while not self._stopping.is_set():
+            if self.background_backoff_seconds_remaining > 0:
+                await asyncio.to_thread(self._follow_collecting_copy)
+                await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
+                continue
+            if not await asyncio.to_thread(self._collector_lock.acquire):
+                if not self._collection_yielded_logged:
+                    logger.info("%s", HISTORY_COLLECTOR_STANDBY_NOTICE)
+                    self._collection_yielded_logged = True
+                await asyncio.to_thread(self._follow_collecting_copy)
+                await self._wait_stopping(min(self._poll_interval(), 30.0))
+                continue
+            if self._collection_yielded_logged:
+                logger.info("Acquired the history collector lock; starting collection.")
+                self._collection_yielded_logged = False
+                set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, await asyncio.to_thread(self.status))
             # A space-refused build is retried on its own slower schedule while
             # collection continues (#1093); _index_build_due() says when.
             if not (self._index_build_due() and await self._build_pending_indexes()):
@@ -1269,31 +1282,11 @@ class HistoryCollector:
                         if self._index_build_failures <= INDEX_BUILD_QUICK_RETRIES
                         else INDEX_BUILD_SLOW_RETRY_SECONDS
                     )
-                    try:
-                        await asyncio.wait_for(self._stopping.wait(), timeout=retry_in)
-                    except asyncio.TimeoutError:
-                        pass
+                    await self._wait_stopping(retry_in)
                     continue
             if self.collection_running:
                 logger.info("Skipping scheduled history collection because another collection pass is already running.")
-                target_interval = (
-                    min(self.settings.poll_interval_seconds, 30)
-                    if self.last_success_at is None
-                    else self.settings.poll_interval_seconds
-                )
-                try:
-                    await asyncio.wait_for(self._stopping.wait(), timeout=max(1.0, target_interval))
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            if self.background_backoff_seconds_remaining > 0:
-                try:
-                    await asyncio.wait_for(
-                        self._stopping.wait(),
-                        timeout=min(max(1.0, self.background_backoff_seconds_remaining), 30.0),
-                    )
-                except asyncio.TimeoutError:
-                    pass
+                await self._wait_stopping(self._poll_interval())
                 continue
             started_monotonic = time.perf_counter()
             pass_finished = False
@@ -1344,6 +1337,8 @@ class HistoryCollector:
                 self.last_error = str(exc)
                 self.record_failure_diagnostics(exc)
                 self._record_background_failure(utcnow())
+                self._collector_note = self._collector_lock.read_note()
+                self._collector_lock.release()
                 observe_history_collection_run(
                     service_name=HISTORY_METRICS_SERVICE_NAME,
                     result="error",
@@ -1355,19 +1350,11 @@ class HistoryCollector:
             if self.background_backoff_seconds_remaining > 0:
                 sleep_for = min(max(1.0, self.background_backoff_seconds_remaining), 30.0)
             else:
-                target_interval = (
-                    min(self.settings.poll_interval_seconds, 30)
-                    if self.last_success_at is None
-                    else self.settings.poll_interval_seconds
-                )
                 sleep_for = self._schedule_next_background_collection(
                     started_monotonic=started_monotonic,
-                    target_interval=max(1.0, float(target_interval)),
+                    target_interval=self._poll_interval(),
                 )
-            try:
-                await asyncio.wait_for(self._stopping.wait(), timeout=sleep_for)
-            except asyncio.TimeoutError:
-                continue
+            await self._wait_stopping(sleep_for)
 
     @staticmethod
     def _collection_failure_log_fields(exc: BaseException, *, pass_finished: bool) -> dict[str, str | int]:
@@ -1531,10 +1518,14 @@ class HistoryCollector:
             # reported there; on a v1 install an untrusted file simply does not
             # count as a backup and the ordinary bounded wait applies.
             self._report_unsafe_backup_status_mode(status_path)
-        return self._scheduled_full_backup_at(
-            now,
-            max_age=timedelta(seconds=self.settings.segmented_backup_max_age_seconds),
-        )
+        try:
+            return self._scheduled_full_backup_at(
+                now,
+                max_age=timedelta(seconds=self.settings.segmented_backup_max_age_seconds),
+            )
+        except OSError:
+            # A read can fail even after the status file opened successfully.
+            return None
 
     def _verified_scheduler_full_backup_at(
         self,
@@ -1639,7 +1630,22 @@ class HistoryCollector:
             # Segmented retention consumes a sealed scheduled backup; without one
             # there is nothing to claim, so that gate stays.
             if not backup_succeeded or backup_at is None:
+                # This deadline grades health only. Unlike the unsegmented
+                # guard, expiry never permits pruning without a backup.
+                self.last_retention_skip_reason = (
+                    "No recent FULL backup of history_db verified. Check SCHEDULED_BACKUP_STATUS_FILE."
+                    if self.settings.scheduled_backup_status_file
+                    else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
+                )
+                if self.last_retention_skip_until is None:
+                    deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
+                    self.last_retention_skip_until = isoformat_utc(deadline)
+                    logger.warning(
+                        "%s Health degrades at %s.", self.last_retention_skip_reason, self.last_retention_skip_until
+                    )
+                self._record_collection_stage("db.retention.skipped", 0.0, reason="waiting_for_full_backup")
                 return
+            prior_deadline = self.last_retention_skip_until
             self.last_retention_skip_reason = None
             self.last_retention_skip_until = None
             self.last_retention_ran_without_backup = False
@@ -1668,10 +1674,14 @@ class HistoryCollector:
         try:
             if segmented:
                 assert backup_at is not None
-                result = self.store.run_segmented_retention(
-                    backup_at,
-                    maintain_retention,
-                )
+                try:
+                    result = self.store.run_segmented_retention(backup_at, maintain_retention)
+                except HistoryWriteLockBusy:
+                    self.last_retention_skip_reason = "History write lock busy. Retrying on the next slow collection."
+                    deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
+                    self.last_retention_skip_until = prior_deadline or isoformat_utc(deadline)
+                    self._record_collection_stage("db.retention.skipped", 0.0, reason="history_lock_busy")
+                    return
                 if result is None:
                     return
             else:
@@ -2233,34 +2243,8 @@ class HistoryCollector:
         ]
         self.last_skipped_scopes = [*kept, *skipped]
 
-    @staticmethod
-    def _skipped_scope_entry(scope: ScopeSnapshot, reason: str) -> dict[str, Any]:
-        return HistoryCollector._skip_entry(
-            reason,
-            system_id=scope.system_id,
-            system_label=scope.system_label,
-            enclosure_id=scope.enclosure_id,
-            enclosure_label=scope.enclosure_label,
-        )
-
-    @staticmethod
-    def _skip_entry(
-        reason: str,
-        *,
-        system_id: str,
-        system_label: str | None = None,
-        enclosure_id: str | None = None,
-        enclosure_label: str | None = None,
-    ) -> dict[str, Any]:
-        # The fixed sentence, never the exception text: that can name hosts.
-        return {
-            "system_id": system_id,
-            "system_label": system_label,
-            "enclosure_id": enclosure_id,
-            "enclosure_label": enclosure_label,
-            "reason": reason,
-            "detail": SCOPE_SKIP_REASONS[reason],
-        }
+    _skipped_scope_entry = staticmethod(skipped_scope_entry)
+    _skip_entry = staticmethod(skip_entry)
 
     def _unread_bay_recorded_disks(self, slot_records: list[SlotStateRecord]) -> list[SlotStateRecord]:
         """Recorded occupied rows for the bays whose occupancy was not read."""
@@ -2510,6 +2494,8 @@ class HistoryCollector:
 
         system_label = normalize_text(system_snapshot.get("selected_system_label"))
         primary_skip_reason = self._scope_skip_reason(system_snapshot)
+        if primary_skip_reason == "storcli_missing":  # Assess sibling views on their own evidence.
+            primary_skip_reason = None
         enclosures = system_snapshot.get("enclosures") or []
         if not enclosures:
             seen.add((system_id, None))

@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -31,7 +31,7 @@ from app.config import (
 )
 from app.settings_reload import SettingsGeneration, SettingsRuntime, config_reload_problems
 from app.services.profile_registry import build_profile_reference_warnings
-from app.services.ssh_key_manager import configured_key_paths, private_key_warnings
+from app.services.ssh_key_manager import configured_key_paths, configured_platform_keys, private_key_warnings
 from app.http_auth import (
     basic_auth_matches,
     browser_write_origin_decision,
@@ -47,7 +47,7 @@ from app.models.domain import (
 )
 from app.perf import add_perf_metadata, perf_stage
 from app.script_json import register_script_json_filters
-from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, profile_selected
+from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, kubernetes_runtime, profile_selected
 from app.services.history_backend import HistoryBackendClient
 from app.services.inventory import (
     SYSTEM_RETENTION_MAX_ENCLOSURES,
@@ -57,6 +57,7 @@ from app.services.inventory import (
     SnapshotStateBusyError,
     SystemRetentionBusyError,
     SplitEnclosureError,
+    StorageViewHistoryTargetNotFound,
     SystemRetentionTooLargeError,
     UnknownEnclosureError,
     public_smart_failure_message,
@@ -140,6 +141,7 @@ ENCLOSURE_LAYOUT_UNAVAILABLE_DETAIL = "Unable to resolve selected enclosure layo
 
 EXCEPTION_RESPONSES: dict[type[Exception], ErrorResponseSpec] = {
     SystemNotConfiguredError: ErrorResponseSpec(status_code=404),
+    StorageViewHistoryTargetNotFound: ErrorResponseSpec(status_code=404),
     UnknownEnclosureError: ErrorResponseSpec(status_code=404, detail=UNKNOWN_ENCLOSURE_DETAIL),
     # A pre-#1000 combined shelf id: still 404, but the detail names the
     # separate shelves instead of calling the id unknown (#1006).
@@ -341,6 +343,7 @@ def after_config_reload(app: Any, _before: Settings, after: Settings) -> None:
     app.state.writable_directories = tuple(ui_writable_directories(after))
     app.state.known_hosts_files = tuple(split_known_hosts_paths(after)[1])
     app.state.ssh_key_paths = configured_key_paths(after)
+    app.state.platform_keys = configured_platform_keys(after)
     app.state.known_hosts_warnings = tuple(startup_known_hosts_warnings(after))
     app.state.storage_checked_at_monotonic = 0.0
     for warning in build_profile_reference_warnings(after):
@@ -437,6 +440,7 @@ async def _load_snapshot_export_source(
     stage_prefix: str,
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
+    notes: dict[int, str] | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
     if preview is not None:
         snapshot, note = await service.cached_export_inventory(enclosure_id, view_inputs=payload.include_storage_views)
@@ -482,6 +486,8 @@ async def _load_snapshot_export_source(
         for item in smart_summaries
     }
     if inventory_note is not None:
+        if notes is not None:
+            notes[id(snapshot)] = inventory_note
         # Not kept for reuse: the next export reads the refreshed view.
         return snapshot, smart_summary_cache
     _store_snapshot_export_source_cache_entry(
@@ -634,6 +640,7 @@ async def _load_live_enclosure_export_sources(
     stage_prefix: str,
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
+    notes: dict[int, str] | None = None,
 ) -> tuple[dict[str, InventorySnapshot] | None, dict[str, dict[str, dict[str, Any]]] | None]:
     selected_enclosure_ids = _selected_snapshot_export_enclosure_ids(
         payload=payload,
@@ -671,7 +678,7 @@ async def _load_live_enclosure_export_sources(
                     enclosure_id=selected_enclosure_id,
                     stage_prefix=stage_prefix,
                     settings=settings,
-                    preview=preview,
+                    preview=preview, notes=notes,
                 )
                 return selected_enclosure_id, next_snapshot, next_smart_summary_cache
 
@@ -868,15 +875,21 @@ def build_index_context(
         "admin_launch_url": admin_launch_url,
         "system_notice": system_notice,
         "admin_launch_stopped": admin_launch_stopped,
+        "admin_kubernetes": admin_launch_stopped and kubernetes_runtime(),
         "admin_profile_omitted": admin_launch_stopped and profile_selected("admin", settings.admin.service_url or "") is False,
         "write_policy": write_policy,
         "write_policy_json": json.dumps(write_policy),
     }
 
 
-def check_slot_bounds(slot: int, layout_slots: Collection[int]) -> None:
-    if slot < 0 or slot not in layout_slots:
-        raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
+def check_slot_bounds(
+    slot: int, layout_slots: Collection[int], service: Any, selected_enclosure_id: str | None,
+) -> None:
+    if slot >= 0 and slot in layout_slots:
+        return
+    # A bay the layout doesn't have is named by the number it would print (#2061).
+    number = slot if slot < 0 else int(service.printed_bay(slot, selected_enclosure_id, guess=True))
+    raise HTTPException(status_code=404, detail=f"Slot {number} is not part of this enclosure.")
 
 
 def snapshot_layout_slots(snapshot: Any) -> frozenset[int]:
@@ -945,6 +958,7 @@ async def readback_after_write(
     *,
     enclosure_id: str | None,
     force_refresh: bool | None,
+    reuse_sources: bool = False,
     fallback: Any | None,
     change: str,
 ) -> tuple[Any, str | None]:
@@ -956,6 +970,8 @@ async def readback_after_write(
     failed. Without such a view, answer a retryable 503 that says it was stored.
     """
     options: dict[str, Any] = {} if force_refresh is None else {"force_refresh": force_refresh}
+    if reuse_sources:
+        options["force_source_refresh"] = False
     try:
         snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
     except (SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable) as exc:
@@ -982,7 +998,8 @@ async def ensure_slot_bounds(
 ) -> None:
     if slot < 0:
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
-    check_slot_bounds(slot, await resolve_layout_slots(service, selected_enclosure_id))
+    layout_slots = await resolve_layout_slots(service, selected_enclosure_id)
+    check_slot_bounds(slot, layout_slots, service, selected_enclosure_id)
 
 
 async def resolve_read_layout_slots(
@@ -1009,7 +1026,7 @@ async def ensure_read_slot_bounds(
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
     layout_slots, layout_bounds = await resolve_read_layout_slots(service, selected_enclosure_id)
     if layout_slots is not None:
-        check_slot_bounds(slot, layout_slots)
+        check_slot_bounds(slot, layout_slots, service, selected_enclosure_id)
     return layout_bounds
 
 
@@ -1156,11 +1173,11 @@ def ui_writable_directories(settings: Settings) -> list[str]:
 
 
 def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHostsFile]]:
-    """Known-hosts files in use, split into (derived default, operator-configured).
+    """Return paths needing a writable data folder and all files to probe.
 
-    The derived ``<data>/known_hosts`` lives in the data folder and is probed
-    with it. A configured path (e.g. a host bind mount) gets its own check,
-    which reports a missing folder instead of creating one.
+    A writable data folder does not imply an existing pin file is writable.
+    Only derived paths contribute a folder: a missing operator mount must
+    still be reported rather than created.
     """
     placeholders = known_hosts_placeholder_paths(settings.config_file)
     files: list[KnownHostsFile] = []
@@ -1174,27 +1191,24 @@ def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHo
     if settings.ssh.known_hosts_path:
         files.append(KnownHostsFile(settings.ssh.known_hosts_path, auto_pin=False))
 
-    derived: list[str] = []
-    configured: list[KnownHostsFile] = []
-    for file in merge_known_hosts_files(files):
-        if is_placeholder_known_hosts_path(file.path, placeholders):
-            derived.append(file.path)
-        else:
-            configured.append(file)
-    return derived, configured
+    merged = [
+        replace(file, derived=is_placeholder_known_hosts_path(file.path, placeholders))
+        for file in merge_known_hosts_files(files)
+    ]
+    return [file.path for file in merged if file.derived], merged
 
 
 def startup_storage_problems(settings: Settings) -> list[str]:
-    _, configured_known_hosts = split_known_hosts_paths(settings)
+    _, known_hosts_files = split_known_hosts_paths(settings)
     return [
         *probe_writable_directories(ui_writable_directories(settings)),
-        *probe_known_hosts_files(configured_known_hosts),
+        *probe_known_hosts_files(known_hosts_files),
     ]
 
 
 def startup_known_hosts_warnings(settings: Settings) -> list[str]:
-    _, configured_known_hosts = split_known_hosts_paths(settings)
-    return probe_read_only_known_hosts_files(configured_known_hosts)
+    _, known_hosts_files = split_known_hosts_paths(settings)
+    return probe_read_only_known_hosts_files(known_hosts_files)
 
 
 def known_hosts_warnings_for(request: Request) -> list[str]:
@@ -1241,8 +1255,9 @@ def refresh_storage_problems(request: Request) -> list[str]:
         if isinstance(checked_at, (int, float)) and now - checked_at < STORAGE_REPROBE_SECONDS:
             return list(previous)
         known_hosts_files = tuple(getattr(app_state, "known_hosts_files", None) or ())
+        directory_problems = probe_writable_directories(directories)
         known_hosts_problems, known_hosts_read_only = check_known_hosts_files(known_hosts_files)
-        current = tuple([*probe_writable_directories(directories), *known_hosts_problems])
+        current = tuple([*directory_problems, *known_hosts_problems])
         for problem in current:
             if problem not in previous:
                 logger.error("%s", problem)
@@ -1255,7 +1270,7 @@ def refresh_storage_problems(request: Request) -> list[str]:
             logger.info("Data, log and known-hosts folders are writable again.")
         elif previous_warnings and not known_hosts_read_only:
             logger.info("Pinned known-hosts files are writable again.")
-        key_warnings = private_key_warnings(getattr(app_state, "ssh_key_paths", ()))
+        key_warnings = private_key_warnings(getattr(app_state, "ssh_key_paths", ()), getattr(app_state, "platform_keys", ()))
         for warning in key_warnings:
             if warning not in getattr(app_state, "ssh_key_warnings", ()):
                 logger.warning("%s", warning)
@@ -1409,6 +1424,7 @@ def build_health_payload(
 
     unwritable = [str(problem) for problem in startup_problems]
     remote: list[str] = []
+    capability_note = None
     if snapshot is None:
         dependency_status = "unknown"
         last_updated = None
@@ -1430,8 +1446,17 @@ def build_health_payload(
         for name in ("ssh", "bmc"):
             status = snapshot.sources.get(name)
             if status is not None and status.enabled and not status.ok:
+                if (name == "ssh" and snapshot.selected_system_platform == "esxi"
+                        and status.required_ok is False and status.unavailable_reason == "storcli_missing"):
+                    capability_note = "ESXi bay map unavailable because StorCLI is not installed."
+                    continue
                 message = status.message or "no details recorded"
                 remote.append(f"{HEALTH_SOURCE_LABELS[name]} degraded: {message}")
+        # An incomplete refresh that no source above explains still degrades
+        # health, unless the host only lacks a tool such as StorCLI (#1941).
+        lacks_tool = any(getattr(status, "unavailable_reason", None) for status in snapshot.sources.values())
+        if snapshot.stale_notice and not remote and not lacks_tool:
+            remote.append(snapshot.stale_notice)
     remote.extend(str(problem) for problem in remote_problems if problem)
 
     problems = [*unwritable, *remote]
@@ -1443,7 +1468,7 @@ def build_health_payload(
         summary = remote[0] if len(remote) == 1 else f"{remote[0]} (and {len(remote) - 1} more)"
     else:
         status_text = "ok"
-        summary = HEALTH_SUMMARY_WAITING if snapshot is None else HEALTH_SUMMARY_ALL_OK
+        summary = HEALTH_SUMMARY_WAITING if snapshot is None else capability_note or HEALTH_SUMMARY_ALL_OK
     return {
         "status": status_text,
         "summary": summary,

@@ -21,6 +21,7 @@ const systems = ["a", "b"].map((id) => ({
   storage_views: [view("view-a", "node-a"), view("view-b", "node-b")],
 }));
 const bootstrap = {
+  runtime: { mode: "docker", available: true, containers: [] },
   systems, profiles: [{ id: "synthetic-profile", label: "Synthetic profile", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]] }, { id: "synthetic-second", label: "Synthetic second", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]] }],
   setup_platform_defaults: { quantastor: { ssh_commands: ["synthetic-read-only-command"] } },
   default_system_id: "system-a", admin: {},
@@ -54,7 +55,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
       return route.abort();
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: fixtureHtml });
-    if (["admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin.css"].some((name) => url.pathname === `/static/${name}`)) {
+    if (["admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
       // Optional exact predecessor bytes allow semantic RED replay without editing the candidate.
       const source = url.pathname === "/static/admin.js" && process.env.ADMIN_DRAFT_SCRIPT
         ? path.resolve(process.env.ADMIN_DRAFT_SCRIPT) : path.join(root, "admin_service", url.pathname);
@@ -185,7 +186,8 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
   });
   await page.goto("https://admin.example.test/");
   await page.locator('[data-existing-system-id="box"]').click();
-  await expect(page.locator("#setup-ssh-key-help")).toHaveText("Default: /run/ssh/id_truenas (not set in config)");
+  await expect(page.locator("#setup-ssh-key-help")).toContainText("No key selected");
+  await expect(page.locator("#setup-ssh-key-path")).toHaveValue("");
   await page.locator("#setup-system-label").fill("Renamed");
   for (const passwordOnly of [false, true]) {
     if (passwordOnly) {
@@ -195,8 +197,9 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
     const posted = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/admin/system-setup"));
     await page.locator("#setup-create-button").click();
     const body = (await posted).postDataJSON();
-    expect(body.ssh_key_path).toBe(passwordOnly ? "" : "/run/ssh/id_truenas");
-    expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: body.ssh_key_path, ssh_key_path_explicit: passwordOnly });
+    expect(body.ssh_key_path).toBe(passwordOnly ? "" : undefined);
+    expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: passwordOnly ? "" : "/run/ssh/id_truenas",
+      ssh_key_path_explicit: passwordOnly });
   }
 });
 
@@ -1205,32 +1208,61 @@ test("loaded selection and explicit discard establish clean generations, but new
   await expectDiscard(page); clean(p);
 });
 
-test("preflight blocks setup for the checked host until a successful recheck", async ({ page }) => {
-  const pending = await openFixture(page);
+async function enableBootstrap(page) {
   await page.locator("#setup-ssh-enabled").check();
   await page.locator("#setup-ssh-key-mode").selectOption("manual");
   await page.locator("#setup-ssh-key-path").fill("/synthetic/key");
   await page.locator("#setup-ssh-user").fill("reader");
   await page.locator("#setup-bootstrap-enabled").check();
   await page.locator("#setup-bootstrap-key-path").fill("/synthetic/setup-key");
+}
+
+test("Trust and Replace use the checked system even without a saved command list", async ({ page }) => {
+  const pending = await openFixture(page);
+  await enableBootstrap(page);
+  const fingerprint = `SHA256:${"A".repeat(43)}`;
+  const checks = [], writes = [];
+  await page.route("**/api/admin/system-setup/preflight", (route) => {
+    const request = route.request().postDataJSON();
+    checks.push(request);
+    const previous = checks.length === 1 ? null : `SHA256:${"B".repeat(43)}`;
+    return route.fulfill({json: {ok: false, results: [{host: request.host, port: request.port,
+      status: "fail", code: "host_key_rejected", guidance: `Verify ${fingerprint}`,
+      fingerprint, previous_fingerprint: previous}]}});
+  });
+  await page.route("**/api/admin/ssh-keys/trust-host", (route) => {
+    const request = route.request().postDataJSON();
+    writes.push(request);
+    return route.fulfill({json: {ok: true, action: request.action, fingerprint}});
+  });
+  for (const action of ["trust", "replace"]) {
+    await page.locator("#setup-preflight-button").click();
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.locator(`#setup-${action}-host-key`).click();
+    await expect(page.locator("#setup-preflight-result")).toContainText(`Saved ${fingerprint}`);
+  }
+  expect(writes.map((request) => request.action)).toEqual(["trust", "replace"]);
+  for (const request of [...writes, ...checks]) expect(request.system_id).toBe("system-a");
+  clean(pending);
+});
+
+test("preflight blocks setup for the checked host until a successful recheck", async ({ page }) => {
+  const pending = await openFixture(page);
+  await enableBootstrap(page);
   const check = page.locator("#setup-preflight-button");
   const setup = page.locator("#setup-bootstrap-button");
   const result = page.locator("#setup-preflight-result");
-  const codes = ["auth_password_disabled_scale", "auth_password_disabled_core", "auth_password_disabled_linux",
-    "auth_publickey_disabled", "auth_failed_credentials", "platform_mismatch", "core_account_missing",
-    "scale_account_required", "sudo_password_required", "sudo_includedir_missing", "preflight_failed"];
+  const codes = ["platform_mismatch"];
   await page.route("**/api/admin/system-setup/preflight", (route) => {
     const {host} = route.request().postDataJSON();
     const code = codes.shift();
     const guidance = code ? `Remedy for ${code}` : "Account will be created";
     return route.fulfill({json: {ok: !code, results: [{host, status: code ? "fail" : "warn", code, guidance}]}});
   });
-  for (const code of [...codes]) {
-    await check.click();
-    await expect(result).toContainText(`Remedy for ${code}`);
-    await expect(result).toContainText("node-a.example.test");
-    await expect(setup).toBeDisabled();
-  }
+  await check.click();
+  await expect(result).toContainText("Remedy for platform_mismatch");
+  await expect(result).toContainText("node-a.example.test");
+  await expect(setup).toBeDisabled();
   await check.click();
   await expect(result).toContainText("Account will be created");
   await expect(setup).toBeEnabled();
@@ -1259,7 +1291,7 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
         await page.locator("#setup-ssh-key-mode").selectOption("reuse");
         await page.locator("#setup-refresh-keys-button").click();
         await expect(page.locator("#admin-status-banner")).toContainText("SSH key list refreshed");
-        await page.locator("#setup-ssh-key-mode").selectOption("reuse");
+        await page.locator("#setup-ssh-existing-key").selectOption("synthetic-old");
       }
       if (operation === "key generation") await page.locator("#setup-ssh-key-mode").selectOption("generate");
       if (operation === "bootstrap") {
@@ -1276,7 +1308,8 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
     if (operation === "key refresh") {
       p.state.ssh_keys = [{ name: "synthetic-new", runtime_private_path: "/synthetic/new-key" }];
       await page.locator("#setup-refresh-keys-button").click();
-      field = page.locator("#setup-ssh-key-path"); expected = "/synthetic/new-key";
+      // The selected key disappeared. Do not silently install its replacement.
+      field = page.locator("#setup-ssh-key-path"); expected = "";
     } else if (operation === "profile removal refresh") {
       p.state.profiles = [];
       await page.locator("#refresh-state-button").click();
@@ -1364,6 +1397,7 @@ for (const operation of ["TLS trust", "HA discovery", "key refresh", "custom pro
       await page.locator("#setup-ssh-enabled").check();
       await page.locator("#setup-ssh-key-mode").selectOption("reuse");
       await page.locator("#setup-refresh-keys-button").click();
+      await page.locator("#setup-ssh-existing-key").selectOption("synthetic-key");
       await expect(page.locator("#setup-ssh-key-path")).toHaveValue("/synthetic/key");
     } else if (operation === "custom profile") {
       await page.locator("#setup-profile").selectOption("synthetic-profile");

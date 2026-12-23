@@ -12,6 +12,7 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
 from app.services.ssh_probe import SSHConnectionBudget, SSHProbe
 from app.services.slot_detail_store import SlotDetailStore
+from app.services.storage_views import printed_bay_of_shelf
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.services.truenas_ws import TrueNASWebsocketClient
 
@@ -105,6 +106,15 @@ class InventoryRegistry:
         if predecessor is None or not self.has_system(system_id):
             return None
         return predecessor if self._snapshots_still_valid(predecessor, self.get_system(system_id)) else None
+
+    def printed_bay(self, system_id: str, slot: int, enclosure_id: str) -> str | None:
+        """The number printed on a bay of any configured system, without starting its service (#2061)."""
+        if not self.has_system(system_id):
+            return None
+        service = self.peek_service(system_id)
+        if service is not None:
+            return service.printed_bay(slot, enclosure_id)
+        return printed_bay_of_shelf(self.profile_registry, self.get_system(system_id), slot, enclosure_id, {})
 
     def get_service(self, system_id: str | None) -> InventoryService:
         system = self.get_system(system_id)

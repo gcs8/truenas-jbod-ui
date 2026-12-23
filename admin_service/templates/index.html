@@ -138,7 +138,7 @@
             <p class="subtle action-note field-span">Passphrases preserve all spaces. Encrypted exports with history use <code>.tar.zst.enc</code> (restores on this app version and later) or <code>.7z</code>; other encrypted exports use <code>.7z</code>.</p>
           </div>
 
-          <div class="toggle-group">
+          <div class="toggle-group hidden">
             <label class="toggle">
               <input id="backup-export-stop-toggle" type="checkbox">
               <span>Pause the main UI and history while exporting (usually not needed)</span>
@@ -198,7 +198,7 @@
               </p>
             </div>
 
-            <div class="toggle-group">
+            <div class="toggle-group hidden">
               <label class="toggle">
                 <input id="debug-export-stop-toggle" type="checkbox">
                 <span>Pause the main UI and history while exporting (usually not needed)</span>
@@ -220,6 +220,7 @@
 
         <div class="backup-column">
           <h3>Restore</h3>
+          <p id="backup-import-note" class="subtle action-note" hidden></p>
           <div class="import-picker">
             <input id="backup-import-file" type="file" accept=".7z,.zip,.tar.gz,.tgz,.tar.zst,.zst,.gz,.enc" class="hidden">
             <button id="backup-import-pick-button" class="button secondary" type="button">Choose backup file</button>
@@ -234,10 +235,10 @@
             <p class="subtle action-note field-span">Import inspects the archive and shows the observed encryption mode and counts. Confirm the archive before replacing local data. Passphrases preserve all spaces.</p>
           </div>
 
-          <div class="toggle-group">
+          <div id="backup-import-pause-controls" class="toggle-group">
             <label class="toggle">
               <input id="backup-import-stop-toggle" type="checkbox" checked>
-              <span>Pause the main UI and history while importing (recommended)</span>
+              <span>Pause the main UI and History unless already stopped</span>
             </label>
             <label class="toggle">
               <input id="backup-import-restart-toggle" type="checkbox" checked>
@@ -338,6 +339,7 @@
               <span>Show this system first</span>
             </label>
             <p id="setup-platform-help" class="subtle"></p>
+            <p id="setup-pin-status" class="subtle action-note" role="status"></p>
             <div id="setup-platform-requirements" class="setup-requirements" aria-live="polite"></div>
           </section>
 
@@ -359,7 +361,7 @@
                 <span>Check the HTTPS certificate</span>
               </label>
               <p id="setup-verify-ssl-help" class="subtle action-note field-span proxmox-hide">
-                Recommended. If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.
+                Recommended. If your NAS uses a self-signed certificate, use 'Pin this certificate' below.
               </p>
               <label class="field field-span">
                 <span>Extra certificate file (PEM)</span>
@@ -398,6 +400,10 @@
                 <span>API Password</span>
                 <input id="setup-api-password" type="password" placeholder="QuantaStor password">
               </label>
+              <p class="subtle action-note field-span proxmox-hide">
+                Credentials provided by the platform only to the main UI are not visible to Admin.
+                <span class="quantastor-only">For QuantaStor discovery, enter the API password here if Admin has no saved password.</span>
+              </p>
               <p id="setup-api-secret-reentry-note" class="subtle action-note field-span secret-reentry-note hidden" role="status"></p>
             </div>
             <div class="key-mode-panel proxmox-hide">
@@ -444,13 +450,14 @@
                 <div>
                   <h3>Self-signed certificate?</h3>
                   <p class="subtle">
-                    Look at the certificate the server sends, then trust it.
+                    Compare the SHA-256 fingerprint on the box itself before trusting the certificate.
                   </p>
                 </div>
               </div>
               <div class="button-row">
                 <button id="setup-inspect-tls-button" class="button secondary small" type="button">Show certificate</button>
-                <button id="setup-trust-remote-tls-button" class="button secondary small" type="button">Trust this server's certificate</button>
+                <button id="setup-trust-remote-tls-button" class="button secondary small" type="button">Pin this certificate</button>
+                <button id="setup-add-pinned-tls-button" class="button secondary small hidden" type="button">Add for other controller</button>
               </div>
               <div class="tls-trust-summary">
                 <span class="subtle">Trusted certificate</span>
@@ -510,7 +517,8 @@
             <div class="form-grid setup-ssh-body">
               <label class="field">
                 <span id="setup-ssh-host-label">SSH Host</span>
-                <input id="setup-ssh-host" data-ssh-field type="text" placeholder="Defaults to the same host">
+                <input id="setup-ssh-host" data-ssh-field type="text" placeholder="Defaults to the same host" aria-describedby="setup-ssh-host-bmc-warning">
+                <small id="setup-ssh-host-bmc-warning" class="subtle secret-reentry-note hidden" role="status"></small>
               </label>
               <label class="field">
                 <span>SSH User</span>
@@ -531,7 +539,7 @@
               </label>
               <label class="field field-span">
                 <span>SSH Key Path</span>
-                <input id="setup-ssh-key-path" data-ssh-field type="text" value="/run/ssh/id_truenas" placeholder="Leave blank for password-only auth">
+                <input id="setup-ssh-key-path" data-ssh-field type="text" placeholder="Leave blank for password-only auth">
               </label>
               <label class="field">
                 <span>SSH password</span>
@@ -686,7 +694,9 @@
                 </label>
                 <label class="toggle" id="setup-bootstrap-cleanup-field">
                   <input id="setup-bootstrap-cleanup" data-ssh-field data-bootstrap-field type="checkbox" autocomplete="off">
-                  <span>Remove other sudo grants for this user</span>
+                  <span>Remove other sudo grants for this user
+                    <strong id="setup-bootstrap-cleanup-hint" hidden>Check setup found other sudo grants you can remove.</strong>
+                  </span>
                 </label>
                 <p id="setup-bootstrap-write-note" class="subtle action-note field-span">
                   Off by default. Without this permission, identify-light and other write actions will be refused by the appliance. This adds only the app's command-limited LED and disk inventory actions.
@@ -697,8 +707,9 @@
               </p>
               <div class="button-row">
                 <button id="setup-preflight-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Check setup</button>
-                <button id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
+                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
               </div>
+              <p id="setup-bootstrap-key-problem" class="subtle action-note" role="status" hidden></p>
               <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
               <button id="setup-trust-host-key" class="button secondary hidden" type="button">Trust this host key</button>
               <button id="setup-replace-host-key" class="button danger hidden" type="button">Replace the saved host key</button>
@@ -886,12 +897,13 @@
                     </label>
                     <label class="field field-span" data-storage-view-field="slot_labels">
                       <span>Bay names</span>
-                      <textarea id="setup-storage-view-slot-labels" rows="3" placeholder="0=M2-1&#10;1=M2-2"></textarea>
+                      <textarea id="setup-storage-view-slot-labels" rows="3" placeholder="1=M2-1&#10;2=M2-2"></textarea>
                     </label>
                     <label class="field field-span" data-storage-view-field="slot_sizes">
                       <span>M.2 sizes</span>
-                      <textarea id="setup-storage-view-slot-sizes" rows="3" placeholder="0=2280&#10;1=22110"></textarea>
+                      <textarea id="setup-storage-view-slot-sizes" rows="3" placeholder="1=2280&#10;2=22110"></textarea>
                     </label>
+                    <p id="setup-storage-view-bays-note" class="subtle action-note field-span hidden" role="status"></p>
                   </div>
                   <div class="storage-view-candidate-panel">
                     <div class="preview-card-header">
@@ -1002,8 +1014,9 @@
           <p class="eyebrow">Backup</p>
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
-            Copies this server keeps, here and on remote targets. Restore one without uploading it.
-            Edit the backup settings here (saved to <code>config.yaml</code>); values set in <code>.env</code> stay locked.
+            Copies this server keeps, here and on remote targets.
+            The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
+            Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
           </p>
         </div>
@@ -1023,11 +1036,9 @@
       <h3>Space used</h3>
       <div id="backup-library-storage" class="backup-library-section"></div>
 
+      <p id="backup-library-restore-note" class="subtle action-note"></p>
       <div id="backup-library-artifacts" class="backup-library-artifacts"></div>
 
-      <p class="subtle action-note">
-        Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.
-      </p>
       <dialog id="backup-library-dialog" class="backup-dialog" aria-modal="true"></dialog>
     </section>
 
@@ -1142,6 +1153,10 @@
                   <option value="custom-layout">Type the bay numbers</option>
                 </select>
               </label>
+              <label class="field">
+                <span>First bay number</span>
+                <input id="profile-builder-slot-number-base" type="number" step="1">
+              </label>
               <label class="field field-span">
                 <span>Row groups</span>
                 <input id="profile-builder-row-groups" type="text" placeholder="Optional, for example 12,12 or 6,6,3">
@@ -1158,6 +1173,7 @@
                   Type the bay numbers as they appear on the chassis, top row first. Use <code>--</code> for an empty spot.
                 </p>
               </label>
+              <p id="profile-builder-layout-note" class="subtle action-note field-span hidden" role="status"></p>
             </div>
             <p id="profile-builder-result" class="subtle action-note">
               Pick a layout on the left, change it, then save.
@@ -1177,6 +1193,16 @@
         <div id="profile-builder-preview-meta" class="profile-preview-meta"></div>
       </section>
     </section>
+    <dialog id="backup-unpaused-restore-dialog" class="backup-dialog" aria-modal="true" aria-labelledby="backup-unpaused-restore-title">
+      <h2 id="backup-unpaused-restore-title">Restore without pausing services</h2>
+      <div class="backup-dialog-body">
+        <p id="backup-unpaused-restore-risk">Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.</p>
+      </div>
+      <div class="button-row backup-dialog-actions">
+        <button id="backup-unpaused-restore-confirm" class="button danger" type="button">Restore anyway</button>
+        <button id="backup-unpaused-restore-cancel" class="button ghost" type="button">Cancel</button>
+      </div>
+    </dialog>
   </main>
 </div>
 

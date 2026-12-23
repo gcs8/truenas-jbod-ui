@@ -73,6 +73,9 @@ _SCHEMA = (
         deletion_claimed_at TEXT,
         deletion_claimed_by TEXT NOT NULL DEFAULT '',
         cataloged_at TEXT NOT NULL,
+        contents TEXT,
+        probe_order INTEGER,
+        check_failed INTEGER,
         UNIQUE (location, name)
     )
     """,
@@ -91,6 +94,7 @@ _SCHEMA = (
         sha256 TEXT NOT NULL,
         verified INTEGER NOT NULL,
         change_ids TEXT NOT NULL,
+        contents TEXT,
         deleted_at TEXT NOT NULL,
         reason TEXT NOT NULL,
         actor TEXT NOT NULL
@@ -136,6 +140,7 @@ class ArtifactRecord:
     preserved: bool = False
     preserve_reason: str = ""
     preserved_by: str = ""
+    contents: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +331,37 @@ class ArtifactCatalog:
             if rows[0][0] < 1:
                 raise CatalogError("Backup catalog schema version is unsupported.")
 
+            # Nullable additions: v1 writers name their columns and can roll back.
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(artifacts)")}
+            if "contents" not in columns:
+                connection.execute("ALTER TABLE artifacts ADD COLUMN contents TEXT")
+                connection.execute("ALTER TABLE artifacts ADD COLUMN probe_order INTEGER")
+                connection.execute("ALTER TABLE tombstones ADD COLUMN contents TEXT")
+            if "check_failed" not in columns:
+                connection.execute("ALTER TABLE artifacts ADD COLUMN check_failed INTEGER")
+
+    def probe_order(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._connection.execute(
+                "SELECT artifact_id, probe_order FROM artifacts WHERE probe_order IS NOT NULL"
+            ))
+
+    def failed_checks(self) -> set[str]:
+        """Unverified copies whose last read found them damaged or missing, not just unreadable."""
+        with self._lock:
+            return {row[0] for row in self._connection.execute(
+                "SELECT artifact_id FROM artifacts WHERE verified = 0 AND check_failed = 1"
+            )}
+
+    def record_probe(self, artifact_id: str) -> None:
+        """Note that a read is starting; until it ends, nothing is known about the copy."""
+        # Logical time keeps retries fair across restarts and wall-clock changes.
+        with self._write() as connection:
+            connection.execute(
+                "UPDATE artifacts SET check_failed = NULL, "
+                "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) WHERE artifact_id = ?", (artifact_id,)
+            )
+
     def schema_version(self) -> int:
         with self._lock:
             return int(self._connection.execute("SELECT version FROM schema_version").fetchone()[0])
@@ -334,7 +370,7 @@ class ArtifactCatalog:
 
     _COLUMNS = (
         "artifact_id, backup_class, location, name, created_at, size, sha256, verified, "
-        "change_ids, preserved, preserve_reason, preserved_by"
+        "change_ids, preserved, preserve_reason, preserved_by, contents"
     )
 
     @staticmethod
@@ -352,6 +388,7 @@ class ArtifactCatalog:
             preserved=bool(row[9]),
             preserve_reason=row[10],
             preserved_by=row[11],
+            contents=None if row[12] is None else frozenset(json.loads(row[12])),
         )
 
     def add(self, record: ArtifactRecord, *, now: datetime | None = None) -> ArtifactRecord:
@@ -374,7 +411,7 @@ class ArtifactCatalog:
             try:
                 connection.execute(
                     f"INSERT INTO artifacts ({self._COLUMNS}, verified_at, preserved_at, cataloged_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         record.artifact_id,
                         record.backup_class,
@@ -388,6 +425,7 @@ class ArtifactCatalog:
                         int(record.preserved),
                         record.preserve_reason,
                         record.preserved_by,
+                        None if record.contents is None else json.dumps(sorted(record.contents)),
                         stamp if record.verified else None,
                         stamp if record.preserved else None,
                         stamp,
@@ -547,7 +585,7 @@ class ArtifactCatalog:
                 raise CatalogError("Readback size does not match the catalogued artifact.")
             if (
                 connection.execute(
-                    "UPDATE artifacts SET verified = 1, verified_at = ? "
+                    "UPDATE artifacts SET verified = 1, probe_order = NULL, check_failed = NULL, verified_at = ? "
                     "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
                     (stamp, artifact_id),
                 ).rowcount
@@ -568,7 +606,8 @@ class ArtifactCatalog:
             self._require_unclaimed(connection, artifact_id, "marked unverified")
             if (
                 connection.execute(
-                    "UPDATE artifacts SET verified = 0, verified_at = NULL "
+                    "UPDATE artifacts SET verified = 0, verified_at = NULL, check_failed = 1, "
+                    "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) "
                     "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
                     (artifact_id,),
                 ).rowcount
@@ -585,6 +624,7 @@ class ArtifactCatalog:
         actor: str,
         now: datetime | None = None,
         protect_newest_verified: bool = True,
+        witnesses: Iterable[ArtifactRecord] = (),
     ) -> None:
         """Atomically check ``expected`` is still current and deletable, and claim it.
 
@@ -610,6 +650,15 @@ class ArtifactCatalog:
                 raise CatalogError("Artifact changed since the plan was made.")
             if current.preserved:
                 raise CatalogError("Artifact is preserved.")
+            # Same write transaction as the claim: a concurrent pin, failed
+            # Verify or pending deletion cannot silently consume a keep slot.
+            for witness in witnesses:
+                live = connection.execute(
+                    f"SELECT {self._COLUMNS} FROM artifacts WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
+                    (witness.artifact_id,),
+                ).fetchone()
+                if live is None or self._record_from_row(live) != witness:
+                    raise CatalogError("A covering copy changed since the plan was made.")
             if protect_newest_verified and _newest_verified_id(
                 connection, current.backup_class, current.location
             ) == current.artifact_id:
@@ -714,8 +763,8 @@ class ArtifactCatalog:
                 raise CatalogError("Artifact is preserved; clear the preserve flag before deleting it.")
             connection.execute(
                 "INSERT INTO tombstones (artifact_id, backup_class, location, name, created_at, "
-                "size, sha256, verified, change_ids, deleted_at, reason, actor) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "size, sha256, verified, change_ids, deleted_at, reason, actor, contents) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.artifact_id,
                     record.backup_class,
@@ -729,6 +778,7 @@ class ArtifactCatalog:
                     _timestamp_text(deleted_at),
                     reason,
                     actor,
+                    row[12],
                 ),
             )
             connection.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
@@ -749,7 +799,7 @@ class ArtifactCatalog:
         with self._lock:
             rows = self._connection.execute(
                 "SELECT artifact_id, backup_class, location, name, created_at, size, sha256, "
-                f"verified, change_ids, deleted_at, reason, actor FROM tombstones {where} "
+                f"verified, change_ids, deleted_at, reason, actor, contents FROM tombstones {where} "
                 "ORDER BY deleted_at, artifact_id",
                 params,
             ).fetchall()
@@ -765,6 +815,7 @@ class ArtifactCatalog:
                     sha256=row[6],
                     verified=bool(row[7]),
                     change_ids=tuple(json.loads(row[8])),
+                    contents=None if row[12] is None else frozenset(json.loads(row[12])),
                 ),
                 deleted_at=_timestamp_value(row[9]),
                 reason=row[10],

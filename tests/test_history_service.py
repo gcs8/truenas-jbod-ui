@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 import urllib.error
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, chdir, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -80,6 +80,14 @@ def freeze_history_store_now(now: datetime):
 
     with patch("history_service.store.datetime", FrozenDateTime):
         yield
+
+
+def bind_unix_socket(path: Path) -> socket.socket:
+    """Bind by bare name: a full path under a long TMPDIR exceeds the AF_UNIX address limit."""
+    owner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    with chdir(path.parent):
+        owner.bind(path.name)
+    return owner
 
 
 class HistoryDashboardRouteTests(unittest.TestCase):
@@ -5240,8 +5248,7 @@ class HistoryStoreTests(unittest.TestCase):
                 elif fixture_type == "directory":
                     intent_path.mkdir()
                 else:
-                    socket_owner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    socket_owner.bind(str(intent_path))
+                    socket_owner = bind_unix_socket(intent_path)
 
                 sqlite_opens: list[object] = []
 
@@ -5609,8 +5616,7 @@ class HistoryStoreTests(unittest.TestCase):
                 elif fixture_type == "directory":
                     evidence_path.mkdir()
                 else:
-                    socket_owner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    socket_owner.bind(str(evidence_path))
+                    socket_owner = bind_unix_socket(evidence_path)
 
                 try:
                     status = store.quarantine_recovery_status()
@@ -7162,6 +7168,46 @@ class HistoryCollectorTests(unittest.TestCase):
             "interrupted": False,
         }
 
+    def test_segmented_retention_deadline_degrades_health_but_never_authorizes_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            status_path = Path(temp_dir) / "scheduled-backup.json"
+            settings = HistorySettings(
+                sqlite_path=str(Path(temp_dir) / "history.db"),
+                segment_catalog_path=str(Path(temp_dir) / "segments" / "catalog.json"),
+                scheduled_backup_status_file=str(status_path),
+                retention_interval_seconds=600,
+                retention_backup_skip_max_seconds=0,
+            )
+            store = HistoryStore(settings.sqlite_path, segment_catalog_path=settings.segment_catalog_path)
+            collector = HistoryCollector(settings, store)
+            now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+            deadline = now + timedelta(minutes=20)
+            with (
+                patch.object(collector, "_enumerate_scopes", return_value=[]),
+                patch.object(history_collector_module, "utcnow", return_value=now) as clock,
+                patch.object(store, "maintain_retention", return_value=self._retention_result(has_more=False)) as prune,
+            ):
+                asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+                self.assertIsNone(collector.last_retention_skip_reason)
+                asyncio.run(collector.run_once(force_slow=True))
+                status = history_main.public_collector_status(collector.status())
+                self.assertIn("FULL", str(status["last_retention_skip_reason"]))
+                self.assertEqual(status["last_retention_skip_until"], deadline.isoformat())
+                self.assertIsNone(collector.degraded_reason())
+
+                clock.return_value = deadline
+                asyncio.run(collector.run_once(force_slow=True))
+                self.assertEqual(collector.degraded_reason(), status["last_retention_skip_reason"])
+                prune.assert_not_called()
+
+                status_path.write_text(json.dumps(self._scheduled_backup_status(success_at=now)), encoding="utf-8")
+                status_path.chmod(0o640)
+                asyncio.run(collector.run_once(force_slow=True))
+                prune.assert_called_once()
+                self.assertIsNone(collector.last_retention_skip_reason)
+                self.assertIsNone(collector.last_retention_skip_until)
+                self.assertIsNone(collector.degraded_reason())
+
     def test_segmented_retention_holds_shared_lock_from_claim_through_delete(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             now = datetime(2030, 1, 2, 12, 0, tzinfo=timezone.utc)
@@ -7191,6 +7237,25 @@ class HistoryCollectorTests(unittest.TestCase):
             )
 
             self.assertFalse(competing_mutation_entered)
+
+    def test_segmented_retention_defers_to_full_without_consuming_the_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+            settings = HistorySettings(
+                sqlite_path=str(Path(temp_dir) / "history.db"),
+                segment_catalog_path=str(Path(temp_dir) / "segments" / "catalog.json"),
+            )
+            store = HistoryStore(settings.sqlite_path, segment_catalog_path=settings.segment_catalog_path)
+            collector = HistoryCollector(settings, store)
+            with history_write_lock(store.file_path, blocking=False):
+                collector._run_retention_if_due(now, backup_succeeded=True, backup_at=now)
+            self.assertEqual(collector.retention_consecutive_failures, 0)
+            self.assertIn("lock", str(collector.last_retention_skip_reason))
+            self.assertIsNone(collector.last_retention_attempt_at)
+            later = now + timedelta(minutes=1)
+            collector._run_retention_if_due(later, backup_succeeded=True, backup_at=now)
+            self.assertEqual(collector.last_retention_at, later.isoformat())
+            self.assertIsNone(collector.last_retention_skip_reason)
 
     def test_segmented_retention_consumption_survives_collector_restart(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

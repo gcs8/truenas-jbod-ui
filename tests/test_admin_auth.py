@@ -189,6 +189,10 @@ class AdminAuthenticationTests(unittest.TestCase):
         self.assertEqual(same_origin_post_status, 404)
         self.assertEqual(cross_site_post_status, 403)
 
+    def test_clean_backup_targets_rejects_empty_list(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "clean_backup_targets"):
+            AdminSettings(clean_backup_targets=[])
+
     def test_clean_backup_targets_rejects_admin_sidecar(self) -> None:
         with self.assertRaisesRegex(ValidationError, "clean_backup_targets"):
             AdminSettings(clean_backup_targets=["ui", "admin"])

@@ -339,9 +339,9 @@ for (const [file, source, lookup] of [
 ]) {
   test(`${file} bay labels follow the chassis numbering the bays show`, () => {
     const slots = new Map([[0, { slot: 0, slot_label: "01" }], [6, { slot: 6, slot_label: "07" }], [9, { slot: 9, slot_label: "Disk 10" }]]);
-    const make = (profile) => {
+    const make = (profile, rows = []) => {
       const sandbox = vm.createContext({
-        state: { snapshot: { selected_profile: profile } },
+        state: { snapshot: { selected_profile: profile, slots: rows } },
         [lookup]: (slotNumber) => slots.get(slotNumber) || null,
       });
       vm.runInContext(`${sourceFunction(source, "formatSlotLabel")}\nthis.__f = formatSlotLabel;`, sandbox);
@@ -354,8 +354,17 @@ for (const [file, source, lookup] of [
     assert.equal(unvrPro(9), "10", "a non-numeric label falls back to the base, never leaks text");
     const plain = make(null);
     assert.equal(plain(3), "03", "profiles without a base keep zero-based labels");
+    // The site-wide setting counts from 1 and the layout says nothing (#2061).
+    const site = make({ slot_number_base: null }, [{ slot: 0, slot_label: "01" }, { slot: 1, slot_label: "02" }]);
+    assert.equal(site(2), "03", "a bay without a row counts like the bays that have one");
   });
 }
+test("the main page and Storage Fabric number a bay by the same lines", () => {
+  assert.equal(
+    sourceFunction(FABRIC_SOURCE, "formatSlotLabel").replace("slotByNumber(", "getSlotById("),
+    sourceFunction(APP_SOURCE, "formatSlotLabel"),
+  );
+});
 const G2 = {
   profile: { profileId: "ubiquiti-unvr-g2-front-4", faceStyle: "unifi-drive", faceVariant: "unvr-g2", baySize: "3.5" },
   layoutRows: [[0, 1, 2, 3]],

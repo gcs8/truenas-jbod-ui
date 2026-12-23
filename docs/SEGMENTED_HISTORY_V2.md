@@ -90,6 +90,18 @@ Use `--live` whenever the service is running, regardless of sidecars: a deployme
 whose filesystem refused WAL mode leaves none, and an immutable open beside a live
 writer skips locking and can return torn or stale rows.
 
+## Kubernetes maintenance
+
+The migration, rotation and recovery examples below use Compose. On Kubernetes,
+stop every writer through its controller, suspend scheduled jobs and verify the
+pods have terminated. A failed health check does not prove a writer stopped.
+Keep writers stopped until checks and recovery finish. Use a one-off Job with
+retries disabled, the same image, user, environment and volume mounts as History,
+and run `python` with the script and arguments shown after `enclosure-history`.
+For configuration restore checks use Admin's mounts and `APP_SERVICE_ROLE=admin`
+instead. Inspect the dry run before applying anything. Verify the result before
+resuming workloads and schedules.
+
 ## Offline migration
 
 Stop or otherwise quiesce the history service. Confirm the SQLite main file has
@@ -1081,15 +1093,17 @@ The scheduler writes `BACKUP_ARCHIVE_STATUS_FILE` (default
 `/app/backup-status/backup-archive.json`). The UI reads this for archive
 and offsite copy failures. Set the same path in the UI. To require the
 default path, pass the scheduler's `BACKUP_SCHEDULER_SOCKET` setting to
-the UI or set the applicable `BACKUP_CONFIG_ENABLED` or
-`BACKUP_FULL_ENABLED` flag there. The UI needs no socket mount. A
-nondefault archive path also opts in. The default path alone is optional
-because Compose sets it even without the scheduler.
+the UI. The UI needs no socket mount. A nondefault archive path also
+opts in. The default path and the backup enable flags alone do not require
+a report. A new config-only installation may have no report until the
+first settings change.
 
 Set `SCHEDULED_BACKUP_STATUS_FILE` on the FULL backup writer, UI and History
 to share the scheduled run counts, age and retention evidence described
-below. This file and the archive report serve different purposes. When
-both are configured, the UI expects both.
+below. When this path is set, the UI reports the scheduled status as
+unavailable until the first scheduled FULL run writes it. This file and
+the archive report serve different purposes. When both are configured,
+the UI expects both.
 
 If an expected file is missing, unreadable or invalid, UI `/healthz`
 reports `Backup status unavailable` as a degraded condition (HTTP 200).

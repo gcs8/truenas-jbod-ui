@@ -24,7 +24,7 @@ const helpers = ["captureAdminEditorOperation", "retireAdminEditorControls", "re
   "validBootstrapResult", "validSystemDeleteResult", "validGeneratedKeyResult", "validHaNodesResult",
   "validProfileDeleteResult", "fetchBootstrapResult", "showPreflight", "isNonEmptyString", "requireMutationResult",
   "describeMutationFailure", "adminRequestError", "validProfileSaveResult", "renderProfileSetupDependencies",
-  "reconcileStorageViewProfilePins"];
+  "reconcileStorageViewProfilePins", "firstBayNumber", "firstBayOf"];
 const methods = ["saveCustomProfile", "bootstrapServiceAccount", "generateSshKey", "discoverQuantastorHaNodes", "deleteSelectedSystem", "deleteCustomProfile"];
 const transportHelpers = ["fetchJson", "fetchOrReportStopped", "sessionRemainingMs", "fetchWithTimeout", "requestTimeoutError", "readJsonResponse", "describeApiError", "validatedRequestId", "describeRequestFailure", "isMutatingRequest", "browserIsOffline", "classifyTransportFailure", "describeTransportFailure", "classifyResponseFailure", "describeResponseFailure"];
 function fixture(method, { realTransport = false, status = 200 } = {}) {
@@ -62,7 +62,8 @@ function fixture(method, { realTransport = false, status = 200 } = {}) {
       return { ok: status === 200, status, headers: { get: () => null }, json: async () => body }; },
     refreshState: (options) => { const d = deferred(); refreshes.push({ ...d, options }); return d.promise; },
     collectSetupPayload: () => ({ system_id: elements.setupSystemId.value, truenas_host: elements.setupTruenasHost.value,
-      platform: elements.setupPlatform.value, ssh_host: elements.setupSshHost.value, ssh_user: elements.setupSshUser.value }),
+      platform: elements.setupPlatform.value, api_password: "SYNTHETIC-A",
+      ssh_host: elements.setupSshHost.value, ssh_user: elements.setupSshUser.value }),
     collectBootstrapPayload: () => ({ host: elements.setupBootstrapHost.value, platform: "quantastor", service_user: elements.setupSshUser.value, install_sudo_rules: true }),
     bootstrapEnabledForSession: () => Boolean(elements.setupBootstrapEnabled.checked),
     setupDraftSnapshot: () => JSON.stringify([elements.setupProfile.value, elements.setupSshUser.value, state.haNodes, state.storageViews]),
@@ -72,7 +73,7 @@ function fixture(method, { realTransport = false, status = 200 } = {}) {
     normalizeKeyName: value => value, suggestedKeyName: () => "key-a", renderSshKeyOptions() {}, syncKeyMode() {},
     applySelectedKey: () => { elements.setupSshExistingKey.value = state.sshKeys[0].name; },
     syncSshFields() {}, maybeLoadRecommendedCommands() {}, scheduleSudoersPreviewRefresh() {},
-    currentBuilderSourceProfile: () => ({ id: "base" }), readProfileBuilderDraft: draft,
+    currentBuilderSourceProfile: () => ({ id: "base" }), readProfileBuilderDraft: draft, inheritedFirstBay: () => 0,
     resolveBuilderDraftLayout: () => ({ slotLayoutForSave: [[0, 1]] }),
     getProfileById: id => ({ id, label: id, is_custom: true, reference_count: 0 }), profileReferenceCount: () => 0,
     getSystemById: id => state.systems.find(item => item.id === id), historyRowCountForSystem: () => 0,

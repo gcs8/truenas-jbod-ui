@@ -39,7 +39,8 @@ class SetupBuilderTests(unittest.TestCase):
             wrap = (ROOT / 'docs' / f"RELEASE_WRAP_{model['release'][1:]}.md").read_text()
             line, = (line for line in wrap.splitlines() if line.startswith('| GHCR publish verification | yes |'))
             self.assertRegex(model['image'], r'^ghcr\.io/gcs8/truenas-jbod-ui@sha256:[0-9a-f]{64}$')
-            self.assertIn(f"`{model['image']}`, revision `{model['releaseRevision']}`", line)
+            self.assertIn(f"`{model['image']}`", line)
+            self.assertRegex(line, rf"(?i)\brevision\s+`{model['releaseRevision']}`")
             cases = json.loads(subprocess.check_output(['node', 'tests/setup_builder_samples.js'],
                                                        input=manifest, cwd=ROOT))
             self.assertEqual({(r['platform'], r['mask']) for r in cases},
@@ -136,6 +137,13 @@ class SetupBuilderTests(unittest.TestCase):
                          if mask % 3 != 1 and row['platform'] not in {'linux', 'esxi'} else None)
         self.assertEqual(s.truenas.host, 'https://array.example.test:9443')
         self.assertTrue(s.truenas.verify_ssl)
+        first = bool(model.get('pinsLeaf')) and package['certificate_trust'] == 'first'
+        config = yaml.safe_load(files['config/config.yaml'])
+        self.assertEqual(config.get('truenas', {}).get('tls_pin_leaf', False), first)
+        if not model.get('pinsLeaf'):
+            self.assertNotIn('tls_pin_leaf', config.get('truenas', {}))
+        if not os.environ.get('SETUP_BUILDER_MANIFEST'):
+            self.assertEqual(getattr(s.truenas, 'tls_pin_leaf', False), first)
         if row['platform'] in {'core', 'scale'}:
             self.assertEqual(s.truenas.api_key, 'example value $!#')
         if row['platform'] == 'quantastor':

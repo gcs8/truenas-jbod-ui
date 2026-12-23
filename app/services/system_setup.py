@@ -29,7 +29,7 @@ from app.config import (
     proxmox_token_secret_path,
     validate_settings_document,
 )
-from app.models.domain import SystemSetupRequest, trim_optional_text
+from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
 from app.secret_files import write_text_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
@@ -40,6 +40,7 @@ from app.services.credential_authority import (
     same_credential_authority,
     ssh_credential_authorities,
 )
+from app.services.external_ssh_keys import platform_key_binding
 from app.services.parsers import CORE_ZPOOL_STATUS_BY_DEVICE_COMMAND
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_COMMAND,
@@ -434,6 +435,11 @@ def _resolve_saved_ssh_host(
     ):
         return saved_ssh_host
 
+    if not payload.ssh_host and (
+        payload.platform == "ipmi" or same_host(payload.truenas_host, payload.bmc_host)
+    ):
+        return ""
+
     raw_host = payload.ssh_host or payload.truenas_host
     defaulted_from_api_host = (
         not payload.ssh_host
@@ -682,17 +688,32 @@ class SystemSetupService:
                     source_system_id=normalize_text(payload.clone_source_system_id),
                 )
 
-            saved_tls_ca_bundle_path = existing_system.truenas.tls_ca_bundle_path if existing_system is not None else None
+            # Only an explicit copy of this endpoint may inherit its pin. The
+            # dialect fallback can pick an unrelated system at the same URL.
+            source = existing_system
+            if (source is None and dialect_source is not None and payload.clone_source_system_id
+                    and dialect_source.id == payload.clone_source_system_id and dialect_source.truenas.tls_pin_leaf):
+                source = dialect_source
+            saved_tls_ca_bundle_path = source.truenas.tls_ca_bundle_path if source else None
             tls_ca_bundle_path = (
                 kept_text(payload.tls_ca_bundle_path, saved_tls_ca_bundle_path)
                 if payload.tls_ca_bundle_path is not None
                 else saved_tls_ca_bundle_path
             )
-            saved_tls_server_name = existing_system.truenas.tls_server_name if existing_system is not None else None
+            saved_tls_server_name = source.truenas.tls_server_name if source else None
             tls_server_name = (
                 kept_text(payload.tls_server_name, saved_tls_server_name)
                 if payload.tls_server_name is not None
                 else saved_tls_server_name
+            )
+            # A new bundle means CA trust unless Admin explicitly accepted
+            # a server certificate. Keep the pin on ordinary saves and copies.
+            same_pin = source and source.truenas.tls_pin_leaf and tls_ca_bundle_path == saved_tls_ca_bundle_path
+            tls_pin_leaf = bool(
+                (same_pin or payload.tls_pin_leaf) and tls_ca_bundle_path and payload.verify_ssl
+                and payload.platform in {"core", "scale", "quantastor"}
+                and (source is None or source.truenas.platform == payload.platform)
+                and not (truenas_host or "").lower().startswith("http://")
             )
             preserving_ssh_secret = any(
                 incoming == PRESERVE_SECRET_SENTINEL
@@ -735,7 +756,8 @@ class SystemSetupService:
                     tls_ca_bundle_path=tls_ca_bundle_path,
                     tls_server_name=tls_server_name,
                 )
-                if not same_credential_authority(requested_authority, saved_authority):
+                if (not same_credential_authority(requested_authority, saved_authority)
+                        or existing_system is None or existing_system.truenas.tls_pin_leaf != tls_pin_leaf):
                     raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
 
             if preserving_ssh_secret:
@@ -906,6 +928,7 @@ class SystemSetupService:
                 "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
                 "verify_ssl": payload.verify_ssl,
                 "tls_ca_bundle_path": tls_ca_bundle_path,
+                "tls_pin_leaf": tls_pin_leaf,
                 "tls_server_name": tls_server_name,
                 "enclosure_filter": kept_text(
                     payload.enclosure_filter,
@@ -949,7 +972,25 @@ class SystemSetupService:
                 "strict_host_key_checking": payload.ssh_strict_host_key_checking,
                 "commands": list(ssh_commands),
             }
-            if existing_system is None:
+            keep_key = False
+            if existing_system is not None:
+                # Keep the original binding on unrelated edits. A deliberate
+                # change of key or Password only must retire a higher-priority id.
+                saved = existing_system.ssh
+                effective_path = saved.key_path
+                if saved.key_id or "key_path" in saved.model_fields_set:
+                    _, effective_path = platform_key_binding(
+                        saved.key_id, saved.key_path, managed=self.config_path.parent / "ssh",
+                    )
+                keep_key = "ssh_key_path" not in payload.model_fields_set or payload.ssh_key_path == effective_path
+                if keep_key:
+                    ssh_updates["key_path"] = saved.key_path
+            else:
+                if "ssh_key_path" not in payload.model_fields_set and not (
+                    os.getenv("KEY_LIBRARY_EXTERNAL_DIR", "").strip()
+                    or os.getenv("KEY_LIBRARY_EXTERNAL_RUNTIME_DIR", "").strip()
+                ):
+                    ssh_updates["key_path"] = base.ssh.key_path
                 # Only a new system takes these from the request; a re-save
                 # keeps the saved values.
                 truenas_updates["timeout_seconds"] = payload.timeout_seconds
@@ -960,6 +1001,11 @@ class SystemSetupService:
                     # must not silently move a JSON-RPC host back onto DDP.
                     truenas_updates["api_dialect"] = dialect_source.truenas.api_dialect
                     truenas_updates["api_version"] = dialect_source.truenas.api_version
+            if not keep_key:
+                # Only an explicit platform path from the picker becomes a
+                # durable id. Legacy guesses are confined to load time.
+                key_id, _ = platform_key_binding(None, ssh_updates["key_path"])
+                ssh_updates["key_id"] = key_id
             bmc_updates: dict[str, Any] = {
                 "enabled": bool(payload.bmc_enabled),
                 "host": payload.bmc_host or "",
@@ -988,10 +1034,8 @@ class SystemSetupService:
 
             raw_system = system.model_dump(mode="python", exclude_none=True)
             # Password only sends an explicit blank (trimmed to None), not an
-            # omitted field. Preserve inheritance only for an unchanged path.
-            if (existing_system is not None and "key_path" not in existing_system.ssh.model_fields_set
-                    and ("ssh_key_path" not in payload.model_fields_set
-                         or payload.ssh_key_path == existing_system.ssh.key_path)):
+            # omitted field. Do not write a derived path alongside a new key id.
+            if (keep_key and "key_path" not in base.ssh.model_fields_set) or (not keep_key and system.ssh.key_id):
                 raw_system["ssh"].pop("key_path", None)
                 system = SystemConfig.model_validate(raw_system)
             if system.auto_storage_views:

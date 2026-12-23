@@ -5,7 +5,39 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.6.md):
+- If a proxy filters Admin routes, allow `POST /api/admin/system-setup/preflight`
+  for **Check setup**. Select a service key for both the check and setup.
+  On SCALE, a non-root setup user needs a valid home directory and login
+  shell before you can allow SSH password login.
+- **Admin API clients:** When saved systems share an SSH hostname but use
+  separate `ssh.known_hosts_path` files, send the selected system's `system_id`
+  in the JSON body of `POST /api/admin/system-setup/preflight`,
+  `POST /api/admin/system-setup/bootstrap` and `POST /api/admin/ssh-keys/trust-host`
+  (Trust and Replace). An ambiguous request without an ID or a request with a
+  stale ID returns HTTP 409. Save a new system first if its hostname is ambiguous.
+
+For [v0.24.7](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.7.md):
+
+- Remove `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` before updating. Admin now
+  refuses to start with an empty list. Unset it for `["ui","history"]` or
+  specify a nonempty subset.
+- Keep a verified encrypted FULL backup and separately preserve any custom
+  host pins missing from the old backup. For a restore with custom **Known
+  Hosts** entries, configure each `ssh.known_hosts_path` locally first. The
+  root (config or data) and relative path must match the backup. Import
+  refuses a mismatch before applying files. Review warnings for skipped paths.
+- With [[platform keys|Advanced-Configuration#platform-ssh-keys]], set
+  `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on the UI as well as Admin. Prefer
+  `ssh.key_id` over paths. Verify the preselected key's fingerprint in
+  **Check setup**. Credentials supplied only to the UI cannot be used by
+  Admin for QuantaStor HA discovery.
+- Check the scheduler's last report under **Backups** after a restart.
+  Admin edits `config.yaml`, not scheduler environment overrides. For segmented
+  history, share `SCHEDULED_BACKUP_STATUS_FILE` and schedule FULL backups
+  including `history_db`. Two intervals after cleanup first waits for a usable
+  backup, History can report `degraded` without authorizing cleanup.
+
+For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.6.md):
 
 - **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each
   node. Confirm that each node shows SMART counters for encrypted bays. We
@@ -22,7 +54,8 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   upgrading sudo. Mapper renumbering alone needs no new grants. Regex grants for
   sudo 1.9.10 and newer are unchanged. See
   [[SSH setup and sudo|SSH-Setup-and-Sudo]].
-- QuantaStor uses the SCSI ID for the LUN when the WWN and SCSI ID conflict.
+- For an unparseable or conflicting WWN, QuantaStor uses the SCSI ID for the
+  LUN if the SCSI ID is usable.
   Expect one logged identity change if the old Persistent ID was a placeholder
   WWN. A placeholder slot LUN no longer blocks valid SMART data on any platform.
 - **SATA/ATA disks on every platform:** If `smartctl` JSON omits
@@ -30,7 +63,8 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   and compares it with the bay's expected LUN. It rejects mismatched SMART
   readings and marks the ID unread for malformed or non-NAA-5 `wwn` objects. If
   SMART data disappears after upgrading, compare the disk's WWN with the bay's
-  LUN and report any mismatch.
+  LUN and report any mismatch. A synthetic LUN assigned by an HBA can
+  differ from the ATA WWN, in which case the reading is rejected.
 - **Docker:** Maintenance that pauses services now refuses to run unless at
   least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or
   `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory.
@@ -44,7 +78,7 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   override the `ADMIN_CONTAINER_*_LIVEZ_URL`
   [[health URLs|Admin-UI-and-System-Setup#runtime-control]].
 - **Maintenance targets:** Don't set `ADMIN_CLEAN_BACKUP_TARGETS_JSON` to an
-  empty list (`[]`). Admin treats an empty list as every managed container,
+  empty list (`[]`). In v0.24.6 that selected every managed container,
   including Admin itself, so a backup or restore that stops services could
   stop Admin during the operation. This predates v0.24.6 (#1878). Leave the
   setting unset for the default `["ui","history"]`, or list the services to
@@ -212,6 +246,12 @@ Segmented history is an advanced opt-in. Ignore its tools unless you set
 `HISTORY_SEGMENT_CATALOG_PATH` yourself.
 
 ## Admin UI
+
+Existing installations stay unpinned after upgrading; upgrading never turns
+certificate pinning on by itself. To opt in for a self-signed appliance
+certificate, open Admin, choose **Show certificate**, compare its SHA-256
+fingerprint on the box itself, choose **Pin this certificate**, and save. For
+HA pairs, use **Add for other controller** after inspecting the second node.
 
 Reload any admin page that was open before the upgrade: an older page can show
 a clean-up whose answer did not arrive as "Deleted 0 copies."

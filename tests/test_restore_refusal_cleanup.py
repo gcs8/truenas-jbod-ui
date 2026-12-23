@@ -5,10 +5,14 @@ Every fixture is synthetic and lives in a temporary directory.
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing, contextmanager
@@ -17,13 +21,16 @@ from typing import Any, Callable
 from unittest.mock import patch
 
 import history_service.store as store_module
+from history_service.config import HistorySettings
 from history_service.segment_catalog import activation_pending_path
 from history_service.segment_rotation import recover_pending_rotation
 from history_service.segmented_restore import record_file as record_restore_file
 from history_service.segmented_restore import record_tree as record_restore_tree
 from history_service.store import SCHEMA, HistoryStore
 from history_service.system_backup import (
+    CONFIG_FILE_KEY,
     HISTORY_DB_KEY,
+    KNOWN_HOSTS_KEY,
     MAPPING_FILE_KEY,
     RUNTIME_OVERRIDES_FILE_KEY,
     TLS_TRUST_KEY,
@@ -71,6 +78,55 @@ class _ImportRootCleanup(unittest.TestCase):
     def tearDown(self) -> None:
         for import_root in _import_workspaces() - self._import_roots_before:
             shutil.rmtree(import_root, ignore_errors=True)
+
+
+class KnownHostsAdmissionTests(unittest.TestCase):
+    def test_symlinked_pin_folder_does_not_block_rotation_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            hot, segments = _create_history(root / "history", "prior")
+            orphan = segments / f".{_catalog_generation(segments)}.catalog.rollback.json"
+            shutil.copyfile(segments / "catalog.json", orphan)
+            config = root / "config.yaml"
+            (root / "pins").symlink_to(root, target_is_directory=True)
+            config.write_text(json.dumps({"ssh": {"known_hosts_path": str(root / "pins" / "trust")}}))
+            with patch.dict(os.environ, APP_CONFIG_PATH=str(config)):
+                receipt = recover_pending_rotation(source=hot, segments_directory=segments, apply=False)
+            self.assertEqual(receipt["recovery_state"], "orphan-rollbacks-ready-to-remove")
+            self.assertTrue(orphan.exists())
+
+    def test_check_local_and_restored_pin_paths_before_issuing_identity_or_activating(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            config = source / "config.yaml"
+            pins = source / "pins"
+            pins.write_bytes(b"synthetic")
+            config.write_text(json.dumps({"ssh": {"known_hosts_path": str(pins)}}))
+            settings = HistorySettings(sqlite_path=str(root / "history.db"), backup_dir=str(root / "backups"))
+            service = SystemBackupService(settings, HistoryStore(settings.sqlite_path))
+            with patch.dict(os.environ, APP_CONFIG_PATH=str(config)):
+                artifact = service.export_scheduled_bundle_to_file(
+                    included_paths=[CONFIG_FILE_KEY, KNOWN_HOSTS_KEY], passphrase=PASSPHRASE,
+                )
+                self.addCleanup(artifact.cleanup)
+                self.assertTrue(service.inspect_bundle_file(artifact.path, passphrase=PASSPHRASE)["ok"])
+            target = root / "config.yaml"
+            with (
+                patch.dict(os.environ, APP_CONFIG_PATH=str(target)),
+                patch.object(service, "_activate_import_bundle") as activate,
+            ):
+                with self.assertRaisesRegex(ValueError, r"ssh\.known_hosts_path.*pins"):
+                    service.inspect_bundle_file(artifact.path, passphrase=PASSPHRASE)
+                target.write_text(json.dumps({"ssh": {"known_hosts_path": str(root / "pins")}}))
+                for check in (
+                    service.inspect_bundle_file, service.preflight_import_bundle_file, service.import_bundle_from_file,
+                ):
+                    with self.subTest(check=check.__name__):
+                        with self.assertRaisesRegex(ValueError, r"ssh\.known_hosts_path.*pins"):
+                            check(artifact.path, passphrase=PASSPHRASE)
+                activate.assert_not_called()
 
 
 class InterruptedStagedTreeCleanupTests(_ImportRootCleanup):
@@ -866,6 +922,227 @@ class RollbackSnapshotContentBoundTests(_ImportRootCleanup):
         self.assertEqual(
             _metric_rows(live), [(self.ORDINARY, 0, 30), (self.ORDINARY, 1, 31)]
         )
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class DamagedHistoryRestoreTests(_ImportRootCleanup):
+    """Crash boundaries use actual SQLite files, not simulated SQLite errors."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(self._directory.name)
+        stamp = RestoreTimestampSizeTests.ORDINARY
+        self.live = _history_database(self.root / "live.db", [stamp])
+        self.incoming = _history_database(self.root / "incoming.db", [stamp, stamp])
+        self.store = HistoryStore(str(self.live), initialize=False)
+
+    def _restore(self) -> list[str]:
+        with _ImportActivationTransaction({"history": self.incoming}) as tx:
+            tx.activate_history(self.store, "history")
+            tx.commit()
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        return tx.damage.kept if tx.damage else []
+
+    def _crash(self, *, before: bool) -> None:
+        # Exit without running any finally blocks, at the actual publication
+        # boundary. The child owns its own temporary import workspace.
+        code = """
+import os, sys
+from pathlib import Path
+from history_service.store import HistoryStore
+from history_service.system_backup import _ImportActivationTransaction
+live, incoming = map(Path, sys.argv[1:3])
+store = HistoryStore(str(live), initialize=False)
+publish = store._publish_replacement
+
+def interrupt(path, target, **kwargs):
+    if target == live and sys.argv[3] == 'before':
+        os._exit(43)
+    publish(path, target, **kwargs)
+    if target == live:
+        os._exit(44)
+
+store._publish_replacement = interrupt
+with _ImportActivationTransaction({'history': incoming}) as tx:
+    tx.activate_history(store, 'history')
+    tx.commit()
+"""
+        child = subprocess.run(
+            [sys.executable, "-c", code, self.live, self.incoming, "before" if before else "after"],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "TMPDIR": str(self.root)},
+            timeout=30,
+        )
+        self.assertEqual(child.returncode, 43 if before else 44)
+
+    def test_healthy_swap_cannot_replay_old_wal(self) -> None:
+        subprocess.run(
+            [sys.executable, "-c", """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('PRAGMA journal_mode=WAL')
+conn.execute('UPDATE metric_samples SET value_integer=99')
+conn.commit()
+os._exit(0)
+""", self.live],
+            check=True,
+            timeout=30,
+        )
+        self.assertGreater(Path(f"{self.live}-wal").stat().st_size, 0)
+        self._crash(before=False)
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        self.assertEqual(self.store.quick_check(), "ok")
+
+    def test_crash_after_set_aside_refuses_empty_startup_and_names_evidence(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        self._crash(before=True)
+        self.assertFalse(self.live.exists())
+        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
+        with self.assertRaisesRegex(store_module.HistoryStartupError, "recovery required") as caught:
+            HistoryStore(str(self.live))
+        self.assertIn(kept.name, str(caught.exception))
+        self.assertFalse(self.live.exists())
+        # A failed final sync takes the new database back and stays recoverable.
+        with self.assertRaisesRegex(OSError, "sync failed"), _ImportActivationTransaction({"history": self.incoming}) as tx:
+            tx.activate_history(self.store, "history")
+            with patch.object(self.store, "_fsync_directory", side_effect=[OSError("sync failed"), None, None, None]):
+                tx.commit()
+        self.assertFalse(self.live.exists())
+        # The message says to restore again. That works and names the first set.
+        self.assertIn(str(kept), self._restore())
+        self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
+        HistoryStore(str(self.live))
+
+    def test_failed_record_write_keeps_the_original_and_allows_retry(self) -> None:
+        original = b"damaged history" * 20
+        self.live.write_bytes(original)
+        Path(f"{self.live}-wal").write_bytes(b"log")
+        before = sorted(self.root.glob("live.db*"))
+        with self.assertRaisesRegex(ValueError, "recovery record"), _ImportActivationTransaction(
+            {"history": self.incoming}
+        ) as tx, patch.object(os, "write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            tx.activate_history(self.store, "history")
+        self.assertEqual(self.live.read_bytes(), original)
+        self.assertEqual([path for path in sorted(self.root.glob("live.db*")) if path.suffix != ".lock"], before)
+        self._restore()
+
+    def test_damaged_restore_preserves_owner_group_and_mode(self) -> None:
+        # Keep a valid DELETE-mode header: enabling WAL before checking this
+        # damaged leaf would rewrite the evidence and trip the identity check.
+        with closing(sqlite3.connect(self.live)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='metric_samples'").fetchone()[0]
+            size = db.execute("PRAGMA page_size").fetchone()[0]
+        with self.live.open("r+b") as stream:
+            stream.seek((page - 1) * size)
+            stream.write(b"X" * 64)
+        original = self.live.read_bytes()
+        group = next((gid for gid in os.getgroups() if gid != self.root.stat().st_gid), os.getgid())
+        os.chown(self.live, -1, group)
+        self.live.chmod(0o660)
+        before = self.live.stat()
+        self._restore()
+        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        self.assertEqual(kept.read_bytes(), original)
+        after = self.live.stat()
+        self.assertEqual((after.st_uid, after.st_gid, after.st_mode),
+                         (before.st_uid, before.st_gid, before.st_mode))
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        self.assertFalse(self.store.quarantine_recovery_status()["history_recovery_required"])
+
+    def test_only_a_damaged_database_is_set_aside_with_its_journal(self) -> None:
+        healthy = self.live.read_bytes()
+        with closing(sqlite3.connect(self.live)) as db:
+            # A page the interrupted write does not touch, so no journal repairs it.
+            page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='slot_events'").fetchone()
+        for mode in ("DELETE", "TRUNCATE", "PERSIST"):
+            for finished in (True, False):
+                for damaged in (False, True):
+                    with self.subTest(mode=mode, finished=finished, damaged=damaged):
+                        for sidecar in self.root.glob("live.db-*"):
+                            sidecar.unlink()
+                        self.live.write_bytes(healthy)
+                        subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute('PRAGMA journal_mode=' + sys.argv[2])
+db.execute('PRAGMA cache_size=1')
+db.execute('BEGIN')
+db.execute("UPDATE metric_samples SET model=hex(zeroblob(9000))")
+if sys.argv[3] == 'True':
+    db.execute('COMMIT')
+os._exit(0)
+""", self.live, mode, str(finished)], check=True, timeout=30)
+                        if damaged:
+                            with self.live.open("r+b") as stream:
+                                stream.seek((page - 1) * 4096)
+                                stream.write(b"X" * 64)
+                        files = [_digest(path) for path in (self.live, Path(f"{self.live}-journal")) if path.exists()]
+                        self.assertEqual(len(files), 1 if mode == "DELETE" and finished else 2)
+                        kept = self._restore()
+                        self.assertEqual([_digest(Path(path)) for path in kept], files if damaged else [])
+
+    def test_without_space_for_the_check_an_open_log_is_set_aside_unopened(self) -> None:
+        for suffix, magic in (("-journal", b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"), ("-wal", b"\x37\x7f\x06\x82")):
+            with self.subTest(suffix=suffix):
+                Path(f"{self.live}-shm").unlink(missing_ok=True)
+                self.live.write_bytes(b"damaged history" * 20)
+                log = Path(f"{self.live}{suffix}")
+                log.write_bytes(magic + b"\0" * 508)
+                files = [_digest(self.live), _digest(log)]
+                with patch.object(shutil, "copyfile", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    kept = self._restore()
+                self.assertEqual([_digest(Path(path)) for path in kept], files)
+
+    def test_linked_sidecar_is_not_followed_or_moved(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        outside = self.root / "outside"
+        outside.write_bytes(b"outside file")
+        link = Path(f"{self.live}-wal")
+        link.symlink_to(outside)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self._restore()
+        self.assertEqual((self.live.read_bytes(), link.readlink()), (b"damaged history" * 20, outside))
+        self.assertEqual(outside.read_bytes(), b"outside file")
+
+    def test_damage_without_the_sqlite_heading_is_set_aside(self) -> None:
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.execute("PRAGMA writable_schema=1")
+            db.execute("UPDATE sqlite_master SET sql=replace(sql, 'value_integer INTEGER', "
+                       "'value_integer INTEGER CHECK (value_integer < 0)') WHERE name='metric_samples'")
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertRegex(db.execute("PRAGMA quick_check(1)").fetchone()[0], "^CHECK constraint failed")
+        self.assertTrue(self._restore())
+
+    def test_log_without_a_database_is_kept_and_a_failed_restore_returns_it(self) -> None:
+        self.live.unlink()
+        wal = Path(f"{self.live}-wal")
+        wal.write_bytes(b"prior log")
+        with self.assertRaisesRegex(RuntimeError, "late failure"):
+            with _ImportActivationTransaction({"history": self.incoming}) as tx:
+                tx.activate_history(self.store, "history")
+                raise RuntimeError("late failure")
+        self.assertFalse(self.live.exists())
+        self.assertEqual(wal.read_bytes(), b"prior log")
+        kept, = self._restore()
+        self.assertEqual(Path(kept).read_bytes(), b"prior log")
+
+    def test_rollback_never_displaces_a_different_writers_database(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        other = _history_database(self.root / "other.db", [RestoreTimestampSizeTests.ORDINARY])
+        original = other.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "rollback is incomplete"):
+            with _ImportActivationTransaction({"history": self.incoming}) as tx:
+                tx.activate_history(self.store, "history")
+                os.replace(other, self.live)
+                raise RuntimeError("late failure")
+        self.assertEqual(self.live.read_bytes(), original)
+        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
 
 
 if __name__ == "__main__":

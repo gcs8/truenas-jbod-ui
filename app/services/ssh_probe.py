@@ -33,6 +33,7 @@ from app.log_limiter import RepeatedLogLimiter
 from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
+from app.services.external_ssh_keys import open_platform_key
 from app.services.smartctl_status import (
     SMARTCTL_FAILING_MASK,
     SmartctlSudoFailure,
@@ -86,6 +87,8 @@ def _install_paramiko_channel_filter() -> None:
 
 
 _install_paramiko_channel_filter()
+# Paramiko includes raw malformed lines and unknown key types in INFO messages.
+logging.getLogger("paramiko.hostkeys").addFilter(lambda record: record.levelno > logging.INFO)
 
 # Bound each command's combined stdout/stderr before it can enter synchronous
 # parser paths. Four MiB still covers the largest supported SES page.
@@ -249,6 +252,7 @@ SSH_INTERNAL_ERROR_REASON = "internal_error"
 SSH_COMMAND_FAILURE_REASON = "ssh_command_failed"
 _KEY_FILE_LOAD_FRAMES = frozenset(
     {
+        (__name__, "_platform_key_file"),
         ("paramiko.client", "_key_from_filepath"),
         ("paramiko.pkey", "from_private_key_file"),
         ("paramiko.pkey", "_read_private_key_file"),
@@ -325,6 +329,10 @@ def _load_endpoint_pins(pins: paramiko.HostKeys, name: str, spelling: str):
     return pins.lookup(name)
 
 
+class TrustGroupReadError(PermissionError):
+    """Replacing the trust file would cost its original group read access."""
+
+
 class HostKeyReview(paramiko.SSHException):
     """A refused handshake, never a source of credentials or remote text."""
 
@@ -348,6 +356,7 @@ class _NoLoginClient(paramiko.SSHClient):
         raise paramiko.SSHException("Host key already trusted")
 
 
+_MAX_TRUST_BYTES = 4 * 1024 * 1024
 # os.replace shares rename's dir_fd support but is not itself in supports_dir_fd.
 _TRUST_DIR_FD = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
                  and {os.open, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
@@ -379,10 +388,12 @@ def _trust_snapshot(directory, target):
         return
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Invalid trust file")
         with open(fd, "rb", closefd=False) as stream:
-            data = stream.read()
+            data = stream.read(_MAX_TRUST_BYTES + 1)
+        if len(data) > _MAX_TRUST_BYTES:
+            raise ValueError("Trust file too large")
         if directory is not None:
             yield info, data
             return
@@ -412,44 +423,67 @@ def _snapshot_pins(data: bytes, pins: paramiko.HostKeys) -> None:
                     seen.add(pair)
 
 
+def _set_trust_permissions(fd, staged, existing, directory):
+    if existing is None:
+        # Compose Admin runs as root even when the UI runs as the app user.
+        if os.geteuid() == 0:
+            parent = os.fstat(directory) if directory is not None else staged
+            uid = int(os.getenv("APP_UID") or parent.st_uid)
+            gid = int(os.getenv("APP_GID") or parent.st_gid)
+            if uid < 0 or gid < 0:
+                raise ValueError("Invalid trust file owner")
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o644)
+        return
+    mode = stat.S_IMODE(existing.st_mode)
+    owner = existing.st_uid, existing.st_gid
+    if (staged.st_uid, staged.st_gid) != owner:
+        try:
+            os.fchown(fd, *owner)
+        except PermissionError:
+            if os.geteuid() == 0 or existing.st_uid != os.geteuid() or staged.st_uid != existing.st_uid:
+                raise
+            if mode & stat.S_IRGRP and not mode & stat.S_IROTH:
+                raise TrustGroupReadError from None
+            # Do not transfer the old group's privileges to a different group.
+            mode &= 0o707 | ((mode & 0o007) << 3)
+    os.fchmod(fd, mode)
+
+
 def _publish_pins(directory, target, existing, before, updated):
+    if len(updated) > _MAX_TRUST_BYTES:
+        raise ValueError("Trust file too large")
     stage = temporary_path_for(target)
     create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _TRUST_FLAGS
     fd = os.open(stage, create, 0o600, dir_fd=directory)
     staged = None
     try:
-        with os.fdopen(fd, "wb") as stream:
+        try:
             staged = os.fstat(fd)
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             stream.write(updated)
             stream.flush()
             os.fsync(fd)
             with _trust_snapshot(directory, target) as (current, data):
                 if ((existing is None) != (current is None) or data != before
-                        or (existing is not None and not os.path.samestat(existing, current))):
+                        or (existing is not None and (
+                            not os.path.samestat(existing, current) or existing.st_mode != current.st_mode
+                            or existing.st_uid != current.st_uid or existing.st_gid != current.st_gid))):
                     raise ValueError("Trust file changed during verification")
-            if os.name == "posix" and existing is not None:
-                owner = existing.st_uid, existing.st_gid
-                if (staged.st_uid, staged.st_gid) != owner:
-                    os.fchown(fd, *owner)
-                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
-            elif os.name == "posix":
-                # An empty file gives us the ordinary creation mode under this
-                # umask and directory ACL without changing the process umask.
-                empty = temporary_path_for(target)
-                mode_fd = os.open(empty, create, 0o666, dir_fd=directory)
-                try:
-                    os.unlink(empty, dir_fd=directory)
-                    os.fchmod(fd, stat.S_IMODE(os.fstat(mode_fd).st_mode))
-                finally:
-                    os.close(mode_fd)
+            if os.name == "posix":
+                _set_trust_permissions(fd, staged, existing, directory)
         if not os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
             raise ValueError("Trust staging file changed")
         os.replace(stage, target, src_dir_fd=directory, dst_dir_fd=directory)
     except BaseException:
         try:
-            if staged is None or os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
+            if staged is not None and os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
                 os.unlink(stage, dir_fd=directory)
-        except FileNotFoundError:
+        except OSError:
             pass
         raise
     if directory is not None:
@@ -503,8 +537,10 @@ class _BootstrapClient(paramiko.SSHClient):
             raise paramiko.AuthenticationException()
         if key_filenames:
             if "publickey" not in methods:
-                raise _LoginMethodDisabled()
-            if "password" not in methods:
+                if not password or "password" not in methods:
+                    raise _LoginMethodDisabled()
+                key_filenames = []
+            elif "password" not in methods:
                 passphrase, password = password, None
         elif "password" not in methods:
             if "keyboard-interactive" in methods:
@@ -1693,13 +1729,26 @@ class SSHProbe:
         host = normalize_ssh_host(self.config.host)
         return _pin_name(raw if raw.lower() == host else host or self.config.host, self.config.port)
 
+    def _platform_key_file(self, name: str) -> int:
+        try:
+            return open_platform_key(name)
+        except (OSError, ValueError):
+            raise FileNotFoundError(errno.ENOENT, f"Platform SSH key {name!r} is unavailable.") from None
+
     def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
                 observe_only: bool = False, trust_snapshot: bytes | None = None):
         client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
         sock = None
         if _cancel is not None:
             _cancel.register(client)
+        key_fd = None
         try:
+            key_path = self.config.key_path
+            if self.config.key_id:
+                # Paramiko reopens its filename during authentication. Keep that
+                # read on the admitted inode even if the mount changes mid-dial.
+                key_fd = self._platform_key_file(self.config.key_id)
+                key_path = f"/proc/self/fd/{key_fd}"
             if self.config.strict_host_key_checking:
                 if trust_snapshot is not None:
                     _snapshot_pins(trust_snapshot, client.get_host_keys())
@@ -1725,7 +1774,7 @@ class SSHProbe:
                 "hostname": connect_host,
                 "port": self.config.port,
                 "username": self.config.user,
-                "key_filename": self.config.key_path or None,
+                "key_filename": key_path or None,
                 "password": self.config.password or None,
                 "look_for_keys": False,
                 "allow_agent": False,
@@ -1774,6 +1823,9 @@ class SSHProbe:
             if _cancel is not None:
                 _cancel.discard(client)
             raise
+        finally:
+            if key_fd is not None:
+                os.close(key_fd)
         return client
 
     @staticmethod

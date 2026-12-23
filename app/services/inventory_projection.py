@@ -404,6 +404,10 @@ def resolve_layout_frame(
         if profile_warning:
             warnings.append(profile_warning)
         return [], available_enclosures, resolved_meta, [], 0, 0
+    if selected_profile is not None and selected_profile.slot_number_base is not None:
+        # Every platform's bays print the number their layout gives them (#2061).
+        # Only the label changes; slot indices and mapping keys do not.
+        resolved_meta["slot_number_base"] = selected_profile.slot_number_base
 
     layout_columns = (
         selected_profile.columns

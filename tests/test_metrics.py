@@ -687,29 +687,31 @@ class HistoryMetricsTests(unittest.TestCase):
 
 class ScheduledBackupMetricsTests(unittest.TestCase):
     def test_ui_backup_availability_tracks_status_files_without_exposing_paths(self) -> None:
+        from app.main import app as ui
+
         gauge = "truenas_jbod_ui_backup_status_available"
         with (
             tempfile.TemporaryDirectory() as temp,
             patch.dict(os.environ, {}, clear=True),
             patch("app.services.backup_health.DEFAULT_STATUS_FILE", str(Path(temp) / "default.json")),
         ):
-            ui, admin = FastAPI(), FastAPI()
-            install_metrics(
-                ui, service_name="enclosure-ui", version="test", backup_availability=backup_status_available,
-            )
+            admin = FastAPI()
             install_metrics(admin, service_name="enclosure-admin", version="test")
 
             def scrape(app):
                 return response_body(asyncio.run(invoke_asgi(app, "/metrics")))
 
-            with patch("history_service.backup_scheduler.service.read_archive_status") as reader:
-                self.assertNotIn(gauge, scrape(ui))
-                reader.assert_not_called()
+            self.assertNotIn(gauge, scrape(ui))
+            os.environ["BACKUP_CONFIG_ENABLED"] = "true"
+            self.assertNotIn(gauge, scrape(ui))
             os.environ["BACKUP_SCHEDULER_SOCKET"] = "scheduler.sock"
             self.assertNotIn(gauge, scrape(admin))
             self.assertIn(f"{gauge} 0.0", scrape(ui))
             archive = Path(temp) / "archive.json"
             os.environ["BACKUP_ARCHIVE_STATUS_FILE"] = str(archive)
+            archive.write_text(json.dumps({"schema_version": 1, "classes": {"full": "failure"}}))
+            archive.chmod(0o600)
+            self.assertIn(f"{gauge} 0.0", scrape(ui))
             archive.write_text(json.dumps({"schema_version": 1, "classes": {"full": {"ok": False}}}))
             archive.chmod(0o600)
             self.assertIn(f"{gauge} 1.0", scrape(ui))

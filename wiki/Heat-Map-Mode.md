@@ -93,7 +93,7 @@ Timeline playback is useful for temperature and `Temperature vs View Avg`. Any m
 
 The `Scale` slider changes how the visible value range maps to the blue, green, yellow, and red colors. It does not change metric values. Temperature bands are fixed, so `Scale` is hidden for `Temperature`.
 
-Bay text (slot number, device, pool, serial) sits on a chip of the bay's heat color, in black or white, whichever contrasts more, so it meets the WCAG AA 4.5:1 contrast ratio on every heat color.
+On NVMe heat-map tiles, v0.24.7 improves contrast only on the line showing the serial number and pool. The slot label, form factor and device name remain dim. See [#1922](https://github.com/gcs8/truenas-jbod-ui/issues/1922).
 
 Heat-map preferences reset when the page reloads. Exported offline snapshots do not preserve the selected heat-map mode.
 

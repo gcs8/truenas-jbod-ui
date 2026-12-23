@@ -381,7 +381,7 @@ test("Quantastor discovery uses canonical preserved secrets and SSH timeout", as
     setupHaEnabled: { checked: true },
     setupTruenasHost: { value: setupPayload.truenas_host },
     setupApiUser: { value: setupPayload.api_user },
-    setupApiPassword: { value: "" },
+    setupApiPassword: { value: "", focus() {} },
     setupVerifySsl: { checked: true },
   });
   const state = { haNodes: [], haNodesLoading: false };
@@ -420,6 +420,13 @@ test("Quantastor discovery uses canonical preserved secrets and SSH timeout", as
   assert.equal(requestBody.ssh_timeout_seconds, 45);
   assert.equal(banners.at(-1).kind, "success", "the response path must finish, not swallow a missing helper");
   assert.equal(state.setupDirty, undefined, "unchanged node discovery is not a submitted-value edit");
+
+  setupPayload.api_password = null;
+  requestBody = undefined;
+  await discoverQuantastorHaNodes();
+  assert.equal(requestBody, undefined, "no discovery request without an API password visible to Admin");
+  assert.equal(state.haNodesLoading, false);
+  assert.match(banners.at(-1).message, /enter .*API password/i);
 });
 
 test("failed ESXi install refreshes packages before restoring controls", async () => {
@@ -975,6 +982,7 @@ function profileBuilderHarness(values) {
         "currentBuilderOrdering", "resolveBuilderDraftLayout", "readProfileBuilderDraft",
         "builderDraftUsesSourceLayout", "renderProfileBuilder", "profileReferenceCount",
         "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
+        "firstBayNumber", "firstBayOf", "builderFirstBay", "padBay", "keptBuilderLayout", "existingBuilderLayout",
       ),
     ],
     ["renderProfileBuilder", "saveCustomProfile"],

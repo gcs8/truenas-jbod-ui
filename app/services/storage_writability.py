@@ -14,6 +14,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.compose_profiles import kubernetes_runtime
+
 UNWRITABLE_ERRNOS = frozenset(
     {
         errno.EACCES,
@@ -45,7 +47,9 @@ CONTAINER_BIND_SOURCES = (
 
 
 def host_repair_path(directory: Path | str) -> str:
-    """The path an operator types on the Docker host for `directory`."""
+    """Use the mounted path in Kubernetes and the bind source on a Docker host."""
+    if kubernetes_runtime():
+        return str(directory)
     text = Path(directory).as_posix()
     for container, host in CONTAINER_BIND_SOURCES:
         if text == container:
@@ -75,7 +79,12 @@ def _ownership_and_remedy(path: Path, *, access: str, recursive: bool) -> str:
     owner = f"owned by uid {owner_uid}" if owner_uid is not None else "owner unknown"
     running = f"running as uid {running_uid}" if running_uid is not None else "running as this user"
     target = host_repair_path(path)
-    if recursive:
+    if kubernetes_runtime():
+        remedy = (
+            f"Check the Kubernetes volume mount and pod security context for {access} access to {target}. "
+            "Stop all writers before repairing ownership. Do not recursively change segmented history."
+        )
+    elif recursive:
         remedy = (
             f"On the Docker host, for {access} access to {target}, follow the guarded ownership procedure in "
             "Troubleshooting (wiki/Troubleshooting.md#a-non-root-container-gets-permission-denied). "
@@ -156,9 +165,10 @@ def describe_capacity_failure(exc: BaseException, directory: Path | str) -> str 
         return None
     cause = "the filesystem capacity or quota is exhausted" if quota else "the filesystem is full"
     quota_remedy = " and check the applicable quota" if quota else ""
+    location = "In Kubernetes" if kubernetes_runtime() else "On the Docker host"
     return (
         f"Cannot write to {directory} because {cause}. "
-        "On the Docker host, free space or inodes on the volume containing "
+        f"{location}, free space or inodes on the volume containing "
         f"{host_repair_path(directory)}{quota_remedy}."
     )
 
@@ -241,6 +251,7 @@ def probe_writable_directories(directories: Iterable[Path | str | None]) -> list
 class KnownHostsFile:
     path: str
     auto_pin: bool
+    derived: bool = False
 
 
 def merge_known_hosts_files(files: Iterable[KnownHostsFile]) -> list[KnownHostsFile]:
@@ -270,14 +281,14 @@ def probe_read_only_known_hosts_files(files: Iterable[KnownHostsFile]) -> list[s
 def check_known_hosts_files(
     files: Iterable[KnownHostsFile],
 ) -> tuple[list[str], list[str]]:
-    """Check operator-chosen known-hosts files; one operator line per finding.
+    """Check known-hosts files; one operator line per finding.
 
-    Returns ``(problems, read_only)``. A missing folder, or an unwritable folder
-    with no file in it yet, is a problem. Existing paths must be readable
+    Returns ``(problems, read_only)``. Only operator-chosen files need folder
+    checks here; the UI already probes the data folder. Existing paths must be readable
     regular files; only automatic pinning also requires write access.
 
-    Unlike `probe_writable_directories`, a missing parent is reported rather
-    than created: a configured path usually names a host bind mount, and
+    For configured paths a missing parent is reported rather than created:
+    a configured path usually names a host bind mount, and
     creating the folder inside the container would pin keys where they vanish
     on the next restart. The app keeps running either way; SSH reports its own
     host-key errors until the path is fixed.
@@ -291,13 +302,20 @@ def check_known_hosts_files(
             parent_is_dir = parent.is_dir()
             # A dangling link is an invalid pin path, not a missing file we can create.
             file_exists = parent_is_dir and path.exists(follow_symlinks=False)
+            if file.derived and not file_exists:
+                continue
             if file_exists and not path.is_file():
+                remedy = (
+                    "Check the data folder and make sure known_hosts is a regular file."
+                    if file.derived else "Check the bind mount and point ssh.known_hosts_path at a file."
+                )
                 problems.append(
-                    f"The known-hosts path {path} is not a regular file, so SSH cannot verify host keys. "
-                    "Check the bind mount and point ssh.known_hosts_path at a file."
+                    f"The known-hosts path {path} is not a regular file, so SSH cannot verify host keys. {remedy}"
                 )
                 continue
         except OSError:
+            if file.derived and not os.access(parent, os.X_OK):
+                continue  # The directory probe reports inaccessible data folders.
             # A folder the app cannot enter: SSH cannot read the file either.
             problems.append(
                 f"Cannot open the known-hosts folder {parent}, so SSH cannot verify host keys "

@@ -99,7 +99,12 @@ def build_scheduler(policy: BackupPolicy) -> Any:
     history_settings = get_history_settings()
     backup_service = SystemBackupService(
         history_settings,
-        HistoryStore(history_settings.sqlite_path, segment_catalog_path=history_settings.segment_catalog_path),
+        HistoryStore(
+            history_settings.sqlite_path,
+            recover_unreadable_database=False,
+            segment_catalog_path=history_settings.segment_catalog_path,
+            initialize=False,
+        ),
     )
     config_path = os.getenv("APP_CONFIG_PATH") or "/app/config/config.yaml"
     layout = _derive_runtime_layout_paths(config_path)
@@ -119,8 +124,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
             state_dir=Path(_env("BACKUP_ARCHIVE_STATE_DIR")),
             journal_path=Path(_env("BACKUP_JOURNAL_PATH")),
             status_file=status_file,
-            # Unused while both classes are disabled (the API still serves the catalogue).
-            passphrase_file=Path(passphrase or "/nonexistent-backup-passphrase"),
+            passphrase_file=Path(passphrase) if passphrase else None,
             runner_status_dir=status_file.parent,
             full_status_file=Path(full_status) if full_status else None,
             history_backup_dir=Path(history_settings.backup_dir),

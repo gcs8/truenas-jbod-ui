@@ -1,4 +1,5 @@
 """Sudo writes need a matching receipt; independent transports and CLEAR do not."""
+import contextlib
 import json
 import os
 import tempfile
@@ -23,10 +24,10 @@ from app.services.credential_authority import (
     same_credential_authorities,
     ssh_credential_authorities,
 )
-from app.services.ssh_probe import SSHProbe
+from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import PRESERVE_SECRET_SENTINEL, SystemSetupService
 from app.services.truenas_ws import TrueNASAPIError
-from tests.test_account_bootstrap import FakeProbe
+from tests.account_bootstrap_fixture import FakeProbe, SYNTHETIC_PUBLIC_KEY
 from tests.test_background_refresh_busy_routes import FakeAppliance, SHELF, build_service
 
 
@@ -39,7 +40,7 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def bootstrap(self, allow, *, probe=FakeProbe, **changes):
         args = dict(platform="scale", host="nas.example.test", bootstrap_user="root",
-                    bootstrap_password="fixture-only", service_public_key="ssh-ed25519 fixture",
+                    bootstrap_password="fixture-only", service_public_key=SYNTHETIC_PUBLIC_KEY,
                     allow_write_commands=allow)
         return ServiceAccountBootstrapService(self.config, probe_factory=probe).bootstrap_service_account(
             SystemSetupBootstrapRequest(**(args | changes)))
@@ -48,6 +49,56 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
         service = build_service(self.root, FakeAppliance())
         service.settings.config_file = self.config
         return service
+
+    async def test_admin_checks_and_pins_only_the_selected_system_on_a_shared_host(self):
+        import paramiko
+        from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
+        from app.config import Settings
+
+        host = "shared.example.test"
+        first, second = (Path(self.root) / name for name in ("first", "second"))
+        settings = Settings(config_file=self.config, systems=[
+            SystemConfig(id=name, ssh=SSHConfig(host=host, known_hosts_path=str(path)))
+            for name, path in (("a", first), ("b", second))
+        ])
+        key = paramiko.ECDSAKey.generate()
+        changed = paramiko.ECDSAKey.generate()
+        app = create_app()
+
+        async def post(route, **payload):
+            status, _, body = await invoke_asgi(
+                app, "/api/admin/" + route, method="POST", origin=ADMIN_TEST_PUBLIC_ORIGIN,
+                request_body=json.dumps(dict(host=host, port=22, **payload)).encode(),
+            )
+            return status, json.loads(body)
+
+        def handshake(client, **kwargs):
+            pinned = client.get_host_keys().lookup(host)
+            if pinned:
+                raise paramiko.BadHostKeyException(host, changed, pinned[key.get_name()])
+            client._policy.missing_host_key(client, host, key)
+
+        with (patch("admin_service.routes.reload_app_settings", return_value=settings),
+              patch.object(SSHProbe, "_connect_socket"), patch.object(paramiko.SSHClient, "connect", handshake)):
+            trust = dict(action="trust", fingerprint=key.fingerprint)
+            self.assertEqual((await post("ssh-keys/trust-host", system_id="b", **trust))[0], 200)
+            self.assertFalse(first.exists())
+            self.assertTrue(paramiko.HostKeys(str(second)).check(host, key))
+            # Both setup paths must still read pins from projected files.
+            projected = second.rename(second.with_name("projected"))
+            second.symlink_to(projected)
+            for route in ("preflight", "bootstrap"):
+                with self.subTest(route=route):
+                    _, report = await post("system-setup/" + route, system_id="b", platform="linux",
+                                           bootstrap_user="root", bootstrap_password="fixture",
+                                           service_public_key=SYNTHETIC_PUBLIC_KEY)
+                    self.assertEqual(report["results"][0]["previous_fingerprint"], key.fingerprint)
+            for system_id in (None, "removed"):
+                with self.subTest(system_id=system_id):
+                    status, error = await post("ssh-keys/trust-host", system_id=system_id, **trust)
+                    self.assertEqual(status, 409)
+                    self.assertIn("saved system", error["detail"])
+            self.assertFalse(first.exists())
 
     async def capability(self, service):
         snapshot = await service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
@@ -82,6 +133,42 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.bootstrap(True)
         self.assertFalse(self.bootstrap(False, probe=Partial)["ok"])
         self.assertEqual((await self.capability(self.reader()))["status"], "partial")
+
+    async def test_preflight_excess_rights_keeps_saved_write_receipt_and_explains_admin_steps(self):
+        self.bootstrap(True, platform="scale")
+        req = SystemSetupBootstrapRequest(
+            platform="scale", host="nas.example.test", bootstrap_user="root",
+            bootstrap_password="fixture-only", service_public_key=SYNTHETIC_PUBLIC_KEY,
+            allow_write_commands=True,
+        )
+        system = SystemConfig(
+            id="sys-scale", label="Synthetic scale",
+            truenas=TrueNASConfig(host="https://nas.example.test", platform="scale"),
+            ssh=SSHConfig(enabled=True, host="nas.example.test", port=22, user="jbodmap"),
+        )
+        for code in ("scale_admin_group", "scale_account_unverified"):
+            with self.subTest(code=code):
+                class RefusingProbe(FakeProbe):
+                    @contextlib.contextmanager
+                    def bootstrap_session(self):
+                        def run(command, *, stdin_data=""):
+                            return SSHCommandResult(command, False, "", f"TNJ_BOOTSTRAP_REFUSAL={code}\n", exit_code=1)
+                        yield run
+
+                report = ServiceAccountBootstrapService(self.config, probe_factory=RefusingProbe).preflight(req)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["code"], code)
+                detail = str(report["detail"])
+                if code == "scale_admin_group":
+                    for text in ("more permissions than expected", "Saved write permissions were not changed",
+                                 "Check setup", "Set up the user", "Admin"):
+                        self.assertIn(text, detail)
+                else:
+                    self.assertIn("Could not check", detail)
+                    self.assertNotIn("more permissions than expected", detail)
+                self.assertEqual(_receipt(self.config, "nas.example.test", 22, "jbodmap").read_text(), "scale:write\n")
+                self.assertEqual(write_capability(self.config, system).status, "available")
+        self.assertEqual((await self.capability(self.reader()))["status"], "available")
 
     def test_mapping_still_clears_by_default(self):
         self.assertTrue(MappingRequest(expected_revision="a" * 64).clear_identify_after_save)

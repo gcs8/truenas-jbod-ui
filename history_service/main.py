@@ -205,6 +205,7 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "last_backup_error_kind",
     "collector_starting",
     "retention_consecutive_failures",
+    "collector_standby_notice",
 )
 SLOT_HISTORY_METRIC_LIMITS: dict[str, int] = {
     "temperature_c": 96,
@@ -724,7 +725,7 @@ async def healthz() -> JSONResponse:
         degraded_reason = degraded_reason or SEGMENT_CATALOG_UNREADABLE_REASON
     payload = {
         "status": "degraded" if degraded_reason else "ok",
-        "detail": degraded_reason,
+        "detail": degraded_reason or collector_status.get("collector_standby_notice"),
         "collector": collector_status,
         "database_size_bytes": database_size_bytes,
         # Informational only; it never changes status above (#864).
@@ -1166,6 +1167,9 @@ def dashboard_activity_labels(status: dict[str, object]) -> tuple[str, str]:
             "History background collection is backed off for "
             f"{format_duration(backoff_seconds)} after repeated failures.",
         )
+    standby_notice = status.get("collector_standby_notice")
+    if isinstance(standby_notice, str) and standby_notice:
+        return current_collection, standby_notice
     return current_collection, ""
 
 
@@ -1251,6 +1255,7 @@ def build_dashboard_context(
         "last_background_overrun_label": collection_duration_label(
             status.get("last_background_overrun_seconds")
         ),
+        "segmented_history": settings.segment_catalog_path is not None,
         "last_retention_duration_label": collection_duration_label(
             status.get("last_retention_duration_seconds")
         ),

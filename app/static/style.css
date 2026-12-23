@@ -958,8 +958,23 @@ textarea {
   color: var(--muted);
 }
 
+.status-text[data-tone="warning"] {
+  color: #ffe49b;
+}
+
+/* Takes the free space beside the chips. Two lines still fit their height, so
+   the page does not move when the notice comes and goes. */
+#inventory-stale-notice {
+  flex: 1 1 20rem;
+  line-height: 1.05;
+}
+
 .status-text[data-tone="error"] {
   color: #ffadad;
+}
+
+.status-text[data-tone="warning"] {
+  color: #ffe49b;
 }
 
 .status-text[data-tone="info"] {
@@ -1201,6 +1216,10 @@ textarea {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
 }
 
+.heatmap-legend.heatmap-legend-reversed .heatmap-legend-bar {
+  background: linear-gradient(270deg, #2f6ebb, #2cab67 30%, #d7b62b 68%, #d24a4a);
+}
+
 /* #1103: bands replace the min-max gradient. */
 .heatmap-legend.heatmap-legend-banded {
   max-width: 300px;
@@ -1256,7 +1275,7 @@ textarea {
 
 .sas-fabric-layout {
   display: grid;
-  grid-template-columns: minmax(var(--sas-lane-min, 0px), 1fr) minmax(0, 360px);
+  grid-template-columns: minmax(min(var(--sas-lane-min, 0px), max(0px, calc(100% - 314px))), 1fr) minmax(min(300px, 100%), 360px);
   gap: 14px;
   align-items: start;
   margin-top: 12px;
@@ -1273,11 +1292,7 @@ textarea {
   display: grid;
 }
 
-/* Wrap lanes and let the inspector shrink before squeezing 15 bay columns. */
-.sas-fabric-layout:has(.sas-fabric-bay-layout[data-layout-mode^="top-loader"]) {
-  --sas-lane-min: 380px;
-}
-
+/* --sas-lane-min is set from the rendered bay layout's columns, dividers, and label width. */
 .sas-fabric-lane-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--sas-lane-min, 250px)), 1fr));
@@ -1505,6 +1520,7 @@ textarea {
 }
 
 .sas-fabric-bay-layout[data-layout-mode^="top-loader"] {
+  --sas-fabric-bay-group-gap: 2px;
   gap: 4px;
 }
 
@@ -1512,7 +1528,7 @@ textarea {
   display: flex;
   align-items: stretch;
   gap: 7px;
-  min-width: 0;
+  min-width: max-content;
 }
 
 .sas-fabric-bay-layout[data-layout-mode^="top-loader"] .sas-fabric-bay-row {
@@ -1521,14 +1537,15 @@ textarea {
 
 .sas-fabric-bay-group {
   display: grid;
-  grid-template-columns: repeat(var(--sas-fabric-bay-columns, 1), minmax(0, 1fr));
-  gap: 4px;
-  min-width: 0;
-  flex: var(--sas-fabric-bay-columns, 1) 1 0;
+  grid-template-columns: repeat(var(--sas-fabric-bay-columns, 1), minmax(var(--sas-chip-min, 24px), 1fr));
+  gap: var(--sas-fabric-bay-group-gap, 4px);
+  min-width: max-content;
+  flex: var(--sas-fabric-bay-columns, 1) 0 0;
 }
 
 .sas-fabric-bay-divider {
   width: 2px;
+  flex: 0 0 2px;
   align-self: stretch;
   border-radius: 1px;
   background: rgba(177, 190, 205, 0.22);
@@ -1540,9 +1557,10 @@ textarea {
 
 .sas-fabric-bay-layout .sas-fabric-bay-chip {
   width: auto;
-  min-width: 0;
+  min-width: var(--sas-chip-min, 24px);
   padding-inline: 0;
   text-align: center;
+  white-space: nowrap;
 }
 
 .sas-fabric-bay-chip.is-outside,
@@ -2629,6 +2647,7 @@ button.disk-path-card:hover,
   display: grid;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
   padding: 7px 8px;
   border: 1px solid rgba(177, 190, 205, 0.13);
   border-left: 3px solid rgba(85, 214, 235, 0.58);
@@ -3583,6 +3602,13 @@ button.fabric-trace-crumb:hover {
 
 .slot-scroll-hint {
   display: none;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.slot-scroll-hint.is-visible {
+  display: block;
 }
 
 .enclosure-face {
@@ -3606,6 +3632,8 @@ button.fabric-trace-crumb:hover {
   --slot-bay-aspect: 0.8 / 1;
   --chassis-min-height: auto;
   --slot-grid-justify: flex-start;
+  scrollbar-color: rgba(188, 199, 212, 0.55) rgba(12, 17, 22, 0.6);
+  scrollbar-width: thin;
   position: relative;
   flex: 0 0 auto;
   display: flex;
@@ -3640,7 +3668,7 @@ button.fabric-trace-crumb:hover {
 }
 
 .chassis-shell[data-face-style="top-loader"] {
-  --slot-track-min-width: 76px;
+  --slot-track-min-width: 58px;
 }
 
 .chassis-shell[data-face-style="front-drive"] .service-zone,
@@ -3824,7 +3852,7 @@ button.fabric-trace-crumb:hover {
   --slot-grid-justify: flex-start;
   --slot-grid-gap: 8px;
   --slot-bay-width: 172px;
-  --slot-bay-height-fixed: 116px;
+  --slot-bay-height-fixed: 128px;
   --service-zone-min-height: 72px;
   --service-zone-margin-bottom: 10px;
   padding: 14px 12px 12px;
@@ -4186,6 +4214,7 @@ button.fabric-trace-crumb:hover {
   height: auto;
   min-height: var(--slot-bay-height-fixed);
   aspect-ratio: auto;
+  gap: 3px;
   padding: 5px 4px 15px;
   border-radius: 2px;
   border-color: rgba(198, 208, 219, 0.24);
@@ -6114,6 +6143,16 @@ button.fabric-trace-crumb:hover {
   gap: 8px;
 }
 
+.detail-light-notice {
+  margin: 0 0 16px;
+  scroll-margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+.detail-light-notice:empty {
+  display: none;
+}
+
 .detail-led-controls {
   margin: 0;
   border: 0;
@@ -6248,6 +6287,53 @@ button.fabric-trace-crumb:hover {
   line-height: 1.2;
   overflow-wrap: anywhere;
   margin-top: 1px;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) :is(.storage-view-runtime-card--boot-media, .storage-view-runtime-card--satadom) {
+  z-index: auto;
+}
+
+.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute:is(.heatmap-active, .heatmap-missing):hover .storage-view-runtime-card--nvme,
+.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute:is(.heatmap-active, .heatmap-missing):hover .storage-view-runtime-card--nvme,
+.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot:is(.heatmap-active, .heatmap-missing):hover :is(.storage-view-runtime-card--satadom, .storage-view-runtime-card--boot-media) {
+  transform: none;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card-overlay {
+  z-index: 5;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card :is(
+  .storage-view-runtime-card-slot,
+  .storage-view-runtime-card-size-chip,
+  .storage-view-runtime-card-device,
+  .storage-view-runtime-card-summary,
+  .storage-view-runtime-card-tertiary
+) {
+  position: relative;
+  z-index: 6;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgb(var(--heatmap-surface-rgb));
+  color: rgb(var(--heatmap-text-rgb));
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card :is(
+  .storage-view-runtime-card-size-chip,
+  .storage-view-runtime-card-tertiary
+) {
+  border-radius: 999px;
+  border-color: rgba(var(--heatmap-text-rgb), 0.32);
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card .storage-view-runtime-card-size-chip {
+  padding: 0 7px;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card .storage-view-runtime-card-tertiary {
+  padding: 4px 8px;
 }
 
 .storage-view-runtime-card-summary {
@@ -6998,13 +7084,6 @@ button.fabric-trace-crumb:hover {
     grid-template-columns: 1fr 1fr;
   }
 
-  .slot-scroll-hint {
-    display: block;
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 0.86rem;
-  }
-
   /* #1114, #1115: faces scroll inside the shell; bays never overlap. */
   .chassis-shell {
     --group-min: min-content;
@@ -7083,6 +7162,33 @@ button.fabric-trace-crumb:hover {
 
 }
 
+@media (max-width: 640px) {
+  /* Wrapped labels can outgrow the fixed spacing between board connectors.
+     Stack the cards in slot order instead of drawing them over the photo. */
+  .chassis-shell .nvme-carrier-canvas {
+    display: grid;
+    gap: 12px;
+    padding: 6px;
+    min-width: 0;
+    width: 100%;
+    aspect-ratio: auto;
+    background: none;
+  }
+
+  .nvme-carrier-board-image,
+  .nvme-carrier-edge-note {
+    display: none;
+  }
+
+  .chassis-shell .nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute {
+    position: relative;
+    /* Override the inline board coordinates from nvmeCarrierSlotMetrics. */
+    inset: auto !important;
+    width: 100% !important;
+    min-height: 0 !important;
+  }
+}
+
 /* Printing: browsers drop page backgrounds, so switch the dark theme to black
    on white and keep the bay colours and hatching that carry the bay state. */
 @media print {
@@ -7100,6 +7206,10 @@ button.fabric-trace-crumb:hover {
 
   body {
     background: #fff;
+    color: #000;
+  }
+
+  .status-text[data-tone="warning"] {
     color: #000;
   }
 
@@ -7125,6 +7235,7 @@ button.fabric-trace-crumb:hover {
   .status-strip .status-chip,
   .detail-panel-actions,
   .detail-led-controls,
+  .detail-light-notice,
   .detail-panel button,
   .history-drawer-actions,
   .slot-tooltip {

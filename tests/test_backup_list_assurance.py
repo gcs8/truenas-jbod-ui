@@ -604,8 +604,7 @@ class CleanupRefusalWordingTests(backup_fixtures.SchedulerTestBase):
             scheduler.run_now("full")
             self.now += timedelta(days=1)
         oldest, middle, newest = scheduler.catalog.list(location="nas")
-        # A preserved copy stays whatever the plan says, so a checked copy is
-        # left to read back and the clean-up goes on to ask the guard.
+        # A pin cannot replace the middle copy when the newest loses its flag.
         scheduler.preserve(oldest.artifact_id, reason="synthetic retained copy", actor="op")
         scheduler.close()
         scheduler = self.make({**config, "full": {"enabled": True, "remote_keep": 1}})
@@ -634,18 +633,17 @@ class CleanupRefusalWordingTests(backup_fixtures.SchedulerTestBase):
         self.assertEqual(
             result,
             {
-                "ok": False,
+                "ok": True,
                 "deleted": [],
                 "already_missing": [],
-                "failed": {"id": middle.artifact_id, "error": "CatalogError: " + GUARD_REFUSAL},
+                "failed": None,
                 "not_attempted": [],
                 "downgraded": [],
-                "kept_after_replan": [],
+                "kept_after_replan": [middle.artifact_id],
             },
         )
-        self.assertNotIn("verified", result["failed"]["error"])
-        self.assertEqual(self.ftp.files, files)  # nothing deleted
-        self.assertEqual(self.ftp.retr_calls, reads + 1)  # the preserved keeper, read back once
+        self.assertEqual(self.ftp.files, files)
+        self.assertEqual(self.ftp.retr_calls, reads)  # rejected at replan, before any read or claim
 
     def test_the_wiki_does_not_call_the_copy_read_before_a_clean_up_verified(self) -> None:
         from pathlib import Path

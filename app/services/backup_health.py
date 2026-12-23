@@ -10,6 +10,7 @@ An unreadable status is advisory only when the UI expects that file.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from app.metrics import scheduled_backup_status
@@ -24,19 +25,15 @@ def _status_path() -> Path:
 
 def _short(text: object) -> str:
     value = " ".join(str(text or "no details recorded").split())
-    return value if len(value) <= _MAX_DETAIL else value[: _MAX_DETAIL - 1] + "…"
+    if len(value) > _MAX_DETAIL:
+        value = value[: _MAX_DETAIL - 1] + "…"
+    # JSON escapes can decode to lone surrogates that /healthz cannot encode.
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
 
 
 def _archive_expected() -> bool:
-    # Compose sets the default path even when the scheduler is disabled.
-    return (
-        bool(os.getenv("BACKUP_SCHEDULER_SOCKET", "").strip())
-        or _status_path() != Path(DEFAULT_STATUS_FILE)
-        or any(
-            os.getenv(key, "").strip().lower() in {"1", "yes", "true", "on"}
-            for key in ("BACKUP_CONFIG_ENABLED", "BACKUP_FULL_ENABLED")
-        )
-    )
+    # Compose can set the default path and enable backups before a report exists.
+    return bool(os.getenv("BACKUP_SCHEDULER_SOCKET", "").strip()) or _status_path() != Path(DEFAULT_STATUS_FILE)
 
 
 def _read_archive(path: str | Path | None = None) -> dict | None:
@@ -48,12 +45,23 @@ def _read_archive(path: str | Path | None = None) -> dict | None:
         return None
 
 
+def _archive_available(archive: dict | None) -> bool:
+    if archive is None:
+        return False
+
+    classes = archive.get("classes")
+    targets = archive.get("targets", {})
+    if not isinstance(classes, dict) or not isinstance(targets, dict):
+        return False
+    return all(isinstance(record, dict) for group in (classes, targets) for record in group.values())
+
+
 def _availability(archive: dict | None, scheduled: dict | None) -> bool | None:
     archive_expected = _archive_expected()
     full_expected = bool(os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "").strip())
     if not archive_expected and not full_expected:
         return None
-    return (not archive_expected or archive is not None) and (not full_expected or scheduled is not None)
+    return (not archive_expected or _archive_available(archive)) and (not full_expected or scheduled is not None)
 
 
 def backup_status_available(scheduled: dict | None) -> bool | None:

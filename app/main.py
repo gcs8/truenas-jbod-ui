@@ -43,7 +43,7 @@ from app.services.mapping_store import (
     MappingScopeConflict,
 )
 from app.services.profile_registry import build_profile_reference_warnings
-from app.services.ssh_key_manager import configured_key_paths, private_key_warnings
+from app.services.ssh_key_manager import configured_key_paths, configured_platform_keys, private_key_warnings
 from app.services.storage_writability import (
     check_known_hosts_files,
     probe_writable_directories,
@@ -106,17 +106,17 @@ def create_app() -> FastAPI:
     app.state.operator_auth_settings = operator_auth_settings
     app.state.read_ui_public_origin = startup_settings.app.public_origin
     writable_directories = tuple(ui_writable_directories(startup_settings))
-    _, configured_known_hosts = split_known_hosts_paths(startup_settings)
-    known_hosts_files = tuple(configured_known_hosts)
+    # On first run, create the data folder before checking its pin file.
+    directory_problems = probe_writable_directories(writable_directories)
+    _, files = split_known_hosts_paths(startup_settings)
+    known_hosts_files = tuple(files)
     known_hosts_problems, known_hosts_read_only = check_known_hosts_files(known_hosts_files)
-    startup_problems = [
-        *probe_writable_directories(writable_directories),
-        *known_hosts_problems,
-    ]
+    startup_problems = [*directory_problems, *known_hosts_problems]
     for problem in startup_problems:
         logger.error("%s", problem)
     app.state.ssh_key_paths = configured_key_paths(startup_settings)
-    app.state.ssh_key_warnings = tuple(private_key_warnings(app.state.ssh_key_paths))
+    app.state.platform_keys = configured_platform_keys(startup_settings)
+    app.state.ssh_key_warnings = tuple(private_key_warnings(app.state.ssh_key_paths, app.state.platform_keys))
     for warning in (*known_hosts_read_only, *app.state.ssh_key_warnings):
         logger.warning("%s", warning)
     app.state.startup_problems = tuple(startup_problems)

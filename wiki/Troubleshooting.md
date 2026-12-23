@@ -389,6 +389,34 @@ mounted with local-only locks, older SMB). Saves then succeed, but two app
 hosts writing the same share are not kept apart. Run one writer per mapping
 file there.
 
+## Running more than one copy on the same folder
+
+Two copies may use one folder at the same time, for example during a Kubernetes
+rolling update or with several web workers.
+
+- **Main UI:** bay assignments, friendly names and saved disk details are each
+  saved by one process at a time, using a lock file next to the data file
+  (`sas_fabric_aliases.json.lock`, `slot_detail_cache.json.lock`). If another
+  process keeps one for more than 2 s, a friendly name save asks you to try
+  again. A disk detail save is skipped with a warning in the log, and the next
+  reading saves it.
+- **History:** every copy answers and accepts a manual refresh, and one copy per
+  database collects. The others say `This copy of History is not collecting
+  because another one is.` and show the time of its last collection. When the
+  collecting copy stops, is killed or fails a collection, another one takes over
+  within 30 seconds.
+- **A copy that hangs** keeps the collector lock, so the others can't take over.
+  After two missed intervals plus the longest retry delay (25 minutes with the
+  defaults) they report `degraded`. Stop or restart the copy that hangs. A
+  collection or index build that takes longer than that shows the same message
+  until it ends.
+- **The History lock file** is `.<database-name>.collector.lock`, next to the
+  database. Don't delete it while History runs, or two copies may collect.
+- **If a lock can't be used,** because the storage has no file locks or the lock
+  file can't be opened, names, disk details and History go on without it and the
+  log says so once. Run only one copy there. Bay assignments are refused without
+  their lock, as described above.
+
 ## SCALE shows a generic runtime profile
 
 That usually means:

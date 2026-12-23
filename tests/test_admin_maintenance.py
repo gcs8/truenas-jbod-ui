@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from admin_service.config import AdminSettings
 from admin_service.services.maintenance import (
@@ -46,8 +46,12 @@ class FakeRuntimeService:
         self.status_calls = 0
 
     def running_container_keys(self, keys=None) -> list[str]:
-        requested = set(keys or self.running)
+        requested = set(self.running if keys is None else keys)
         return [key for key in self.running if key in requested]
+
+    def require_restore_quiescence(self, stopped: list[str], *, confirm_unpaused: bool = False) -> None:
+        if self.running:
+            raise DockerRuntimeError("Writers are still running")
 
     def stop_container(self, key: str) -> None:
         self.calls.append(("stop", key))
@@ -273,9 +277,379 @@ class MaintenanceQuiesceTests(unittest.TestCase):
             archive_path = Path(temporary_directory) / "synthetic.archive"
             archive_path.write_bytes(b"synthetic")
             with patch("admin_service.services.maintenance.shutil.rmtree", side_effect=rmtree):
-                build_service(FakeRuntimeService(["ui", "history"]), backup).import_bundle_from_file(archive_path)
+                build_service(FakeRuntimeService([]), backup).import_bundle_from_file(archive_path)
 
         self.assertIs(observed.get("writable"), True)
+
+    def test_restore_rechecks_inventory_after_stop_and_recovers_on_ambiguous_state(self):
+        runtime = DockerRuntimeService(AdminSettings())
+        ui = runtime.settings.container_ui_name
+        backup = MagicMock()
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            for state in ("running", "restarting", None):
+                running = {ui: {"State": "running"}}
+                with (
+                    self.subTest(state=state),
+                    patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                    patch.object(runtime, "_docker_inventory", side_effect=[
+                        running, {ui: {"State": state}}, {ui: {"State": "exited"}}, running,
+                    ]),
+                    patch.object(runtime, "stop_container"),
+                    patch.object(runtime, "start_container") as start,
+                ):
+                    with self.assertRaisesRegex(DockerRuntimeError, "stopped"):
+                        AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui",)).import_bundle_from_file(
+                            archive, stop_services=True,
+                        )
+                    backup.import_bundle_from_file.assert_not_called()
+                    start.assert_called_once_with("ui")
+
+    def test_restore_without_docker_requires_confirmation_and_keeps_docker_strict(self):
+        runtime = DockerRuntimeService(AdminSettings(docker_socket_path="/nonexistent/docker.sock"))
+        ui = runtime.settings.container_ui_name
+        backup = MagicMock()
+        backup.preflight_import_bundle_file.return_value = "digest"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            service = AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history"))
+            for env in ({"ADMIN_RUNTIME": "kubernetes"}, {"ADMIN_RUNTIME": ""}):
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=False):
+                    with self.assertRaisesRegex(DockerRuntimeError, "Confirm the unpaused restore"):
+                        service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=False)
+                    backup.import_bundle_from_file.assert_not_called()
+                    service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
+                    backup.import_bundle_from_file.assert_called_once()
+                    backup.import_bundle_from_file.reset_mock()
+            sock_dir = Path(directory) / "docker.sock"
+            sock_dir.mkdir()
+            broken_runtime = DockerRuntimeService(AdminSettings(docker_socket_path=str(sock_dir)))
+            broken_service = AdminMaintenanceService(backup, broken_runtime, clean_backup_targets=("ui", "history"))
+            broken_cases = (
+                ("folder_at_socket_path", None, None),
+                ("permission_denied", PermissionError("permission denied"), None),
+                ("unresponsive_socket", OSError("connection refused"), None),
+                ("none_known", None, [{"Names": ["/unrelated"], "State": "running"}]),
+            )
+            for label, conn_error, inventory in broken_cases:
+                with self.subTest(case=label), patch.dict(os.environ, {"ADMIN_RUNTIME": ""}, clear=False):
+                    if conn_error is not None:
+                        conn = MagicMock()
+                        conn.request.side_effect = conn_error
+                        ctx = patch("admin_service.services.runtime_control.UnixSocketHTTPConnection", return_value=conn)
+                    elif inventory is not None:
+                        ctx = patch.object(broken_runtime, "_request_json", return_value=inventory)
+                    else:
+                        ctx = patch.dict(os.environ, {}, clear=False)
+                    with ctx:
+                        with self.assertRaisesRegex(DockerRuntimeError, "Confirm the unpaused restore"):
+                            broken_service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=False)
+                        backup.import_bundle_from_file.assert_not_called()
+                        broken_service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
+                        backup.import_bundle_from_file.assert_called_once()
+                        backup.import_bundle_from_file.reset_mock()
+            with (
+                patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                patch.object(runtime, "_docker_inventory", return_value={ui: {"State": "running"}}),
+            ):
+                with self.assertRaisesRegex(DockerRuntimeError, "stopped"):
+                    service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
+                backup.import_bundle_from_file.assert_not_called()
+
+    def test_restore_stops_restarting_ui_and_ignores_missing_ui_container(self):
+        runtime = DockerRuntimeService(AdminSettings())
+        ui = runtime.settings.container_ui_name
+        history = runtime.settings.container_history_name
+        admin_name = runtime.settings.container_admin_name
+        backup = MagicMock()
+        backup.preflight_import_bundle_file.return_value = "digest"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+
+            # Restart loop + custom clean_backup_targets=("history",) still stops both.
+            state_map = {
+                ui: {"Names": [f"/{ui}"], "State": "restarting"},
+                history: {"Names": [f"/{history}"], "State": "running"},
+                admin_name: {"Names": [f"/{admin_name}"], "State": "running"},
+            }
+            def stop_item(key: str) -> None:
+                state_map[runtime.managed_containers[key]["name"]]["State"] = "exited"
+            def start_item(key: str) -> None:
+                state_map[runtime.managed_containers[key]["name"]]["State"] = "running"
+
+            with (
+                patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                patch.object(runtime, "_request_json", side_effect=lambda *_: list(state_map.values())),
+                patch.object(runtime, "stop_container", side_effect=stop_item) as stop,
+                patch.object(runtime, "start_container", side_effect=start_item) as start,
+            ):
+                _result, outcome = AdminMaintenanceService(
+                    backup, runtime, clean_backup_targets=("history",)
+                ).import_bundle_from_file(archive, stop_services=True, restart_services=True)
+            self.assertEqual([call.args[0] for call in stop.call_args_list], ["ui", "history"])
+            self.assertEqual([call.args[0] for call in start.call_args_list], ["ui", "history"])
+            self.assertEqual(outcome.stopped_containers, ["ui", "history"])
+            self.assertEqual(outcome.restarted_containers, ["ui", "history"])
+            backup.import_bundle_from_file.assert_called_once()
+            backup.import_bundle_from_file.reset_mock()
+
+            # Failed stop on a restarting container must not report it as stopped.
+            restarting_only = {
+                ui: {"Names": [f"/{ui}"], "State": "restarting"},
+                admin_name: {"Names": [f"/{admin_name}"], "State": "running"},
+            }
+            with (
+                patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                patch.object(runtime, "_request_json", side_effect=lambda *_: list(restarting_only.values())),
+                patch.object(runtime, "stop_container", side_effect=DockerRuntimeError("stop failed")),
+                patch.object(runtime, "start_container"),
+            ):
+                with self.assertRaises(MaintenanceStopError) as raised:
+                    AdminMaintenanceService(
+                        backup, runtime, clean_backup_targets=("ui", "history")
+                    ).import_bundle_from_file(archive, stop_services=True, restart_services=True)
+            self.assertEqual(raised.exception.stopped_containers, [])
+            backup.import_bundle_from_file.assert_not_called()
+
+            # Missing main UI container does not block restore; starts only what ran before.
+            missing_ui_map = {
+                history: {"Names": [f"/{history}"], "State": "running"},
+                admin_name: {"Names": [f"/{admin_name}"], "State": "running"},
+            }
+            def stop_missing(key: str) -> None:
+                missing_ui_map[runtime.managed_containers[key]["name"]]["State"] = "exited"
+            def start_missing(key: str) -> None:
+                missing_ui_map[runtime.managed_containers[key]["name"]]["State"] = "running"
+
+            with (
+                patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                patch.object(runtime, "_request_json", side_effect=lambda *_: list(missing_ui_map.values())),
+                patch.object(runtime, "stop_container", side_effect=stop_missing) as stop,
+                patch.object(runtime, "start_container", side_effect=start_missing) as start,
+            ):
+                _result, outcome = AdminMaintenanceService(
+                    backup, runtime, clean_backup_targets=("ui", "history")
+                ).import_bundle_from_file(archive, stop_services=True, restart_services=True)
+            self.assertEqual([call.args[0] for call in stop.call_args_list], ["history"])
+            self.assertEqual([call.args[0] for call in start.call_args_list], ["history"])
+            self.assertEqual(outcome.stopped_containers, ["history"])
+            self.assertEqual(outcome.restarted_containers, ["history"])
+            backup.import_bundle_from_file.assert_called_once()
+            backup.import_bundle_from_file.reset_mock()
+
+            # Missing both UI and History still restores without starting anything.
+            admin_only = {admin_name: {"Names": [f"/{admin_name}"], "State": "running"}}
+            with (
+                patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                patch.object(runtime, "_request_json", side_effect=lambda *_: list(admin_only.values())),
+                patch.object(runtime, "stop_container") as stop,
+                patch.object(runtime, "start_container") as start,
+            ):
+                _result, outcome = AdminMaintenanceService(
+                    backup, runtime, clean_backup_targets=("ui", "history")
+                ).import_bundle_from_file(archive, stop_services=True, restart_services=True)
+            stop.assert_not_called()
+            start.assert_not_called()
+            self.assertEqual(outcome.stopped_containers, [])
+            self.assertEqual(outcome.restarted_containers, [])
+            backup.import_bundle_from_file.assert_called_once()
+
+    def test_dead_or_removing_containers_count_as_stopped_for_a_restore(self):
+        runtime = DockerRuntimeService(AdminSettings())
+        backup = MagicMock()
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            for key, state in (("ui", "dead"), ("ui", "removing"), ("history", "dead"), ("history", "removing")):
+                inventory = [{"Names": [f"/{runtime.managed_containers[key]['name']}"], "State": state}]
+                with (
+                    self.subTest(key=key, state=state),
+                    patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                    patch.object(runtime, "_request_json", return_value=inventory),
+                    patch.object(runtime, "stop_container") as stop,
+                    patch.object(runtime, "start_container") as start,
+                ):
+                    AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history")).import_bundle_from_file(
+                        archive, stop_services=True,
+                    )
+                    backup.import_bundle_from_file.assert_called_once()
+                    backup.import_bundle_from_file.reset_mock()
+                    stop.assert_not_called()
+                    start.assert_not_called()
+
+    def test_busy_history_answer_is_true_for_a_real_import_and_a_real_lock(self):
+        import asyncio
+        import sqlite3
+        from contextlib import ExitStack, closing
+        from fastapi import HTTPException
+        from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from app.logging_config import JsonFormatter, SafeTextFormatter
+        from history_service.migration_lock import history_write_lock
+        from history_service.store import HistoryStore
+        from history_service.system_backup import CONFIG_FILE_KEY, HISTORY_DB_KEY, _ImportActivationTransaction
+        from tests.test_admin_service import AdminLifecycleOwnershipTests
+        from tests.test_restore_refusal_cleanup import (
+            RollbackSnapshotTimestampBoundTests, _history_database, _metric_rows,
+        )
+
+        before_import, late, imported = (f"2024-01-0{day}T00:00:00+00:00" for day in (1, 2, 3))
+        nothing = "History was busy, nothing was changed. Try again."
+        undone = "History was busy and the restore was undone. Readings saved while it ran can be missing. Try again."
+        partial = "History was busy and the restore could not be fully undone."
+        # (lock taken after the rollback copy, lock free again for the rollback, error after the swap, answer)
+        cases = (
+            (True, True, None, nothing),
+            (True, False, None, nothing),
+            (False, True, "database is locked", undone),
+            (False, False, "database is locked", partial),
+            (False, True, "disk I/O error", None),
+            (False, False, "disk I/O error", None),
+        )
+        build = RollbackSnapshotTimestampBoundTests()._service
+        for case in cases:
+            hold_early, free_for_rollback, swap_error, answer = case
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, ExitStack() as patches:
+                root = Path(directory)
+                services = {}
+                for name, day in (("source", imported), ("target", before_import)):
+                    (root / f"{name}-history").mkdir()
+                    history = _history_database(root / f"{name}-history" / "history.sqlite3", [day])
+                    services[name] = build(root / name, history)
+                    Path(services[name].app_settings.config_file).write_text(f"default_system_id: {name}\n")
+                artifact = services["source"].export_bundle_to_file(
+                    packaging="tar.zst", encrypt=False, included_paths=[CONFIG_FILE_KEY, HISTORY_DB_KEY],
+                )
+                content = artifact.path.read_bytes()
+                artifact.cleanup()
+                target = services["target"]
+                # Admin opens History without schema startup.
+                target.store = HistoryStore(
+                    str(target.store.file_path), recover_unreadable_database=False, initialize=False,
+                )
+                live, config = target.store.file_path, Path(target.app_settings.config_file)
+                lock = patches.enter_context(ExitStack())
+                snapshot, rollback = HistoryStore._create_rollback_snapshot, _ImportActivationTransaction.rollback
+                during_rollback = []
+
+                def snapshot_then_save(store, *args):
+                    result = snapshot(store, *args)
+                    self.assertIn("source", config.read_text(), "the settings are replaced before History")
+                    if hold_early:
+                        with closing(sqlite3.connect(live)) as writer, writer:
+                            writer.execute("UPDATE metric_samples SET observed_at = ?", (late,))
+                        lock.enter_context(history_write_lock(live, blocking=False))
+                    return result
+
+                def release_then_roll_back(transaction):
+                    during_rollback.append(True)
+                    if free_for_rollback:
+                        lock.close()
+                    elif not hold_early:
+                        lock.enter_context(history_write_lock(live, blocking=False))
+                    rollback(transaction)
+
+                patches.enter_context(patch.object(HistoryStore, "_create_rollback_snapshot", snapshot_then_save))
+                patches.enter_context(patch.object(_ImportActivationTransaction, "rollback", release_then_roll_back))
+                if swap_error:
+                    patches.enter_context(patch.object(
+                        HistoryStore, "_ensure_table_count_triggers", side_effect=sqlite3.OperationalError(swap_error),
+                    ))
+                helper, runtime = AdminLifecycleOwnershipTests(), FakeRuntimeService([])
+                receipts = BackupInspectionReceiptStore(signing_key=b"s" * 32)
+                service = build_service(runtime, target)
+                patches.enter_context(helper._patches(runtime, target, service, receipts))
+                temporary = root / "tmp"
+                temporary.mkdir()
+                patches.enter_context(patch.object(tempfile, "tempdir", str(temporary)))
+                undo_failed = not hold_early and not free_for_rollback
+                expected = HTTPException if answer else RuntimeError if undo_failed else sqlite3.OperationalError
+                logs = patches.enter_context(self.assertLogs("admin_service.routes", "ERROR")) if undo_failed else None
+                with self.assertRaises(expected) as refused:
+                    asyncio.run(helper._maintenance("import", receipts, stop=False, content=content))
+                left = list(temporary.iterdir())
+                if logs:
+                    self.assertEqual(len(left), 1)
+                    for formatter in (JsonFormatter(), SafeTextFormatter()):
+                        self.assertIn(str(left[0]), formatter.format(logs.records[0]))
+                self.assertEqual(during_rollback, [True])
+                self.assertIn("target", config.read_text())
+                if answer:
+                    self.assertEqual(refused.exception.status_code, 409)
+                if undo_failed:
+                    if answer:
+                        self.assertIn(partial, refused.exception.detail)
+                        self.assertIn(str(left[0]), refused.exception.detail)
+                    self.assertEqual(_metric_rows(live)[0][0], imported)
+                else:
+                    self.assertEqual(getattr(refused.exception, "detail", None), answer)
+                    self.assertEqual(left, [])
+                    self.assertEqual(_metric_rows(live)[0][0], late if hold_early else before_import)
+
+    def test_restore_requires_stopped_writers_even_without_automatic_pause(self):
+        import asyncio
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        from tests.test_admin_service import AdminLifecycleOwnershipTests
+
+        helper = AdminLifecycleOwnershipTests()
+
+        def download(artifact_id, handle, **kwargs):
+            handle.write(b"synthetic lifecycle archive")
+            return SimpleNamespace(status=200, payload={})
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, backup, service, receipts = helper._fixture(directory)
+            target = Path(directory) / "settings"
+            target.write_bytes(b"original")
+            backup.hook = lambda kind: target.write_bytes(b"restored")
+            runtime.running.clear()
+            docker = DockerRuntimeService(AdminSettings(docker_socket_path=directory))
+            service.runtime_service = docker
+            cases = (
+                ("kubernetes", True, False, "exited", "Kubernetes"),
+                ("kubernetes", False, False, "exited", "Confirm the unpaused restore"),
+                ("kubernetes", False, True, "exited", None),
+                ("docker", False, True, "running", "stopped"),
+                ("docker", False, False, "exited", None),
+            )
+            with helper._patches(runtime, backup, service, receipts), patch(
+                "admin_service.routes.get_backup_scheduler_client"
+            ) as scheduler:
+                scheduler.return_value.download_to = download
+                for kind in ("import", "catalog"):
+                    for mode, stop, confirm, state, expected in cases:
+                        inventory = [{"Names": [docker.settings.container_ui_name], "State": state}]
+                        with (
+                            self.subTest(kind=kind, mode=mode, stop=stop, confirm=confirm, state=state),
+                            patch.dict(os.environ, ADMIN_RUNTIME=mode),
+                            patch.object(docker, "_request_json", return_value=inventory),
+                        ):
+                            target.write_bytes(b"original")
+                            if expected is not None:
+                                with self.assertRaises(HTTPException) as refused:
+                                    asyncio.run(helper._maintenance(kind, receipts, stop=stop, confirm_unpaused=confirm))
+                                self.assertEqual(refused.exception.status_code, 400)
+                                self.assertIn(expected, refused.exception.detail)
+                                self.assertEqual(target.read_bytes(), b"original")
+                            else:
+                                asyncio.run(helper._maintenance(kind, receipts, stop=stop, confirm_unpaused=confirm))
+                                self.assertEqual(target.read_bytes(), b"restored")
+                    # Denied Docker socket behaves like no Docker control on both routes.
+                    with (
+                        patch.dict(os.environ, ADMIN_RUNTIME=""),
+                        patch.object(docker, "_docker_inventory", side_effect=DockerRuntimeError("Docker denied access to the socket. Check its permissions.")),
+                    ):
+                        target.write_bytes(b"original")
+                        with self.assertRaises(HTTPException) as refused:
+                            asyncio.run(helper._maintenance(kind, receipts, stop=False, confirm_unpaused=False))
+                        self.assertEqual(refused.exception.status_code, 400)
+                        self.assertIn("Confirm the unpaused restore", refused.exception.detail)
+                        self.assertEqual(target.read_bytes(), b"original")
+                        asyncio.run(helper._maintenance(kind, receipts, stop=False, confirm_unpaused=True))
+                        self.assertEqual(target.read_bytes(), b"restored")
 
     def test_stop_error_after_effect_recovers_complete_initial_running_state(self) -> None:
         class EffectThenErrorRuntime(FakeRuntimeService):
@@ -654,6 +1028,13 @@ class DockerControlTimeoutTests(unittest.TestCase):
 
                 self.assertIn("Unable to talk to the Docker runtime", str(raised.exception))
                 self.assertIs(raised.exception.__cause__, error)
+
+    def test_empty_maintenance_targets_do_not_select_running_containers(self) -> None:
+        service = self._service(30)
+        inventory = {meta["name"]: {"State": "running"} for meta in service.managed_containers.values()}
+        with patch.object(service, "_docker_inventory", return_value=inventory):
+            self.assertIn("admin", service.running_container_keys())
+            self.assertEqual(service.running_container_keys(()), [])
 
     def test_running_container_keys_fails_when_runtime_status_is_unavailable(self) -> None:
         service = self._service(30)

@@ -57,6 +57,7 @@ from history_service.backup_archive.catalog import (
 from history_service.backup_archive.cron import CronSchedule
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES, open_document, read_document
 from history_service.backup_archive.errors import describe_error as _describe_error
+from history_service.backup_archive.contents import GROUP_LABELS, HISTORY_GROUP, known_contents
 from history_service.backup_archive.journal import (
     SNAPSHOT_ERROR_PREFIX,
     ChangeJournal,
@@ -64,6 +65,8 @@ from history_service.backup_archive.journal import (
     CoalescerResult,
 )
 from history_service.backup_archive.lifecycle import (
+    DEFAULT_UNVERIFIED_GRACE,
+    ApplyResult,
     GroomableTarget,
     GroomingPlan,
     KeeperCheckUnavailable,
@@ -102,7 +105,6 @@ MAX_PLANS = 16
 MAX_DETAIL_CHARS = 300
 MAX_ARTIFACT_META_BYTES = 64 * 1024 * 1024
 BACKUP_CLASSES = ("config", "full")
-HISTORY_GROUP = "history_db"
 HISTORY_REPLACEMENT_COPIES = 14
 # Grooming's remote keeper readback stages one copy under the state directory
 # (#1188). It is refused unless the copy plus this much stays free there.
@@ -201,7 +203,7 @@ class SchedulerPaths:
     state_dir: Path            # private: catalog + artifact metadata
     journal_path: Path         # shared config-change journal
     status_file: Path | None   # secret-free status for /healthz (shared status dir)
-    passphrase_file: Path
+    passphrase_file: Path | None
     runner_status_dir: Path    # shared status dir for ScheduledBackupRunner status files
     full_status_file: Path | None = None  # e.g. SCHEDULED_BACKUP_STATUS_FILE, keeps segment retention fed
     history_backup_dir: Path | None = None
@@ -582,7 +584,7 @@ class BackupScheduler:
             verified_full = self._validated_verified_full_receipt(persisted_receipt)
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
-            elif "verified_full" in payload:
+            if "verified_full" in payload and verified_full is None:
                 # The shared receipt is consumed independently by history. Keep
                 # its on-disk view synchronized with the catalog during startup
                 # instead of merely rejecting stale evidence in memory.
@@ -612,7 +614,7 @@ class BackupScheduler:
             or not record.verified
             or self.catalog.is_deletion_claimed(artifact_id)
             or self._artifact_state(record, meta) != "ok"
-            or meta.get("history_replacement") is not True
+            or HISTORY_GROUP not in (known_contents(record, meta) or ())
             or _iso(record.created_at) != created_at
         ):
             return None
@@ -845,6 +847,8 @@ class BackupScheduler:
             if backup_class == "full" and self.paths.full_status_file is not None
             else self.paths.runner_status_dir / f"archive-{backup_class}-backup.json"
         )
+        if self.paths.passphrase_file is None:
+            raise ValueError("No backup archive passphrase file is configured.")
         backup_service = self.backup_service
         if isinstance(snapshot, ConfigFileSnapshot):
             backup_service = backup_service.with_captured_config_files(snapshot.files)
@@ -887,14 +891,13 @@ class BackupScheduler:
                 size=int(status["last_size_bytes"]),
                 sha256=str(status["last_sha256"]),
                 verified=True,  # the runner preflighted and hashed the published file
+                contents=runner.last_contents,
                 change_ids=tuple(change_ids),
             )
             self.catalog.add(record, now=started)
-            can_replace_history = self._full_can_replace_history_snapshots(
-                backup_class, status
-            )
-            manifest = getattr(runner, "last_manifest", None) or {}
-            artifact_meta = _manifest_meta(manifest, self.groups[backup_class])
+            groups = [group for group in self.groups[backup_class] if group in (record.contents or ())]
+            can_replace_history = backup_class == "full" and HISTORY_GROUP in groups
+            artifact_meta = _manifest_meta(runner.last_manifest or {}, groups)
             artifact_meta["history_replacement"] = can_replace_history
             with self._state_lock:
                 self._meta[record.artifact_id] = artifact_meta
@@ -904,7 +907,7 @@ class BackupScheduler:
                     self._status["verified_full"] = {
                         "artifact_id": record.artifact_id,
                         "created_at": _iso(record.created_at),
-                        "included_groups": list(self.groups[backup_class]),
+                        "included_groups": groups,
                     }
         except Exception as exc:
             self._record_class(backup_class, RunRecord(at=_iso(started) or "", ok=False, detail=describe_error(exc)))
@@ -915,16 +918,20 @@ class BackupScheduler:
             backup_class,
             RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id),
         )
+        self._clean_up_after_backup(record, can_replace_history)
+        return record
+
+    def _clean_up_after_backup(self, record: ArtifactRecord, can_replace_history: bool) -> None:
         grooming_succeeded = False
         # Local FULL payload reads made by grooming's keeper check in this run
         # (None when the read did not complete). The sidecar credit below
         # reuses them and counts them against its own 14-read allowance.
         local_digests: _LocalReads = {}
         try:
-            grooming = self._groom_locked(local_digests)
+            grooming = self._groom_locked(local_digests, retry_fulls=record.backup_class == "full")
             grooming_succeeded = grooming is None or grooming.location_complete(LOCAL_LOCATION)
         except Exception as exc:  # noqa: BLE001 - grooming failure never fails the backup
-            logger.warning("Backup grooming failed after %s backup (%s).", backup_class, type(exc).__name__)
+            logger.warning("Backup grooming failed after %s backup (%s).", record.backup_class, type(exc).__name__)
         if can_replace_history and grooming_succeeded:
             try:
                 verified_fulls = self._verify_local_full_candidates(local_digests)
@@ -949,23 +956,6 @@ class BackupScheduler:
                         full_copy_count,
                         "copy remains" if full_copy_count == 1 else "copies remain",
                     )
-        return record
-
-    def _full_can_replace_history_snapshots(
-        self,
-        backup_class: str,
-        runner_status: Mapping[str, Any],
-    ) -> bool:
-        included = runner_status.get("included_groups")
-        absent = runner_status.get("last_absent_groups")
-        return (
-            backup_class == "full"
-            and isinstance(included, list)
-            and isinstance(absent, list)
-            and HISTORY_GROUP in included
-            and HISTORY_GROUP not in absent
-            and set(included) == set(self.groups["full"])
-        )
 
     def _history_snapshot_specs(self) -> tuple[tuple[Path, re.Pattern[str]], ...]:
         backup_dir = self.paths.history_backup_dir
@@ -1018,9 +1008,10 @@ class BackupScheduler:
         reused, never repeated, so the keeper check and this check together
         read at most that many local FULLs in one run. Every attempt counts,
         whether or not it earns credit, so corrupt or unreadable copies cannot
-        make this read every FULL. A copy that is missing or does not match is
-        marked unverified and earns no credit; a copy that cannot be read
-        earns no credit either. After a downgrade the status is published
+        make this read every FULL. A copy that does not match is marked
+        unverified and earns no credit. A missing one earns none either, and is
+        marked only when another copy matched: an empty folder is no proof that
+        a file is gone. A copy that cannot be read earns no credit. After a downgrade the status is published
         again so a ``verified_full`` receipt for that copy is withdrawn.
         """
 
@@ -1031,7 +1022,10 @@ class BackupScheduler:
         verified: list[ArtifactRecord] = []
         attempts = len(prior)
         downgraded = False
+        missing: list[ArtifactRecord] = []
         for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
+            if len(verified) >= HISTORY_REPLACEMENT_COPIES:
+                break
             reused = artifact.artifact_id in prior
             unused.discard(artifact.artifact_id)
             if not reused and attempts >= HISTORY_REPLACEMENT_COPIES:
@@ -1041,7 +1035,7 @@ class BackupScheduler:
             if self.catalog.is_deletion_claimed(artifact.artifact_id):
                 continue
             meta = metadata.get(artifact.artifact_id) or {}
-            if meta.get("history_replacement") is not True or self._artifact_state(artifact, meta) != "ok":
+            if HISTORY_GROUP not in (known_contents(artifact, meta) or ()) or self._artifact_state(artifact, meta) != "ok":
                 continue
             if reused:
                 observed = prior[artifact.artifact_id]
@@ -1052,7 +1046,8 @@ class BackupScheduler:
                 try:
                     observed = local_payload_digest(artifact, local)
                 except FileNotFoundError:
-                    observed = (-1, "")
+                    missing.append(artifact)
+                    continue
                 except KeeperCheckUnavailable as exc:
                     logger.warning("A local FULL earned no history sidecar credit (%s).", exc.reason)
                     continue
@@ -1065,6 +1060,11 @@ class BackupScheduler:
                 downgraded = True
                 continue
             verified.append(artifact)
+        if verified:
+            for artifact in missing:
+                with contextlib.suppress(CatalogError):
+                    self.catalog.mark_unverified(artifact.artifact_id)
+                    downgraded = True
         if downgraded:
             self._write_status()
         return verified
@@ -1222,6 +1222,7 @@ class BackupScheduler:
             sha256=stored.sha256,
             verified=bool(stored.verified),
             change_ids=source.change_ids,
+            contents=source.contents,
             preserved=preserved,
             preserve_reason=(
                 "Remote publication has uncertain directory durability; verify before releasing preservation."
@@ -1335,9 +1336,65 @@ class BackupScheduler:
                 )
         return rules
 
-    def _manager(self, local_digests: _LocalReads | None = None) -> LifecycleManager:
+    def _legacy_contents(self) -> dict[str, frozenset[str]]:
+        """What the details still prove about copies catalogued before contents were recorded."""
+        with self._state_lock:
+            proven = {
+                record.artifact_id: known_contents(record, self._meta.get(record.artifact_id, {}))
+                for record in self.catalog.list()
+                if record.contents is None
+            }
+        return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
+
+    def _notices(self) -> list[str]:
+        """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
+        labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
+        notices: list[str] = []
+        with self._state_lock:
+            plan = self._manager().plan(self._clock())
+            irreplaceable = {item.record.artifact_id for item in (*plan.items, *plan.guarded) if item.irreplaceable}
+            claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
+            for location, label in labels.items():
+                for backup_class, name in (("full", "full backup"), ("config", "settings backup")):
+                    records = [
+                        record
+                        for record in self.catalog.list(backup_class=backup_class, location=location)
+                        if record.artifact_id not in claimed
+                    ]
+                    contents = [known_contents(r, self._meta.get(r.artifact_id, {})) for r in records]
+                    if not records or contents[-1] is None:
+                        continue
+                    missing = frozenset().union(*(groups for groups in contents if groups)) - contents[-1]
+                    if missing:
+                        names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
+                        notice = f"{label}: the newest {name} does not contain {names}."
+                        good = [(r, groups) for r, groups in zip(records, contents) if groups and r.verified]
+                        unsure = missing - frozenset().union(*(groups for _, groups in good))
+                        kept_for = (groups for r, groups in good if r.artifact_id in irreplaceable)
+                        # A pinned or unverified newest copy replaces nothing, whatever it contains.
+                        counts = records[-1].verified and not records[-1].preserved
+                        if unsure:
+                            # Damaged, missing, unreadable or not checked yet: the catalogue does not say which (#2075).
+                            names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(unsure))
+                            notice += (
+                                f" No older copy known to contain {names} passed its last check. "
+                                "If one is still there, run Verify on it."
+                            )
+                        elif counts and missing <= frozenset().union(*kept_for):
+                            notice += " Older copies that do are kept for that reason."
+                        notices.append(notice)
+            stay = plan.irreplaceable
+        if stay:
+            notices.append(
+                f"{stay} older {'copy stays' if stay == 1 else 'copies stay'} listed because newer ones "
+                f"are not known to contain everything {'it' if stay == 1 else 'they'} had."
+            )
+        return notices
+
+    def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
         return LifecycleManager(
-            self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests)
+            self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
+            legacy_contents=self._legacy_contents(), retry_fulls=retry_fulls,
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:
@@ -1418,36 +1475,57 @@ class BackupScheduler:
 
             yield local_target_resolver(self.paths.local_dir, remote)
 
-    def _groom_locked(self, local_digests: _LocalReads | None = None) -> Any:
-        manager = self._manager(local_digests)
+    def _groom_locked(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> Any:
+        manager = self._manager(local_digests, retry_fulls=retry_fulls)
         plan = manager.plan(self._clock())
         if not plan.items:
-            self._record_grooming(ok=True, deleted=0, detail=None, failed_locations={})
+            self._record_grooming_result(ApplyResult((), ()), retry_fulls=retry_fulls)
             return None
         with self._resolver() as resolver:
             result = manager.apply(plan, resolver, actor="scheduler", now=self._clock)
         if result.error:
             logger.warning("Backup grooming stopped early (%s).", result.error.split(":", 1)[0])
-        self._record_grooming_result(result)
+        self._record_grooming_result(result, retry_fulls=retry_fulls)
         return result
 
-    def _record_grooming_result(self, result: Any) -> None:
+    def _recent_failed_fulls(self) -> set[str]:
+        """FULLs found damaged or missing that are still too new for clean-up to try again."""
+        failed, now = self.catalog.failed_checks(), self._clock()
+        return {
+            record.artifact_id
+            for record in self.catalog.list(backup_class="full")
+            if record.artifact_id in failed
+            and not record.preserved
+            and now - record.created_at <= DEFAULT_UNVERIFIED_GRACE
+        }
+
+    def _record_grooming_result(self, result: Any, *, retry_fulls: bool = True) -> None:
+        with self._state_lock:
+            for item in (*result.deleted, *result.already_missing):
+                self._meta.pop(item.record.artifact_id, None)
+            if result.deleted or result.already_missing:
+                self._save_meta()
         failed_locations = dict(result.failed_locations)
         if result.failed is not None and result.error and result.failed.record.location not in failed_locations:
             # A location that opened but then failed a deletion or claim stopped the run.
             failed_locations[result.failed.record.location] = result.error
         detail = result.error
         downgraded = getattr(result, "downgraded", ())
-        if downgraded:
+        count = len(downgraded)
+        if not retry_fulls:
+            # A settings backup does not read these again, so it must not clear the finding either.
+            count += len(self._recent_failed_fulls() - {record.artifact_id for record in downgraded})
+        if count:
             # #1188: a kept copy failed its payload check; say so even when the
             # replanned run otherwise completed.
-            count = len(downgraded)
             # "N of the copies it kept", so the count cannot read as a tally of kept copies.
             note = (
                 f"{count} of the copies it kept failed the size and SHA-256 "
                 f"check and {'was' if count == 1 else 'were'} marked unverified."
             )
             detail = note if detail is None else f"{detail} {note}"
+        if downgraded:
+            count = len(downgraded)
             logger.warning(
                 "Backup grooming marked %d kept %s unverified.", count, "copy" if count == 1 else "copies"
             )
@@ -1598,7 +1676,7 @@ class BackupScheduler:
         ]
         payload["inspect"] = (
             {
-                "groups": meta.get("groups") or [],
+                "groups": meta.get("groups") or sorted(record.contents or ()),
                 "encrypted": True,
                 "schema_version": meta.get("schema_version"),
                 "app_version": meta.get("app_version"),
@@ -1654,6 +1732,7 @@ class BackupScheduler:
                 if pending_publications else None
             ),
             "running": running,
+            "passphrase_configured": self.paths.passphrase_file is not None,
             "classes": {
                 "config": {
                     "enabled": config.enabled,
@@ -1691,6 +1770,7 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
+            "notices": self._notices(),
             "grooming": grooming,
         }
 

@@ -446,6 +446,7 @@ class FakeRunner:
         self.clock = clock
         self.kwargs = kwargs
         self.last_manifest = {"app_version": "9.9.9", "schema_version": 1, "packaging": "tar.zst"}
+        self.last_contents = frozenset(self.groups) - set(FakeRunner.absent_groups)
         FakeRunner.calls.append({"groups": self.groups, **kwargs})
 
     def run_once(self) -> dict[str, Any]:
@@ -551,7 +552,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
                                       {"schema_version": 1}, workspace)
 
         producer.export_scheduled_bundle_to_file.side_effect = export
-        producer.preflight_scheduled_bundle_file.return_value = {"absent_groups": []}
+        producer.preflight_scheduled_bundle_file.return_value = {"absent_groups": [], "contents": ["config_file", "history_db"]}
         policy = policy_from_section({"full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
                                       "targets": list(targets)}, source="synthetic", environ={})
         scheduler = self._BackupScheduler(
@@ -2661,12 +2662,10 @@ class SchedulerTests(SchedulerTestBase):
         self.assertEqual(result.failed_locations, {})
         self.assertFalse(scheduler.catalog.get(newest.artifact_id).verified)
         self.assertTrue(scheduler.catalog.get(older.artifact_id).verified)
-        # Only the newest kept copy is read, capped at its recorded size. Once
-        # it is downgraded nothing is left to delete, so the check stops there.
-        # The target is never listed.
+        # A second read distinguishes an absent file from an empty mount.
         self.assertEqual(
             [(call.args[1], call.kwargs["limit"]) for call in get.call_args_list],
-            [(newest.name, newest.size)],
+            [(newest.name, newest.size), (older.name, older.size)],
         )
         self.assertEqual(listed.call_count, 0)
 
@@ -3039,12 +3038,16 @@ class SchedulerTests(SchedulerTestBase):
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config), "APP_GID": str(os.getegid()),
                                      "BACKUP_ARCHIVE_PASSPHRASE_FILE": "", "SCHEDULED_BACKUP_PASSPHRASE_FILE": "",
                                      "BACKUP_ARCHIVE_DIR": str(self.root / "a"),
+                                     "BACKUP_ARCHIVE_STATUS_FILE": str(self._paths.status_file),
                                      "BACKUP_ARCHIVE_STATE_DIR": str(self.root / "s")}):
             policy = load_backup_policy(config, {})
             with patch("history_service.system_backup.SystemBackupService"), patch("history_service.store.HistoryStore"):
                 scheduler = scheduler_main.build_scheduler(policy)
             self.addCleanup(scheduler.close)
             self.assertFalse(scheduler.library()["classes"]["full"]["enabled"])
+            self.assertIs(scheduler.library()["passphrase_configured"], False)
+            with self.assertRaisesRegex(ValueError, "passphrase file"):
+                scheduler.run_now("full")
             enabled = load_backup_policy(config, {"BACKUP_FULL_ENABLED": "true"})
             with self.assertRaises(ConfigurationError):
                 scheduler_main.build_scheduler(enabled)
@@ -3054,6 +3057,7 @@ class SchedulerTests(SchedulerTestBase):
         scheduler.run_now("full")
         library = scheduler.library()
         self.assertTrue(library["available"])
+        self.assertIs(library["passphrase_configured"], True)
         self.assertEqual(set(library["classes"]["config"]), {
             "enabled", "debounce_seconds", "max_delay_seconds", "local_keep", "remote_keep",
             "remote_max_age_days", "pending_changes", "last_run"})
