@@ -37,7 +37,7 @@ Select a populated slot and click `History`. The window selector applies to the 
 
 Inventory-bound storage views, including boot devices and internal NVMe carriers, use the same drawer. Disk-oriented metrics can follow a physical disk between locations when the service has a strong disk identity. Slot-change events remain attached to the slot where they occurred.
 
-If the sidecar is unavailable, the `History` button is hidden. The main UI and snapshot export continue to work, but exports omit historical samples and events.
+If the sidecar is unavailable, the `History` button is hidden. The main UI and snapshot export continue to work, but exports omit historical samples and events. The same happens when the sidecar is busy or answers with an error while the export is made: `About this copy` in the file says that history was unavailable. Wait a minute, then export again to include it.
 
 ## History request limits
 
