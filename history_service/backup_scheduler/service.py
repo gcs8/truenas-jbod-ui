@@ -1368,19 +1368,26 @@ class BackupScheduler:
                     if missing:
                         names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
                         notice = f"{label}: the newest {name} does not contain {names}."
-                        kept_for = (
-                            groups for r, groups in zip(records, contents) if groups and r.artifact_id in irreplaceable
-                        )
+                        good = [(r, groups) for r, groups in zip(records, contents) if groups and r.verified]
+                        unsure = missing - frozenset().union(*(groups for _, groups in good))
+                        kept_for = (groups for r, groups in good if r.artifact_id in irreplaceable)
                         # A pinned or unverified newest copy replaces nothing, whatever it contains.
                         counts = records[-1].verified and not records[-1].preserved
-                        if counts and missing <= frozenset().union(*kept_for):
+                        if unsure:
+                            # Damaged, missing, unreadable or not checked yet: the catalogue does not say which (#2075).
+                            names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(unsure))
+                            notice += (
+                                f" No older copy known to contain {names} passed its last check. "
+                                "If one is still there, run Verify on it."
+                            )
+                        elif counts and missing <= frozenset().union(*kept_for):
                             notice += " Older copies that do are kept for that reason."
                         notices.append(notice)
             stay = plan.irreplaceable
         if stay:
             notices.append(
-                f"{stay} older {'copy stays' if stay == 1 else 'copies stay'} because newer ones "
-                f"are not known to contain everything in {'it' if stay == 1 else 'them'}."
+                f"{stay} older {'copy stays' if stay == 1 else 'copies stay'} listed because newer ones "
+                f"are not known to contain everything {'it' if stay == 1 else 'they'} had."
             )
         return notices
 
