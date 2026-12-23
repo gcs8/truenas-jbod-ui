@@ -66,6 +66,8 @@ README_LINES = (
     "such as sda or da1, and values that are also a system ID or a model name. They are replaced only in disk fields",
     "- a value of 6 or 7 characters, or a number under 12 digits, that touches other letters or digits",
     "- a value that is shortened or encoded, as inside key and certificate files",
+    "- a serial number that is only inside a longer name, such as ata-MODEL_SERIAL, unless it is the last part, has "
+    "8 or more letters and digits with both among them, and isn't part of a model name",
     "Names and IDs of systems, shelves and bays stay, unless they contain a disk identifier.",
     "An alias is a short hash. Someone who knows a serial number can check whether it is in this bundle.",
     "Look through the bundle before you share it.",
@@ -75,13 +77,34 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _NOT_ALNUM = re.compile(r"[^0-9a-z]+")
 _PATH_PREFIX = re.compile(r"^(?:/dev/)?(?:disk/by-[a-z]+/|gptid/|multipath/|mapper/)?")
 _ID_PREFIX = r"(?:(?:naa|eui|uuid)\.)?(?:0x)?"
-_PREFIXED_HEX = re.compile(rf"(?:wwn-)?{_ID_PREFIX}([0-9a-f]{{8,}})")
-_PREFIX_BEFORE = re.compile(rf"{_ID_PREFIX}(?:(?<![0-9a-z])3)?$")
+# What udev, device mapper, GEOM, ESXi and the TrueNAS API put around a disk ID.
+_WRAPPERS = (
+    r"(?:/|dev/|vmfs/devices/disks/|disk/by-[a-z]+/|(?:gptid|diskid|multipath|mapper)/|disk-|dm-(?:uuid|name)-|part\d+-"
+    r"|mpath-|enc-|luks-|(?:scsi|wwn|nvme|ata|usb)-|(?:naa|eui|uuid|t10)\.|0x|\{\$?[a-z_]+\}\$?)*"
+)
+_PARTITION = r"(?:[-_]part\d+|[ps]\d+|:\d+)?"
+_PREFIX_BEFORE = re.compile(rf"{_ID_PREFIX}(?:(?<![0-9a-z])[23])?$")
 # 32 or 16 hex digits, also in groups: a UUID, 50:00:c5:..., or smartctl's "5 000c50 0...".
-_GROUPED_HEX = tuple(re.compile(rf"[0-9a-f](?:[ :-]?[0-9a-f]){{{digits - 1}}}") for digits in (32, 16))
-_GROUPED_HEX_ANYWHERE = tuple(re.compile(rf"(?=({grouped.pattern}))") for grouped in _GROUPED_HEX)
+_GROUPED = tuple(rf"[0-9a-f](?:[ :-]?[0-9a-f]){{{digits - 1}}}" for digits in (32, 16))
+_GROUPED_HEX_ANYWHERE = tuple(re.compile(rf"(?=({grouped}))") for grouped in _GROUPED)
+# scsi_id and multipath put the type of the ID before it: 3 for a WWN, 2 for an EUI-64.
+# ESXi's vml. name has ten digits before the WWN and the start of the model after it.
+_WRAPPED_HEX = re.compile(
+    rf"{_WRAPPERS}(?:(vml\.)[0-9a-f]{{10}}|[23])?({'|'.join(_GROUPED)})(?(1)(?:[0-9a-f]{{12}})?){_PARTITION}"
+)
+_OTHER_HEX = re.compile(rf"(?:wwn-)?{_ID_PREFIX}([0-9a-f]{{8,}})")
+_WRAPPED_NAME = re.compile(
+    rf"{_WRAPPERS.replace('|0x', '')}((?=[^/]*\d)(?![^/]{{0,7}}-part\d+$)[^/]{{8,}}?)(?:-part\d+)?"
+)
+# A name made of parts: "ata-MODEL_SERIAL", "t10.ATA_____MODEL_SERIAL" or the "SERIAL_WWN" of TrueNAS.
+_SERIAL_AT_END = re.compile(
+    r"(?:.*/)?(?:(?:ata|scsi|nvme|usb)-|t10\.).*_((?:WD-)?(?=[A-Z]*\d)(?=\d*[A-Z])[0-9A-Z]{8,})"
+    r"(?:_\d{1,3})?(?:-part\d+|-\d+:\d+|:\d+)?", re.IGNORECASE,
+)
+_SERIAL_AND_WWN = re.compile(
+    r"(?:\{\$?serial_lunid\}\$?)?([0-9A-Z-]{6,})\s*_(?:0x)?([0-9A-F]{32}|[0-9A-F]{16})", re.IGNORECASE,
+)
 _HEX_ID = re.compile(r"[0-9a-f]{16}|[0-9a-f]{32}")
-_SCSI_ID = re.compile(r"3(?:[0-9a-f]{16}|[0-9a-f]{32})")
 _GROUP_SEPARATORS = re.compile(r"[ :-]")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _KERNEL_NAME = re.compile(
@@ -91,10 +114,12 @@ _KERNEL_NAME = re.compile(
 _PLACEHOLDERS = {
     "notavailable", "notreported", "notspecified", "notapplicable", "unavailable", "undefined", "unsupported",
     "defaultstring", "tobefilledbyoem", "serialnumber", "noserial", "virtualdisk", "harddisk",
+    "profiles", "mappings", "overrides", "segments", "sqlite3",  # In the names of the bundle's own files.
 }
 # Events that describe a bay or a pool. Any other event names a disk in its values.
 _EVENTS_WITHOUT_A_DISK = {"slot_state_changed", "slot_topology_changed"}
 _SEED = 6
+_LONGEST_NAME = 512
 
 
 def _lower(text: str) -> str:
@@ -103,16 +128,15 @@ def _lower(text: str) -> str:
 
 
 def _plain(text: str) -> str:
-    """One spelling for a value: lower case, without a path, ``0x``, ``naa.`` or separators in a hex number."""
-    plain = _PATH_PREFIX.sub("", _lower(text.strip()), count=1)
-    if match := _PREFIXED_HEX.fullmatch(plain):
-        plain = match[1]
-    else:
-        for grouped in _GROUPED_HEX:
-            if grouped.fullmatch(plain):
-                return _GROUP_SEPARATORS.sub("", plain)
-    # scsi_id and multipath put a 3 before the same WWN.
-    return plain[1:] if _SCSI_ID.fullmatch(plain) else plain
+    """One spelling for a value: lower case, and only the ID when known wrappers are around it."""
+    lowered = _lower(text.strip())
+    if len(lowered) > _LONGEST_NAME:
+        return lowered
+    if match := _WRAPPED_HEX.fullmatch(lowered):
+        return _GROUP_SEPARATORS.sub("", match[2])
+    plain = _PATH_PREFIX.sub("", lowered, count=1)
+    match = _OTHER_HEX.fullmatch(plain) or _WRAPPED_NAME.fullmatch(lowered)
+    return match[1] if match else plain
 
 
 def _each_text(value: Any, change: Callable[[Any], Any]) -> Any:
@@ -175,6 +199,7 @@ class DebugScrubber:
         self._known: dict[str, tuple[int, str, str]] = {}
         self._aliases: dict[str, str] = {}
         self._spellings: dict[str, str] = {}
+        self._from_names: set[str] = set()  # Serial numbers read from the end of a longer name.
         self._systems: set[str] = set()
         self._models: set[str] = set()
         self._shelves: set[str] = set()
@@ -309,6 +334,14 @@ class DebugScrubber:
             serial, _, persistent_id = text.split("|")
             self._learn("serial", serial)
             self._learn("gptid", persistent_id)
+        if len(text) > _LONGEST_NAME:
+            pass
+        elif match := _SERIAL_AND_WWN.fullmatch(text):
+            self._learn("serial", match[1])
+            self._learn("logical_unit_id", match[2])
+        elif match := _SERIAL_AT_END.fullmatch(text):
+            self._from_names.add(_plain(match[1]))
+            self._learn("serial", match[1])
         plain = _plain(text)
         # The smallest spelling, so that the alias doesn't depend on the order of reading.
         entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
@@ -367,11 +400,13 @@ class DebugScrubber:
             kind in _ONLY_IN_ITS_FIELD
             or len(plain) < _SEED or len(core) < 6 or len(set(core)) < 3
             or core in _PLACEHOLDERS
-            or (kind in {"device", "identifier"} and _KERNEL_NAME.fullmatch(plain))
+            # Kernel names are lower case. A serial number such as "HD7W2VA592" only has the same form.
+            or (kind in {"device", "identifier"} and _KERNEL_NAME.fullmatch(plain) and plain in spelling)
             # The slot details list the shelf's own ID among the identifiers of a disk.
             or (kind == "identifier" and plain in self._shelves)
             # A WWN or UUID is never taken for a name.
             or (plain in self._systems | self._models and not _HEX_ID.fullmatch(plain))
+            or (plain in self._from_names and any(plain in model for model in self._models))
         ):
             return None
         if core.isalpha():
@@ -444,7 +479,7 @@ class DebugScrubber:
                 position += 1
         return "".join((*parts, text[end:])) if parts else text
 
-    def sweep(self, value: Any, *, numbers: bool = True) -> Any:
+    def sweep(self, value: Any) -> Any:
         """Replace every known identifier in the texts, keys and numbers of ``value``."""
         if not self.scrub_disk_identifiers:
             return value
@@ -455,14 +490,14 @@ class DebugScrubber:
         if isinstance(value, dict):
             swept: dict[Any, Any] = {}
             for key, child in value.items():
-                new_key = self.sweep(key, numbers=numbers)
+                new_key = self.sweep(key)
                 while new_key in swept:  # Two spellings of one value: keep both entries.
                     new_key = f"{new_key}-2"
-                swept[new_key] = self.sweep(child, numbers=numbers)
+                swept[new_key] = self.sweep(child)
             return swept
         if isinstance(value, (list, tuple)):
-            return [self.sweep(item, numbers=numbers) for item in value]
-        if numbers and type(value) is int and (text := self.sweep_text(str(value))) != str(value):
+            return [self.sweep(item) for item in value]
+        if type(value) is int and (text := self.sweep_text(str(value))) != str(value):
             return text
         return value
 
@@ -473,8 +508,20 @@ class DebugScrubber:
         """
         if not self.scrub_disk_identifiers:
             return
+        members = list(members)
+        taken = {member.archive_path for member in members}
         for member in members:
-            member.key, member.archive_path = self.sweep(member.key), self.sweep(member.archive_path)
+            # Only these files have a name of the user's own. All others keep the name that the bundle gives them.
+            if member.group_key in {"ssh_keys", "tls_trust"}:
+                root, folder, name = member.archive_path.split("/", 2)
+                root = f"{root}/{folder}/"
+                new = path = PurePosixPath(self.sweep(name))
+                number = 1
+                while str(new) != name and f"{root}{new}" in taken:  # Never the name of another file.
+                    number += 1
+                    new = path.with_name(f"{path.stem}-{number}{path.suffix}")
+                taken.add(f"{root}{new}")
+                member.archive_path, member.key = f"{root}{new}", f"{member.group_key}:{new}"
             member.source_path = self.sweep(member.source_path)
             if member.file_path is not None and member.group_key == "history_db":
                 continue
@@ -488,18 +535,24 @@ class DebugScrubber:
                 member.content, member.file_path = swept, None
                 member.verified_size_bytes = member.verified_sha256 = None
 
+    def sweep_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        """The names and keys of the bundle itself are final here. The rest comes from the settings."""
+        swept = dict(manifest)
+        for name in {"systems", "default_system_id", "warnings"} & manifest.keys():
+            swept[name] = self.sweep(manifest[name])
+        for name in ("groups", "files"):
+            swept[name] = [{**row, "source_path": self.sweep(row.get("source_path"))} for row in manifest[name]]
+        return swept
+
     def _sweep_file(self, raw: bytes, suffix: str) -> bytes:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return raw  # A binary key or certificate.
+        text = raw.decode("utf-8", "surrogateescape")
         # By value: in the text of a file an escape such as \\n can touch the identifier.
         try:
             payload = json.loads(text) if suffix == ".json" else yaml.safe_load(text) if suffix == ".yaml" else None
         except (ValueError, yaml.YAMLError):
             payload = None  # A file that only has the name, in a copied directory.
         if payload is None:
-            return self.sweep_text(text).encode("utf-8")
+            return self.sweep_text(text).encode("utf-8", "surrogateescape")
         swept = self.sweep(payload)
         if swept == payload:
             return raw

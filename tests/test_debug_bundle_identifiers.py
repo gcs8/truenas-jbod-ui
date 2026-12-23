@@ -453,6 +453,82 @@ class DebugBundleIdentifierTests(unittest.TestCase):
         self.assertEqual(scrubber.sweep({wwn: 1, wwn.upper(): 123456789012, "n": 7}),
                          {lun: 1, f"{lun}-2": fields["sas_address"], "n": 7})
 
+    def test_every_wrapper_has_the_alias_of_the_bare_id(self) -> None:
+        """The names that udev, multipath, QuantaStor, GEOM, ESXi and the TrueNAS API give one disk."""
+        wwn, naa, eui = "5000c5" + "0a" * 5, "6589cfc0" + "1b" * 12, "002538" + "0c" * 5
+        uuid = "1234abcd-" + "-".join(("1a2b",) * 3) + "-" + "0d" * 6
+        scsi = (
+            "0x{}", "naa.{}", "wwn-0x{}", "wwn-0x{}-part1", "scsi-3{}", "/dev/disk/by-id/scsi-3{}-part12", "3{}",
+            "/dev/disk/by-id/dm-uuid-mpath-3{}", "disk/by-id/dm-uuid-part1-mpath-3{}", "dm-name-enc-dm-uuid-mpath-3{}",
+            "/dev/disk/by-dmuuid/mpath-3{}", "disk/by-dmuuid/dm-uuid-mpath-{}", "/dev/mapper/3{}p1", "multipath/{}",
+            "/vmfs/devices/disks/naa.{}", "naa.{}:1", "vml.0200000000{}", "vml.0200000000{}483732343041",
+            "{{serial}}{}", "diskid/DISK-{}",
+        )
+        for bare, wrappers in (
+            (wwn, scsi), (naa, scsi),
+            (eui, ("0x{}", "eui.{}", "/dev/disk/by-id/nvme-eui.{}-part1", "/vmfs/devices/disks/eui.{}", "scsi-2{}")),
+            (uuid, ("uuid.{}", "/dev/disk/by-id/nvme-uuid.{}-part2", "/dev/gptid/{}", "gptid/{}p2",
+                    "/dev/disk/by-partuuid/{}", "{{uuid}}{}", "dm-name-luks-{}")),
+        ):
+            digits = bare.replace("-", "")
+            grouped = ":".join(re.findall("..", digits))
+            names = [bare, digits.upper(), grouped, f"0x{grouped}", *(wrapper.format(bare) for wrapper in wrappers)]
+            for name in names:
+                with self.subTest(name):
+                    scrubber = DebugScrubber()
+                    first, second = scrubber.scrub_payload([{"logical_unit_id": bare}, {"gptid": name}])
+                    self.assertEqual(first["logical_unit_id"], second["gptid"])
+                    scrubber = DebugScrubber()
+                    alias = scrubber.scrub_payload({"device_name": name})["device_name"]
+                    for other in names:
+                        text = scrubber.sweep(f"bay 3: {other}, checked")
+                        self.assertIn(alias, text)
+                        self.assertNotIn(digits, re.sub("[-:]", "", text.lower()))
+
+    def test_a_serial_number_inside_a_longer_name(self) -> None:
+        serial, wwn = "SYNZL20ABCD", "5000c5" + "0a" * 5
+        for name in (f"/dev/disk/by-id/ata-SYN16000NM-2KK103_{serial}-part1", f"scsi-SSYN_MODEL9000_{serial}",
+                     f"nvme-SYN_MODEL_{serial}_1", f"t10.ATA_____SYN_MODEL_____{serial}", f"{serial}_{wwn}",
+                     f"{{serial_lunid}}{serial}      _{wwn}", f"{{serial}}{serial}", f"diskid/DISK-{serial}"):
+            with self.subTest(name):
+                scrubber = DebugScrubber()
+                scrubber.scrub_payload([{"device_name": name}, {"model": "SYN16000NM-2KK103"}])
+                self.assertRegex(scrubber.sweep(f"see {serial.lower()}."), r"^see (serial-[0-9a-f]{12}|device-01)\.$")
+                if wwn in name:
+                    self.assertNotIn(wwn, scrubber.sweep(f"naa.{wwn}"))
+        for serial in ("HD7W2VA592", "0XSYNZL4"):  # The form of a kernel name and of a hex number.
+            scrubber = DebugScrubber()
+            scrubber.scrub_payload({"device_name": f"{{serial}}{serial}-part1"})
+            self.assertNotIn(serial, scrubber.sweep(f"see {serial}."))
+        for name, model, note in (("ata-SYN_SSD_870_EVO_500GB", "x", "500GB"), ("ata-SYN_MZ7LH960HAJR", "SYN MZ7LH960HAJR", "MZ7LH960HAJR"),
+                                  ("scsi-0QEMU_QEMU_HARDDISK_drive-scsi0", "x", "drive-scsi0 HARDDISK")):
+            with self.subTest(name):
+                scrubber = DebugScrubber()
+                scrubber.scrub_payload({"device_name": name, "model": model})
+                self.assertEqual(scrubber.sweep(note), note)
+
+    def test_file_names_and_files_that_are_not_utf8(self) -> None:
+        if shutil.which("7z") is None:
+            self.skipTest("7z is not installed")
+        serials = ["SYNSER9001AB", "PROFILES", "SEGMENT-0001", "HISTORY.SQLITE3"]
+        self.write("details.json", {"slot_details": {"0": {"slot_fields": {"serial": serials}}}})
+        self.write("profiles.yaml", {"profiles": []})
+        keys = self.root / "ssh"
+        keys.mkdir()
+        contents = {name: b"# caf\xe9 synser9001ab " + str(number).encode()
+                    for number, name in enumerate(("SYNSER9001AB.txt", "synser9001ab.txt", "id_lab"))}
+        for name, content in contents.items():
+            (keys / name).write_bytes(content)
+        root = self.export("7z", included_paths=["slot_detail_file", "profile_file", "history_db", "ssh_keys"])
+        files = [path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()]
+        manifest = json.loads((root / "manifest.json").read_text())
+        self.assertEqual(sorted(files), sorted(["manifest.json", *(row["archive_path"] for row in manifest["files"])]))
+        self.assertLessEqual({"config/profiles.yaml", "history/history.sqlite3", "config/ssh/id_lab"}, set(files))
+        packed = [(root / name).read_bytes() for name in files if name.startswith("config/ssh/")]
+        self.assertEqual(sorted(content[-1:] for content in packed), [b"0", b"1", b"2"])
+        self.assertTrue(all(content.startswith(b"# caf\xe9 serial-") for content in packed))
+        self.assertEqual(self.left(root, serials[:1]), {})
+
 
 if __name__ == "__main__":
     unittest.main()

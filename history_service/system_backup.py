@@ -3232,7 +3232,7 @@ class SystemBackupService:
                 },
             )
             if scrubber is not None:
-                manifest = scrubber.sweep(manifest, numbers=False)
+                manifest = scrubber.sweep_manifest(manifest)
             stem = f"jbod-debug-bundle-{exported_at.strftime('%Y%m%dT%H%M%SZ')}"
             filename = f"{stem}{ARCHIVE_FILE_SUFFIXES[normalized_packaging]}"
             archive_path = workspace / filename
