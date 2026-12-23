@@ -937,6 +937,7 @@ def build_router() -> APIRouter:
                 "settings": current_settings,
                 "app_version": __version__,
                 "bootstrap_json": json.dumps(bootstrap),
+                "write_policy": bootstrap["writePolicy"],
             },
         )
 

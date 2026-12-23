@@ -3635,7 +3635,7 @@
   }
 
   function shouldQueueIdentifyVerify() {
-    if (state.snapshotMode || !state.snapshot) {
+    if (state.snapshotMode || !state.snapshot || state.writePolicy?.mode === "read_only") {
       return false;
     }
     if (currentPlatform() !== "quantastor") {
@@ -8849,6 +8849,7 @@
     const ledControlNote = (
       !slotLike?.led_supported
       && String(slotLike?.led_reason || "").trim()
+      && state.writePolicy?.mode !== "read_only"
     )
       ? String(slotLike.led_reason).trim()
       : null;
@@ -9997,6 +9998,7 @@
     return ({
       available: "Available",
       partial: "Some setup needed",
+      disabled: "Disabled",
       unavailable: "Unavailable",
       unsupported: "Not supported",
     })[String(status || "").toLowerCase()] || "Unknown";
@@ -10019,6 +10021,9 @@
       { label: "Locate light", aliases: ["identify", "identify_leds", "locate_light", "locate"], perView: true },
     ].map((definition) => {
       const capability = capabilityEntry(capabilities, definition.aliases);
+      if (capability && definition.perView && state.writePolicy?.mode === "read_only") {
+        return { ...definition, capability: { status: "disabled", summary: "Disabled on this installation" } };
+      }
       return {
         ...definition,
         capability: definition.perView ? locateCapabilityForView(capability, selectedView) : capability,
@@ -12244,7 +12249,7 @@
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
-    void fetchStorageViewRuntime(true, false);
+    void fetchStorageViewRuntime(state.writePolicy?.mode !== "read_only", false);
   });
 
   bindDelegatedGridInteractions();

@@ -18,6 +18,8 @@ class ReadUiAuthSettings(BaseModel):
 
     public_origin: str | None = None
     auth_mode: Literal["network", "basic"] = "network"
+    # Main UI only: a display that refuses every change (#1786).
+    ui_read_only: bool = False
     auth_username: str | None = None
     auth_password: SecretStr | None = None
     # Host names that may make changes when no public origin is set (#779).
@@ -49,6 +51,7 @@ class ReadUiAuthSettings(BaseModel):
 AUTH_ENV_OVERRIDES = {
     "ADMIN_PUBLIC_ORIGIN": "public_origin",
     "ADMIN_AUTH_MODE": "auth_mode",
+    "UI_READ_ONLY": "ui_read_only",
     "ADMIN_AUTH_USERNAME": "auth_username",
     "ADMIN_AUTH_PASSWORD": "auth_password",
     "ADMIN_ALLOWED_HOSTS": "allowed_hosts",
