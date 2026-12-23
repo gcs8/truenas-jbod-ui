@@ -4,7 +4,11 @@ This release fixes wrong bay numbers, locate lights at the wrong bay, and backup
 
 **Don't share debug bundles for now.** A debug bundle can still contain real serial numbers, disk IDs and device names, even if **Remove disk serial numbers** is on. Bundles you have already shared can contain them, too. v0.24.7 has the same fault. Wait until this is fixed.
 
-**Nobody has tried the changes by hand on real hardware.** This version has read from real TrueNAS CORE, TrueNAS SCALE, QuantaStor and Linux systems, and that worked. Nobody has pressed a locate light, looked at a Dell MD1280, pinned a certificate or run the new SCALE account check on a real system. ESXi and UniFi were tested with made-up data only. Always compare the serial number on the disk with the page before you pull it.
+**Nobody has tried the changes by hand on real hardware.** Nobody has pressed a locate light, looked at a Dell MD1280, pinned a certificate or run the new SCALE account check on a real system.
+
+This version has only read from real systems: TrueNAS CORE, TrueNAS SCALE, a Linux server, UniFi UNVR and UNVR Pro, QuantaStor through its API, and an ESXi host without StorCLI. It has not read from an ESXi host with StorCLI, a server's BMC or Proxmox.
+
+Always compare the serial number on the disk with the page before you pull it.
 
 ## Read this before you update
 
