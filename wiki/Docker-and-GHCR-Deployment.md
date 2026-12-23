@@ -451,6 +451,9 @@ In Basic mode, set `APP_PUBLIC_ORIGIN` and `ADMIN_PUBLIC_ORIGIN` to the exact
 addresses shown in the browser. The example earlier on this page includes all
 required values.
 
+**System Setup** in the main UI then opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
+
 ```bash
 docker compose pull enclosure-admin
 docker compose up -d enclosure-admin
