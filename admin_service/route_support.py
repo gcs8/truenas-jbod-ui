@@ -1082,6 +1082,7 @@ async def enrich_quantastor_nodes_from_ssh(
     nodes: list[dict[str, Any]],
     *,
     known_hosts_path: str | None = None,
+    trust_problem: str | None = None,
 ) -> dict[str, Any]:
     missing_hosts = [node for node in nodes if not normalize_text(node.get("host"))]
     if not missing_hosts:
@@ -1115,6 +1116,9 @@ async def enrich_quantastor_nodes_from_ssh(
                 "Enter at least one HA node SSH host, then load nodes again."
             ),
         }
+
+    if trust_problem:
+        return {"attempted": False, "ok": False, "message": trust_problem}
 
     command, stdin_data = build_quantastor_network_port_list_invocation(payload)
     failures: list[str] = []

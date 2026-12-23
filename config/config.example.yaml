@@ -35,6 +35,8 @@ app:
   ssh_connect_limit_per_120s: 4
   # Linux TCP SYN retries before SSH negotiation (1 or 2).
   ssh_syn_retries: 2
+  # Longest wait for the TCP connection on Linux (1 to 30 seconds). null: 1.5 or 2.5, by retries.
+  ssh_connect_wait_seconds: null
   # Upper bound on SMART reads running at the same time. Over SSH, reads that
   # overlap on one host share a single connection and run on up to 8 channels
   # of it, so raising this past 8 does not add SSH parallelism.

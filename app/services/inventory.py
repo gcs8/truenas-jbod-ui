@@ -260,6 +260,7 @@ from app.services.ssh_probe import (
     SSHConnectionBudget,
     SSHLocalFailure,
     SSHProbe,
+    ssh_connect_options,
     SSHSession,
     ssh_exception_result,
     ssh_failure_public_summary,
@@ -16929,8 +16930,7 @@ class InventoryService(
                 self.system.ssh.model_copy(update={"host": target_host}),
                 idle_seconds=getattr(self.ssh_probe, "idle_seconds", 0.0),
                 budget=getattr(self.ssh_probe, "budget", None),
-                connect_limit=self.settings.app.ssh_connect_limit_per_120s,
-                syn_retries=self.settings.app.ssh_syn_retries,
+                **ssh_connect_options(self.settings.app),
             )
         return probe
 

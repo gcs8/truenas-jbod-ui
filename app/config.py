@@ -105,6 +105,10 @@ def known_hosts_placeholder_paths(config_path: str | Path) -> set[str]:
     }
 
 
+class AmbiguousKnownHosts(ValueError):
+    """Two saved systems share an SSH host but trust different key files."""
+
+
 def known_hosts_path_for_target(
     settings: "Settings",
     *,
@@ -116,19 +120,33 @@ def known_hosts_path_for_target(
     A system may set its own ``ssh.known_hosts_path``; the default system's
     value is only right for systems that do not. Match the saved system by id
     first, then by the target host (primary, extra or HA node host), and fall
-    back to the top-level file for unsaved targets.
+    back to the top-level file for unsaved targets. Saved systems that share
+    the host but not the file raise ``AmbiguousKnownHosts``.
     """
+    from app.services.bootstrap_grants import normalize_ssh_host
+
+    def spelling(host: str | None) -> str:
+        return normalize_ssh_host(host) or (normalize_text(host) or "").lower()
+
     wanted_id = normalize_text(system_id)
-    wanted_host = (normalize_text(target_host) or "").lower()
+    wanted_host = spelling(target_host)
     if wanted_id:
         for system in settings.systems:
             if system.id == wanted_id:
                 return system.ssh.known_hosts_path
     if wanted_host:
-        for system in settings.systems:
-            hosts = [system.ssh.host, *system.ssh.extra_hosts, *(node.host for node in system.ssh.ha_nodes)]
-            if any((normalize_text(candidate) or "").lower() == wanted_host for candidate in hosts):
-                return system.ssh.known_hosts_path
+        paths = {
+            system.ssh.known_hosts_path for system in settings.systems
+            if wanted_host in map(spelling, (
+                system.ssh.host, *system.ssh.extra_hosts, *(node.host for node in system.ssh.ha_nodes)))
+        }
+        if len(paths) > 1:
+            raise AmbiguousKnownHosts(
+                "Saved systems use this SSH host with different files of trusted host keys. "
+                "Select the saved system, then try again."
+            )
+        if paths:
+            return paths.pop()
     return settings.ssh.known_hosts_path
 
 
@@ -155,6 +173,8 @@ class AppConfig(BaseModel):
     startup_warm_smart_enabled: bool = False
     ssh_connect_limit_per_120s: int = Field(default=4, ge=3, le=120)
     ssh_syn_retries: int = Field(default=2, ge=1, le=2)
+    # None follows the retries: 1.5 or 2.5 seconds.
+    ssh_connect_wait_seconds: float | None = Field(default=None, ge=1, le=30)
     smart_batch_max_concurrency: int = 12
     smart_prefetch_delay_ms: int = 120
     smart_prefetch_strategy: Literal["auto", "single", "chunked"] = "auto"
@@ -804,6 +824,7 @@ ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "APP_STARTUP_WARM_SMART_ENABLED": ("app", "startup_warm_smart_enabled"),
     "APP_SSH_CONNECT_LIMIT_PER_120S": ("app", "ssh_connect_limit_per_120s"),
     "APP_SSH_SYN_RETRIES": ("app", "ssh_syn_retries"),
+    "APP_SSH_CONNECT_WAIT_SECONDS": ("app", "ssh_connect_wait_seconds"),
     "APP_SMART_BATCH_MAX_CONCURRENCY": ("app", "smart_batch_max_concurrency"),
     "APP_SMART_PREFETCH_DELAY_MS": ("app", "smart_prefetch_delay_ms"),
     "APP_SMART_PREFETCH_STRATEGY": ("app", "smart_prefetch_strategy"),

@@ -91,6 +91,7 @@ from app import __version__
 from app.config import (
     Settings,
     TrueNASConfig,
+    AmbiguousKnownHosts,
     known_hosts_path_for_target,
     restart_only_changes,
     save_runtime_behavior_overrides,
@@ -986,15 +987,21 @@ def build_router(admin_settings: Any) -> APIRouter:
         typed_hosts = quantastor_request_node_host_map(payload)
         for node in nodes:
             node["host"] = next(iter(typed_hosts.get(node["system_id"], [])), node["host"])
+        known_hosts_path = trust_problem = None
+        try:
+            known_hosts_path = known_hosts_path_for_target(
+                settings,
+                system_id=payload.system_id,
+                target_host=payload.ssh_host,
+            )
+        except AmbiguousKnownHosts as exc:
+            trust_problem = str(exc)  # Matters only if a node's host has to be read over SSH.
         host_discovery = await enrich_quantastor_nodes_from_ssh(
             payload,
             raw_data,
             nodes,
-            known_hosts_path=known_hosts_path_for_target(
-                settings,
-                system_id=payload.system_id,
-                target_host=payload.ssh_host,
-            ),
+            known_hosts_path=known_hosts_path,
+            trust_problem=trust_problem,
         )
         return JSONResponse({"ok": True, "nodes": nodes, "host_discovery": host_discovery})
 

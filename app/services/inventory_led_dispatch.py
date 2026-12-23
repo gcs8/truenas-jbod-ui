@@ -27,6 +27,8 @@ class InventoryLedDispatchMixin:
         try:
             pending = commands
             while pending:
+                # With ``then`` these are the shelf checks. No light command was sent yet.
+                session.reads_only = then is not None
                 for index, command in enumerate(pending):
                     started = time.perf_counter()
                     result = await session.run_command_owned(command)
