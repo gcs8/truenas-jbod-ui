@@ -16,7 +16,7 @@ import sys
 import time
 import threading
 import weakref
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
@@ -271,6 +271,7 @@ from app.services.inventory_refresh_waits import (
     SnapshotRefreshOutcome, SnapshotRefreshResultUnavailable, SnapshotRefreshWaitTimeout, SnapshotStateBusyError, _await_retained,
     _BackgroundRefreshTicket, _SnapshotWaitBudget, await_background_refresh, bounded_refresh_deadline,
 )
+from app.services.inventory_shared_refresh import SharedRefreshMixin, appliance_command
 from app.services.inventory_snapshot_reads import (
     SNAPSHOT_NO_ENCLOSURE_KEY, FailedDiscovery, InventoryDiscoveryUnavailable, InventoryReadOutcome,
     InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
@@ -1885,7 +1886,7 @@ def slot_detail_collection_binding(system: SystemConfig) -> str:
 
 class InventoryService(
     InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin, InventoryLedDispatchMixin,
-    InventorySSHFailureMixin,
+    InventorySSHFailureMixin, SharedRefreshMixin,
 ):
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
@@ -2418,19 +2419,13 @@ class InventoryService(
         refresh_sources = force_refresh if force_source_refresh is None else force_source_refresh
         if force_refresh and refresh_sources:
             self.retry_expander_counter_capability()
-        observed_source_publication = SourcePublication(
-            sequence=self._source_bundle_published_sequence,
-            sg_cache_generation=self._sg_ses_device_cache_generation,
-        )
+        admitted_source_sequence = self._source_bundle_published_sequence
         required_source_publication = minimum_source_publication
         if required_source_publication is None and force_refresh and refresh_sources:
             if self._proxmox_read_cooling_down():
                 required_source_publication = SourcePublication(sequence=self._proxmox_read_window[1])
             else:
-                required_source_publication = SourcePublication(
-                    sequence=observed_source_publication.sequence + 1,
-                    sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
-                )
+                required_source_publication = self._refresh_source_requirement()
         elif (
             required_source_publication is None
             and force_refresh
@@ -2550,7 +2545,8 @@ class InventoryService(
 
         self._begin_snapshot_activity(cache_key)
         try:
-            async with self._wait_for_snapshot_state(self._get_snapshot_lock(cache_key)):
+            async with AsyncExitStack() as held_lock:
+                await held_lock.enter_async_context(self._wait_for_snapshot_state(self._get_snapshot_lock(cache_key)))
                 cached = self._cache.get(cache_key)
                 cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
                 now = utcnow()
@@ -2588,7 +2584,12 @@ class InventoryService(
                 )
                 build_started = time.perf_counter()
                 detail_commits: list[Callable[[Callable[[], bool]], Awaitable[None]]] = []
-                retry_bundle: InventorySourceBundle | None = None
+                # The read this refresh waited for, when it could not be published
+                # as a snapshot (it failed, for example). Do not repeat it (#1987).
+                retry_bundle = (
+                    self._source_read_since(admitted_source_sequence, required_source_publication)
+                    if refresh_sources else None
+                )
                 retry_generation = self._source_bundle_generation
                 for attempt in range(2):
                     source_publications.clear()
@@ -2686,35 +2687,41 @@ class InventoryService(
                     self._mark_snapshot_invalidated(cache_key, fence=True)
                     raise UnknownEnclosureError()
                 publication_key = snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-            # A default refresh can discover a different publication key. Release
-            # the old key before taking the destination lock so opposite redirects
-            # cannot deadlock. Request ordering prevents an older redirected build
-            # from overwriting a newer explicit refresh that won the destination.
-            if not self._publication_not_superseded(
-                request_sequence,
-                snapshot,
-                source_publications,
-                required_source_publication,
-                explicit_selection=selected_enclosure_id is not None,
-            ):
-                current = self._current_snapshot_for_superseded_refresh(
-                    publication_key,
-                    request_sequence=request_sequence,
-                    minimum_source_publication=required_source_publication,
-                )
-                if current is not None:
-                    add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=publication_key)
-                    self._observe_inventory_snapshot_request("hit-after-wait")
-                    return CacheResult(current, "hit-after-wait")
-                # Reject before admission so a stale redirect cannot evict an
-                # unrelated valid key merely to fail the sequence fence below.
-                raise SupersededSnapshotRefreshError()
-            self._admit_snapshot_key(publication_key)
-            redirected_publication = publication_key != cache_key
-            if redirected_publication:
-                self._begin_snapshot_activity(publication_key)
-            try:
-                async with self._wait_for_snapshot_state(self._get_snapshot_lock(publication_key)):
+                # Publish before the next waiter runs, so that it can share this
+                # read (#1987). A default refresh can discover a different
+                # publication key. Release the old key before taking the
+                # destination lock so opposite redirects cannot deadlock. Request
+                # ordering prevents an older redirected build from overwriting a
+                # newer explicit refresh that won the destination.
+                if not self._publication_not_superseded(
+                    request_sequence,
+                    snapshot,
+                    source_publications,
+                    required_source_publication,
+                    explicit_selection=selected_enclosure_id is not None,
+                ):
+                    current = self._current_snapshot_for_superseded_refresh(
+                        publication_key,
+                        request_sequence=request_sequence,
+                        minimum_source_publication=required_source_publication,
+                    )
+                    if current is not None:
+                        add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=publication_key)
+                        self._observe_inventory_snapshot_request("hit-after-wait")
+                        return CacheResult(current, "hit-after-wait")
+                    # Reject before admission so a stale redirect cannot evict an
+                    # unrelated valid key merely to fail the sequence fence below.
+                    raise SupersededSnapshotRefreshError()
+                self._admit_snapshot_key(publication_key)
+                redirected_publication = publication_key != cache_key
+                if redirected_publication:
+                    self._begin_snapshot_activity(publication_key)
+                try:
+                    if redirected_publication:
+                        await held_lock.aclose()
+                        await held_lock.enter_async_context(
+                            self._wait_for_snapshot_state(self._get_snapshot_lock(publication_key))
+                        )
                     publication_topology_changed = topology_generation != self._snapshot_topology_generation
                     if (
                         publication_topology_changed
@@ -2770,9 +2777,9 @@ class InventoryService(
                             source_publications=source_publications,
                         )
 
-            finally:
-                if redirected_publication:
-                    self._finish_snapshot_activity(publication_key)
+                finally:
+                    if redirected_publication:
+                        self._finish_snapshot_activity(publication_key)
             cache_state = refresh_trigger if published else "hit-after-wait"
             self._observe_inventory_cache_metrics()
             self._observe_inventory_snapshot_request(cache_state)
@@ -2862,26 +2869,6 @@ class InventoryService(
         if self._source_bundle is not None:
             return self._source_bundle.publication
         return SourcePublication()
-
-    @staticmethod
-    def _source_publication_meets(
-        publication: SourcePublication,
-        minimum: SourcePublication | None,
-    ) -> bool:
-        return minimum is None or (
-            publication.sequence >= minimum.sequence
-            and publication.sg_cache_generation >= minimum.sg_cache_generation
-        )
-
-    def _snapshot_meets_source_requirement(
-        self,
-        cache_key: str,
-        minimum: SourcePublication | None,
-    ) -> bool:
-        return self._source_publication_meets(
-            self._snapshot_source_publications.get(cache_key, SourcePublication()),
-            minimum,
-        )
 
     def _publication_not_superseded(
         self,
@@ -5405,6 +5392,7 @@ class InventoryService(
             if force_refresh and invalidate_sg_ses_device_cache:
                 self._sg_ses_device_cache.clear()
                 self._sg_ses_device_cache_generation += 1
+                self._forced_read_began_after = self._changes_so_far()
             add_perf_metadata(
                 inventory_source_cache=refresh_trigger,
                 system_id=self.system.id,
@@ -5419,6 +5407,8 @@ class InventoryService(
                 if generation == self._source_bundle_generation and not _background_refresh_abandoned():
                     self._record_interrupted_read("The inventory source read failed.")
                 raise
+            finally:
+                self._forced_read_began_after = None
             if generation != self._source_bundle_generation or _background_refresh_abandoned():
                 # Never label a pre-mutation observation fresh. Reject this
                 # attempt; the next caller recollects under the same single flight.
@@ -5450,18 +5440,6 @@ class InventoryService(
             )
             self._observe_inventory_source_bundle_request(refresh_trigger)
             return CacheResult(bundle, refresh_trigger)
-
-    def track_running_source_refresh(self) -> Callable[[], bool]:
-        """Check later whether the refresh already in flight supplied newer, still-current sources."""
-        task = self._source_bundle_refresh_task
-        sequence = self._source_bundle_published_sequence
-
-        def published_since_request() -> bool:
-            return (task is not None and task.done() and not task.cancelled() and task.exception() is None
-                    and self._source_bundle_published_sequence > sequence
-                    and self._source_bundle is not None and task.result() is self._source_bundle)
-
-        return published_since_request
 
     def _schedule_background_source_bundle_refresh(self) -> asyncio.Task[InventorySourceBundle | None]:
         existing = self._source_bundle_refresh_task
@@ -6182,6 +6160,7 @@ class InventoryService(
         if capability.status != "available":
             raise BootstrapWritesUnavailable(capability.summary)
 
+    @appliance_command
     async def set_slot_led(
         self,
         slot: int,
@@ -6422,6 +6401,7 @@ class InventoryService(
             )
         return None
 
+    @appliance_command
     async def sync_disk_inventory(self, mode: DiskInventorySyncMode) -> DiskInventorySyncResult:
         """Ask the TrueNAS middleware to re-read its disk inventory (issue #357).
 
@@ -6640,6 +6620,7 @@ class InventoryService(
             reason=None,
         )
 
+    @appliance_command
     async def set_system_locator(self, active: bool) -> SystemLocatorStatusView:
         if not self.system.bmc.enabled or self.bmc_service is None:
             raise LocalServiceError("System locator control requires configured BMC / IPMI access.")
