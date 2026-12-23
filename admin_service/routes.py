@@ -798,7 +798,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except OSError as exc:
             raise HTTPException(status_code=507, detail=(
-                f"Admin can't store the package in {service.staging_root}: {exc.strerror or exc}. Check that Admin "
+                f"Admin can't store the package in {service.packages_path}: {exc.strerror or exc}. Check that Admin "
                 f"can write there and in {service.work_root}, and that there is free space, then upload again."
             )) from exc
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import json
 import logging
@@ -110,9 +111,9 @@ class ESXiHostPrepService:
         if max_staged_bytes < 1:
             raise ValueError("max_staged_bytes must be at least 1.")
         self._service_uid = os.geteuid()
-        self.staging_root = Path(staging_root)
+        self.packages_path = Path(staging_root)
         # Where uploads are written until they are complete packages. On the same filesystem.
-        self.work_root = Path(work_root) if work_root else self.staging_root
+        self.work_root = Path(work_root) if work_root else self.packages_path
         try:
             self.staging_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -134,6 +135,21 @@ class ESXiHostPrepService:
             # Admission rescans and remains closed until every entry is safely accountable.
             pass
 
+    @property
+    def staging_root(self) -> Path:
+        """The package folder. Every operation asks here, so none follows a work folder that is a link."""
+        if self.work_root != self.packages_path:
+            try:
+                mode = self.work_root.lstat().st_mode
+            except FileNotFoundError:
+                return self.packages_path  # Not created yet.
+            if not stat.S_ISDIR(mode):
+                raise NotADirectoryError(errno.ENOTDIR, (
+                    f"{self.work_root} is {'a link' if stat.S_ISLNK(mode) else 'not a folder'}, and "
+                    "ADMIN_HOST_PREP_TEMP_DIR needs the real path of a folder"
+                ))
+        return self.packages_path
+
     @staticmethod
     @contextmanager
     def _open_folder(path: str | Path, dir_fd: int | None = None) -> Iterator[tuple[int, os.stat_result]]:
@@ -154,7 +170,7 @@ class ESXiHostPrepService:
 
     def _adopt_earlier_packages(self) -> None:
         """Until v0.24.8 packages lay directly in the work folder. Move complete ones, leave the rest."""
-        if self.work_root == self.staging_root:
+        if self.work_root == self.packages_path:
             return
         try:
             with (self._open_folder(self.work_root) as (work_fd, work_stat),
@@ -170,7 +186,7 @@ class ESXiHostPrepService:
                             raise FileExistsError
                         os.rename(name, name, src_dir_fd=work_fd, dst_dir_fd=packages_fd)
                     except OSError as exc:
-                        logger.warning("Host-prep package was not moved error_type=%s", type(exc).__name__)
+                        logger.warning("Host-prep package %s was not moved error_type=%s", name, type(exc).__name__)
         except OSError as exc:
             logger.warning("Host-prep packages were not moved error_type=%s", type(exc).__name__)
 
@@ -261,11 +277,11 @@ class ESXiHostPrepService:
                             summary["removed"] = int(summary["removed"]) + 1
         except OSError:
             summary["failed"] = int(summary["failed"]) + 1
-        if self.work_root != self.staging_root:
+        if self.work_root != self.packages_path:
             try:
                 self._remove_stale_uploads(cutoff, summary)
             except OSError:
-                summary["failed"] = int(summary["failed"]) + 1
+                summary["failed"] = max(1, int(summary["failed"]))  # A linked work folder is counted above.
         return summary
 
     def _load_owned_package(
@@ -838,7 +854,7 @@ class ESXiHostPrepService:
             raise ValueError("A staged ESXi package token is required.")
         if raw_token != cleaned_token or PACKAGE_TOKEN_PATTERN.fullmatch(cleaned_token) is None:
             raise ValueError("The selected staged ESXi package token is invalid.")
-        package = self._load_package(self.staging_root / cleaned_token)
+        package = self._load_package(self.packages_path / cleaned_token)
         if package is None:
             raise ValueError("The selected staged ESXi package could not be found in the admin temp area.")
         return package

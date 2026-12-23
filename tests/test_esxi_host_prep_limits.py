@@ -121,15 +121,40 @@ class PackageFolderTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"mine")
             self.assertEqual(self.summary, {"removed": 2, "skipped": 1, "failed": 6, "limited": False})
 
-    def test_a_linked_work_folder_is_not_cleaned(self) -> None:
-        real, self.root = self.root / "real", self.root / "link"
-        folder = real / SPOOL
-        folder.mkdir(parents=True)
-        self.root.symlink_to(real, target_is_directory=True)
-        os.utime(folder, (1, 1))
-        self.start()
-        self.assertTrue(folder.is_dir())
-        self.assertEqual(self.summary["failed"], 1)
+    def upload(self, service: ESXiHostPrepService) -> HTTPException:
+        """The refusal of the real upload route."""
+        route = next(route for route in admin_app.routes if route.path == "/api/admin/esxi-host-prep/upload")
+        request, _ = make_streaming_request([b"new"], content_length=3)
+        with (patch("admin_service.routes.get_esxi_host_prep_service", return_value=service),
+              self.assertRaises(HTTPException) as refused):
+            asyncio.run(route.endpoint(request=request, filename="new.vib"))
+        return refused.exception
+
+    def test_nothing_happens_behind_a_linked_work_folder(self) -> None:
+        base, token = self.root, "c" * 32
+        for name, folder in (("no package folder", ""), ("a stale package", esxi_host_prep.PACKAGES_FOLDER)):
+            with self.subTest(name):
+                real = self.root = base / name
+                self.leave(SPOOL, {"bundle.archive": b"half"}, 25 * 3600)
+                package = self.leave_earlier_package(str(Path(folder, token)))
+                metadata = json.loads((package / "meta.json").read_text())
+                metadata.update(token=token, created_at="2020-01-01T00:00:00+00:00")
+                (package / "meta.json").write_text(json.dumps(metadata))
+                before = sorted(real.rglob("*"))
+                self.root = base / f"link to {name}"
+                self.root.symlink_to(real, target_is_directory=True)
+
+                service = self.start()
+                self.assertEqual(self.summary, {"removed": 0, "skipped": 0, "failed": 1, "limited": False})
+                self.assertEqual(service.list_staged_packages(), [])
+                with self.assertRaisesRegex(ValueError, "could not be found"):
+                    service.get_staged_package(token)
+                self.assertEqual(service._remove_completed_package(token), "failed")
+                refused = self.upload(service)
+                self.assertEqual(refused.status_code, 507)
+                self.assertIn(f"{self.root} is a link", refused.detail)
+                self.assertIn("ADMIN_HOST_PREP_TEMP_DIR needs the real path", refused.detail)
+                self.assertEqual(sorted(real.rglob("*")), before)
 
     def test_earlier_packages_move_only_into_a_real_folder_and_onto_no_name(self) -> None:
         token = "c" * 32
@@ -152,17 +177,13 @@ class PackageFolderTests(unittest.TestCase):
                 raise OSError(errno.EROFS, os.strerror(errno.EROFS))
             make(path, *args, **kwargs)
 
-        route = next(route for route in admin_app.routes if route.path == "/api/admin/esxi-host-prep/upload")
-        request, _ = make_streaming_request([b"new"], content_length=3)
         with patch.object(Path, "mkdir", read_only):
             service = self.start()
             self.assertEqual(service.list_staged_packages(), [])
-            with (patch("admin_service.routes.get_esxi_host_prep_service", return_value=service),
-                  self.assertRaises(HTTPException) as refused):
-                asyncio.run(route.endpoint(request=request, filename="new.vib"))
-        self.assertEqual(refused.exception.status_code, 507)
-        self.assertIn("Read-only file system", refused.exception.detail)
-        self.assertIn(str(self.root), refused.exception.detail)
+            refused = self.upload(service)
+        self.assertEqual(refused.status_code, 507)
+        self.assertIn("Read-only file system", refused.detail)
+        self.assertIn(str(self.root), refused.detail)
         # Writable again: no restart is needed.
         self.assertEqual(service.stage_package("new.vib", b"new")["filename"], "new.vib")
 
