@@ -110,8 +110,11 @@ class _SmbClient(transport_fixtures.FakeSmbClient):
 class DroppedDuringDeleteTests(SchedulerTestBase):
     """One target goes away during the clean-up; local copies and the other target still rotate."""
 
+    secret = transport_fixtures._TempCase.secret
+
     def setUp(self) -> None:
         super().setUp()
+        self.tmp = self.root
         self.opener = super().open_target
         # Items of one night go by id. Number them backwards, so that the target
         # that goes away comes first and everything else would be cut off.
@@ -180,10 +183,8 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
     def test_sftp(self) -> None:
         folder = type("Folder", (_SftpFolder,), {"root": self.away})
         server = self.enterContext(sftp_stall_server.StallingSftpServer(stall="request", interface=folder))
-        known_hosts, password = self.root / "known_hosts", self.root / "password"
+        known_hosts, password = self.root / "known_hosts", self.secret("password", sftp_stall_server.PASSWORD)
         server.write_known_hosts(known_hosts)
-        password.write_text(sftp_stall_server.PASSWORD)
-        password.chmod(0o600)
         self.opener = transport.open_target
 
         def hang_up() -> None:
@@ -192,7 +193,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
 
         self.check(
             {"provider": "sftp", "hostname": "127.0.0.1", "port": server.port, "root": "/b",
-             "username": sftp_stall_server.USERNAME, "password_file": str(password), "known_hosts_path": str(known_hosts)},
+             "username": sftp_stall_server.USERNAME, "password_file": password, "known_hosts_path": str(known_hosts)},
             lambda: setattr(folder, "hang_up", staticmethod(hang_up)), lambda: setattr(folder, "hang_up", None),
             self.folder_files(self.away / "b"), "SFTP archive connection was lost.",
         )
