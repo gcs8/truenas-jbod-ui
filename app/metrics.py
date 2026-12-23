@@ -132,7 +132,7 @@ HISTORY_COLLECTION_FAILURE_BACKOFF_MAX_SECONDS = Gauge(
 )
 HISTORY_SMART_FAILURE_EVIDENCE_DISKS = Gauge(
     "history_smart_failure_evidence_disks",
-    "Physical disks with SMART failure or predictive-failure evidence in the latest complete evidence pass.",
+    "Physical disks whose last SMART reading had failure or predictive-failure evidence, also when that reading is old.",
     labelnames=("service",),
     namespace=METRICS_NAMESPACE,
 )
@@ -568,9 +568,12 @@ def set_history_collection_status(service_name: str, status: dict[str, object]) 
     HISTORY_COLLECTION_FAILURE_BACKOFF_MAX_SECONDS.labels(service=service_name).set(
         max(1, _nonnegative_int(status.get("failure_backoff_max_seconds"), default=1))
     )
-    HISTORY_SMART_FAILURE_EVIDENCE_DISKS.labels(service=service_name).set(
-        _nonnegative_int(status.get("last_smart_failure_evidence_disks"))
-    )
+    if status.get("last_smart_failure_evidence_disks", 0) is None:
+        HISTORY_SMART_FAILURE_EVIDENCE_DISKS.remove(service_name)  # Not read is not 0 (#2063).
+    else:
+        HISTORY_SMART_FAILURE_EVIDENCE_DISKS.labels(service=service_name).set(
+            _nonnegative_int(status.get("last_smart_failure_evidence_disks"))
+        )
     max_temperature = status.get("last_max_temperature_celsius")
     if isinstance(max_temperature, int | float) and not isinstance(max_temperature, bool):
         HISTORY_MAX_TEMPERATURE_CELSIUS.labels(service=service_name).set(max_temperature)

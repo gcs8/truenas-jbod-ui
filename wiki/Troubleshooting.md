@@ -501,9 +501,6 @@ If a disk is read from two sources, for example QuantaStor and `smartctl` over
 SSH, a failure from either one counts. Otherwise the page shows what the first
 source said.
 
-On Proxmox VE, `UNKNOWN` and `SMART Disabled` appear this way too. Any other such
-text appears only in the Health row, and there is no SMART Status row.
-
 ## The history button is missing
 
 The UI reports `History is off (not listed in COMPOSE_PROFILES)` when the

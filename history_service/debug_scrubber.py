@@ -126,6 +126,7 @@ _PLACEHOLDERS = {
 }
 # Events that describe a bay or a pool. Any other event names a disk in its values.
 _EVENTS_WITHOUT_A_DISK = {"slot_state_changed", "slot_topology_changed"}
+_FAILED_DISK = "failed_disk:"  # In history_maintenance_state, such a name goes on with the fields of the disk as JSON.
 _SEED = 6
 _LONGEST_NAME = 512
 
@@ -595,6 +596,8 @@ class DebugScrubber:
                         for value in values:
                             if kind is not None:
                                 self._learn(kind, value)
+                            elif str(value).startswith(_FAILED_DISK):
+                                self._learn_json_text(value[len(_FAILED_DISK):])
                             else:
                                 self._learn_name(column, value)
                 for table in tables:
@@ -670,6 +673,8 @@ class DebugScrubber:
             return self.alias_identifier(kind, value)
         if column == "persistent_id_label":
             return self._hashed("persistent_id", str(value).strip())
+        if str(value).startswith(_FAILED_DISK):
+            return _FAILED_DISK + self.scrub_json_text(value[len(_FAILED_DISK):], "failed_disk")
         return self.sweep(value)
 
     def _scrub_event(self, event_type: Any, value: Any) -> Any:

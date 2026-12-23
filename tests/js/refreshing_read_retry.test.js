@@ -859,6 +859,7 @@ function storageViewSmartHarness(fetchJson, { clock = { now: 1_000_000 } } = {})
     "smartSummaryAgeMs",
     "isSmartEntryCurrent",
     "isSmartEntryInFlight",
+    "smartEntryNeedsRead", "startSmartRead", "settleSmartRead",
     "ensureStorageViewSmartSummary",
   ], {
     state,

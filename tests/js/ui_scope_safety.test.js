@@ -19,7 +19,7 @@ function load(names, context) {
   return context;
 }
 function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; }
-const guardNames = ["currentUiScopeKey", "isSelectedBay", "inventoryScopeMatchesSelection", "captureMutationContext", "mutationContextIsCurrent", "finishMutationContext"];
+const guardNames = ["currentUiScopeKey", "isSelectedBay", "inventoryScopeMatchesSelection", "captureMutationContext", "mutationContextIsCurrent", "finishMutationContext", "getSelectedLiveSlot"];
 
 test("explicit enclosure cache miss never borrows or relabels another shelf", () => {
   const state = { snapshotReuseCache: {} }; let applied;
@@ -848,6 +848,7 @@ test("mismatched saved chassis cannot send LED or mapping writes to the page enc
     "getLiveBackedStorageViewSlot",
     ...optionalFunctions,
     "mappingFormScopeKey",
+    "getSelectedLiveSlot",
     "sendLedAction",
     "saveMapping",
   ], context);
