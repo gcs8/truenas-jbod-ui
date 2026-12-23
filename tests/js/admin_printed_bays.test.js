@@ -75,7 +75,7 @@ function printedAfterSave(body, siteFirstBay) {
 const form = (id, columns) => [["id", id], ["label", id], ["columns", columns], ["slot-count", columns]];
 for (const [name, steps, printed, sent] of [
   ["another card while editing", [["load", "shifted"], ["typed"], ["card", "one"]], [1, 2, 3, 4]],
-  ["a copy after clicking another card", [["load", "shifted"], ["id", "new"], ["typed"], ["card", "one"]], [1, 2, 3, 4], 0],
+  ["a copy after clicking another card", [["load", "shifted"], ["id", "new"], ["typed"], ["card", "one"]], [1, 2, 3, 4]],
   ["an ID typed through an existing one", [["load", "shifted"], ["typed"], ["keys", "one-b"]], [1, 2, 3, 4]],
   ["saving over a layout that counts differently", [["load", "zero"], ["id", " One_ "]], [0, 1, 2, 3], 0],
   ["a drawer that loses a bay", [["load", "drawer"], ["typed"], ["slot-count", 3], ["layout-text", "45 --\n43 44"]], [45, 43, 44]],
@@ -162,7 +162,7 @@ test("a saved chassis view prints the numbers of the live shelf behind it (#2061
     const p = page({ siteFirstBay, view: { ...view, profile_id } });
     p.set(NAMES, `${p.node(NAMES).value}\n${Number(p.node(NAMES).value.split("=")[0]) + 1}=Third`);
     p.state.systems = [{ id: "nas" }];
-    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = "nas";
+    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = p.node("setup-system-id").value = "nas";
     p.state.liveEnclosures = live.map((profile, index) => (profile === "virtual"
       ? { id: "virtual-system:nas" } : { id: `shelf-${index}`, profile_id: profile }));
     p.renderStorageViews();

@@ -224,7 +224,18 @@ class FixtureBrowserLegJobTests(unittest.TestCase):
 
         self.assertEqual(self.legs["runs-on"], "ubuntu-latest")
         self.assertIs(strategy["fail-fast"], False)
-        self.assertEqual(strategy["max-parallel"], len(EXPECTED_LEGS))
+        # Pull requests run every leg at once; only a push to main, which
+        # nothing waits for, holds fewer runners.
+        on_main = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        jobs = self.workflow["jobs"]
+        for name, few, every in ((LEG_JOB, 2, len(EXPECTED_LEGS)), ("python-unittest", 4, 8), ("topology-mutants", 2, 5)):
+            with self.subTest(job=name):
+                matrix = jobs[name]["strategy"]["matrix"]
+                entries = matrix["include"] if "include" in matrix else list(itertools.product(*matrix.values()))
+                self.assertEqual(len(entries), every)
+                self.assertEqual(
+                    jobs[name]["strategy"]["max-parallel"], f"${{{{ {on_main} && {few} || {every} }}}}"
+                )
         self.assertEqual(set(strategy["matrix"]), {"include"})
         self.assertIn("route", job_needs(self.legs))
         self.assertEqual(self.legs["if"], "needs.route.outputs.run == 'true'")
@@ -243,7 +254,7 @@ class FixtureBrowserLegJobTests(unittest.TestCase):
         self.assertNotIn("${{", step["run"])
         self.assertIn('read -r -a specs <<< "$LEG_SPECS"', step["run"])
         playwright = [line.strip() for line in step["run"].splitlines() if "npx playwright test" in line]
-        self.assertEqual(playwright, ['npx playwright test "${specs[@]}" --workers=1 --retries=0'])
+        self.assertEqual(playwright, ['npx playwright test "${specs[@]}" --workers=2 --retries=0'])
         self.assertIn("git status --short", step["run"])
         self.assertNotIn("if", step)
 
@@ -257,13 +268,34 @@ class FixtureBrowserLegJobTests(unittest.TestCase):
             "python scripts/check_public_demo_artifact.py public-demo",
             "python scripts/check_public_docs.py",
             "npx playwright test qa/public-demo.spec.js --retries=0",
-            "node --test tests/js/*.test.js",
+            'node --test --test-reporter=tap "${demo_tests[@]}"',
         )
         for command in once_only:
             with self.subTest(command=command):
                 steps = [step for step in self.legs["steps"] if command in str(step.get("run", ""))]
                 self.assertEqual(len(steps), 1)
                 self.assertEqual(steps[0].get("if"), "matrix.smoke")
+
+    @unittest.skipIf(os.name == "nt", "runs the step's shell command with bash")
+    def test_the_smoke_leg_runs_every_javascript_test_that_reads_a_demo_build(self) -> None:
+        # The whole suite runs once, in the required javascript-source check.
+        # Tests that need a demo build skip there, so the smoke leg must pick
+        # up every file that can read one, and must refuse a skip.
+        command = step_named(self.workflow["jobs"]["javascript-source"], "Run deterministic JavaScript unit tests")
+        self.assertEqual(command["run"], "npm run test:unit")
+        script = step_named(self.legs, "Smoke test current-source public demo and browser fixture")["run"]
+        select, = (line.strip() for line in script.splitlines() if line.strip().startswith("mapfile"))
+        chosen = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f'{select}\nprintf "%s\\n" "${{demo_tests[@]}}"'],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout.split()
+        readers = sorted(
+            f"tests/js/{path.name}" for path in (ROOT / "tests" / "js").glob("*.test.js")
+            if re.search("currentSourceDemo|_ARTIFACT", path.read_text(encoding="utf-8"))
+        )
+        self.assertGreater(len(readers), 0)
+        self.assertEqual(sorted(chosen), readers)
+        self.assertIn("""grep -Fxq '# skipped 0' "$fixture_root/demo-tests.tap\"""", script)
 
     def test_failure_diagnostics_upload_only_on_failure_with_short_retention(self) -> None:
         uploads = [

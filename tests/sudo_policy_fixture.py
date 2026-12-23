@@ -1,6 +1,8 @@
 """Offline sudo review matrix. Execute the shipped shell and awk, not host sudo."""
 import shlex
 
+from admin_service.services.linux_account import UNDO
+
 
 MANAGED = "truenas-jbod-ui-jbodmap"
 RULE = "jbodmap ALL=(root) NOPASSWD: "
@@ -37,6 +39,8 @@ visudo() {{
     fi
 }}
 timeout() {{ shift; "$@"; }}
+{UNDO}
+install_key() {{ :; }}
 """
 
 
