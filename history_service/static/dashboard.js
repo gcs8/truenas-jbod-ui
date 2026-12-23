@@ -32,16 +32,24 @@
     return `${value}`;
   }
 
-  function setCount(id, value) {
+  // The same markup as the count() macro in dashboard.html. The label sits on
+  // its own span: a <dd> or a table cell may not take the role a label needs.
+  function missingCount() {
+    const mark = document.createElement("span");
+    mark.setAttribute("role", "img");
+    mark.setAttribute("title", "not counted yet");
+    mark.setAttribute("aria-label", "not counted yet");
+    mark.textContent = "-";
+    return mark;
+  }
+
+  function setCount(id, value, suffix = "") {
     const element = document.getElementById(id);
     if (!element) return;
-    element.textContent = formatCount(value);
     if (value === null || value === undefined) {
-      element.setAttribute("title", "not counted yet");
-      element.setAttribute("aria-label", "not counted yet");
+      element.replaceChildren(missingCount(), suffix);
     } else {
-      element.removeAttribute("title");
-      element.removeAttribute("aria-label");
+      element.textContent = `${formatCount(value)}${suffix}`;
     }
   }
 
@@ -296,10 +304,10 @@
     setCount("segment-census-unindexed", censusCount(census.unindexed));
     const candidates = censusCount(census.candidates);
     const candidateBytes = censusCount(census.candidate_bytes);
-    setCount("segment-census-candidates", candidates);
-    setText(
+    setCount(
       "segment-census-candidates",
-      `${formatCount(candidates)} (${candidateBytes === null ? "not counted yet" : formatBytes(candidateBytes)})`,
+      candidates,
+      ` (${candidateBytes === null ? "not counted yet" : formatBytes(candidateBytes)})`,
     );
     setText("segment-census-last-at", formatTimestamp(census.last_census_at, "not run yet"));
     // Plain text like the page render: the census is informational and never
@@ -377,10 +385,10 @@
       ];
       for (const [index, value] of cells.entries()) {
         const cell = document.createElement("td");
-        cell.textContent = value;
         if (index >= 2 && index <= 4 && value === "-") {
-          cell.setAttribute("title", "not counted yet");
-          cell.setAttribute("aria-label", "not counted yet");
+          cell.replaceChildren(missingCount());
+        } else {
+          cell.textContent = value;
         }
         row.appendChild(cell);
       }

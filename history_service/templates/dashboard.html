@@ -1,5 +1,5 @@
 {% macro count(value) -%}
-{%- if value is none -%}<span title="not counted yet" aria-label="not counted yet">-</span>
+{%- if value is none -%}<span role="img" title="not counted yet" aria-label="not counted yet">-</span>
 {%- else -%}{{ value }}{%- endif -%}
 {%- endmacro %}
 {% macro timestamp(value, fallback='never') -%}
@@ -20,7 +20,7 @@
         Disk history: temperature, SMART counters and slot changes collected from your systems over time.
         Turn collection on or off in System Setup.
       </p>
-      <div class="actions" aria-label="History refresh actions">
+      <div class="actions" role="group" aria-label="History refresh actions">
         {% if direct_refresh_enabled %}
         <button id="history-refresh-fast" type="button" title="Read current temperature and fast counters, normally using cached inventory. Does not request a full SMART scan.">Quick refresh</button>
         <button id="history-refresh-full" class="secondary" type="button" data-cooldown-seconds-remaining="{{ refresh.get('full_refresh_cooldown_seconds_remaining', 0) }}" title="Re-read inventory and full SMART data. Full refresh has a configurable cooldown, 15 minutes by default; the server enforces the configured wait.">Full refresh</button>

@@ -61,6 +61,7 @@ function collectSetupPayload({ sshUser = "", bmcEnabled = false, bmcHost = "" } 
     [collectSetupSource],
     ["collectSetupPayload"],
     {
+      draftViewOrder: () => [],
       collectSecretField: () => null,
       collectSshCommandUpdate: () => ({
         ssh_commands: [],
@@ -425,10 +426,12 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
         resetStorageViewCandidateState: noop,
         resolveBootstrapServiceKey: () => ({ service_key_name: "id_test", service_key_path: null, service_public_key: null }),
         retireAdminEditorControls: noop,
-        savedSecretConfigured: () => false,
+        redactSecretFields: noop,
+        offerKeyName: noop,
+        clearTlsInspection: noop,
+        draftViewOrder: () => [],
         scheduleSudoersPreviewRefresh: noop,
         setRecommendedCommands: noop,
-        setRedactedSecretField: noop,
         state,
         suggestedKeyName: () => "id_test",
         syncApiSecretReentry: noop,
