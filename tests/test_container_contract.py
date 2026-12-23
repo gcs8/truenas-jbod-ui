@@ -1409,7 +1409,8 @@ class ContainerResourceContractTests(unittest.TestCase):
             snippets = re.findall(r"`([^`\n]+)`", text) + text.splitlines()
             shutdowns = {s.strip() for s in snippets if re.fullmatch(
                 r"(?:COMPOSE_PROFILES=\S+ )?docker compose (?:[^`]* )?(?:down|stop)(?: [^`]+)?", s.strip())}
-            shutdowns.discard("docker compose stop enclosure-history")  # Deliberate single-service operation.
+            # Deliberate single-service operations.
+            shutdowns -= {"docker compose stop enclosure-history", "docker compose stop enclosure-admin"}
             self.assertTrue(shutdowns, guide)
             commands.update(shutdowns)
         compose = self._compose_for_service_render()
