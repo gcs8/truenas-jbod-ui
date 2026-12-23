@@ -6,13 +6,13 @@
 //   - fixture mode: answer from the synthetic fixture (CI, no stack), or
 //   - live mode: pass through, serving repeated read API answers from a
 //     short-lived harness cache so that reloading a page for every state does
-//     not repeat appliance reads (Archive load rules). Any admitted write
-//     clears the cache.
+//     not repeat appliance reads (Archive load rules). A live request that
+//     could change something never gets here: the guard admits those on the
+//     fixture's own hosts only, and without a fixture they are refused here too.
 
 const fs = require("node:fs");
 const path = require("node:path");
 const { WRITE_CLASSES } = require("./guard");
-const { armedEntry } = require("./ledger");
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const STATIC_ROOTS = {
@@ -67,77 +67,11 @@ function cacheable(method, url) {
   return method === "POST" && /\/smart-batch$|^\/api\/history\/scopes\/bundle$/.test(url.pathname);
 }
 
-// A transport error or a gateway response cannot speak for a pending press.
-// Any status with the application's pre-dispatch header is known not to have
-// acted; every other failure remains completion-unknown.
-function ledDispatchNotStarted(response) {
-  return String(response.headers()["x-led-dispatch"] || "").toLowerCase() === "not-started";
-}
-
-function recordLedRefusal(ledger, lease, response) {
-  const status = response.status();
-  const refused = ledDispatchNotStarted(response);
-  ledger.update({ requestId: lease.requestId }, { responseStatus: status, pending: !refused });
-  return { status, refused };
-}
-
-async function issueLedLease(route, ledger, lease) {
-  const response = await route.fetch({
-    maxRedirects: 0,
-    maxRetries: 0,
-    timeout: 60_000,
-    postData: JSON.stringify({ action: "ISSUE", lease_generation: lease.generation }),
-  });
-  try {
-    if (!response.ok()) {
-      const { status, refused } = recordLedRefusal(ledger, lease, response);
-      throw new Error(`LED lease issue answered ${status}; ${refused ? "not dispatched" : "completion unknown"}; lease retained`);
-    }
-    const ack = await response.json();
-    if (ack?.ok !== true || ack.lease_issued !== true || String(ack.slot) !== lease.slot ||
-        ack.lease_generation !== lease.generation || typeof ack.lease_boot_epoch !== "string") {
-      throw new Error("LED lease issue not acknowledged for its generation; lease retained");
-    }
-    ledger.update({ requestId: lease.requestId }, { leaseBootEpoch: ack.lease_boot_epoch });
-    return ack.lease_boot_epoch;
-  } finally {
-    await response.dispose();
-  }
-}
-
-async function forwardLed(route, ledger, lease, body) {
-  let bootEpoch = lease.leaseBootEpoch;
-  if (lease.action === "IDENTIFY") bootEpoch = await issueLedLease(route, ledger, lease);
-  const forwarded = JSON.stringify({
-    ...JSON.parse(body),
-    lease_generation: lease.generation,
-    ...(bootEpoch ? { lease_boot_epoch: bootEpoch } : {}),
-  });
-  const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 60_000, postData: forwarded });
-  try {
-    if (!response.ok()) {
-      const { status, refused } = recordLedRefusal(ledger, lease, response);
-      throw new Error(`LED request answered ${status}; ${refused ? "not dispatched" : "completion unknown"}; lease retained`);
-    }
-    const ack = await response.json();
-    if (ack?.ok !== true || String(ack.slot) !== lease.slot ||
-        ack.requested_active !== (lease.action === "IDENTIFY") ||
-        ack.lease_generation !== lease.generation ||
-        (lease.action === "IDENTIFY" && ack.lease_boot_epoch !== bootEpoch)) {
-      throw new Error("LED request not acknowledged for its lease generation; lease retained");
-    }
-    ledger.update({ requestId: lease.requestId }, { pending: false });
-    return await route.fulfill({ response });
-  } finally {
-    await response.dispose();
-  }
-}
-
 // origins: { ui: "http://host:port", history: ..., admin: ..., offline: ... }
 // `fixture` answers every admitted request (CI). `local` may answer a request
 // itself (live mode: downloaded offline copies) and returns false to let it
 // continue to the stack through the read cache.
-async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats, ledger = null, signal = null, onLedError = () => {} }) {
+async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats }) {
   const inflight = new Set();
   const serviceFor = (url) => Object.entries(origins).find(([, origin]) => origin && new URL(origin).origin === url.origin)?.[0] || null;
   await context.route("**/*", (route) => {
@@ -160,35 +94,14 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
         (stats.applianceLoads = stats.applianceLoads || []).push(`${method} ${url.pathname}${url.search}`);
         if (cache) cache.clear();
       }
-      let lease;
       if (WRITE_CLASSES.has(verdict.cls)) {
-        if (verdict.cls === "led" && !fixture) {
-          if (!ledger) throw new Error("LED request without an LED ledger and watchdog is refused");
-          const action = JSON.parse(body).action;
-          if (signal?.aborted && action !== "CLEAR") throw new Error("crawl stopping; IDENTIFY refused");
-          lease = ledger.arm(armedEntry(url.href, verdict.state), action);
-        }
+        if (!fixture) throw new Error("a write without the synthetic fixture is refused");
         stats.writes.push(`${method} ${url.pathname}${url.search}`);
-        if (cache) cache.clear();
-      }
-      if (lease) {
-        try {
-          // ISSUE binds the generation to this application-process boot before
-          // IDENTIFY can act. CLEAR reuses the durable generation and boot epoch.
-          await forwardLed(route, ledger, lease, body);
-        } catch (error) {
-          onLedError();
-          throw error;
-        }
-        return;
       }
       const info = { method, url, service: serviceFor(url), body: request.postData() };
       if (fixture) return fixture(route, info);
       if (local && (await local(route, info))) return undefined;
-      // Verification reads (LED off, mapping precondition) must see the
-      // server's current answer, never a cached one.
-      const fresh = typeof request.headers === "function" && Boolean(request.headers()["x-ui-crawl-fresh"]);
-      if (cache && !fresh && cacheable(method, url)) {
+      if (cache && cacheable(method, url)) {
         const key = cache.key(method, url.href, request.postData());
         const hit = cache.get(key);
         if (hit) {

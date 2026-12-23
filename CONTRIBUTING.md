@@ -446,7 +446,10 @@ tooling exists to catch those automatically.
   a fingerprint of its handler source. A new, removed or edited route fails CI
   until its class is re-reviewed and its fingerprint updated (the failure
   prints the new value), and so does a browser script that calls an `/api/`
-  path no route matches.
+  path no route matches. A reading class (`read`, `read-post`, `read-heavy`,
+  `appliance-load`) also has to agree with the app: it fails on a route that
+  the main UI guards as a write or a sign-in, and on any POST, PUT, PATCH or
+  DELETE that `READING_NON_GET` in `qa/ui-crawl/routes.js` does not name.
 - `qa/ui-read-reach.json` is generated (`node scripts/generate_ui_read_reach.js`;
   do not edit it). It lists, per page and scope kind (an enclosure or a
   storage view on the main page), every `read`/`read-post` request the page's
@@ -507,7 +510,7 @@ node scripts/ui_crawl.js --fixture /tmp/ui-fixture.json --out /tmp/ui-crawl --ci
 node scripts/ui_crawl.js --ui http://127.0.0.1:8080 --history http://127.0.0.1:8081 --out /tmp/ui-crawl --tier pr --pages main,fabric
 ```
 
-A live crawl is read-only by default. The request guard admits only exact
+A live crawl only reads. The request guard admits only exact
 method + path templates from `qa/ui-routes.json`, and plain reads only from
 the running state's read allowlist: its page's own documents and static
 assets (`reads` in `qa/ui-states.json`, never an `/api/` route) plus the
@@ -529,47 +532,27 @@ when the page declares them as `load_requests` for the target's platform (the
 QuantaStor startup re-check of locate lights): admitted only while the page
 loads, once per load, bound to the target. A state whose steps click a saved
 system (the admin page's `[data-existing-system-id]`) declares it as
-`selects_system`: before its steps run, the crawler picks the run's
-`--write-system` (not-applicable when the page does not list it) or else the
-first listed system, pins the click to it and binds the state's reads to it,
+`selects_system`: before its steps run, the crawler picks the first listed
+system that the run crawls (`--systems`; not-applicable when the page lists
+none of them), pins the click to it and binds the state's reads to it,
 so reads for any other system stay refused. A refresh state may declare
 `follow_up_ms` (at most 60 s) for the requests its refresh chain sends after
 the steps end: only its declared forced reads with budget left, bound to the
 target, until that time passes or the next page load starts; a later
-follow-up fails the run. Live write and identify actuation requires the
-explicit `--allow app-write-revert,led --write-system ID --led-ledger FILE`
-bindings. A signal prevents another app-local write and waits for the active
-write to revert and verify before the process exits. IDENTIFY and CLEAR
-requests use a durable lease generation that the application explicitly issues
-for that bay and process boot before IDENTIFY can act. IDENTIFY and CLEAR carry
-that generation and boot epoch; the application serializes it for the bay, so
-a delayed IDENTIFY from a cleared or prior-boot generation is refused.
-The watchdog keeps covering the generation until cleanup settles and verifies
-the light off. The write system, target enclosure and captured object remain
-bound throughout (the bay, or the enclosure for a rename, whose `object_id`
-must match the target). Each write state reads its store through the app's API
-(`semantic_reads`) before the write and after the revert and fails when they
-differ. Every identify is a lease in the `--led-ledger` file (written and
-fsynced with its directory before the request leaves; `--led-lease-ms`,
-default 20 s, at most 120 s), timed on the monotonic clock so a wall-clock
-step cannot extend it. An independent watchdog
-(`qa/ui-crawl/led-watchdog.js`, started detached before the crawl) turns the
-exact bay off when the lease expires or the crawler disappears, SIGKILL
-included. Before every identify the crawler checks that the watchdog is alive
-and heartbeating, and a supervisor thread in the crawler
-(`qa/ui-crawl/led-supervisor.js`) keeps checking: if the watchdog stops, the
-crawler turns its lights off itself and the run fails. The crawler also clears and verifies
-on SIGTERM/SIGINT/SIGHUP, after a browser disconnect, at exit, at the start of
-the next run, and with `--led-sweep`. Keep the ledger outside the run's `--out`
-and reuse it across runs. A busy response that the application marks as not
-sent still fails the state. The lease can clear only after CLEAR and settled
-off readback. A gateway error, timeout or lost reply does not prove that the
-press finished. After owner death the watchdog keeps trying for a bounded
-recovery period, then exits nonzero with any unresolved leases intact. Before
-using `--led-sweep --quiesced-led-request UUID`, independently establish that
-the dead owner's exact request cannot still reach the bay. Use its request ID
-from the ledger. The command clears and verifies that bay only; other leases
-still block the crawl. Never delete the ledger to lift the hold.
+follow-up fails the run. A redirect is judged like any other request; one
+that leaves the allowed reads ends the run and fails it.
+
+Lights and writes are for the synthetic fixture only:
+`--allow app-write-revert,led` needs `--fixture`, and the guard refuses a
+light, a write or a forbidden route on every host except the fixture's own
+(`*.synthetic.invalid`), whatever a state declares. So a live run that is
+stopped or killed leaves nothing switched on or changed. On the fixture a write
+state is still bound to its bay or enclosure, reads its store through the app's
+API (`semantic_reads`) before the write and after the revert, and fails when
+they differ. Crawlers up to v0.24.8 could change a live system and kept a
+record until that was undone. If one is still there (`~/.tnj-crawl-write.json`,
+or the file named by `--led-ledger`), a live start names the bay or enclosure
+to check, sends nothing and exits 3. `--led-sweep` only does that check.
 Disk sync previews must show and dismiss their
 confirmation and send nothing.
 
@@ -577,7 +560,7 @@ Exit status is derived from the evidence, never from the absence of a bad row:
 0 ok, 1 states or captures errored, 2 safety gate failed (a revert, verify,
 semantic store check or preview failed, a request was blocked, an admitted
 write is unaccounted for, or a merged report is missing or malformed), 3 an
-identify light could not be verified off. `findings.json` carries the same
+older crawler left something to check. `findings.json` carries the same
 result under `safety`, and `receipt.json` is written on every exit path.
 The index groups repeated findings (same type and element pattern) into one
 row with a count and example tiles, with severity, known/new and type filters;

@@ -45,12 +45,26 @@
 //      next, each with its own budget and binding (Codex #1108).
 //   6. Everything else aborts and is recorded.
 //
+// A light, a write or a forbidden route is refused on every origin except the
+// crawler's own synthetic fixture (isFixtureUrl), whatever the state or the
+// command line declares (#1117, #1118). Against a real system the crawler only
+// reads.
+//
 // The guard never sees credentials: it gets method, URL and the request body.
 
 const { RouteTable, BASE_READ_CLASSES, templateRegExp, loadManifest, parseQueryBool, forcesRefresh, FORCE_PARAMS } = require("./routes");
 
 const BOUND_CLASSES = new Set(["app-write", "led", "appliance-load", "read-heavy"]);
 const BIND_KEYS = ["system_id", "enclosure_id"];
+// Classes that change something; every admitted one must belong to an
+// actuation. (Admitted appliance polls are counted separately.)
+const WRITE_CLASSES = new Set(["app-write", "led", "forbidden"]);
+
+// The fixture pages live on hosts under synthetic.invalid. `.invalid` never
+// resolves (RFC 2606), so such a request cannot reach a real system.
+function isFixtureUrl(url) {
+  return /(^|\.)synthetic\.invalid$/.test(new URL(url).hostname);
+}
 // Target keys a read rule may bind: the window keys plus the storage view.
 const READ_BIND_KEYS = [...BIND_KEYS, "storage_view_id"];
 // D-TNJ-20261109-CRAWLER-SVBIND (DayBreak-Blue #1108 r9): the value a target
@@ -313,6 +327,10 @@ class RequestGuard {
     const cls = BASE_READ_CLASSES.has(routeClass) && forcesRefresh(parsed) ? "appliance-load" : routeClass;
     const route = `${entry.method} ${entry.path}`;
     const info = { cls, route, service };
+    if (WRITE_CLASSES.has(cls) && !isFixtureUrl(parsed)) {
+      this.observe(cls, route, parsed);
+      return this.record(verb, url, false, `${cls} route on a real system; only the synthetic fixture may be changed`, null, info);
+    }
     // Codex #1108: a page-load rule whose budget is spent does not refuse the
     // request by itself; the running state's declared requests and the
     // follow-up window still get their say (each with its own budget and
@@ -480,8 +498,4 @@ class RequestGuard {
   }
 }
 
-// Classes that change something; every admitted one must belong to an
-// actuation. (Admitted appliance polls are counted separately.)
-const WRITE_CLASSES = new Set(["app-write", "led", "forbidden"]);
-
-module.exports = { RequestGuard, WRITE_CLASSES, forcesRefresh, parseQueryBool, matchesRule, compileRule, jsonIncludes, pathParams, FORCE_PARAMS, READ_BIND_KEYS };
+module.exports = { RequestGuard, WRITE_CLASSES, isFixtureUrl, forcesRefresh, parseQueryBool, matchesRule, compileRule, jsonIncludes, pathParams, FORCE_PARAMS, READ_BIND_KEYS };

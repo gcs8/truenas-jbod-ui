@@ -15,7 +15,9 @@ const controls = require(path.join(root, "qa/ui-crawl/controls"));
 const png = require(path.join(root, "qa/ui-crawl/png"));
 const cli = require(path.join(root, "scripts/ui_crawl"));
 
-const ORIGIN = "http://ui.example.test";
+// The fixture host: the guard admits a declared write only there.
+const ORIGIN = "https://ui.synthetic.invalid";
+const LIVE = "http://ui.example.test";
 // The guard reads the reviewed route manifest (qa/ui-routes.json) for classes,
 // and admits reads only from the running state's read allowlist (#1120).
 const TEST_READS = [
@@ -245,24 +247,15 @@ test("png round trip, crop, tiles and diff", () => {
   assert.ok(Math.abs(png.diff(changed, decoded).changedFraction - 0.1) < 0.01);
 });
 
-test("CLI refuses forbidden and live writes without their safety bindings", () => {
-  assert.throws(() => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "forbidden"]), /never actuated/);
-  assert.throws(() => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led"]), /--write-system/);
-  assert.throws(() => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led", "--write-system", "sys-a"]), /--led-ledger/);
-  assert.deepEqual(
-    cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led", "--write-system", "sys-a", "--led-ledger", "ledger.json"]).allow,
-    ["led"],
-  );
-  assert.deepEqual(
-    cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "app-write-revert", "--write-system", "sys-a"]).allow,
-    ["app-write-revert"],
-  );
-  assert.deepEqual(
-    cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "app-write-revert,led", "--write-system", "sys-a", "--led-ledger", "l.json"]).allow,
-    ["app-write-revert", "led"],
-  );
-  assert.deepEqual(cli.parseArgs(["--fixture", "f.json", "--out", "x", "--allow", "app-write-revert,led"]).allow, ["app-write-revert", "led"]);
-  const args = { ...cli.parseArgs(["--ui", ORIGIN, "--out", "x"]), allow: ["led"], writeSystem: "sys-a", ledLedger: "ledger.json" };
+test("CLI: a live crawl cannot be allowed to change anything; the fixture can", () => {
+  assert.throws(() => cli.parseArgs(["--ui", LIVE, "--out", "x", "--allow", "forbidden"]), /never actuated/);
+  for (const allow of ["led", "app-write-revert", "app-write-revert,led"]) {
+    assert.throws(() => cli.parseArgs(["--ui", LIVE, "--out", "x", "--allow", allow]), /--fixture only; a live crawl only reads/);
+    assert.throws(() => cli.parseArgs(["--ui", LIVE, "--out", "x", "--allow", allow, "--led-ledger", "l.json"]), /only reads/);
+    assert.deepEqual(cli.parseArgs(["--fixture", "f.json", "--out", "x", "--allow", allow]).allow, allow.split(","));
+  }
+  const live = { ...cli.parseArgs(["--ui", LIVE, "--out", "x"]), allow: ["led", "app-write-revert"] };
+  const fixture = cli.parseArgs(["--fixture", "f.json", "--out", "x", "--allow", "led"]);
   const states = [
     { id: "r", page: "main", safety: "read" },
     { id: "all", page: "main", safety: "read", scope: "all" },
@@ -270,10 +263,10 @@ test("CLI refuses forbidden and live writes without their safety bindings", () =
     { id: "w", page: "main", safety: "app-write-revert" },
     { id: "load", page: "main", safety: "read", appliance_load: true },
   ];
-  const ids = (target) => cli.statesFor(target, states, args, {}).map((s) => s.id);
-  assert.deepEqual(ids({ page: "main", system: "sys-a", scopeIndex: 0 }), ["r", "all", "led"]);
-  assert.deepEqual(ids({ page: "main", system: "sys-b", scopeIndex: 0 }), ["r", "all"]);
-  assert.deepEqual(ids({ page: "main", system: "sys-a", scopeIndex: 1 }), ["all"]);
+  const ids = (args, scopeIndex) => cli.statesFor({ page: "main", system: "sys-a", scopeIndex }, states, args, {}).map((s) => s.id);
+  assert.deepEqual(ids(live, 0), ["r", "all"], "even with the classes forced into the arguments");
+  assert.deepEqual(ids(live, 1), ["all"]);
+  assert.deepEqual(ids(fixture, 0), ["r", "all", "led", "load"]);
 });
 
 test("live routing serves repeated read API answers from the cache and answers only the offline origin locally", async () => {
@@ -311,16 +304,6 @@ test("live routing serves repeated read API answers from the cache and answers o
   await handler(makeRoute("POST", batch, '{"slots":[1]}'));
   assert.equal(fetched.length, 1, "second identical read is served from the cache");
   assert.equal(cache.hits, 1);
-  const fresh = makeRoute("GET", `${ORIGIN}/api/inventory?system_id=a`);
-  const freshAgain = makeRoute("GET", `${ORIGIN}/api/inventory?system_id=a`);
-  for (const r of [fresh, freshAgain]) {
-    const original = r.request;
-    r.request = () => ({ ...original(), headers: () => ({ "x-ui-crawl-fresh": "1" }) });
-  }
-  await handler(fresh);
-  await handler(freshAgain);
-  assert.equal(cache.hits, 1, "verification reads bypass the cache");
-  assert.deepEqual(freshAgain.calls, [["continue"]]);
   const pageRoute = makeRoute("GET", `${ORIGIN}/`);
   await handler(pageRoute);
   assert.deepEqual(pageRoute.calls, [["continue"]], "documents go to the stack");

@@ -101,12 +101,10 @@ class Crawler {
   constructor({
     context, cdpFactory, guard, inventory, outDir, widths, allow = [], confirmPreview = false, axeSource = null,
     axeWidths = null, tileSize = [1280, 720], baselineDir = null, budgets = {}, checkOptions = {}, fixtureMode = false,
-    downloads = false, cache = null, log = console.log, settleMs = 700, paceMs = 0, ledger = null, writeSystem = null, writeRecovery = null,
-    renderAudit = false, signal = null,
+    downloads = false, cache = null, log = console.log, settleMs = 700, paceMs = 0, renderAudit = false,
   }) {
-    Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs, ledger, writeSystem, writeRecovery });
+    Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs });
     this.aborted = null;
-    this.signal = signal;
     const keys = new Set();
     for (const state of inventory.states || []) for (const key of state.covers || []) keys.add(key);
     this.auditSpecs = renderAudit ? [...keys].sort().map(keySpec) : null;
@@ -150,6 +148,13 @@ class Crawler {
     });
     page.on("pageerror", (error) => this.documentFinding(this.document, "page-error", "error", error.message));
     page.on("request", (request) => {
+      // The browser follows a redirect without asking the route handler again,
+      // so the guard judges the new address here (#1120). It cannot be stopped
+      // any more; the crawl ends and fails.
+      if (request.redirectedFrom?.()) {
+        const verdict = this.guard.admit({ method: request.method(), url: request.url(), body: request.postData?.() ?? null });
+        if (!verdict.allowed) this.aborted ||= `redirected to ${request.method()} ${verdict.path} (${verdict.reason})`;
+      }
       let owner = owners.get(request.redirectedFrom?.());
       if (!owner && this.navigation && request.isNavigationRequest?.()) {
         // A navigation request may precede its frame. That frame's request
@@ -312,9 +317,8 @@ class Crawler {
     return this.driver;
   }
 
-  // #1120: bound requests are admitted only for the target's system (the
-  // runner only gives write states the --write-system target) and the
-  // target's own enclosure (from its URL). Fixture runs have no live scope.
+  // #1120: bound requests are admitted only for the target's system and
+  // the target's own enclosure (from its URL). Fixture runs have no live scope.
   // D-TNJ-20261109-CRAWLER-SWEEP: a storage-view target (storage_view_id in
   // its URL) also binds its view, so a generated storage-view read is
   // admitted for that view only.
@@ -347,7 +351,7 @@ class Crawler {
       enclosure = null;
       view = null;
     }
-    const system = target.system || this.writeSystem || null;
+    const system = target.system || null;
     if (view) {
       const pageEnclosure = nonEmpty(target.pageEnclosure);
       const bind = { system_id: system, enclosure_id: pageEnclosure, storage_view_id: view, optional: ["enclosure_id"] };
@@ -364,14 +368,15 @@ class Crawler {
   // page's `[data-existing-system-id]` buttons) sends that system's appliance
   // reads, but the live admin target has no system, and a null binding
   // refuses every system_id. Before the state's window opens, the system it
-  // will select is read from the page: the run's bound system (the
-  // `--write-system` one) when it has one, else the first listed. Its clicks
+  // will select is read from the page: the first listed one that the run
+  // crawls (target.systems, from `--systems`; without it, any). Its clicks
   // are pinned to that system's button and, on a live target with no system,
   // the state's binding names that system, so its reads for any other system
-  // stay refused. A bound system the page does not list is not-applicable.
+  // stay refused. When the page lists none of the run's systems, the state is
+  // not-applicable.
   // Nothing listed leaves the state and its null binding unchanged. Fixture
   // runs bind nothing; only the click is pinned.
-  async selectSystem(driver, state) {
+  async selectSystem(driver, state, systems = null) {
     const selector = state.selects_system;
     if (!selector) return state;
     const attribute = selectsSystemAttribute(selector);
@@ -379,16 +384,10 @@ class Crawler {
     const listed = await this.page.locator(selector).filter({ visible: true })
       .evaluateAll((nodes, name) => nodes.map((node) => node.getAttribute(name)), attribute);
     const ids = listed.filter((id) => typeof id === "string" && id);
-    const bound = (driver.bind || {}).system_id;
-    let system = null;
-    if (typeof bound === "string" && bound) {
-      if (!ids.includes(bound)) throw new NotApplicable(`system ${bound} is not listed by ${selector}`);
-      system = bound;
-    } else {
-      system = ids[0] || null;
-    }
-    if (!system) return state;
-    if (bound === null) driver.bind = { ...driver.bind, system_id: system };
+    if (!ids.length) return state;
+    const system = ids.find((id) => !systems || systems.includes(id));
+    if (!system) throw new NotApplicable(`none of the crawled systems (${systems.join(", ")}) is listed by ${selector}`);
+    if ((driver.bind || {}).system_id === null) driver.bind = { ...driver.bind, system_id: system };
     const pinned = `[${attribute}="${system.replace(/["\\]/g, "\\$&")}"]`;
     const pin = (step) => {
       if (!step) return step;
@@ -557,12 +556,12 @@ class Crawler {
   }
 
   async crawlTarget(target, states) {
-    if (this.aborted || this.signal?.aborted) return;
+    if (this.aborted) return;
     if (!this.page) await this.openPage();
     // A fixture variant page runs only its own states, and a default page none of them.
     const own = states.filter((state) => (state.variant || null) === (target.variant || null));
     for (const base of own) {
-      if (this.aborted || this.signal?.aborted) return;
+      if (this.aborted) return;
       let expanded;
       try {
         expanded = await this.expandOptions(target, base);
@@ -570,7 +569,7 @@ class Crawler {
         expanded = [base];
       }
       for (const state of expanded) {
-        if (this.aborted || this.signal?.aborted) return;
+        if (this.aborted) return;
         await this.crawlState(target, state);
       }
     }
@@ -608,16 +607,11 @@ class Crawler {
       } else {
         driver = this.newDriver(target);
         driver.resetState();
-        const selected = await this.selectSystem(driver, state);
-        this.signal?.throwIfAborted();
-        const outcome = await runState(driver, selected, { allow: this.allow, confirmPreview: this.confirmPreview, writeRecovery: this.writeRecovery });
-        if (outcome.status === "revert-failed" && (this.ledger && selected.safety === "led" || this.writeRecovery && selected.safety === "app-write-revert")) {
-          this.aborted ||= `${selected.safety} recovery uncertain`;
-        }
+        const selected = await this.selectSystem(driver, state, target.systems);
+        const outcome = await runState(driver, selected, { allow: this.allow, confirmPreview: this.confirmPreview });
         record.status = outcome.status;
         Object.assign(record, { outcome });
         if (state.safety !== "read" && state.safety !== "forbidden" || outcome.status === "previewed" || outcome.status === "preview-failed") this.actuations.push({ target: target.label, ...outcome, dialogs: driver.dialogTexts });
-        // Only the out-of-band settled readback may release an identify lease.
         if (this.auditSpecs && outcome.status === "done") record.rendered = await this.page.evaluate(renderedKeys, this.auditSpecs).catch(() => []);
         if (outcome.status === "revert-failed") record.findings.push({ type: "revert-failed", severity: "error", text: outcome.error });
         if (driver.downloads.length) record.downloads = driver.downloads.map((file) => path.relative(this.outDir, file));
