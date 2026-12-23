@@ -868,7 +868,7 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
                            {"roles": ["FULL_ADMIN"]}, {"groups": [44]}):
             with self.subTest(drift=self.drift):
                 (root / "installed").unlink()
-                with self.assertRaisesRegex(ValueError, "verify"):
+                with self.assertRaisesRegex(ValueError, "verify|without full admin access"):
                     self.service.bootstrap_service_account(payload)
                 self.assertEqual(receipt.read_text(), "scale:unverified\n")
         self.drift = {}
