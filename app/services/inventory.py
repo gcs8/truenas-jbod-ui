@@ -7939,10 +7939,17 @@ class InventoryService(
         ) if slot_view and self.system.truenas.platform == "quantastor" else set()
         unproven: SmartSshFailure | None = None
 
-        def parse_primary(result: SSHCommandResult | None) -> SmartSummaryView | None:
+        def parse_primary(result: SSHCommandResult | None, host: str | None) -> SmartSummaryView | None:
+            nonlocal unproven
             if result is None or result.local_failure is not None or not result.stdout.strip():
                 return None
-            candidate_summary = self._parse_smart_payload_for_slot(slot_view, result.stdout)
+            try:
+                candidate_summary = self._parse_smart_payload_for_slot(slot_view, result.stdout)
+            except _SmartIdentityConflict:
+                if host not in to_prove:
+                    raise
+                unproven = UNPROVEN_DISK  # Another node's disk under this name: ask on.
+                return None
             # smartctl commonly returns advisory non-zero exit codes even when
             # the JSON payload is intact and contains useful SMART data.
             if (
@@ -8001,7 +8008,7 @@ class InventoryService(
                         result = result_by_command.get(json_command)
                         if result is None:
                             return [json_command]
-                        summary = parse_primary(result)
+                        summary = parse_primary(result, target_host)
                         if summary is not None:
                             return [
                                 command
@@ -8031,7 +8038,7 @@ class InventoryService(
                     result = result_by_command.get(json_command)
                     if result is None:
                         continue
-                    summary = parse_primary(result)
+                    summary = parse_primary(result, target_host)
                     if summary is not None:
                         # Keep smartctl's status bits on the result: they are
                         # SMART data, not a failed SSH command (#1171).
@@ -12999,8 +13006,7 @@ class InventoryService(
                 hosts.append(host)
         if not slot_view:
             return hosts
-        names = self._quantastor_node_names(slot_view=slot_view)
-        return hosts_that_reported(hosts, slot_view.raw_status, names, set(self._quantastor_known_node_hosts()))
+        return hosts_that_reported(hosts, slot_view.raw_status, self._quantastor_node_names(slot_view=slot_view))
 
     def _quantastor_node_names(
         self, raw_data: TrueNASRawData | None = None, *, slot_view: SlotView | None = None,
@@ -13011,17 +13017,16 @@ class InventoryService(
                 node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, [])]
                 for row in raw_data.systems if (node := normalize_value_text(row.get("id")))
             }
+        learned = self._quantastor_learned_names
+        configured = {  # Without node IDs that the appliance does not have.
+            node: host for node, host in collection_destination_plan(self.system).quantastor_node_hosts
+            if not learned or node in learned
+        }
         in_bay = slot_view.raw_status.get("quantastor_ssh_hosts_by_system_id") if slot_view else None
         return NodeNames(
-            self._normalize_host_identity, self._quantastor_learned_names,
-            *({node: [host]} for hosts in (self._quantastor_known_node_hosts(), in_bay or {}) for node, host in hosts.items()),
+            self._normalize_host_identity, learned,
+            *({node: [host]} for hosts in (configured, in_bay or {}) for node, host in hosts.items()),
         )
-
-    def _quantastor_known_node_hosts(self) -> dict[str, str]:
-        """The configured node hosts, without node IDs that the appliance does not have."""
-        learned = self._quantastor_learned_names
-        configured = collection_destination_plan(self.system).quantastor_node_hosts
-        return {node: host for node, host in configured if not learned or node in learned}
 
     def _configured_quantastor_host_for_system(
         self,

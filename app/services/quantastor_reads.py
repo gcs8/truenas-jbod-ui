@@ -160,30 +160,25 @@ def add_node_failures(
     return combined
 
 
-def hosts_that_reported(
-    hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames, configured: set[str],
-) -> list[str] | None:
-    """Leave out each host that may be a node that did not report this disk (#1434).
+def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames) -> list[str] | None:
+    """The hosts to ask for this disk, without those of nodes that did not report it (#1434).
 
-    A host that fits no node, or several, may be the right one. It is still asked
-    while no node that reported the disk has its own address in the settings,
-    because it may then be the only way in; see `hosts_to_prove`. None means that
-    no host is left to ask. Nothing is left out where this read does not say who
-    reported the disk, as in a saved drive view.
+    Hosts that belong only to nodes that reported it come first. A shared or an
+    unknown address follows, and its reply has to name the disk; see
+    `hosts_to_prove`. None means that no host is left to ask. Nothing changes
+    where this read does not say who reported the disk, as in a saved drive view.
     """
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or not hosts:
         return hosts
-    ask_unknown = names.nodes <= reported or not configured & reported
-    return [
-        host for host in hosts
-        if ((nodes := names.of(host)) and nodes <= reported) or (ask_unknown and (not nodes or nodes & reported))
-    ] or None
+    to_prove = hosts_to_prove(hosts, raw_status, names)
+    asked = [host for host in hosts if not (nodes := names.of(host)) or nodes & reported]
+    return sorted(asked, key=lambda host: host in to_prove) or None
 
 
 def hosts_to_prove(hosts: Iterable[str | None], raw_status: Mapping[str, Any], names: NodeNames) -> set[str | None]:
     """The hosts that may be a node without this disk, so their reply has to name the disk."""
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
-    if not reported or names.nodes <= reported:
+    if not reported or len(names.nodes | reported) == 1:  # A single node: every address is its own.
         return set()
     return {host for host in hosts if not (nodes := names.of(host or "")) or not nodes <= reported}

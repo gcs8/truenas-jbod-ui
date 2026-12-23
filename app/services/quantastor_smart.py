@@ -132,7 +132,7 @@ def reply_names_disk(slot: SlotView | None, lun: str | None, serials: list[str |
 
 _UNPROVEN = (
     "SMART data not used: this SSH address may reach another node, and the reply has no matching serial number "
-    "or LUN ID. Add each node's own SSH address in the system setup."
+    "or LUN ID. Check that each node's own SSH address is in the system setup and answers."
 )
 UNPROVEN_DISK = SmartSshFailure(_UNPROVEN, kind="unproven_disk", public_message=_UNPROVEN)
 

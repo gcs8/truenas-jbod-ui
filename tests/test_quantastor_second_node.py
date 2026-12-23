@@ -413,12 +413,11 @@ class OneNodeRuleTests(PairCase):
         only = "qs1.example.test"
         # Settings (node list, further address), what the appliance reports, and who is asked.
         for case, nodes, extra, reported, asked in (
-            ("floating address of both nodes", HOSTS, "192.0.2.30", floating, [HOSTS["node-a"]]),
+            ("floating address of both nodes", HOSTS, "192.0.2.30", floating, [HOSTS["node-a"], "192.0.2.30"]),
             ("IPv6 in another spelling", v6, "2001:0db8::2", {}, [v6["node-a"]]),
             ("short name of node B", full, "node-b", named, [full["node-a"]]),
             ("short name of node A", full, "node-a", named, [full["node-a"], "node-a"]),
-            ("address of no known node", HOSTS, "198.51.100.7", {}, [HOSTS["node-a"]]),
-            # Without its own address for node A, the settings may hold the only way in.
+            ("address of no known node", HOSTS, "198.51.100.7", {}, [HOSTS["node-a"], "198.51.100.7"]),
             ("no node list", {}, only, {}, [only]),
             ("node IDs that the appliance does not have", strange, None, {}, [HOSTS["node-a"]]),
         ):
@@ -439,17 +438,24 @@ class OneNodeRuleTests(PairCase):
                 self.assertEqual(slot.serial, serial(1))
                 self.assertEqual(pair.service._build_quantastor_preferred_hosts(slot), asked)
 
-    async def test_a_shared_address_that_is_the_only_way_in_has_to_name_the_disk(self) -> None:
+    async def test_a_shared_address_is_asked_last_and_has_to_name_the_disk(self) -> None:
         shared = "192.0.2.30"
-        for identity, hours, message in (
-            (None, 101, ""),  # The fixture's own reply, with the serial number of the disk.
-            ({}, None, "SMART data not used"),
-            ({"serial_number": "SANITIZED-OTHER"}, None, "different disk"),
+        other = {"serial_number": "SANITIZED-OTHER"}
+        for case, own_address, identity, hours, message in (
+            # Without an identity here, the reply has the serial number of the disk.
+            ("only way in, the disk", False, None, 101, ""),
+            ("only way in, no name", False, {}, None, "SMART data not used"),
+            ("only way in, another disk", False, other, None, "SMART data not used"),
+            ("own address down, it reaches the node", True, None, 101, ""),
+            ("own address down, it reaches the partner with another disk of that name", True, other, None, "SMART data not used"),
         ):
-            with self.subTest(identity=identity):
+            with self.subTest(case):
                 pair = self.pair(extra_hosts=(shared,))
                 ssh = pair.service.system.ssh
-                ssh.host, ssh.extra_hosts, ssh.ha_enabled, ssh.ha_nodes = shared, [], False, []
+                if own_address:
+                    pair.node_state[HOSTS["node-a"]] = "down"
+                else:
+                    ssh.host, ssh.extra_hosts, ssh.ha_enabled, ssh.ha_nodes = shared, [], False, []
                 pair.reaches[shared], pair.smart_identity = "node-a", identity
                 for row in pair.rows["storageSystemEnum"]:
                     row["ipAddresses"] = [shared]
@@ -461,7 +467,7 @@ class OneNodeRuleTests(PairCase):
                 await self.read(pair, "node-a")
                 pair.ssh_log.clear()
                 summary = await pair.service.get_slot_smart_summary(1, selected_enclosure_id="node-a")
-                self.assertEqual(pair.smart_hosts(), [shared])
+                self.assertEqual(pair.smart_hosts(), [HOSTS["node-a"], shared] if own_address else [shared])
                 self.assertEqual(summary.power_on_hours, hours)
                 self.assertIn(message, summary.message or "")
 
