@@ -100,7 +100,7 @@ def fake_led_sequence(respond):
     respond(host, command) returns the stdout for one command. Every command
     the session runs, including those `then` adds, is recorded in run.sent.
     """
-    async def run(host, commands, *, then=None):
+    async def run(host, commands, *, then=None, reads_first=False):
         results = []
         pending = list(commands)
         while pending:
@@ -18166,7 +18166,7 @@ ses0:
         service = self.led_service("quantastor", slot)
         sent: list[tuple[str, str]] = []
 
-        async def run(host, commands, *, then=None):
+        async def run(host, commands, *, then=None, reads_first=False):
             # node-a passes its shelf check but its locate command fails;
             # node-b now reports another shelf.
             results = []

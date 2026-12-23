@@ -63,3 +63,8 @@ class SetupReasonTests(unittest.TestCase):
         self.assertTrue(report["ok"] and report["sudo_warning"])
         self.assertRegex(str(report["detail"]), r"/dev/sg4 did not answer in time")
         self.assertNotIn("/dev/sg5 did", str(report["detail"]))
+
+        answer = SSHCommandResult("x", True, "BOOTSTRAP_SERVICE_USER=jbodmap\n" + done.stdout + "".join(
+            f"\nTNJ_SHELF_UNREAD=/dev/sg{n}" for n in range(10, 19)), exit_code=0)
+        report = self.host.service._install(payload, "synthetic", "fixture", Mock(return_value=answer))
+        self.assertRegex(str(report["detail"]), "/dev/sg16 and 2 more did not answer")

@@ -1856,7 +1856,7 @@ class MappingImportRouteTests(unittest.TestCase):
             service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
             commands_seen: list[tuple[str | None, list[str]]] = []
 
-            async def fake_sequence(host, preflight_commands, *, then=None):
+            async def fake_sequence(host, preflight_commands, *, then=None, reads_first=False):
                 commands_seen.append((host, list(preflight_commands)))
                 if host == "scale-a.example.test":
                     err = TrueNASAPIError("synthetic shelf read failed")

@@ -829,7 +829,8 @@ class ServiceAccountBootstrapService:
             if no_slots:
                 detail += " Installed read-only permissions. Identify lights are unavailable: no SES slots found."
             if unread:
-                detail += (f"\nWarning: {', '.join(unread[:8])} did not answer in time, so identify lights are not allowed there. "
+                more = f" and {len(unread) - 8} more" if len(unread) > 8 else ""
+                detail += (f"\nWarning: {', '.join(unread[:8])}{more} did not answer in time, so identify lights are not allowed there. "
                            "Check that shelf, then run setup again.")
             if payload.platform in {"linux", "quantastor"}:
                 detail += grant_notes(result.stdout, after_setup=True)

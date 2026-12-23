@@ -139,20 +139,26 @@ class KeptConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_the_shelf_check_before_a_press_is_read_again(self, tcp, factory) -> None:
         service, _ = self.service(tcp, factory, die_on="check")
         await service._run_ssh_commands(["smart"])
-        press = await service._run_led_ssh_sequence(None, ["check"], then=lambda _: ["light on", "read"])
+        press = await service._run_led_ssh_sequence(None, ["check"], then=lambda _: ["light on", "read"], reads_first=True)
         self.assertTrue(all(result.ok for result, _ in press))
         self.assertEqual(self.sent, [(0, "smart"), (0, "check"), (1, "check"), (1, "light on"), (1, "read")])
 
         service, _ = self.service(tcp, factory, die_on="light on")
         await service._run_ssh_commands(["smart"])
-        press = await service._run_led_ssh_sequence(None, ["check"], then=lambda _: ["light on"])
+        press = await service._run_led_ssh_sequence(None, ["check"], then=lambda _: ["light on"], reads_first=True)
         self.assertFalse(press[1][0].ok)
+        self.assertEqual([command for _, command in self.sent].count("light on"), 1)
+
+        # A step that only happens to come first is not known to be a read.
+        service, _ = self.service(tcp, factory, die_on="light on")
+        await service._run_ssh_commands(["smart"])
+        await service._run_led_ssh_sequence(None, ["light on"], then=lambda _: [])
         self.assertEqual([command for _, command in self.sent].count("light on"), 1)
 
     async def test_a_failed_check_on_a_new_connection_is_not_repeated(self, tcp, factory) -> None:
         service, _ = self.service(tcp, factory, die_on="check")
         checks = []
-        await service._run_led_ssh_sequence(None, ["check"], then=lambda results: checks.extend(results) or [])
+        await service._run_led_ssh_sequence(None, ["check"], then=lambda results: checks.extend(results) or [], reads_first=True)
         self.assertEqual((self.sent, [result.ok for result in checks]), ([(0, "check")], [False]))
 
     async def test_a_disk_sync_runs_on_the_kept_connection_when_the_limit_is_used_up(self, tcp, factory) -> None:
@@ -171,6 +177,13 @@ class KeptConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.state, tcp.socket.return_value.connect.call_count), ("SUCCESS", 1))
         self.assertEqual(kept, [True])  # Other reads can use it between the polls.
         self.clients[0].close.assert_not_called()
+
+        # A command that is stopped gives the connection up as well.
+        session = probe.open_session()
+        self.clients[0].exec_command.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            session.run_command("sync")
+        self.assertEqual((session._borrowed, session._client), (False, None))
 
     def test_the_connect_wait_follows_the_setting_and_never_limits_admin(self, tcp, factory) -> None:
         tcp.getaddrinfo.return_value = [(2, 1, 6, "", (HOST, 22))]

@@ -108,7 +108,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service, sent = self.service, []
         self.replies = []
 
-        async def session(_host, commands, *, then=None):
+        async def session(_host, commands, *, then=None, reads_first=False):
             shelves = {target.get("ses_device"): target.get("enclosure_id") for target in self.snapshot.slots[slot].ssh_ses_targets}
 
             def answer(command):

@@ -16434,9 +16434,7 @@ class InventoryService(
             return [action_command, readback_command]
 
         results = await self._run_led_ssh_sequence(
-            target_host,
-            [readback_command],
-            then=shelf_check,
+            target_host, [readback_command], then=shelf_check, reads_first=True,
         )
         results = results[1:]
         action_result, action_duration = results[0]
@@ -16566,7 +16564,7 @@ class InventoryService(
                 return commands
 
             try:
-                results = await self._run_led_ssh_sequence(target_host, preflight_commands, then=shelf_check)
+                results = await self._run_led_ssh_sequence(target_host, preflight_commands, then=shelf_check, reads_first=True)
             except LedTargetMovedError as exc:
                 if acted_on_another_path:
                     # An earlier path to this bay passed its own check and its
@@ -16692,12 +16690,14 @@ class InventoryService(
         commands: list[str],
         *,
         then: Callable[[list[SSHCommandResult]], list[str]] | None = None,
+        reads_first: bool = False,
     ) -> list[tuple[SSHCommandResult, float]]:
         """Lease one exclusive connection for a locate sequence.
 
         ``then`` sees the first commands' results and returns the next
         commands for the same session, or raises to stop before them. The
         locate actions use it to check the shelf before switching a light.
+        ``reads_first`` says that ``commands`` only read and may be repeated.
         """
         if not self._ssh_destination_authority_approved(target_host):
             failures = [(result, 0.0) for result in self._ssh_destination_refusal_results(commands, target_host)]
@@ -16729,7 +16729,7 @@ class InventoryService(
             busy.not_dispatched = True  # No SSH session was opened for this attempt.
             raise busy from exc
         try:
-            return await self._run_locate_commands(probe.open_session(locate=True), commands, then)
+            return await self._run_locate_commands(probe.open_session(locate=True), commands, then, reads_first=reads_first)
         finally:
             admission.release()
 

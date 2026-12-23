@@ -22,19 +22,20 @@ class InventoryLedDispatchMixin:
     async def _run_locate_commands(
         self, session: SSHSession, commands: list[str],
         then: Callable[[list[SSHCommandResult]], list[str]] | None,
+        *, reads_first: bool,
     ) -> list[tuple[SSHCommandResult, float]]:
         results: list[tuple[SSHCommandResult, float]] = []
         try:
             pending = commands
             while pending:
-                # With ``then`` these are the shelf checks. No light command was sent yet.
-                session.reads_only = then is not None
+                # ``reads_first``: the first commands only read. Never repeat what ``then`` returns.
+                session.reads_only = reads_first
                 for index, command in enumerate(pending):
                     started = time.perf_counter()
                     result = await session.run_command_owned(command)
                     # Before the first write only the read-only shelf check
                     # can have run. Never label a failed readback undispatched.
-                    if (then is not None or index == 0) and (
+                    if (reads_first or index == 0) and (
                         result.local_failure is not None and result.local_failure.reason == "connection_budget"
                     ):
                         raise self._led_command_failure(
@@ -43,7 +44,7 @@ class InventoryLedDispatchMixin:
                     results.append((result, max(0.0, time.perf_counter() - started)))
                 if then is None:
                     break
-                pending, then = then([result for result, _ in results]), None
+                pending, then, reads_first = then([result for result, _ in results]), None, False
             return results
         finally:
             await session.close_owned()

@@ -2165,20 +2165,22 @@ class SSHSession:
         _cancel: _WorkerCancellation | None = None,
     ) -> SSHCommandResult:
         with self._lock:
-            result = self._run_command_locked(command, timeout_seconds, _cancel)
-            failure = result.local_failure
-            if self.reads_only and self._reused and failure is not None and failure.during_command:
-                logger.info("Kept SSH connection to %s failed (%s); reading again on another one",
-                            self._probe.config.host, failure.reason)
-                self._drop_client()
+            try:
                 result = self._run_command_locked(command, timeout_seconds, _cancel)
-            if self._borrowed:
-                # Give the background reads their connection back between commands.
-                self._borrowed = False
-                client, self._client = self._client, None
-                if client is not None:
-                    self._probe._return_client(client, _cancel or _WorkerCancellation(), reusable=self._clean)
-            return result
+                failure = result.local_failure
+                if self.reads_only and self._reused and failure is not None and failure.during_command:
+                    logger.info("Kept SSH connection to %s failed (%s); reading again on another one",
+                                self._probe.config.host, failure.reason)
+                    self._drop_client()
+                    result = self._run_command_locked(command, timeout_seconds, _cancel)
+                return result
+            finally:
+                if self._borrowed:
+                    # Give the background reads their connection back between commands.
+                    self._borrowed = False
+                    client, self._client = self._client, None
+                    if client is not None:
+                        self._probe._return_client(client, _cancel or _WorkerCancellation(), reusable=self._clean)
 
     def _run_command_locked(
         self, command: str, timeout_seconds: float | None, _cancel: _WorkerCancellation | None,
