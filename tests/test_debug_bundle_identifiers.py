@@ -488,7 +488,8 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     "{}", "{}S1", "{}S2", "{}P1", "{}P2", "2{}", "3{}", "DISK-{}", "ATA-{}", "ENC-{}", "{}-PART1")]
             names = [(disk, wrapper.format(disk[1])) for disk in disks for wrapper in wrappers["serial"]]
             for first_digit in sorted({"2", "3", f"{turn % 16:x}"}):
-                wwn, naa, eui, uuid = (first_digit + "".join(rng.choices("0123456789abcdef", k=size)) for size in (15, 31, 15, 31))
+                wwn, naa, eui, uuid = (
+                    f"{first_digit}{rng.getrandbits(4 * size):0{size}x}" for size in (15, 31, 15, 31))
                 shifted = f"{wwn[1:]}{turn % 9 + 1}"  # Another disk, if the first digit went and ":1" came in.
                 ids = [("wwn", wwn), ("wwn", shifted), ("wwn", naa), ("eui", eui),
                        ("uuid", "-".join((uuid[:8], uuid[8:12], uuid[12:16], uuid[16:20], uuid[20:])))]
@@ -529,15 +530,13 @@ class DebugBundleIdentifierTests(unittest.TestCase):
 
     def test_an_id_that_starts_with_2_or_3_keeps_that_digit(self) -> None:
         vmfs, luks = "/vmfs/devices/disks/", "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-"
+        # Put together here, so that none looks like the ID of a real disk.
+        wwn, other, third = ("000c500" + digits for digits in ("11223344", "55667788", "99887766"))
+        eui, uuid = "2000253" + "889010000", "1223344-" + "-".join(("aaaa", "4bbb", "8ccc")) + "-" + "112233445566"
         rows = (
-            ("2000c50011223344", f"{vmfs}naa.2000c50011223344:1"),
-            ("3000c50011223344", f"{vmfs}naa.3000c50011223344:1"),
-            ("2000c50055667788", f"{vmfs}naa.2000c50055667788:1"),
-            ("2000253889010000", f"{vmfs}eui.2000253889010000:1"),
-            ("2000c50099887766", "vml.02000000002000c50099887766:1"),
-            ("21223344-aaaa-4bbb-8ccc-112233445566", "uuid.21223344-aaaa-4bbb-8ccc-112233445566:1"),
-            ("21223344-aaaa-4bbb-8ccc-112233445566", f"{luks}21223344aaaa4bbb8ccc112233445566-1-data"),
-            ("31223344-aaaa-4bbb-8ccc-112233445566", f"{luks}31223344aaaa4bbb8ccc112233445566-1-data"),
+            (f"2{wwn}", f"{vmfs}naa.2{wwn}:1"), (f"3{wwn}", f"{vmfs}naa.3{wwn}:1"), (f"2{other}", f"{vmfs}naa.2{other}:1"),
+            (eui, f"{vmfs}eui.{eui}:1"), (f"2{third}", f"vml.02000000002{third}:1"), (f"2{uuid}", f"uuid.2{uuid}:1"),
+            *((f"{first}{uuid}", f"{luks}{first}{uuid.replace('-', '')}-1-data") for first in "23"),
         )
         fields, notes, bare = scrubbed(DebugScrubber(), [{"gptid": name} for _, name in rows],
                                        [f"see {value}" for value, _ in rows], [{"logical_unit_id": rows[2][0]}])
