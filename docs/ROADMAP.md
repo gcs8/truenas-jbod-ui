@@ -19,8 +19,10 @@ are historical records, not active scope.
 
 ## Next lane
 
-After the `v0.24.8` tag, development continues on `main`. The next cycle should
-stay practical and incremental:
+After the `v0.24.8` tag, development continues on `main`. The next release is
+`v0.24.9`, a large round of fixes from the backlog, including the debug bundles
+that can still contain real serial numbers. After that, the work should stay
+practical and incremental:
 
 - keep richer platform-native Storage Fabric enrichment in small validated
   slices
