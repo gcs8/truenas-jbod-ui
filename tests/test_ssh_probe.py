@@ -1823,7 +1823,7 @@ class KnownHostsPathSettingsTests(unittest.TestCase):
         )
 
     def test_admin_ssh_targets_resolve_the_saved_systems_own_file(self) -> None:
-        from app.config import known_hosts_path_for_target
+        from admin_service.route_support import known_hosts_path_for_target
 
         temp_root, settings = self._load_settings(
             [

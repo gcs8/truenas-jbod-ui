@@ -31,6 +31,7 @@ from starlette.concurrency import iterate_in_threadpool
 
 from admin_service.config import get_admin_settings
 from admin_service.route_support import (
+    AmbiguousKnownHosts,
     SERVICE_STARTED_AT,
     TemporaryFileResponse,
     _format_count,
@@ -65,6 +66,7 @@ from admin_service.route_support import (
     stream_limited_request_body_to_file,
     templates,
     validate_admin_export_policy,
+    known_hosts_path_for_target,
 )
 from admin_service.services.account_bootstrap import (
     BootstrapRefused,
@@ -91,8 +93,6 @@ from app import __version__
 from app.config import (
     Settings,
     TrueNASConfig,
-    AmbiguousKnownHosts,
-    known_hosts_path_for_target,
     restart_only_changes,
     save_runtime_behavior_overrides,
 )

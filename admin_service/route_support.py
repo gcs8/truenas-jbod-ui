@@ -47,6 +47,7 @@ from app.script_json import register_script_json_filters
 from app.models.domain import (
     QuantastorNodeDiscoveryRequest,
 )
+from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.combined_shelf_ids import combined_history_scope_warnings
 from app.services.inventory import InventoryService
 from app.services.profile_builder import collect_profile_references
@@ -1074,6 +1075,49 @@ def serialize_quantastor_nodes(raw_data: Any) -> list[dict[str, Any]]:
             }
         )
     return nodes
+
+
+class AmbiguousKnownHosts(ValueError):
+    """Two saved systems share an SSH host but trust different key files."""
+
+
+def known_hosts_path_for_target(
+    settings: Settings,
+    *,
+    system_id: str | None = None,
+    target_host: str | None = None,
+) -> str | None:
+    """The known-hosts file a connection to a saved system should use.
+
+    A system may set its own ``ssh.known_hosts_path``; the default system's
+    value is only right for systems that do not. Match the saved system by id
+    first, then by the target host (primary, extra or HA node host), and fall
+    back to the top-level file for unsaved targets. Saved systems that share
+    the host but not the file raise ``AmbiguousKnownHosts``.
+    """
+    def spelling(host: str | None) -> str:
+        return normalize_ssh_host(host) or (normalize_text(host) or "").lower()
+
+    wanted_id = normalize_text(system_id)
+    wanted_host = spelling(target_host)
+    if wanted_id:
+        for system in settings.systems:
+            if system.id == wanted_id:
+                return system.ssh.known_hosts_path
+    if wanted_host:
+        paths = {
+            system.ssh.known_hosts_path for system in settings.systems
+            if wanted_host in map(spelling, (
+                system.ssh.host, *system.ssh.extra_hosts, *(node.host for node in system.ssh.ha_nodes)))
+        }
+        if len(paths) > 1:
+            raise AmbiguousKnownHosts(
+                "Saved systems use this SSH host with different files of trusted host keys. "
+                "Select the saved system, then try again."
+            )
+        if paths:
+            return paths.pop()
+    return settings.ssh.known_hosts_path
 
 
 async def enrich_quantastor_nodes_from_ssh(
