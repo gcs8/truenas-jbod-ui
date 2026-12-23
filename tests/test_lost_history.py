@@ -253,6 +253,18 @@ class LostHistoryTests(unittest.TestCase):
         self.nights(1, 2)
         self.assert_said(False)
 
+    def test_history_switched_on_right_after_the_update_is_a_first_start(self) -> None:
+        """The older status files say History, but the database that the backup job made was never used."""
+        HistoryStore(str(self.db))
+        self.nights(-2)
+        status = json.loads(self.archive.read_text())
+        status.pop("history_backup", None)
+        status["verified_full"] = {"created_at": (self.start - timedelta(days=2)).isoformat()}
+        self.archive.write_text(json.dumps(status))
+        store = self.history()
+        self.assertIs(store.quarantine_recovery_status()["history_recovery_required"], False)
+        self.assertIsNone(lost_history.known_loss(store, self.settings))
+
     def test_an_older_record_is_checked_before_a_loss_right_after_the_update_counts(self) -> None:
         self.history()
         self.nights(-3, -2)
