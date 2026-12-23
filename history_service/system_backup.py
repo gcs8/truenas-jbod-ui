@@ -99,10 +99,12 @@ from history_service.segment_catalog import (
     validate_segmented_manifest,
 )
 from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock, history_write_lock
+from history_service.recovery import end_pause_after_restore
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
     IMPORT_SEAL_PURPOSE,
+    SEGMENTED_CATALOG_NOT_SET_MESSAGE,
     WHOLE_IMPORT_JOURNAL_VERSION,
     ImportRollbackIncompleteError,
     file_matches as restore_file_matches,
@@ -375,10 +377,6 @@ PASSPHRASE_REQUIRED_MESSAGE = "This backup is encrypted. Enter its passphrase to
 EXPORT_PASSPHRASE_REQUIRED_MESSAGE = "Enter a passphrase to encrypt this backup."
 WRONG_PASSPHRASE_MESSAGE = (
     "The backup could not be decrypted. Check the passphrase and try again."
-)
-SEGMENTED_CATALOG_NOT_SET_MESSAGE = (
-    "This backup contains segmented history but HISTORY_SEGMENT_CATALOG_PATH is not "
-    "set on this deployment."
 )
 V1_HISTORY_ON_SEGMENTED_MESSAGE = (
     "This history backup is in the old single-file format. This deployment uses "
@@ -3502,11 +3500,12 @@ class SystemBackupService:
         read now hash to the same value, the history databases already passed
         ``PRAGMA quick_check`` and it is not repeated; any mismatch runs it again.
         """
-        return self._import_parsed_bundle(
+        # Last, when no lock, journal or rollback of this restore is left (#2096).
+        return end_pause_after_restore(self.store, self._import_parsed_bundle(
             self._read_archive_file(Path(archive_path), passphrase=passphrase),
             expected_encrypted=expected_encrypted,
             preflighted_archive_sha256=preflighted_archive_sha256,
-        )
+        ))
 
     def _import_parsed_bundle(
         self,

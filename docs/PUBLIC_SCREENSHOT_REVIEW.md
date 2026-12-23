@@ -1,20 +1,20 @@
 # Public screenshot exact-byte review
 
-The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/50805634500) checked out `8881145bb11514e206c76c6cf8097a9c41e573e8` and captured each image twice with the pinned Playwright 1.65.2 Linux image, a 1920 × 1080 viewport and reduced motion. Chromium reported Liberation Sans and WenQuanYi Zen Hei Mono. For each image the two captures, download, docs copy and wiki copy are byte-identical.
+The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51255112841) checked out `d427e02ca17d4606a9ccdc52069ed8ffc34d18c7` and captured each image twice with the pinned Playwright 1.65.2 Linux image, a 1920 × 1080 viewport and reduced motion. Chromium reported Liberation Sans and WenQuanYi Zen Hei Mono. For each image the two captures, download, docs copy and wiki copy are byte-identical.
 
-Source revision: `1873e95756b9a04c38420116331b082181d1e908`
+Source revision: `8dcb7869742fe5d36638292575955a69a04a5b1b`
 
-Source artifact SHA-256: `37056d77193196821157c2f7ae99efa7d232c99718179e59f891cfc535997070`
+Source artifact SHA-256: `dbfc7e2ebdfd418b50bfc4d7f093c85c6d5d2579ff583c81c35a8197ad1b994f`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
-| `public-demo-overview.png` | 1920 × 3945 | 1135162 | `ebd1461875fc2cd83f4f8aaf0501b90af34b5688bc98164d001c8a586904e848` | PASS |
-| `public-demo-history.png` | 1920 × 3779 | 982655 | `b03edc4b66900dab8a2705f7ff3adc9dedb5ab1aa8ea7a6da425df6b40ecc7aa` | PASS |
+| `public-demo-overview.png` | 1920 × 3990 | 1213468 | `9802cad73159de707c649b3f8a46690b12fc47045ab9ab886e5429875e00bd4c` | PASS |
+| `public-demo-history.png` | 1920 × 3779 | 1059344 | `080138e48dce7a7aabcd6666018bd96b02d0031d155a98db2d5d40ee4b8967e6` | PASS |
 
-Reviewed December 21, 2026. Both saved copies show `0.24.7`. Each image differs from v0.24.6 by 73 pixels in a 7 × 12 box at the last version digit. Both show synthetic identifiers and telemetry. No private addresses, paths or credentials are visible.
+Reviewed December 23, 2026, in full and section by section beside the v0.24.7 images. Both saved copies show `0.24.8`. Besides the version, the bays are taller (#2028). In the overview the parts below them move down by up to 45 pixels. Both show synthetic identifiers and telemetry. No private addresses, paths or credentials are visible.
 
-- **Overview:** The chassis shows bays 00 through 59. The details, controller trace and multipath panels agree on the selected bay, 57. The smaller labels use ellipses, and the larger cards show the selected disk and controller values. No panel is clipped.
-- **History:** The five temperature samples end at 30 C, matching slot 57. The weekly read and write deltas are legible even though the lifetime counter lines look flat at this scale. Timestamps and legends fit. These images do not test interaction.
+- **Overview:** The chassis shows bays 00 through 59, with 47 disks and 13 empty bays. The details, controller trace and multipath panels agree on the selected bay, 57. HBA 0 lists 28 active and 17 passive bays, HBA 1 lists 45. The 15 other bays, 13 empty ones and bays 58 and 59, are in the inventory map. Disk names in the bays end in an ellipsis, as before. No panel is clipped.
+- **History:** The five temperature samples end at 30 C, matching slot 57. The weekly read and write deltas are legible even though the lifetime counter lines look flat at this scale. The yearly rates match the lifetime values over 587 days. Timestamps and legends fit. These images do not test interaction.
 
 Final pixel verdict: `PASS`
 
