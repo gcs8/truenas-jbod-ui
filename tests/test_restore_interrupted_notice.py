@@ -586,6 +586,90 @@ class KilledRestoreTests(unittest.TestCase):
                     restore_marker.remove_abandoned_work_folders(target.config, target.history)
                     self.assertEqual(target.leftovers(), [])
 
+    def spoil_markers(self, target: Deployment, how: bytes | int | None) -> None:
+        for path in (target.config / restore_marker.NAME, target.history / restore_marker.NAME):
+            if how is None:
+                path.unlink()
+            elif isinstance(how, int):
+                path.chmod(how)
+            else:
+                path.write_bytes(how)
+
+    def test_a_damaged_marker_does_not_block_the_advised_restore(self) -> None:
+        # The kill leaves runtime-overrides.yaml and its kept copy as two names of one file.
+        for how in (b"", b'{"attempts": [{"id"', b'{"version": 99}', b'{"attempts": []}', 0, None):
+            for step in range(1, 10):
+                target = self.install("segmented")
+                self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                overrides = target.config / "runtime-overrides.yaml"
+                kept, = target.config.glob(".runtime-overrides.yaml.previous-*")
+                self.assertTrue(kept.samefile(overrides))
+                self.spoil_markers(target, how)
+                # Every change up to the separation and just after it. Once is enough for the last variants.
+                name = self.killed(target, "segmented", step) if how == b"" else None
+                with self.subTest(marker=how, step=step, before=name):
+                    self.assertIn("seconds: 61", kept.read_text())
+                    if name is not None:
+                        # A damaged marker can't name the kept files, so only the advice counts here.
+                        advice = self.follow(target, "segmented", self.notices(target)["admin"] or "")
+                        self.assertIn(advice, ("command", "restored again"))
+                    if name is None and how != b"" or name is not None and advice == "command":
+                        self.restore(target, "segmented")
+                    self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                    self.assertEqual(set(self.notices(target).values()), {None})
+                    self.assertIn("seconds: 61", kept.read_text())
+                if name is None:
+                    break
+
+    def test_a_foreign_hard_link_is_named_and_left_alone(self) -> None:
+        for place in ("config/.runtime-overrides.yaml.previous-mine", "work/mine.yaml"):
+            with self.subTest(place=place):
+                target = self.install("segmented")
+                self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                overrides, foreign = target.config / "runtime-overrides.yaml", target.root / place
+                os.link(overrides, foreign)
+                self.spoil_markers(target, b"")
+                said = f"{overrides} has a second name (a hard link): "
+                said += str(foreign) if foreign.parent == target.config else "in another folder"
+                with self.assertRaisesRegex(ValueError, f"{re.escape(said)}.*Nothing was changed"):
+                    self.restore(target, "segmented")
+                self.assertTrue(foreign.samefile(overrides))
+                self.assertEqual(overrides.stat().st_nlink, 2)
+                self.assertIn("A restore was interrupted", self.notices(target)["admin"] or "")
+                foreign.unlink()
+                self.restore(target, "segmented")
+                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+    def test_a_damaged_marker_does_not_keep_old_restore_records(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",)))
+        self.spoil_markers(target, b"")
+        self.restore(target, "segmented")
+        # The one that was just being deleted lies in a folder that only the recovery command reports.
+        left = [name for name in target.leftovers() if "import-seal" in name and "-retired-" not in name]
+        self.assertEqual(left, [])
+
+    def test_a_read_only_history_folder_shows_the_notice_and_its_own_problem(self) -> None:
+        from history_service import main
+
+        target = self.install("ordinary")
+        self.assertIsNotNone(self.killed(target, "ordinary settings", ".runtime-overrides.yaml.restore-"))
+        before = sorted(target.root.rglob("*"))
+        target.history.chmod(0o555)
+        self.addCleanup(target.history.chmod, 0o755)
+        problem = "Cannot write to the history folder."
+        with (patch.object(main, "store", None), patch.object(main, "collector", None),
+              patch.object(main, "startup_failure_reason", problem)):
+            health = asyncio.run(main.healthz())
+            page = asyncio.run(main._refuse_while_storage_is_unavailable(
+                SimpleNamespace(url=SimpleNamespace(path="/")), Mock()))
+        for response in (health, page):
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("A restore was interrupted", response.body.decode())
+            self.assertIn(problem, response.body.decode())
+        self.assertIn("A restore was interrupted", restore_marker.notice("admin", target.config, target.history) or "")
+        self.assertEqual(sorted(target.root.rglob("*")), before)
+
     def test_history_that_is_already_open_closes_and_opens_again(self) -> None:
         reads = ("counts", "estimated_counts", "list_scopes")
         for kind in ("ordinary", "segmented"):

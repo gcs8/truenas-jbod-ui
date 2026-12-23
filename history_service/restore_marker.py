@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from history_service import restore_remainders, work_folders
-from history_service.config import get_history_settings
+from history_service.config import HistorySettings
 from history_service.segment_catalog import activation_pending_path, path_entry_exists
 from history_service.startup import recovery_command
 
@@ -186,8 +186,9 @@ def earlier_files(attempts: Iterable[Attempt]) -> list[Path]:
     kept: dict[Path, list[Path]] = {}
     for attempt in attempts:
         for target in attempt.targets:
-            if path_entry_exists(previous := sibling(target, "previous", attempt.id)):
-                kept.setdefault(target, [previous])
+            with suppress(OSError):
+                if path_entry_exists(previous := sibling(target, "previous", attempt.id)):
+                    kept.setdefault(target, [previous])
         with suppress(OSError):
             if attempt.history in attempt.targets and (copies := _history_copies(attempt)):
                 kept.setdefault(attempt.history, copies)
@@ -214,9 +215,9 @@ def describe(
     if role == "ui":
         steps = "Open Admin and follow the steps it shows."  # Only Admin sees History's journal.
     else:
-        steps = (recovery_steps(history, segments) if history else None) or (
-            "Restore the same backup again." if role == "admin" else "Open Admin and restore the same backup again."
-        )
+        steps = "Restore the same backup again." if role == "admin" else "Open Admin and restore the same backup again."
+        with suppress(OSError):
+            steps = (recovery_steps(history, segments) if history else None) or steps
     when = f" ({attempts[0].started_at})" if attempts else ""
     kept = earlier_files(attempts)
     listed = ", ".join(map(str, kept[:MAX_LISTED_FILES]))
@@ -227,8 +228,18 @@ def describe(
     elif kept:
         files = f"Earlier files are kept until then: {listed}."
     else:
-        files = "No earlier file had been set aside." if attempts else "Which earlier files were kept is not known."
+        files = "That restore had not set aside any earlier file." if attempts else "Which earlier files were kept is not known."
     return f"{SUMMARY}{when}. Settings and history can be a mix of old and new. {steps} {files}"
+
+
+def history_paths() -> tuple[Path, Path | None]:
+    """The configured database and segments folder. ``get_history_settings`` would also create folders."""
+    fields = {"sqlite_path": "HISTORY_SQLITE_PATH", "segment_catalog_path": "HISTORY_SEGMENT_CATALOG_PATH"}
+    settings = HistorySettings.model_validate(
+        {field: value for field, name in fields.items() if (value := (os.getenv(name) or "").strip())}
+    )
+    catalog = settings.segment_catalog_path
+    return Path(settings.sqlite_path), Path(catalog).parent if catalog else None
 
 
 def notice(role: Literal["admin", "ui", "history"], *folders: Path) -> str | None:
@@ -240,9 +251,7 @@ def notice(role: Literal["admin", "ui", "history"], *folders: Path) -> str | Non
     if role == "ui":
         return describe(attempts, role)
     # The configured paths, not the marker's: that can be damaged or about something else.
-    settings = get_history_settings()
-    catalog = settings.segment_catalog_path
-    return describe(attempts, role, Path(settings.sqlite_path), Path(catalog).parent if catalog else None)
+    return describe(attempts, role, *history_paths())
 
 
 def page(text: str) -> str:
@@ -334,17 +343,39 @@ def _write(folder: Path, descriptor: int, attempts: Sequence[Attempt]) -> None:
         raise
 
 
-def _separate(kept: Path, target: Path) -> None:
-    """Give the kept earlier copy its own file while it is still a second name of ``target``.
-
-    A segmented restore refuses a file with two names.
-    """
+def _second_names(target: Path) -> list[Path] | None:
+    """Other names of the file ``target`` in its folder. None if it has no second name anywhere."""
     try:
-        metadata = kept.lstat()
-        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(metadata, target.lstat()):
-            return
-    except FileNotFoundError:
-        return
+        metadata = target.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink < 2:
+        return None
+    return sorted(path for path in target.parent.iterdir()
+                  if path != target and os.path.samestat(path.lstat(), metadata))
+
+
+def _require_one_name(target: Path) -> None:
+    """A segmented restore refuses a file with two names. Say so before anything changes."""
+    if (names := _second_names(target)) is not None:
+        where = ", ".join(map(str, names)) or "in another folder"
+        raise ValueError(f"{target} has a second name (a hard link): {where}. Remove the second name or make it a "
+                         "copy, then try again. Nothing was changed.")
+
+
+def _separate(target: Path) -> None:
+    """Give a kept earlier copy its own file while it is still a second name of ``target``.
+
+    The disk says which ones are, not the marker: that can be damaged or gone.
+    """
+    ours = re.compile(re.escape(f".{target.name}.previous-") + _ID.pattern)
+    for kept in _second_names(target) or ():
+        if ours.fullmatch(kept.name):
+            _make_copy(kept)
+
+
+def _make_copy(kept: Path) -> None:
+    metadata = kept.lstat()
     copy = kept.with_name(f"{kept.name}.next-{uuid.uuid4().hex}")
     try:
         with (kept.open("rb") as source,
@@ -506,11 +537,13 @@ class RestoreMarker:
                     f"Admin can't write to {folder} ({error.strerror}), so an interrupted restore would go unnoticed. "
                     "Check the folder's owner and free space. Nothing was changed."
                 ) from error
-        for earlier in self.earlier:
-            # Without a journal these only stand in the way of the next recovery.
-            _remove_named({target.parent for target in self.targets}, earlier.id, ("-import-seal-",))
-            for target in self.targets:
-                _separate(sibling(target, "previous", earlier.id), target)
+        # Without a journal these only stand in the way of the next recovery. A damaged marker has no ID.
+        for key in [earlier.id for earlier in self.earlier] or (["-import-seal-"] if self.interrupted else []):
+            _remove_named({target.parent for target in self.targets}, key, ("-import-seal-",))
+        for target in self.targets:
+            _separate(target)
+            if self.segments is not None and self.history in self.targets:
+                _require_one_name(target)
 
     def _put(self, folder: Path, attempts: Sequence[Attempt]) -> None:
         descriptor = self._claims.pop(folder) if folder in self._claims else _claim(folder, wait=True)

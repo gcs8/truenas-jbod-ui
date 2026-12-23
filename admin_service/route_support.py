@@ -638,7 +638,7 @@ def interrupted_restore_notice() -> str | None:
 
 
 def _restore_marker_folders() -> tuple[Path, Path]:
-    return restore_marker.config_folder(), Path(get_history_settings().sqlite_path).parent
+    return restore_marker.config_folder(), restore_marker.history_paths()[0].parent
 
 
 def clean_up_after_killed_jobs() -> None:

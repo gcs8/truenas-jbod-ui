@@ -528,9 +528,10 @@ app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
 
 def interrupted_restore_reason() -> str | None:
     """What to do about an interrupted restore, also one since this process started (#1967)."""
+    same = str(startup_failure_reason).startswith(restore_marker.SUMMARY)
     if interrupted := restore_marker.notice("history", _configured_history_directory()):
-        return interrupted
-    if str(startup_failure_reason).startswith(restore_marker.SUMMARY):
+        return interrupted if same or not startup_failure_reason else f"{interrupted} {startup_failure_reason}"
+    if same:
         return restore_marker.REPAIRED
     return None
 
