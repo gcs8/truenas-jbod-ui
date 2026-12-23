@@ -5,6 +5,7 @@ import base64
 import io
 import hashlib
 import json
+import logging
 import re
 import time
 import zipfile
@@ -29,7 +30,11 @@ from app.metrics import (
 )
 from app.models.domain import InventorySnapshot, SasFabricSnapshot, StorageViewRuntimePayload
 from app.perf import add_perf_metadata, perf_stage
-from app.services.history_backend import HistoryBackendClient
+from app.services.history_backend import (
+    HISTORY_BACKEND_FAILURE_DETAIL,
+    HistoryBackendClient,
+    HistoryBackendError,
+)
 from app.services.snapshot_redaction import (
     FQDN_CONTINUATION_PATTERN as FQDN_CONTINUATION_PATTERN,
     IP_ADDRESS_PATTERN as IP_ADDRESS_PATTERN,
@@ -45,6 +50,7 @@ from history_service.operation_bounds import (
 )
 
 
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 DEFAULT_EXPORT_SIZE_LIMIT_BYTES = 24 * 1024 * 1024
@@ -84,6 +90,7 @@ ROLLUP_INTERVAL_CHOICES_SECONDS = (
     604800,
 )
 TEMPERATURE_METRIC_NAMES = {"temperature_c"}
+HISTORY_UNAVAILABLE_COPY_NOTE = "History was unavailable when this copy was saved, so it has no samples or events."
 
 
 @dataclass(slots=True)
@@ -1136,6 +1143,8 @@ class SnapshotExportService:
             "downsampling_label": downsampling_meta["label"], "downsampling_note": downsampling_meta["note"],
             "history_coverage": downsampling_meta["coverage"], "history_coverage_note": downsampling_meta["coverage_note"],
         }
+        if history_cache_for_export and not history_available:
+            export_meta["history_coverage_note"] = HISTORY_UNAVAILABLE_COPY_NOTE
         history_summary = {
             "counts": {
                 "tracked_slots": tracked_slots, "metric_sample_count": metric_sample_count,
@@ -1595,20 +1604,23 @@ class SnapshotExportService:
             snapshot_export_history_cache_key=history_cache_key[:12],
             snapshot_export_history_cache_entries=len(self._history_cache),
         )
+
+        def unavailable(detail: str) -> dict[str, dict[str, Any]]:
+            return {
+                self._build_history_cache_key(system_id, enclosure_id, slot_number): self._build_unavailable_history_payload(
+                    slot=slot_number,
+                    system_id=system_id,
+                    enclosure_id=enclosure_id,
+                    detail=detail,
+                )
+                for slot_number in slot_numbers
+            }
+
         get_status = getattr(self.history_backend, "get_status", None)
         if callable(get_status):
             status = await get_status()
             if not status.get("available"):
-                detail = status.get("detail") or "History backend is unavailable."
-                return {
-                    self._build_history_cache_key(system_id, enclosure_id, slot.slot): self._build_unavailable_history_payload(
-                        slot=slot.slot,
-                        system_id=system_id,
-                        enclosure_id=enclosure_id,
-                        detail=detail,
-                    )
-                    for slot in snapshot.slots
-                }
+                return unavailable(status.get("detail") or "History backend is unavailable.")
 
         scope_arguments: dict[str, Any] = {
             "system_id": system_id,
@@ -1625,7 +1637,11 @@ class SnapshotExportService:
                 event_limit=11,
                 metric_limit=15,
             )
-        scope_history = await self.history_backend.get_scope_history(**scope_arguments)
+        try:
+            scope_history = await self.history_backend.get_scope_history(**scope_arguments)
+        except HistoryBackendError as exc:
+            self._log_history_read_failure(exc)
+            return unavailable(HISTORY_BACKEND_FAILURE_DETAIL)
         payload = {
             self._build_history_cache_key(system_id, enclosure_id, slot_number): scope_history.get(
                 slot_number,
@@ -1638,8 +1654,9 @@ class SnapshotExportService:
             )
             for slot_number in slot_numbers
         }
-        payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
-        self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
+        if all(history.get("available", True) for history in payload.values()):
+            payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
+            self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
         add_perf_metadata(snapshot_export_history_cache_entries=len(self._history_cache))
         return payload
 
@@ -1650,6 +1667,8 @@ class SnapshotExportService:
         history_window_hours: int | None,
         _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
+        if not self.history_backend.configured:
+            return {}
         if hasattr(self.history_backend, "get_scopes_history") and snapshots_by_enclosure:
             window_hours = history_window_hours if isinstance(history_window_hours, int) else 8760
             window_hours = max(1, min(8760, window_hours))
@@ -1797,8 +1816,9 @@ class SnapshotExportService:
                     for display_slot in all_display_targets.get((history_enclosure_id, slot_number), []):
                         cache_slot = display_slot if str(history_enclosure_id).startswith("storage-view:") else slot_number
                         payload[self._build_history_cache_key(system_id, history_enclosure_id, cache_slot)] = history_payload
-            payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
-            self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
+            if all(history.get("available", True) for history in payload.values()):
+                payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
+                self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
             return payload
         for runtime_view in storage_view_runtime.views:
             display_slot_by_target: dict[tuple[str | None, int], list[int]] = {}
@@ -1847,6 +1867,7 @@ class SnapshotExportService:
         event_limit: int,
         metric_limit: int,
     ) -> list[dict[str, Any]]:
+        """Read the scopes in batches; bays of a batch that History refuses are marked unavailable."""
         scope_payloads: list[dict[str, Any]] = []
         for batch in self._history_scope_batches(
             scopes=scopes,
@@ -1855,13 +1876,18 @@ class SnapshotExportService:
             event_limit=event_limit,
             metric_limit=metric_limit,
         ):
-            response = await self.history_backend.get_scopes_history(
-                scopes=batch,
-                since=self._history_since_for_window(window_hours),
-                metrics=metrics,
-                event_limit=event_limit,
-                metric_limit=metric_limit,
-            )
+            try:
+                response = await self.history_backend.get_scopes_history(
+                    scopes=batch,
+                    since=self._history_since_for_window(window_hours),
+                    metrics=metrics,
+                    event_limit=event_limit,
+                    metric_limit=metric_limit,
+                )
+            except HistoryBackendError as exc:
+                self._log_history_read_failure(exc)
+                scope_payloads.extend(self._unavailable_scope_payload(scope) for scope in batch)
+                continue
             response_scopes = response.get("scopes", [])
             if isinstance(response_scopes, list):
                 scope_payloads.extend(
@@ -1870,6 +1896,31 @@ class SnapshotExportService:
                     if isinstance(scope_payload, dict)
                 )
         return scope_payloads
+
+    @staticmethod
+    def _log_history_read_failure(exc: HistoryBackendError) -> None:
+        # The message can name private addresses; the class and status cannot.
+        logger.warning(
+            "Snapshot export continues without some history: %s (HTTP %s).",
+            type(exc).__name__,
+            getattr(exc, "status_code", None) or "none",
+        )
+
+    @classmethod
+    def _unavailable_scope_payload(cls, scope: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "system_id": scope["system_id"],
+            "enclosure_id": scope["enclosure_id"],
+            "histories": {
+                str(slot): cls._build_unavailable_history_payload(
+                    slot=slot,
+                    system_id=scope["system_id"],
+                    enclosure_id=scope["enclosure_id"],
+                    detail=HISTORY_BACKEND_FAILURE_DETAIL,
+                )
+                for slot in scope["slots"]
+            },
+        }
 
     @staticmethod
     def _history_scope_batches(

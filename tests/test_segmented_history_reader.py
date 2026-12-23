@@ -885,13 +885,15 @@ class SegmentedHistoryReaderCliTests(unittest.TestCase):
     def test_scope_history_stops_opening_older_segments_when_all_quotas_fill(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
-            observed_at = datetime.now(timezone.utc).isoformat()
+            now = datetime.now(timezone.utc)
             paths = [root / "hot.sqlite3", root / "segment-0001.sqlite3", root / "segment-0002.sqlite3"]
             for index, path in enumerate(paths, start=1):
+                observed_at = (now - timedelta(minutes=index)).isoformat()
                 self._create_database(path, [(index, observed_at)], [(index, observed_at, 30 + index)])
                 with sqlite3.connect(path) as connection:
                     connection.execute("UPDATE metric_samples SET metric_name = 'temperature_c'")
-            reader = SegmentedHistoryReader(hot_path=paths[0], segment_paths=paths[1:])
+            _write_covering_catalog(root / "catalog.json", paths[1:])
+            reader = SegmentedHistoryReader.from_catalog(hot_path=paths[0], catalog_path=root / "catalog.json")
             with patch.object(reader, "_query_connection", wraps=reader._query_connection) as query_connection:
                 histories = reader.list_scope_history(
                     "system-1",
