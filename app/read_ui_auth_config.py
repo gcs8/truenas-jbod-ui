@@ -18,7 +18,7 @@ class ReadUiAuthSettings(BaseModel):
 
     public_origin: str | None = None
     auth_mode: Literal["network", "basic"] = "network"
-    # Main UI only: a display that refuses every change (#1786).
+    # A display that refuses every change (#1786). Only the main UI reads it, so it is not in AUTH_ENV_OVERRIDES.
     ui_read_only: bool = False
     auth_username: str | None = None
     auth_password: SecretStr | None = None
@@ -51,7 +51,6 @@ class ReadUiAuthSettings(BaseModel):
 AUTH_ENV_OVERRIDES = {
     "ADMIN_PUBLIC_ORIGIN": "public_origin",
     "ADMIN_AUTH_MODE": "auth_mode",
-    "UI_READ_ONLY": "ui_read_only",
     "ADMIN_AUTH_USERNAME": "auth_username",
     "ADMIN_AUTH_PASSWORD": "auth_password",
     "ADMIN_ALLOWED_HOSTS": "allowed_hosts",
@@ -78,6 +77,9 @@ def _parse_scalar(value: str):
 def load_read_ui_auth_settings() -> ReadUiAuthSettings:
     """Read only shared auth inputs; never initialize admin directories or services."""
     payload = {}
+    # Blank means off, also without Compose. Double quotes are allowed, as for the values below.
+    if read_only := os.getenv("UI_READ_ONLY", "").strip().strip('"'):
+        payload["ui_read_only"] = read_only
     for env_name, field_name in AUTH_ENV_OVERRIDES.items():
         raw_value = (
             load_secret_environment_value(env_name)
@@ -91,6 +93,7 @@ def load_read_ui_auth_settings() -> ReadUiAuthSettings:
                 else _parse_scalar(raw_value)
             )
     field_to_env = {field_name: env_name for env_name, field_name in AUTH_ENV_OVERRIDES.items()}
+    field_to_env["ui_read_only"] = "UI_READ_ONLY"
     try:
         return ReadUiAuthSettings.model_validate(payload)
     except ValidationError as exc:

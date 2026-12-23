@@ -90,7 +90,7 @@ def get_admin_settings() -> AdminSettings:
             if env_name in FILE_SECRET_ENV_OVERRIDES
             else os.getenv(env_name)
         )
-        if raw_value is None:
+        if raw_value is None or (field_name == "config_source" and not raw_value.strip()):
             continue
         if field_name in EXACT_TEXT_FIELDS:
             payload[field_name] = raw_value

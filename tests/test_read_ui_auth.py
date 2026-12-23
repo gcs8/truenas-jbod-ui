@@ -61,13 +61,53 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
                 get_admin_settings.cache_clear()
                 self.addCleanup(get_admin_settings.cache_clear)
                 admin = get_admin_settings()
-                for field in ReadUiAuthSettings.model_fields:
+                for field in set(ReadUiAuthSettings.model_fields) - {"ui_read_only"}:
                     self.assertEqual(getattr(shared, field), getattr(admin, field))
                 self.assertTrue(shared.ui_read_only)
                 self.assertEqual(shared.auth_username, "1234")
                 assert shared.auth_password is not None
                 self.assertEqual(shared.auth_password.get_secret_value(), "  synthetic-file-password  ")
                 self.assertTrue(Path(admin.host_prep_temp_dir).is_dir())
+
+    def test_each_service_reads_only_its_own_switch_and_blank_means_the_default(self):
+        """As ``env_file`` passes .env on: both services get both lines, with no Compose default in between."""
+        from admin_service import main as admin_main
+        from admin_service.config import get_admin_settings
+
+        self.addCleanup(get_admin_settings.cache_clear)
+
+        def start_ui():
+            return self.create_ui().state.operator_auth_settings.ui_read_only
+
+        def start_admin():
+            get_admin_settings.cache_clear()
+            admin_main.create_app()
+            return get_admin_settings().config_managed
+
+        # Setting, value, what the main UI and Admin then use. None: that service refuses to start.
+        cases = (
+            *(("UI_READ_ONLY", value, False, False) for value in ("", "  ", "false", "0")),
+            *(("UI_READ_ONLY", value, True, False) for value in ("true", "TRUE", "1", " yes ", '"true"')),
+            *(("UI_READ_ONLY", value, None, False) for value in ("maybe", "2")),
+            *(("ADMIN_CONFIG_SOURCE", value, False, False) for value in ("", "  ", "admin")),
+            ("ADMIN_CONFIG_SOURCE", "managed", False, True),
+            ("ADMIN_CONFIG_SOURCE", "git", False, None),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, value, *expected in cases:
+                environment = {
+                    name: value,
+                    "ADMIN_HOST_PREP_TEMP_DIR": temporary,
+                    "ADMIN_PUBLIC_ORIGIN": "https://admin.example.test",
+                }
+                for service, start, result in zip(("ui", "admin"), (start_ui, start_admin), expected):
+                    with self.subTest(service=service, setting=name, value=value), \
+                            patch.dict(os.environ, environment, clear=True):
+                        if result is None:
+                            with self.assertRaisesRegex(ValueError, f"{name} in .env must be"):
+                                start()
+                        else:
+                            self.assertIs(start(), result)
 
     def test_invalid_shared_auth_still_rejects_ui(self):
         cases = (
