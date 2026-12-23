@@ -40,6 +40,17 @@
     </div>
   </header>
 
+  {% if config_managed %}
+  <div id="managed-config-notice" class="status-banner is-warning" role="note">
+    This installation is managed outside Admin, so this page cannot change its settings.
+    Make changes where it is managed. Checks, exports and backups still work here.
+  </div>
+  {% elif unwritable_settings_folder %}
+  <div id="managed-config-notice" class="status-banner is-warning" role="note">
+    Admin cannot write to <code>{{ unwritable_settings_folder }}</code>, so settings kept there cannot be saved.
+    Make the folder writable for Admin. If something else supplies the settings, set <code>ADMIN_CONFIG_SOURCE=managed</code>.
+  </div>
+  {% endif %}
   <div id="admin-session-banner" class="status-banner hidden" role="alert" aria-live="assertive"></div>
 
   <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">Ready.</div>
@@ -289,7 +300,7 @@
           <p class="eyebrow">Systems</p>
           <h2>Add or edit a system</h2>
           <p class="panel-copy">
-            Fill in the steps below and press Save.
+            {% if config_managed %}You can read and check these settings here. Changes are not saved.{% else %}Fill in the steps below and press Save.{% endif %}
           </p>
         </div>
       </div>
@@ -940,7 +951,7 @@
             <button id="setup-create-button" class="button" type="button">Save system</button>
           </div>
           <p id="setup-result" class="subtle action-note">
-            Saved systems appear after the main UI next handles a page or API request.
+            {% if not config_managed %}Saved systems appear after the main UI next handles a page or API request.{% endif %}
           </p>
         </div>
 
@@ -1012,7 +1023,7 @@
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
             Copies this server keeps, here and on remote targets.
-            The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
+            The list shows the scheduler's settings. {% if not config_managed %}The editor saves to Admin's <code>config.yaml</code>.{% endif %}
             Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
           </p>

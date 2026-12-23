@@ -168,7 +168,7 @@ test("a readable unit beside an unreadable one is partial and names what was not
 
 test("control: a whole read keeps its counts, including known zeroes, and stays OK", () => {
   const page = loadCase("complete");
-  assert.equal(page.chip, "STORAGE OK");
+  assert.equal(page.chip, "STORAGE DATA LOADED");
   assert.deepEqual(page.summary, { controllers: "1", paths: "0", expanders: "0", enclosures: "0" });
   assert.match(textOf(page.map), /1 controller \/ 0 paths \/ 1 bay/);
   assert.match(textOf(loadCase("complete", "disk").map), /Controllers 1/);
@@ -324,7 +324,7 @@ const HEALTHY_SUMMARIES = {
 test("complete replies as mprutil prints them stay OK with their counts", () => {
   for (const [name, summary] of Object.entries(HEALTHY_SUMMARIES)) {
     const page = loadCase(name);
-    assert.equal(page.chip, "STORAGE OK", name);
+    assert.equal(page.chip, "STORAGE DATA LOADED", name);
     assert.equal(page.warnings, "", name);
     assert.doesNotMatch(page.status, /partial evidence/, name);
     assert.deepEqual(page.summary, summary, name);

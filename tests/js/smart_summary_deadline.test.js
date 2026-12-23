@@ -43,9 +43,11 @@ function load(names, bindings = {}) {
     renderDetail: () => {},
     refreshHeatmapTileOverlays: () => {},
     getSmartCacheKey: (slot) => `system|enc|${slot.slot}`,
+    getSelectedLiveSlot: () => null, waitMs: async () => {}, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
     ...bindings,
   });
-  const helpers = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartSummaryAgeMs", "isSmartEntryCurrent", "isSmartEntryInFlight"];
+  const helpers = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartSummaryAgeMs", "isSmartEntryCurrent", "isSmartEntryInFlight",
+    "smartEntryNeedsRead", "startSmartRead", "settleSmartRead", "busyReadRetryDelayMs", "retryBusyRead"];
   vm.runInContext([...new Set([...helpers, ...names])].map(functionSource).join("\n"), context, { filename: "app.js" });
   return context;
 }

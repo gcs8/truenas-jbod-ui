@@ -27,7 +27,7 @@
     hasHistoryCounterScaleDiscontinuity, summarizeHistoryCounterChanges, computeHistoryCounterAverage,
     formatHistoryWindowDelta, formatHistoryAverage, formatHistoryRateValue, historyMetricCard,
     buildHistorySummary, buildHistoryChartScale, buildHistoryRateSamples, buildHistoryChartPoints,
-    buildHistoryPointHoverMarkup,
+    buildHistoryPointHoverMarkup, normalizePersistedHistoryWindowHours,
   } = window.createHistoryViewHelpers({ formatMetricBytes, nullableMetricNumber, escapeHtml, formatTimestamp });
   const bootstrap = window.APP_BOOTSTRAP || {};
   const supportedRefreshIntervals = [15, 30, 60, 300];
@@ -44,6 +44,7 @@
   // Bounded retries of a read answered "still refreshing" (#1144); see retryBusyRead.
   const BUSY_READ_RETRY_LIMIT = 3;
   const BUSY_READ_RETRY_MAX_DELAY_MS = 10000;
+  const SMART_BUSY_PAUSE_MS = 60000;
   const SMART_PREFETCH_BATCH_CONCURRENCY = Math.max(1, Number(bootstrap.smartPrefetchBatchConcurrency) || 2);
   // A SMART summary read that has not answered by this deadline is aborted and
   // releases its bay (#1161). Storage Fabric uses the same deadline
@@ -651,6 +652,24 @@
       state.selectedSlot = null;
     }
     state.selectedStorageViewRuntimeId = "";
+  }
+
+  // A view slot is no bay number either. When the view loses the slot, the bay
+  // with the same number must not take its place (#2036).
+  function dropMissingSelection() {
+    if (state.selectedSlot === null) return;
+    const inView = Boolean(getSelectedStorageViewRuntime());
+    if (inView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : getSlotById(state.selectedSlot)) return;
+    state.selectedSlot = null;
+    state.history.panelRequestToken += 1;
+    Object.assign(state.history, { panelLoading: false, panelError: null, panelFreshness: null });
+  }
+
+  // The live bay behind the selection. In a view it is the bay that the slot is linked to, never the same number.
+  function getSelectedLiveSlot() {
+    return state.selectedStorageViewRuntimeId
+      ? getLiveBackedStorageViewSlot(getSelectedStorageViewRuntime(), getSelectedStorageViewRuntimeSlot(state.selectedSlot))
+      : getSlotById(state.selectedSlot);
   }
 
   function ensureStorageViewRuntimeSelection(preferVisible = false) {
@@ -3084,9 +3103,7 @@
       resetSasFabricData(!disksChanged);
     }
     pruneSmartSummaryCache();
-    if (state.selectedSlot !== null && !getSlotById(state.selectedSlot) && !getSelectedStorageViewRuntimeSlot(state.selectedSlot)) {
-      state.selectedSlot = null;
-    }
+    dropMissingSelection();
   }
 
   function pruneSmartSummaryCache() {
@@ -3449,6 +3466,7 @@
       nextPolicy.publicOrigin = retainedOrigin;
     }
     state.writePolicy = nextPolicy;
+    document.body?.classList?.toggle("read-only-display", nextPolicy.mode === "read_only");
     renderWritePolicyNotice();
     syncWritePolicyControls();
     if (typeof renderDiskInventorySyncControls === "function") {
@@ -3639,7 +3657,7 @@
   }
 
   function shouldQueueIdentifyVerify() {
-    if (state.snapshotMode || !state.snapshot) {
+    if (state.snapshotMode || !state.snapshot || state.writePolicy?.mode === "read_only") {
       return false;
     }
     if (currentPlatform() !== "quantastor") {
@@ -4353,7 +4371,8 @@
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
-    if (selectedStorageView && storageViewSlot) {
+    if (selectedStorageView) {
+      if (!storageViewSlot) return null;
       if (state.storageViewsOutdated && !getLiveBackedStorageViewSlot(selectedStorageView, storageViewSlot)) return null;
       if (selectedStorageView.source === "inventory_binding" && slotOccupancy(storageViewSlot) === "unknown") return null;
       const slot = buildStorageViewHistoryContextSlot(selectedStorageView, storageViewSlot);
@@ -4448,6 +4467,49 @@
     return Boolean(entry?.data) && !entry.transient && smartSummaryAgeMs(entry) <= SMART_SUMMARY_CACHE_TTL_MS;
   }
 
+  // A "still refreshing" answer is asked again after the server's Retry-After, not on every render.
+  function smartEntryNeedsRead(entry) {
+    return !isSmartEntryInFlight(entry) && !isSmartEntryCurrent(entry)
+      && !(entry?.transient && Date.now() < entry.retryNotBefore);
+  }
+
+  // The new owner of a read. `readAt` is when the shown reading was taken, `requestedAt` when it was last asked for.
+  function startSmartRead(cacheKey) {
+    const entry = state.smartSummaries[cacheKey];
+    const data = entry?.transient && !entry.readAt ? null : entry?.data || null;
+    const owner = {
+      loading: !data,
+      refreshing: Boolean(data),
+      data,
+      readAt: data ? entry.readAt : undefined,
+      requestedAt: Date.now(),
+      generation: state.smartSummaryGeneration,
+    };
+    state.smartSummaries[cacheKey] = owner;
+    return owner;
+  }
+
+  // Stores the outcome of a read, unless another read owns the disk by now. Only an
+  // answer is a reading (#1999): a failed read keeps the last one with its own time.
+  function settleSmartRead(cacheKey, owner, data, error = null, timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
+    if (state.smartSummaries[cacheKey] !== owner) return false;
+    const now = Date.now();
+    const failure = error ? smartSummaryFailureMessage(error, timeoutMs) : data ? null : "SMART prefetch returned no data for this slot.";
+    state.smartSummaries[cacheKey] = {
+      loading: false,
+      refreshing: false,
+      data: data || owner.data || { available: false, message: failure },
+      readAt: data ? now : owner.readAt,
+      requestedAt: now,
+      generation: owner.generation,
+      ...(failure && owner.data ? { keptAfter: failure } : {}),
+      ...(isSmartSummaryTimeout(error) ? { timedOut: true, timeoutMs } : {}),
+      ...(busyReadRetryDelayMs(error) === null ? {}
+        : { transient: true, retryNotBefore: now + Math.max(1000, error.retryAfterSeconds * 1000) }),
+    };
+    return true;
+  }
+
   // Each attempt gets its own native deadline: a hung read must not keep
   // ownership of its bay (#1161). Wall-clock steps do not end it early.
   function smartSummaryRequestSignal(timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
@@ -4487,14 +4549,7 @@
       if (!slot.device_name && !(Array.isArray(slot.smart_device_names) && slot.smart_device_names.length)) {
         return false;
       }
-      const entry = getSmartSummaryEntry(slot);
-      if (!entry) {
-        return true;
-      }
-      if (isSmartEntryCurrent(entry) && (entry.data || isSmartEntryInFlight(entry))) {
-        return false;
-      }
-      return !isSmartEntryInFlight(entry);
+      return smartEntryNeedsRead(getSmartSummaryEntry(slot));
     });
   }
 
@@ -4556,25 +4611,15 @@
     }, { isCurrent });
   }
 
-  function applySmartPrefetchPayload(slots, payload, outcome = {}) {
+  function applySmartPrefetchPayload(slots, payload, error = null) {
     const summaries = new Map((payload.summaries || []).map((item) => [item.slot, item.summary]));
     slots.forEach(({ slot, cacheKey, owner }) => {
-      if (state.smartSummaries[cacheKey] !== owner) return;
-      state.smartSummaries[cacheKey] = {
-        loading: false,
-        refreshing: false,
-        data: summaries.get(slot) || owner.data || { available: false, message: "SMART prefetch returned no data for this slot." },
-        requestedAt: Date.now(),
-        generation: owner.generation,
-        ...(outcome.timedOut ? { timedOut: true, timeoutMs: SMART_BATCH_REQUEST_TIMEOUT_MS } : {}),
-      };
+      settleSmartRead(cacheKey, owner, summaries.get(slot), error, SMART_BATCH_REQUEST_TIMEOUT_MS);
     });
   }
 
   function applySmartPrefetchError(slots, error) {
-    applySmartPrefetchPayload(slots, { summaries: slots.map(({ slot, owner }) => ({
-      slot, summary: owner.data || { available: false, message: smartSummaryFailureMessage(error, SMART_BATCH_REQUEST_TIMEOUT_MS) },
-    })) }, { timedOut: isSmartSummaryTimeout(error) });
+    applySmartPrefetchPayload(slots, {}, error);
   }
 
   function logSmartPrefetchFailure(message, error, options = {}) {
@@ -4592,115 +4637,95 @@
     console.error(message, error);
   }
 
-  async function runSmartPrefetch(runToken, scopeKey) {
-    if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
+  async function runSmartPrefetch(runToken, scopeKey, isLastAttempt = false) {
+    const isCurrent = () => runToken === state.smartPrefetchToken && scopeKey === state.smartPrefetchScopeKey;
+    if (!isCurrent()) {
       return;
     }
     state.smartPrefetchRunning = true;
     const slots = candidateSlotsForSmartPrefetch().map((slot) => ({ slot: slot.slot, cacheKey: getSmartCacheKey(slot), owner: null }));
-    const runIsCurrent = () => runToken === state.smartPrefetchToken && scopeKey === state.smartPrefetchScopeKey;
-    if (!slots.length) {
-      state.smartPrefetchRunning = false;
-      return;
-    }
+    const fail = (failedSlots, message, error) => {
+      logSmartPrefetchFailure(message, error, { fallback: busyReadRetryDelayMs(error) !== null });
+      applySmartPrefetchError(failedSlots, error);
+    };
 
     try {
       slots.forEach((slot) => {
-        const cacheKey = slot.cacheKey;
-        const existingEntry = state.smartSummaries[cacheKey];
-        state.smartSummaries[cacheKey] = {
-          loading: !existingEntry?.data,
-          refreshing: Boolean(existingEntry?.data),
-          data: existingEntry?.data || null,
-          requestedAt: Date.now(),
-          generation: state.smartSummaryGeneration,
-        };
-        slot.owner = state.smartSummaries[cacheKey];
+        slot.owner = startSmartRead(slot.cacheKey);
       });
-      updateSmartPrefetchViews();
+      if (slots.length) updateSmartPrefetchViews();
 
       const chunkedFetch = async () => {
-        const chunks = [];
+        const waiting = [];
         for (let index = 0; index < slots.length; index += SMART_PREFETCH_CHUNK_SIZE) {
-          chunks.push(slots.slice(index, index + SMART_PREFETCH_CHUNK_SIZE));
+          waiting.push(slots.slice(index, index + SMART_PREFETCH_CHUNK_SIZE));
         }
 
-        let nextChunkIndex = 0;
         const processNextChunk = async () => {
-          while (nextChunkIndex < chunks.length) {
-            if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-              return;
-            }
-            const chunk = chunks[nextChunkIndex];
-            nextChunkIndex += 1;
+          while (waiting.length && isCurrent()) {
+            const chunk = waiting.shift();
             try {
-              const payload = await requestSmartBatchForSlots(chunk, runIsCurrent);
-              if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-                return;
-              }
+              const payload = await requestSmartBatchForSlots(chunk, isCurrent);
+              if (!isCurrent()) return;
               applySmartPrefetchPayload(chunk, payload);
             } catch (error) {
-              if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-                return;
-              }
-              logSmartPrefetchFailure("SMART prefetch failed", error);
-              applySmartPrefetchError(chunk, error);
+              if (!isCurrent()) return;
+              // A server that is still refreshing gives every other chunk the same answer: skip them.
+              const unsent = busyReadRetryDelayMs(error) === null ? [] : waiting.splice(0).flat();
+              fail([...chunk, ...unsent], "SMART prefetch failed", error);
             }
             updateSmartPrefetchViews();
           }
         };
 
-        const workerCount = Math.min(SMART_PREFETCH_BATCH_CONCURRENCY, chunks.length);
+        const workerCount = Math.min(SMART_PREFETCH_BATCH_CONCURRENCY, waiting.length);
         await Promise.all(Array.from({ length: workerCount }, () => processNextChunk()));
       };
 
-      const useSingleRequest = shouldUseSingleSmartPrefetchRequest(slots);
-      if (useSingleRequest) {
-        try {
-          const payload = await requestSmartBatchForSlots(slots, runIsCurrent);
-          if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-            return;
-          }
-          applySmartPrefetchPayload(slots, payload);
-          updateSmartPrefetchViews();
-        } catch (error) {
-          // An exhausted timeout retry must not start another round as chunks.
-          if (SMART_PREFETCH_STRATEGY === "single" || isSmartSummaryTimeout(error)) {
-            if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-              return;
-            }
-            logSmartPrefetchFailure("SMART prefetch single-request path failed", error);
-            applySmartPrefetchError(slots, error);
-            updateSmartPrefetchViews();
-          } else if (busyReadRetryDelayMs(error) !== null) {
-            // Still refreshing after its bounded retries: chunks would only
-            // repeat the same answer, so wait for the next prefetch (#1144).
-            if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-              return;
-            }
-            logSmartPrefetchFailure("SMART prefetch failed while the inventory refreshes", error, { fallback: true });
-            applySmartPrefetchError(slots, error);
-            updateSmartPrefetchViews();
-          } else {
-            logSmartPrefetchFailure("SMART prefetch single-request path failed; retrying chunked path", error, {
-              fallback: true,
-            });
-            await chunkedFetch();
-          }
-        }
-      } else {
+      if (!slots.length || !shouldUseSingleSmartPrefetchRequest(slots)) {
         await chunkedFetch();
+        return;
+      }
+      try {
+        const payload = await requestSmartBatchForSlots(slots, isCurrent);
+        if (!isCurrent()) return;
+        applySmartPrefetchPayload(slots, payload);
+        updateSmartPrefetchViews();
+      } catch (error) {
+        // Chunks must not repeat an exhausted timeout or a "still refreshing" answer (#1144).
+        if (SMART_PREFETCH_STRATEGY === "single" || isSmartSummaryTimeout(error) || busyReadRetryDelayMs(error) !== null) {
+          if (!isCurrent()) return;
+          fail(slots, "SMART prefetch single-request path failed", error);
+          updateSmartPrefetchViews();
+        } else {
+          logSmartPrefetchFailure("SMART prefetch single-request path failed; retrying chunked path", error, {
+            fallback: true,
+          });
+          await chunkedFetch();
+        }
       }
     } finally {
-      if (runToken === state.smartPrefetchToken && scopeKey === state.smartPrefetchScopeKey) {
+      if (isCurrent()) {
         state.smartPrefetchRunning = false;
-        if (candidateSlotsForSmartPrefetch().length) {
+        // Bays that were busy never start the next run themselves.
+        if (candidateSlotsForSmartPrefetch().some((slot) => !getSmartSummaryEntry(slot)?.transient)) {
           scheduleSmartPrefetch();
         } else {
           completeUiPerfSmart(scopeKey);
+          if (!isLastAttempt) readBusySmartLater((state.snapshot.slots || []).map(getSmartSummaryEntry), isCurrent, () => scheduleSmartPrefetch(true));
         }
       }
     }
+  }
+
+  // The next refresh, a click or a hover reads the disks that were busy. With
+  // automatic refresh off there may be none of these, so ask one more time after a longer pause.
+  function readBusySmartLater(entries, isCurrent, read) {
+    const busyUntil = entries.reduce((latest, entry) => (entry?.transient ? Math.max(latest, entry.retryNotBefore) : latest), 0);
+    if (!busyUntil) return;
+    window.setTimeout(() => {
+      if (!state.autoRefresh && isCurrent()) read();
+    }, Math.max(SMART_BUSY_PAUSE_MS, busyUntil - Date.now() + 1000));
   }
 
   function smartPrefetchPending() {
@@ -4740,7 +4765,7 @@
     return Promise.resolve();
   }
 
-  function scheduleSmartPrefetch() {
+  function scheduleSmartPrefetch(isLastAttempt = false) {
     if (state.snapshotMode) {
       return;
     }
@@ -4757,7 +4782,7 @@
     state.smartPrefetchScopeKey = scopeKey;
     state.smartPrefetchTimerId = window.setTimeout(() => {
       state.smartPrefetchTimerId = null;
-      void runSmartPrefetch(runToken, scopeKey);
+      void runSmartPrefetch(runToken, scopeKey, isLastAttempt);
     }, SMART_PREFETCH_DELAY_MS);
   }
 
@@ -6341,17 +6366,38 @@
     if (heatmapMetricNeedsHistory()) {
       void refreshHeatmapHistoryIfNeeded(false);
     }
-    const selectedView = getSelectedStorageViewRuntime();
-    if (!state.snapshotMode && selectedView && !isLiveStyledStorageView(selectedView)) {
-      (selectedView.slots || [])
-        .filter((slot) => slot.occupied || slot.device_name || slot.serial)
-        .slice(0, 32)
-        .forEach((slot) => {
-          void ensureStorageViewSmartSummary(selectedView, slot);
-        });
-    } else if (!state.snapshotMode && !selectedView) {
-      scheduleSmartPrefetch();
-    }
+    ensureHeatmapSmart();
+  }
+
+  // Live bays come from the shelf's batch. Slots that are no bay of the shelf on
+  // screen are read through their view, no more at once than a batch may read.
+  function ensureHeatmapSmart() {
+    if (!state.heatmap.enabled || state.snapshotMode) return;
+    const view = getSelectedStorageViewRuntime();
+    const slots = view?.slots || [];
+    const isLive = (slot) => Boolean(getLiveBackedStorageViewSlot(view, slot));
+    if (!view || slots.some(isLive)) scheduleSmartPrefetch();
+    if (view) void readStorageViewSmart(view, slots.filter((slot) => !isLive(slot)));
+  }
+
+  async function readStorageViewSmart(view, slots, isLastAttempt = false) {
+    if (state.smartViewRun?.view === view && !state.smartViewRun.done) return;
+    const run = state.smartViewRun = { view, done: false };
+    const isCurrent = () => state.smartViewRun === run && state.heatmap.enabled && getSelectedStorageViewRuntime() === view;
+    const entryOf = (slot) => state.smartSummaries[getStorageViewSmartCacheKey(view, slot)];
+    const waiting = slots.filter((slot) => getStorageViewSmartCacheKey(view, slot) && smartEntryNeedsRead(entryOf(slot)));
+    const readNext = async () => {
+      const slot = waiting.shift();
+      await ensureStorageViewSmartSummary(view, slot);
+      if (entryOf(slot)?.transient) waiting.length = 0;
+    };
+    // One slot goes first: a server that is still refreshing gives all of them the same answer.
+    if (waiting.length) await readNext();
+    await Promise.all(Array.from({ length: SMART_BATCH_REQUEST_MAX_CONCURRENCY }, async () => {
+      while (waiting.length && isCurrent()) await readNext();
+    }));
+    run.done = true;
+    if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true));
   }
 
   function buildStorageViewTooltipLines(slot, selectedView, smartEntry, heatmapContext = null) {
@@ -7575,16 +7621,6 @@
     return value === "zip" ? "zip" : value === "html" ? "html" : "auto";
   }
 
-  function normalizePersistedHistoryWindowHours(value, fallbackValue = DEFAULT_HISTORY_TIMEFRAME_HOURS) {
-    if (value === null || value === "all") {
-      return null;
-    }
-    const numericValue = Number(value);
-    return Number.isFinite(numericValue) && numericValue > 0
-      ? numericValue
-      : fallbackValue;
-  }
-
   function normalizePersistedIoChartMode(value) {
     return value === "average" ? "average" : "total";
   }
@@ -8220,7 +8256,7 @@
   function getSelectedHistorySmartEntry() {
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
-    if (selectedStorageView && storageViewSlot) {
+    if (selectedStorageView) {
       return {
         slotLike: storageViewSlot,
         smartEntry: getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot),
@@ -8853,6 +8889,7 @@
     const ledControlNote = (
       !slotLike?.led_supported
       && String(slotLike?.led_reason || "").trim()
+      && state.writePolicy?.mode !== "read_only"
     )
       ? String(slotLike.led_reason).trim()
       : null;
@@ -8874,11 +8911,14 @@
       : null;
     // While a "still refreshing" SMART read waits to retry (#1144).
     const retryNote = (smartEntry?.loading || smartEntry?.refreshing) ? smartEntry.retryNote : null;
-    // A refresh that missed its deadline keeps the last reading (#1161).
-    const staleTimeoutNote = smartEntry?.timedOut && smartEntry.data?.available !== false
-      ? `SMART did not answer within ${Math.round((smartEntry.timeoutMs ?? SMART_SUMMARY_REQUEST_TIMEOUT_MS) / 1000)} s; showing the last reading.`
+    // A failed read keeps the last reading (#1161). Say so, with the time of that reading.
+    const lastReading = smartEntry?.readAt ? `the reading from ${formatTimestamp(new Date(smartEntry.readAt).toISOString())}` : "the last reading";
+    const keptNote = smartEntry?.keptAfter && smartEntry.data?.available !== false
+      ? (smartEntry.timedOut
+        ? `SMART did not answer within ${Math.round((smartEntry.timeoutMs ?? SMART_SUMMARY_REQUEST_TIMEOUT_MS) / 1000)} s; showing ${lastReading}.`
+        : `SMART was not read again: ${smartEntry.keptAfter.replace(/[.\s]*$/, "")}. Showing ${lastReading}.`)
       : null;
-    return [retryNote, staleTimeoutNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
+    return [retryNote, keptNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
   }
 
   // A SMART read that missed its deadline shows as unavailable with a Retry
@@ -9848,6 +9888,15 @@
     };
   }
 
+  // Without bays, only the sources can tell an empty system from one that was not read (#2070).
+  function unreadDisksText(snapshot) {
+    if (snapshot.slots?.length || snapshot.layout_slot_count) return null;
+    const failed = Object.values(snapshot.sources || {}).some((source) => source.enabled && !source.ok && !source.required_ok);
+    if (!failed && snapshot.platform_context?.topology_complete !== false) return null;
+    const place = snapshot.selected_system_platform === "proxmox" && snapshot.selected_enclosure_id ? "node" : "system";
+    return `The disks of this ${place} couldn't be read. Warnings below say why.`;
+  }
+
   function summarizeMappingHealth(slots, layoutSlotCount) {
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
     (Array.isArray(slots) ? slots : []).forEach((slot) => {
@@ -10001,6 +10050,7 @@
     return ({
       available: "Available",
       partial: "Some setup needed",
+      disabled: "Disabled",
       unavailable: "Unavailable",
       unsupported: "Not supported",
     })[String(status || "").toLowerCase()] || "Unknown";
@@ -10023,6 +10073,9 @@
       { label: "Locate light", aliases: ["identify", "identify_leds", "locate_light", "locate"], perView: true },
     ].map((definition) => {
       const capability = capabilityEntry(capabilities, definition.aliases);
+      if (capability && definition.perView && state.writePolicy?.mode === "read_only") {
+        return { ...definition, capability: { status: "disabled", summary: "Disabled on this installation" } };
+      }
       return {
         ...definition,
         capability: definition.perView ? locateCapabilityForView(capability, selectedView) : capability,
@@ -10053,7 +10106,8 @@
 
   function renderSummary() {
     const summary = state.snapshot.summary || {};
-    summaryDiskCount.textContent = String(summary.disk_count ?? 0);
+    const unreadText = unreadDisksText(state.snapshot);
+    summaryDiskCount.textContent = unreadText && !summary.disk_count ? "not read" : String(summary.disk_count ?? 0);
     summaryPoolCount.textContent = String(summary.pool_count ?? 0);
     summaryEnclosureCount.textContent = String(summary.enclosure_count ?? 0);
     if (summaryEnclosureSource) {
@@ -10066,8 +10120,8 @@
     const withheld = Boolean(selectedView && state.storageViewsOutdated
       && !(selectedView.slots?.length && selectedView.slots.every((slot) => getLiveBackedStorageViewSlot(selectedView, slot))));
     const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
-    const health = withheld
-      ? { headline: withheldStorageViewText(), tone: "unknown" }
+    const notRead = withheld ? withheldStorageViewText() : !selectedView && unreadText;
+    const health = notRead ? { headline: notRead, tone: "unknown" }
       : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
     if (mappingHealthSummary) {
       setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
@@ -10274,7 +10328,7 @@
 
   function latestSmartCacheRequestedAt() {
     return Object.values(state.smartSummaries || {}).reduce((latest, entry) => {
-      if (!entry?.data) {
+      if (!entry?.data || entry.transient) {
         return latest;
       }
       const requestedAt = Number(entry.requestedAt) || 0;
@@ -10811,6 +10865,7 @@
     state.storageViewsOutdated = false;
     state.storageViewsRuntimeLoading = false;
     pruneSmartSummaryCache();
+    dropMissingSelection();
     ensureStorageViewRuntimeSelection();
     // The old bay can still exist in the fabric after the selected view slot
     // moves or loses its mapping. Keep explicit path and node picks independent.
@@ -10889,6 +10944,7 @@
         if (selectedViewAtStart || state.selectedStorageViewRuntimeId) renderAll();
         else renderSelectors();
         if (replacingBays && !state.storageViewsOutdated && state.selectedStorageViewRuntimeId) ensureHeatmapData();
+        else if (!state.storageViewsRuntimeError && state.selectedStorageViewRuntimeId) ensureHeatmapSmart();
         renderStorageViewRuntimeStatus();
       }
     }
@@ -11123,12 +11179,7 @@
     if (writeBlockedByPolicy()) {
       return;
     }
-    const slot = state.selectedStorageViewRuntimeId
-      ? getLiveBackedStorageViewSlot(
-          getSelectedStorageViewRuntime(),
-          getSelectedStorageViewRuntimeSlot(state.selectedSlot),
-        )
-      : getSlotById(state.selectedSlot);
+    const slot = getSelectedLiveSlot();
     if (!slot) {
       reportStorageViewActionMismatch();
       return;
@@ -11671,12 +11722,7 @@
     if (writeBlockedByPolicy()) {
       return;
     }
-    const slot = state.selectedStorageViewRuntimeId
-      ? getLiveBackedStorageViewSlot(
-          getSelectedStorageViewRuntime(),
-          getSelectedStorageViewRuntimeSlot(state.selectedSlot),
-        )
-      : getSlotById(state.selectedSlot);
+    const slot = getSelectedLiveSlot();
     if (!slot) {
       reportStorageViewActionMismatch();
       return;
@@ -11738,12 +11784,7 @@
     if (writeBlockedByPolicy()) {
       return;
     }
-    const slot = state.selectedStorageViewRuntimeId
-      ? getLiveBackedStorageViewSlot(
-          getSelectedStorageViewRuntime(),
-          getSelectedStorageViewRuntimeSlot(state.selectedSlot),
-        )
-      : getSlotById(state.selectedSlot);
+    const slot = getSelectedLiveSlot();
     if (!slot) {
       reportStorageViewActionMismatch();
       return;
@@ -11958,7 +11999,7 @@
   }
 
   function prefillMapping() {
-    const slot = getSlotById(state.selectedSlot);
+    const slot = getSelectedLiveSlot();
     if (!slot) return;
     if (slot.mapping_supported === false) {
       setStatus(
@@ -12003,47 +12044,29 @@
     }
     const cacheKey = getSmartCacheKey(slot);
     if (!cacheKey) return;
-    const entry = state.smartSummaries[cacheKey];
-    if (isSmartEntryInFlight(entry) || isSmartEntryCurrent(entry)) {
+    if (!smartEntryNeedsRead(state.smartSummaries[cacheKey])) {
       refreshHoveredTooltip();
       return;
     }
 
-    const owner = state.smartSummaries[cacheKey] = {
-      loading: !entry?.data,
-      refreshing: Boolean(entry?.data),
-      data: entry?.data || null,
-      requestedAt: Date.now(),
-      generation: state.smartSummaryGeneration,
-    };
+    const owner = startSmartRead(cacheKey);
     refreshHoveredTooltip();
     try {
-      const payload = await sendScopedRequest(`/api/slots/${slot.slot}/smart`, { signal: smartSummaryRequestSignal() });
-      if (state.smartSummaries[cacheKey] !== owner) return;
-      state.smartSummaries[cacheKey] = {
-        loading: false,
-        refreshing: false,
-        data: payload,
-        requestedAt: Date.now(),
-        generation: state.smartSummaryGeneration,
-      };
+      const payload = await retryBusyRead(() => sendScopedRequest(`/api/slots/${slot.slot}/smart`, { signal: smartSummaryRequestSignal() }), {
+        isCurrent: () => state.smartSummaries[cacheKey] === owner,
+        onRetry: (attempt, delayMs) => {
+          owner.retryNote = busyReadRetryMessage(attempt, delayMs);
+          if (getSelectedLiveSlot()?.slot === slot.slot) renderDetail();
+          refreshHoveredTooltip();
+        },
+      });
+      if (!settleSmartRead(cacheKey, owner, payload)) return;
     } catch (error) {
-      if (state.smartSummaries[cacheKey] !== owner) return;
-      state.smartSummaries[cacheKey] = {
-        loading: false,
-        refreshing: false,
-        data: entry?.data || { available: false, message: smartSummaryFailureMessage(error) },
-        requestedAt: Date.now(),
-        generation: state.smartSummaryGeneration,
-        ...(isSmartSummaryTimeout(error) ? { timedOut: true } : {}),
-      };
+      if (!settleSmartRead(cacheKey, owner, null, error)) return;
     }
 
     // A saved chassis can number its bays differently.
-    const selectedLive = state.selectedStorageViewRuntimeId
-      ? getLiveBackedStorageViewSlot(getSelectedStorageViewRuntime(), getSelectedStorageViewRuntimeSlot(state.selectedSlot))?.slot
-      : state.selectedSlot;
-    if (selectedLive === slot.slot) {
+    if (getSelectedLiveSlot()?.slot === slot.slot) {
       renderDetail();
     }
     refreshHoveredTooltip();
@@ -12058,23 +12081,11 @@
     }
     const cacheKey = getStorageViewSmartCacheKey(view, slot);
     if (!cacheKey) return;
-    const entry = state.smartSummaries[cacheKey];
-    if (isSmartEntryInFlight(entry) || isSmartEntryCurrent(entry)) {
-      return;
-    }
-    // After a retryable answer the slot is read again once the server's
-    // Retry-After has passed, not on every render in between.
-    if (entry?.transient && Date.now() < entry.retryNotBefore) {
+    if (!smartEntryNeedsRead(state.smartSummaries[cacheKey])) {
       return;
     }
 
-    const owner = state.smartSummaries[cacheKey] = {
-      loading: !entry?.data,
-      refreshing: Boolean(entry?.data),
-      data: entry?.data || null,
-      requestedAt: Date.now(),
-      generation: state.smartSummaryGeneration,
-    };
+    const owner = startSmartRead(cacheKey);
     if (state.selectedStorageViewRuntimeId === view.id && state.hoveredSlot === slot.slot_index) {
       refreshHoveredTooltip();
     }
@@ -12090,7 +12101,8 @@
       // "still refreshing". Retry it like the page's other reads, showing
       // the wait, while this request still owns the slot (#1144).
       const payload = await retryBusyRead(() => fetchJson(scopedUrl, { signal: smartSummaryRequestSignal() }), {
-        isCurrent: () => state.smartSummaries[cacheKey] === owner && buildSelectionParams().toString() === requestScope,
+        isCurrent: () => state.smartSummaries[cacheKey] === owner && state.selectedStorageViewRuntimeId === view.id
+          && buildSelectionParams().toString() === requestScope,
         onRetry: (attempt, delayMs) => {
           owner.retryNote = busyReadRetryMessage(attempt, delayMs);
           if (state.selectedStorageViewRuntimeId !== view.id) return;
@@ -12098,27 +12110,9 @@
           if (state.hoveredSlot === slot.slot_index) refreshHoveredTooltip();
         },
       });
-      if (state.smartSummaries[cacheKey] !== owner) return;
-      state.smartSummaries[cacheKey] = {
-        loading: false,
-        refreshing: false,
-        data: payload,
-        requestedAt: Date.now(),
-        generation: state.smartSummaryGeneration,
-      };
+      if (!settleSmartRead(cacheKey, owner, payload)) return;
     } catch (error) {
-      if (state.smartSummaries[cacheKey] !== owner) return;
-      const retryDelayMs = busyReadRetryDelayMs(error);
-      state.smartSummaries[cacheKey] = {
-        loading: false,
-        refreshing: false,
-        data: entry?.data || { available: false, message: smartSummaryFailureMessage(error) },
-        requestedAt: Date.now(),
-        generation: state.smartSummaryGeneration,
-        ...(isSmartSummaryTimeout(error) ? { timedOut: true } : {}),
-        // A retryable answer is shown but is not the slot's SMART data.
-        ...(retryDelayMs === null ? {} : { transient: true, retryNotBefore: Date.now() + retryDelayMs }),
-      };
+      if (!settleSmartRead(cacheKey, owner, null, error)) return;
     }
 
     if (
@@ -12244,7 +12238,7 @@
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
-    void fetchStorageViewRuntime(true, false);
+    void fetchStorageViewRuntime(state.writePolicy?.mode !== "read_only", false);
   });
 
   bindDelegatedGridInteractions();
@@ -12338,7 +12332,8 @@
       }
       if (rawValue === currentValue) return;
       state.pendingDefaultSelection = false;
-      invalidateSmartRequests();
+      // A view keeps the bays on screen, so SMART reads that are waiting or running stay valid (#1999).
+      if (!rawValue.startsWith("view:")) invalidateSmartRequests();
       state.selectionEpoch = (state.selectionEpoch || 0) + 1;
       const previousEstimateBasisKey = snapshotExportEstimateBasisKey();
       closeEnclosureAliasEditor(false);
