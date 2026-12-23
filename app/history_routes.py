@@ -53,7 +53,7 @@ def _number_history_homes(payload: dict[str, Any], registry: Any) -> dict[str, A
     """Name the bays a followed disk was in by the numbers they print now (#2061).
 
     History keeps the number a bay printed when the row was written, and that
-    row stays as it is. A shelf whose layout isn't known keeps the stored one.
+    row stays as it is. A shelf whose own layout isn't known keeps the stored one.
     """
     disk_history = payload.get("disk_history")
     if not isinstance(disk_history, dict):
