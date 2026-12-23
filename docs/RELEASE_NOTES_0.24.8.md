@@ -2,7 +2,13 @@
 
 This release fixes wrong bay numbers, locate lights at the wrong bay, and backups that were deleted too early. Read the first section before you update. Three of the changes affect how you find a disk before you pull it.
 
-**Not tested on real hardware.** Every check so far used made-up data and simulated systems. Nobody has tried these changes on a real TrueNAS, QuantaStor, ESXi or UniFi system or on a real BMC. Always compare the serial number on the disk with the page before you pull it.
+**Don't share debug bundles for now.** A debug bundle can still contain real serial numbers, disk IDs and device names, even if **Remove disk serial numbers** is on. Bundles you have already shared can contain them, too. v0.24.7 has the same fault. Wait until this is fixed.
+
+**Nobody has tried the changes by hand on real hardware.** Nobody has pressed a locate light, looked at a Dell MD1280, pinned a certificate or run the new SCALE account check on a real system.
+
+This version has only read from real systems: TrueNAS CORE, TrueNAS SCALE, a Linux server, UniFi UNVR and UNVR Pro, QuantaStor through its API, and an ESXi host without StorCLI. It has not read from an ESXi host with StorCLI, a server's BMC or Proxmox.
+
+Always compare the serial number on the disk with the page before you pull it.
 
 ## Read this before you update
 
@@ -73,6 +79,7 @@ To go back, start the old image and restore that backup. There is no way to conv
 
 These are still open. All of them except #2077 are also in v0.24.7.
 
+- Debug bundles can contain real serial numbers. See the top of this page.
 - A failed disk is forgotten when its bay can't be read and History restarts. Health then says OK. [#2063](https://github.com/gcs8/truenas-jbod-ui/issues/2063)
 - A disk is not counted as failed if smartctl reports it only as text, such as `FAILED!`. The disk's own page shows the text. [#2072](https://github.com/gcs8/truenas-jbod-ui/issues/2072)
 - If the History folder is empty at a start, for example because its drive isn't mounted, the app starts a new History and doesn't say so. After a few nights the backup scheduler has replaced the good backups; the one-shot job keeps them. **Keep a full backup in a place that the app doesn't clean up, and look at the History page after every restart.** If the old readings are gone, turn off the backup scheduler first, then restore. [#2059](https://github.com/gcs8/truenas-jbod-ui/issues/2059)
