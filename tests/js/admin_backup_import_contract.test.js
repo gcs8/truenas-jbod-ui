@@ -245,6 +245,17 @@ test("restore reports set-aside damaged history files in result and banner", asy
   assert.equal(fixture.banners.at(-1).tone, "info");
 });
 
+test("restore says what is left to do when History stays paused", async () => {
+  const left = "History stays paused, because Admin could not delete /synthetic/history.db.collection-paused (Permission denied).";
+  const fixture = uploadFixture({
+    imported: () => jsonResponse(200, restoreResult({ restored_history_database: true, history_follow_up: left })),
+  });
+  await fixture.api.runImportBackup();
+  assert.ok(fixture.elements.backupImportResult.textContent.endsWith(` ${left}`));
+  assert.ok(fixture.banners.at(-1).message.endsWith(`. ${left}`));
+  assert.equal(fixture.banners.at(-1).tone, "warning");
+});
+
 test("a failed follow-up refresh cannot turn a decided restore into a failed apply", async () => {
   const fixture = uploadFixture({ refreshError: true });
   await fixture.api.runImportBackup();
@@ -367,7 +378,14 @@ for (const runtime of [
 }
 
 test("admin.js treats any unavailable runtime as unpaused restore and never hides restore controls", () => {
-  assert.match(SOURCE, /get restoreWithoutDocker\(\)\s*\{\s*return !this\.runtime\?\.available;\s*\}/);
+  const getter = SOURCE.match(/get restoreWithoutDocker\(\)\s*\{([^}]*)\}/)[1];
+  const unpaused = (runtime) => new Function(getter).call({ runtime });
+  assert.equal(unpaused(undefined), true);
+  assert.equal(unpaused({ available: false }), true);
+  assert.equal(unpaused({ available: true }), false);
+  assert.equal(unpaused({ available: true, can_pause_writers: true }), false);
+  // Docker answers, but neither the main UI nor History is there under its known name (#1861).
+  assert.equal(unpaused({ available: true, can_pause_writers: false }), true);
   assert.doesNotMatch(SOURCE, /restoreUnavailable/);
   assert.doesNotMatch(TEMPLATE, /backup-import-controls|backup-import-unavailable/);
   assert.match(TEMPLATE, /id="backup-import-note"/);

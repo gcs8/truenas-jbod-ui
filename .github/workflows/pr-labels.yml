@@ -1,39 +1,38 @@
 name: PR type labels
 
-# Applies the release-notes type label from the pull request title's
-# conventional prefix so `.github/release.yml` can categorize it. Runs in the
-# base branch context with the default token only; it never checks out or runs
-# pull request code and reads nothing but the event title and number.
+# Applies the release-notes type label from each pull request title's
+# conventional prefix so `.github/release.yml` can categorize it. It never runs
+# in a pull request: the repository's Actions policy allows
+# `pull_request_target` for `test-removal.yml` only, and a labeler on that
+# trigger ended in a startup failure on every pull request (#1915). It runs
+# from `main` with the default token, checks nothing out, and reads only
+# numbers, titles, labels and label times from the API.
 
 on:
-  # No `synchronize`: the job reads only the pull request title, so a new
-  # commit cannot change its result. Re-running it on every push produced a
-  # CANCELLED check that contributors read as a failure (#TBD).
-  pull_request_target:
-    types:
-      - opened
-      - edited
-      - reopened
+  push:
+    branches: [main]
+  schedule:
+    - cron: "13 * * * *"
+  workflow_dispatch:
 
 permissions:
   pull-requests: write
 
 concurrency:
-  group: pr-labels-${{ github.event.pull_request.number }}
+  group: pr-labels
   cancel-in-progress: false
 
 jobs:
   label:
-    name: Apply type label from title
+    name: Apply type labels from titles
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Derive and apply labels
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
 
@@ -42,15 +41,26 @@ jobs:
           # removed automatically, because maintainers also apply them by hand.
           type_labels=(enhancement bug performance documentation tests ci internal)
 
-          title="$PR_TITLE"
-          # Strip leading bracketed tags such as "[verified] fix: ...".
-          while [[ "$title" =~ ^[[:space:]]*\[[^]]*\][[:space:]]*(.*)$ ]]; do
-            title="${BASH_REMATCH[1]}"
-          done
+          contains() {
+            local needle="$1"; shift
+            local item
+            for item in "$@"; do
+              [[ "$item" == "$needle" ]] && return 0
+            done
+            return 1
+          }
 
-          declare -a want=()
-          conventional_pattern='^([a-z]+)(\(([^)]*)\))?(!)?:'
-          if [[ "$title" =~ $conventional_pattern ]]; then
+          # Sets `want` to the labels a title asks for; empty when it has no
+          # known conventional prefix.
+          labels_for_title() {
+            local title="$1" type scope bang
+            want=()
+            # Strip leading bracketed tags such as "[verified] fix: ...".
+            while [[ "$title" =~ ^[[:space:]]*\[[^]]*\][[:space:]]*(.*)$ ]]; do
+              title="${BASH_REMATCH[1]}"
+            done
+            conventional_pattern='^([a-z]+)(\(([^)]*)\))?(!)?:'
+            [[ "$title" =~ $conventional_pattern ]] || return 0
             type="${BASH_REMATCH[1]}"
             scope="${BASH_REMATCH[3]:-}"
             bang="${BASH_REMATCH[4]:-}"
@@ -63,10 +73,7 @@ jobs:
               ci) want+=(ci) ;;
               refactor|chore|build) want+=(internal) ;;
               security) want+=(security) ;;
-              *)
-                echo "Unknown conventional type '$type'; leaving labels unchanged."
-                exit 0
-                ;;
+              *) return 0 ;;
             esac
             if [[ "$scope" == "security" ]]; then
               want+=(security)
@@ -74,62 +81,70 @@ jobs:
             if [[ -n "$bang" ]]; then
               want+=(breaking)
             fi
-          else
-            echo "Title has no conventional prefix; leaving labels unchanged."
-            exit 0
-          fi
-
-          current_output="$(
-            gh api "repos/$GH_REPO/issues/$PR_NUMBER/labels?per_page=100" \
-              --paginate \
-              --jq '.[].name'
-          )"
-          current=()
-          if [[ -n "$current_output" ]]; then
-            mapfile -t current <<<"$current_output"
-          fi
-
-          contains() {
-            local needle="$1"; shift
-            local item
-            for item in "$@"; do
-              [[ "$item" == "$needle" ]] && return 0
-            done
-            return 1
           }
 
-          for label in "${want[@]}"; do
-            if ! contains "$label" "${current[@]}"; then
-              gh api --method POST "repos/$GH_REPO/issues/$PR_NUMBER/labels" \
-                --raw-field "labels[]=$label" >/dev/null
-            fi
-          done
-          for label in "${type_labels[@]}"; do
-            if contains "$label" "${current[@]}" && ! contains "$label" "${want[@]}"; then
-              gh api --method DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/$label" \
-                >/dev/null
-            fi
-          done
+          # The title decides, unless a type label was added or removed after
+          # the title last changed: then somebody chose the labels by hand.
+          title_decides() {
+            local events latest
+            events="$(
+              gh api "repos/$GH_REPO/issues/$1/events?per_page=100" --paginate --jq '
+                .[]
+                | if .event == "renamed" then [.created_at, "title"]
+                  elif (.event == "labeled" or .event == "unlabeled")
+                    and (.label.name | IN("enhancement", "bug", "performance", "documentation", "tests", "ci", "internal"))
+                  then [.created_at, "label"]
+                  else empty end
+                | @tsv'
+            )" || return 2
+            latest="$(sort <<<"$events" | tail -n 1)"
+            [[ "$latest" != *label ]]
+          }
 
-          final_output="$(
-            gh api "repos/$GH_REPO/issues/$PR_NUMBER/labels?per_page=100" \
-              --paginate \
-              --jq '.[].name'
+          label_pull_request() {
+            local number="$1" title="$3" label decides=0
+            local -a current=() want=() add=() remove=()
+            IFS=, read -r -a current <<<"$2"
+            labels_for_title "$title"
+            [[ ${#want[@]} -gt 0 ]] || return 0
+            for label in "${want[@]}"; do
+              contains "$label" "${current[@]}" || add+=("$label")
+            done
+            for label in "${type_labels[@]}"; do
+              if contains "$label" "${current[@]}" && ! contains "$label" "${want[@]}"; then
+                remove+=("$label")
+              fi
+            done
+            [[ $((${#add[@]} + ${#remove[@]})) -gt 0 ]] || return 0
+            title_decides "$number" || decides=$?
+            [[ "$decides" -ne 1 ]] || return 0
+            [[ "$decides" -eq 0 ]] || return 1
+            for label in "${add[@]}"; do
+              gh api --method POST "repos/$GH_REPO/issues/$number/labels" \
+                --raw-field "labels[]=$label" >/dev/null || return 1
+            done
+            for label in "${remove[@]}"; do
+              gh api --method DELETE "repos/$GH_REPO/issues/$number/labels/$label" \
+                >/dev/null || return 1
+            done
+            echo "#$number: added [${add[*]}], removed [${remove[*]}]"
+          }
+
+          # Open and merged pull requests among the 100 updated last. The label
+          # list is wrapped in commas so that it is never an empty field.
+          pull_requests="$(
+            gh api "repos/$GH_REPO/pulls?state=all&sort=updated&direction=desc&per_page=100" --jq '
+              .[]
+              | select(.state == "open" or .merged_at != null)
+              | [.number, "," + ([.labels[].name] | join(",")) + ",", .title]
+              | @tsv'
           )"
-          final=()
-          if [[ -n "$final_output" ]]; then
-            mapfile -t final <<<"$final_output"
-          fi
-          for label in "${want[@]}"; do
-            contains "$label" "${final[@]}" || {
-              echo "Required label was not applied: $label" >&2
-              exit 1
+          failed=0
+          while IFS=$'\t' read -r number labels title; do
+            [[ -n "$number" ]] || continue
+            label_pull_request "$number" "$labels" "$title" || {
+              echo "::error::Could not label pull request #$number"
+              failed=1
             }
-          done
-          for label in "${type_labels[@]}"; do
-            if contains "$label" "${final[@]}" && ! contains "$label" "${want[@]}"; then
-              echo "Obsolete type label remains: $label" >&2
-              exit 1
-            fi
-          done
-          echo "Applied: ${want[*]}"
+          done <<<"$pull_requests"
+          exit "$failed"

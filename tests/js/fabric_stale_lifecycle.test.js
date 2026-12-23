@@ -88,7 +88,7 @@ test("a second young stale-hit ages out with one local timer at the evidence dea
   ui.renderStatus();
   assert.equal(ui.timers.size, 1);
   ui.tick(105_000);
-  assert.match(ui.chip.textContent, /OK$/);
+  assert.match(ui.chip.textContent, /DATA LOADED$/);
   ui.tick(1);
   assert.match(ui.chip.textContent, /STALE$/);
   assert.equal(ui.status.dataset.tone, "error");
@@ -101,7 +101,7 @@ test("tolerated future skew schedules one check at the absolute age-out moment",
   const ui = lifecycle({ ageSeconds: -30 });
   ui.renderStatus();
   ui.tick(330_000);
-  assert.match(ui.chip.textContent, /OK$/);
+  assert.match(ui.chip.textContent, /DATA LOADED$/);
   assert.equal(ui.fired(), 0);
   ui.tick(1);
   assert.match(ui.chip.textContent, /STALE$/);
@@ -135,7 +135,7 @@ test("young persisted restore rearms the age check; ordinary pageshow does nothi
   ui.emit("pageshow", false);
   assert.equal(ui.timers.size, 0);
   ui.emit("pageshow");
-  assert.match(ui.chip.textContent, /OK$/);
+  assert.match(ui.chip.textContent, /DATA LOADED$/);
   ui.tick(60_001);
   assert.match(ui.chip.textContent, /STALE$/);
   assert.equal(ui.reads.length, 1);

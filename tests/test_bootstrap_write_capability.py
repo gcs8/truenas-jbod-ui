@@ -8,12 +8,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+import yaml
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 
 from admin_service.services.account_bootstrap import ServiceAccountBootstrapService
 from app import main, routes
-from app.config import HANodeConfig, SSHConfig, SystemConfig, TrueNASConfig
+from app.config import HANodeConfig, SSHConfig, SystemConfig, TrueNASConfig, load_settings
 from app.models.domain import (
     DiskInventorySyncMode, DiskInventorySyncRequest, DiskInventorySyncResult, InventorySnapshot, LedAction, LedRequest,
     MappingRequest, SlotView, SystemLocatorRequest, SystemSetupBootstrapRequest, SystemSetupRequest,
@@ -26,7 +27,7 @@ from app.services.credential_authority import (
 )
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import PRESERVE_SECRET_SENTINEL, SystemSetupService
-from app.services.truenas_ws import TrueNASAPIError
+from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
 from tests.account_bootstrap_fixture import FakeProbe, SYNTHETIC_PUBLIC_KEY
 from tests.test_background_refresh_busy_routes import FakeAppliance, SHELF, build_service
 
@@ -50,17 +51,105 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
         service.settings.config_file = self.config
         return service
 
+    def load_config(self, config=None, environment=None):
+        if config is not None:
+            Path(self.config).write_text(yaml.safe_dump(config), encoding="utf-8")
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": self.config}):
+            os.environ.pop("SSH_KNOWN_HOSTS_PATH", None)
+            os.environ.update(environment or {})
+            return load_settings()
+
+    async def test_setup_steps_of_a_new_system_use_the_file_it_gets_when_saved(self):
+        from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
+
+        derived, shared, env, own_a, own_b = (
+            str(Path(self.root) / name) for name in ("known_hosts", "shared", "env", "own-a", "own-b"))
+        app = create_app()
+        node_api = AsyncMock()
+        node_api.fetch_all.return_value = TrueNASRawData(
+            systems=[{"id": "node-a", "name": "Node"}], hw_enclosures=[{"id": "enc-a", "storageSystemId": "node-a"}],
+            enclosures=[], disks=[], pools=[], pool_devices=[], ha_groups=[], hw_disks=[],
+            disk_temperatures={}, smart_test_results=[])
+        node_api.fetch_network_ports.return_value = []
+        account = dict(platform="linux", bootstrap_user="root", bootstrap_password="fixture",
+                       service_public_key=SYNTHETIC_PUBLIC_KEY)
+
+        for name, top, file_a, file_b, environment, expected in (
+            ("neither", None, None, None, {}, derived),
+            ("default system has its own", None, own_a, None, {}, derived),
+            ("second system has its own", None, None, own_b, {}, derived),
+            ("shared file", shared, own_a, own_b, {}, shared),
+            ("environment", shared, own_a, None, {"SSH_KNOWN_HOSTS_PATH": env}, env),
+        ):
+            settings = self.load_config({"ssh": {"known_hosts_path": top}, "default_system_id": "a", "systems": [
+                {"id": "a", "ssh": {"host": "NAS-A.example.test", "known_hosts_path": file_a}},
+                {"id": "b", "ssh": {"host": "NAS-B.example.test", "known_hosts_path": file_b}},
+            ]}, environment)
+            # The last two are IDs of saved systems, typed for the new one.
+            for system_id, host in ((None, "nas-a.example.test"), (None, "new.example.test"),
+                                    ("a", "nas-a.example.test"), ("b", "new.example.test")):
+                draft = dict(system_id=system_id, new_system=True)
+                host_prep = Mock()
+                host_prep.install_package.return_value = {"ok": True}
+                host_prep.list_staged_packages.return_value = []
+
+                async def post(route, **payload):
+                    status, _, body = await invoke_asgi(
+                        app, "/api/admin/" + route, method="POST", origin=ADMIN_TEST_PUBLIC_ORIGIN,
+                        request_body=json.dumps(payload | draft).encode())
+                    return status, json.loads(body)
+
+                with (self.subTest(name, system_id=system_id, host=host),
+                      patch("admin_service.routes.reload_app_settings", return_value=settings),
+                      patch("admin_service.routes.ServiceAccountBootstrapService") as accounts,
+                      patch("admin_service.routes.get_esxi_host_prep_service", return_value=host_prep),
+                      patch("admin_service.routes.QuantastorRESTClient", return_value=node_api),
+                      patch("admin_service.route_support.SSHProbe", side_effect=OSError) as probe):
+                    accounts.return_value.preflight.return_value = {}
+                    accounts.return_value.bootstrap_service_account.return_value = {}
+                    replies = [
+                        await post("system-setup/preflight", host=host, **account),
+                        await post("system-setup/bootstrap", host=host, **account),
+                        await post("ssh-keys/trust-host", host=host, port=22, action="trust",
+                                   fingerprint="SHA256:" + "A" * 43),
+                        await post("esxi-host-prep/install", host=host, user="root", password="fixture",
+                                   upload_token="a" * 32),
+                        await post("system-setup/quantastor-nodes", truenas_host="https://vip.example.test",
+                                   api_user="admin", api_password="fixture", ssh_enabled=True, ssh_host=host,
+                                   ssh_user="jbodmap", ssh_password="fixture"),
+                    ]
+                    self.assertEqual([status for status, _ in replies], [200] * 5, replies)
+                    used = [call.kwargs["known_hosts_path"] for call in accounts.call_args_list]
+                    used.append(host_prep.install_package.call_args.kwargs["known_hosts_path"])
+                    used += [call.args[0].known_hosts_path for call in probe.call_args_list]
+                    self.assertEqual(used, [expected] * 5)
+                    # Not the spelling of a saved system.
+                    self.assertEqual(accounts.return_value.preflight.call_args.args[0].host, host)
+                    self.assertEqual(accounts.return_value.trust_host_key.call_args.args[0], host)
+                    # Nor its password: that one belongs with its own trust file.
+                    status, _ = await post("esxi-host-prep/install", host=host, user="root",
+                                           password=PRESERVE_SECRET_SENTINEL, upload_token="a" * 32)
+                    self.assertEqual(status, 400)
+
+            with self.subTest(name, step="save"):
+                SystemSetupService(self.config).save_system(SystemSetupRequest(
+                    system_id="c", label="New", platform="linux", truenas_host="new.example.test",
+                    ssh_enabled=True, ssh_host="new.example.test", ssh_user="jbodmap"))
+                added = self.load_config(environment=environment).systems[-1]
+                self.assertEqual((added.id, added.ssh.known_hosts_path), ("c", expected))
+
     async def test_admin_checks_and_pins_only_the_selected_system_on_a_shared_host(self):
         import paramiko
         from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
-        from app.config import Settings
 
         host = "shared.example.test"
         first, second = (Path(self.root) / name for name in ("first", "second"))
-        settings = Settings(config_file=self.config, systems=[
-            SystemConfig(id=name, ssh=SSHConfig(host=host, known_hosts_path=str(path)))
+        shared = Path(self.root) / "shared"
+        # "a" is the default system: the loader makes its ssh section the top-level one.
+        settings = self.load_config({"ssh": {"known_hosts_path": str(shared)}, "systems": [
+            {"id": name, "ssh": {"host": host, "known_hosts_path": str(path)}}
             for name, path in (("a", first), ("b", second))
-        ])
+        ]})
         key = paramiko.ECDSAKey.generate()
         changed = paramiko.ECDSAKey.generate()
         app = create_app()
@@ -98,6 +187,17 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                     status, error = await post("ssh-keys/trust-host", system_id=system_id, **trust)
                     self.assertEqual(status, 409)
                     self.assertIn("saved system", error["detail"])
+            self.assertFalse(first.exists())
+            # A system that isn't saved yet gets the shared file, so its setup must
+            # neither read nor change the files of the saved ones (#2077).
+            before = projected.read_bytes()
+            draft = dict(system_id=None, new_system=True)
+            _, report = await post("system-setup/preflight", platform="linux", bootstrap_user="root",
+                                   bootstrap_password="fixture", service_public_key=SYNTHETIC_PUBLIC_KEY, **draft)
+            self.assertIsNone(report["results"][0]["previous_fingerprint"])
+            self.assertEqual((await post("ssh-keys/trust-host", **draft, **trust))[0], 200)
+            self.assertTrue(paramiko.HostKeys(str(shared)).check(host, key))
+            self.assertEqual(projected.read_bytes(), before)
             self.assertFalse(first.exists())
 
     async def capability(self, service):

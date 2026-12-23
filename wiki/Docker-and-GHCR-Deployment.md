@@ -26,12 +26,12 @@ cd /docker-local/truenas-jbod-ui
 mkdir -p config/ssh data history/backups/long-term logs
 ```
 
-Download the v0.24.7 Compose file:
+Download the v0.24.8 Compose file:
 
 ```bash
 curl -fsSL \
   -o compose.yaml \
-  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.7/docker-compose.yml
+  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.8/docker-compose.yml
 ```
 
 Create a minimal `.env` for one TrueNAS system:
@@ -40,7 +40,7 @@ Create a minimal `.env` for one TrueNAS system:
 umask 077
 cat > .env <<'EOF'
 APP_PORT=8080
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.7
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.8
 
 TRUENAS_HOST=https://truenas.example.local
 TRUENAS_API_KEY=replace_me
@@ -59,7 +59,7 @@ docker compose pull
 docker compose up -d
 ```
 
-This first-install example pairs the v0.24.7 Compose file and image. Later
+This first-install example pairs the v0.24.8 Compose file and image. Later
 image-only updates preserve the existing compatible Compose file. For immutable
 pins, follow the [source commit and image digest checks](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md#2-check-docker-resolve-the-release-and-prepare-the-files).
 
@@ -283,7 +283,7 @@ That tracks the newest published stable image.
 If you want slower, more deliberate updates, select a release tag first:
 
 ```dotenv
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.7
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.8
 ```
 
 Useful tag shapes:
@@ -291,8 +291,8 @@ Useful tag shapes:
 | Tag | Use it when |
 | --- | --- |
 | `latest` | you want the newest stable published image |
-| `v0.24.7` | you want the image currently labeled with that GitHub release |
-| `0.24.7` | you want the same stable release without the `v` prefix |
+| `v0.24.8` | you want the image currently labeled with that GitHub release |
+| `0.24.8` | you want the same stable release without the `v` prefix |
 | `dev` | you want the newest prerelease, such as `v0.24.0-beta.1`, and accept churn |
 
 Every registry tag is a mutable pointer, including `latest`, version tags, and
@@ -444,12 +444,16 @@ Before starting it, read the
 [Admin trust boundary](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/ADMIN_TRUST_BOUNDARY.md).
 The default setup has no login. Anyone who can reach port `8082` can change
 configuration and control the app's containers. The mounted Docker socket gives the sidecar
-host-level container authority. Auto-stop limits exposure; it is not
-authentication.
+host-level container authority while it runs, and it keeps running until you
+stop it. Restrict the port, turn on Basic sign-in or set the timer below.
+Auto-stop limits exposure; it is not authentication.
 
 In Basic mode, set `APP_PUBLIC_ORIGIN` and `ADMIN_PUBLIC_ORIGIN` to the exact
 addresses shown in the browser. The example earlier on this page includes all
 required values.
+
+**System Setup** in the main UI then opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
 
 ```bash
 docker compose pull enclosure-admin
@@ -462,19 +466,16 @@ Open:
 http://your-docker-host:8082
 ```
 
-The application default is `0`, which disables auto-stop. The shipped Compose
-files explicitly set a Compose default of `3600` seconds, so normal Compose
-launches stop the sidecar after one hour. Change that in `.env` only if you
-intend different behavior:
+Admin keeps running until you stop it. To make it stop by itself, set how many
+seconds it may run in `.env`, for example one hour:
 
 ```dotenv
 ADMIN_AUTO_STOP_SECONDS=3600
 ```
 
-`ADMIN_AUTO_STOP_SECONDS=0` disables auto-stop. Positive integers set the
-timeout in seconds; negative or malformed values fail startup validation. After
-changing the environment value, recreate the admin container so its process
-environment is updated:
+The application default is `0`, which means no timer, and the Compose files use
+`0` too. Compose files up to v0.24.8 use `3600`. Negative or malformed values
+fail startup validation. After changing the value, recreate the admin container:
 
 ```bash
 docker compose up -d --force-recreate enclosure-admin

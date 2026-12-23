@@ -168,7 +168,7 @@ Never copy credentials into YAML.
    | Profile | Start only if approved |
    | --- | --- |
    | `history` | Runs `enclosure-history` for charts and disk events. Keep its loopback bind unless the user approves the documented off-host token and origin setup. |
-   | `admin` | Runs `enclosure-admin`, which mounts the Docker socket and can control containers. It stops after an hour by default. With the profile left in `.env`, the next `up -d` can start it again. |
+   | `admin` | Runs `enclosure-admin`, which mounts the Docker socket and can control containers. It has no login by default and keeps running until it is stopped; ask the user if they want `ADMIN_AUTO_STOP_SECONDS` (for example `3600`) or a sign-in. Compose files up to v0.24.8 stop it after an hour unless that is set to `0`. With the profile left in `.env`, the next `up -d` starts it again. |
    | `backup-scheduler` | Runs `enclosure-backup-scheduler`. Select it only after agreeing on encryption, passphrase file, schedule, destination, and retention. Selecting the profile alone does not enable backup policy. Follow [backup setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Backup-Restore-and-Debug-Bundles.md#automatic-backup-archive-and-remote-targets). |
    | `backup` | Do not include in the normal startup list. This one-shot worker can run during `up -d` if selected. Use the [one-shot backup instructions](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Backup-Restore-and-Debug-Bundles.md) only for an approved backup operation. |
 
@@ -289,7 +289,7 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
 | --- | --- |
 | `TrueNAS API authentication failed.` | Have the user confirm the approved key is valid for this appliance and account. Do not print it or use a broader role. |
 | `TrueNAS API certificate verification failed (certificate expired).` | Ask the user to verify the appliance certificate and clock. For trust/name failures, check the trusted CA and certificate name. Do not disable verification. |
-| `Restarting` in `docker compose ps`, or admin `Exited` unexpectedly | Check the failing service's startup log. For admin, distinguish expected auto-stop from a refusal. |
+| `Restarting` in `docker compose ps`, or admin `Exited` unexpectedly | Check the failing service's startup log. For admin, check `ADMIN_AUTO_STOP_SECONDS`: a set timer stops it on purpose. |
 | `Cannot write to` in `/healthz` problems | Check the actual mount and service identity. Use the [guarded ownership procedure](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Troubleshooting.md#a-non-root-container-gets-permission-denied) only with approval. Do not apply blanket permissions. |
 | `Configuration error: HISTORY_BIND_ADDRESS is not loopback.` | Compare the history bind with the approved plan. Do not change the bind or token settings without approval. |
 | `Main UI authentication required.` | Have the user verify the approved auth settings and sign in on the correct encrypted route. Do not bypass authentication. |

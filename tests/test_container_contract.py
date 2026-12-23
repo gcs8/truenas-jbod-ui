@@ -274,6 +274,11 @@ class ContainerResourceContractTests(unittest.TestCase):
                     services["enclosure-admin"]["environment"]["ADMIN_AUTH_MODE"],
                     "${ADMIN_AUTH_MODE:-network}",
                 )
+                # Blank means the default. env_file passes both on, so test_read_ui_auth covers who reads which.
+                ui, admin = (services[name]["environment"] for name in ("enclosure-ui", "enclosure-admin"))
+                self.assertEqual(ui["UI_READ_ONLY"], "${UI_READ_ONLY:-false}")
+                self.assertEqual(admin["ADMIN_CONFIG_SOURCE"], "${ADMIN_CONFIG_SOURCE:-admin}")
+                self.assertNotIn("UI_READ_ONLY", admin)
 
     def test_fresh_setup_forms_keep_tls_verification_opt_in(self) -> None:
         setup = SystemSetupRequest(label="NAS", truenas_host="https://nas.example.test")
@@ -452,12 +457,12 @@ class ContainerResourceContractTests(unittest.TestCase):
         for relative_path in (
             "wiki/Admin-UI-and-System-Setup.md",
             "wiki/Docker-and-GHCR-Deployment.md",
-            "wiki/Backup-Restore-and-Debug-Bundles.md",
         ):
             guide = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
             with self.subTest(guide=relative_path):
                 self.assertRegex(guide, r"(?i)application default[^.]+`0`")
-                self.assertRegex(guide, r"(?i)compose[^.]+`3600`")
+                self.assertRegex(guide, r"(?i)compose files\s+use\s+`0` too")
+                self.assertIn("ADMIN_AUTO_STOP_SECONDS=3600", guide)
 
     def test_backup_docs_match_plaintext_and_scheduled_archive_contracts(self) -> None:
         guide = (REPO_ROOT / "wiki/Backup-Restore-and-Debug-Bundles.md").read_text(
@@ -1414,7 +1419,8 @@ class ContainerResourceContractTests(unittest.TestCase):
             snippets = re.findall(r"`([^`\n]+)`", text) + text.splitlines()
             shutdowns = {s.strip() for s in snippets if re.fullmatch(
                 r"(?:COMPOSE_PROFILES=\S+ )?docker compose (?:[^`]* )?(?:down|stop)(?: [^`]+)?", s.strip())}
-            shutdowns.discard("docker compose stop enclosure-history")  # Deliberate single-service operation.
+            # Deliberate single-service operations.
+            shutdowns -= {"docker compose stop enclosure-history", "docker compose stop enclosure-admin"}
             self.assertTrue(shutdowns, guide)
             commands.update(shutdowns)
         compose = self._compose_for_service_render()
@@ -1847,7 +1853,7 @@ class ContainerResourceContractTests(unittest.TestCase):
                 self.assertEqual(admin["restart"], "no")
                 self.assertEqual(
                     admin["environment"]["ADMIN_AUTO_STOP_SECONDS"],
-                    "${ADMIN_AUTO_STOP_SECONDS:-3600}",
+                    "${ADMIN_AUTO_STOP_SECONDS:-0}",
                 )
                 self.assertFalse(
                     any(key.startswith("ADMIN_SCHEDULED_BACKUP_") for key in admin["environment"])

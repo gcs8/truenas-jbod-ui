@@ -630,6 +630,53 @@ class NonRootMigrationTests(unittest.TestCase):
                 (secret_before.st_uid, secret_before.st_gid),
             )
 
+    def test_apply_uses_ssh_mode_so_healthy_inputs_stay_healthy(self) -> None:
+        from app.services.ssh_key_manager import private_key_warnings
+        from app.services.storage_writability import KnownHostsFile, check_known_hosts_files
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "config/ssh/nested").mkdir(parents=True, mode=0o700)
+            (root / "config/tls").mkdir(parents=True, mode=0o700)
+            (root / "data").mkdir(parents=True, mode=0o700)
+            key = root / "config/ssh/id_truenas"
+            pub = root / "config/ssh/id_truenas.pub"
+            nested_key = root / "config/ssh/nested/extra_key"
+            config_file = root / "config/config.yaml"
+            tls_file = root / "config/tls/ca.pem"
+            known_hosts = root / "data/known_hosts"
+            for path, mode in (
+                (key, 0o600),
+                (pub, 0o644),
+                (nested_key, 0o600),
+                (config_file, 0o600),
+                (tls_file, 0o600),
+                (known_hosts, 0o600),
+            ):
+                path.write_text("synthetic\n", encoding="utf-8")
+                path.chmod(mode)
+
+            with patch.dict(os.environ, APP_UID=str(os.getuid()), APP_GID=str(os.getgid())):
+                self.assertEqual(private_key_warnings((str(key), str(nested_key))), [])
+                self.assertEqual(
+                    check_known_hosts_files((KnownHostsFile(str(known_hosts), auto_pin=True),)),
+                    ([], []),
+                )
+                MODULE.apply_with_writer_fence(root, uid=os.getuid(), gid=os.getgid())
+                self.assertEqual(private_key_warnings((str(key), str(nested_key))), [])
+                self.assertEqual(
+                    check_known_hosts_files((KnownHostsFile(str(known_hosts), auto_pin=True),)),
+                    ([], []),
+                )
+
+            for directory in (root / "config", root / "config/ssh", root / "config/ssh/nested",
+                              root / "config/tls", root / "data"):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o770)
+            for ssh_file in (key, pub, nested_key):
+                self.assertEqual(stat.S_IMODE(ssh_file.stat().st_mode), 0o640)
+            for other_file in (config_file, tls_file, known_hosts):
+                self.assertEqual(stat.S_IMODE(other_file.stat().st_mode), 0o660)
+
     def test_apply_rolls_back_all_changed_descriptors_after_mid_apply_failure(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1072,6 +1119,78 @@ class NonRootWriterFenceTests(unittest.TestCase):
                 ):
                     MODULE.apply_with_writer_fence(self.root, uid=os.getuid(), gid=os.getgid())
                 fchown.assert_not_called()
+
+    def test_apply_rolls_back_on_interrupt_before_releasing_writer_fence(self) -> None:
+        data_dir = self.root / "data"
+        data_dir.chmod(0o700)
+        self.selected.parent.chmod(0o700)
+        self.selected.chmod(0o600)
+        fence_held_during_rollback: list[bool] = []
+        calls = {"fchmod": 0}
+        interrupted = {"seen": False}
+
+        def interrupting_fchmod(descriptor: int, mode: int) -> None:
+            calls["fchmod"] += 1
+            if calls["fchmod"] == 2 and not interrupted["seen"]:
+                interrupted["seen"] = True
+                raise KeyboardInterrupt()
+            if interrupted["seen"]:
+                fence_held_during_rollback.append(not self._try_exclusive())
+            return self.REAL_FCHMOD(descriptor, mode)
+
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(MODULE.os, "fchmod", side_effect=interrupting_fchmod),
+        ):
+            code, stderr = self._run_main("--apply")
+
+        self.assertEqual(code, 130)
+        self.assertIn("interrupted", stderr)
+        self.assertTrue(fence_held_during_rollback)
+        self.assertTrue(all(fence_held_during_rollback))
+        self.assertTrue(self._try_exclusive())
+        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.selected.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.selected.stat().st_mode), 0o600)
+
+    def test_apply_interrupt_reports_incomplete_rollback_and_restores_others(self) -> None:
+        data_dir = self.root / "data"
+        nested_dir = self.selected.parent
+        data_dir.chmod(0o700)
+        nested_dir.chmod(0o700)
+        self.selected.chmod(0o600)
+        data_ino = data_dir.stat().st_ino
+        nested_ino = nested_dir.stat().st_ino
+        fence_held_during_rollback: list[bool] = []
+        interrupted = {"seen": False}
+
+        def failing_rollback_fchmod(descriptor: int, mode: int) -> None:
+            ino = os.fstat(descriptor).st_ino
+            if ino == nested_ino and not interrupted["seen"]:
+                interrupted["seen"] = True
+                raise KeyboardInterrupt()
+            if interrupted["seen"]:
+                fence_held_during_rollback.append(not self._try_exclusive())
+                if ino == nested_ino:
+                    raise OSError("synthetic rollback failure")
+            return self.REAL_FCHMOD(descriptor, mode)
+
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(MODULE.os, "fchmod", side_effect=failing_rollback_fchmod),
+        ):
+            code, stderr = self._run_main("--apply")
+
+        self.assertEqual(code, 130)
+        self.assertEqual(
+            stderr.strip(),
+            f"interrupted: ownership migration interrupted and rollback was incomplete; could not restore: {nested_dir}",
+        )
+        self.assertTrue(fence_held_during_rollback)
+        self.assertTrue(all(fence_held_during_rollback))
+        self.assertTrue(self._try_exclusive())
+        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o700)
+        self.assertEqual(data_dir.stat().st_ino, data_ino)
 
 
 class _DisposableWriterAuthority:

@@ -1,5 +1,5 @@
 {% macro count(value) -%}
-{%- if value is none -%}<span title="not counted yet" aria-label="not counted yet">-</span>
+{%- if value is none -%}<span role="img" title="not counted yet" aria-label="not counted yet">-</span>
 {%- else -%}{{ value }}{%- endif -%}
 {%- endmacro %}
 {% macro timestamp(value, fallback='never') -%}
@@ -20,7 +20,7 @@
         Disk history: temperature, SMART counters and slot changes collected from your systems over time.
         Turn collection on or off in System Setup.
       </p>
-      <div class="actions" aria-label="History refresh actions">
+      <div class="actions" role="group" aria-label="History refresh actions">
         {% if direct_refresh_enabled %}
         <button id="history-refresh-fast" type="button" title="Read current temperature and fast counters, normally using cached inventory. Does not request a full SMART scan.">Quick refresh</button>
         <button id="history-refresh-full" class="secondary" type="button" data-cooldown-seconds-remaining="{{ refresh.get('full_refresh_cooldown_seconds_remaining', 0) }}" title="Re-read inventory and full SMART data. Full refresh has a configurable cooldown, 15 minutes by default; the server enforces the configured wait.">Full refresh</button>
@@ -85,6 +85,7 @@
           <dt>Collecting now</dt><dd id="status-current-collection">{{ current_collection_label if status.get('collection_running') else 'no' }}</dd>
           <dt>Last shelf scan</dt><dd id="status-last-inventory-at">{{ timestamp(status.get('last_inventory_at'), 'never') }}</dd>
           <dt>Last known skipped scopes</dt><dd id="status-last-skipped-scopes" class="{{ 'status-error' if status.get('last_skipped_scopes') else '' }}">{{ skipped_scopes_label | default('not recorded') }}</dd>
+          <dt>Failed disks</dt><dd id="status-failed-disks" class="{{ 'status-error' if status.get('last_smart_failure_evidence_disks') else '' }}">{{ failed_disks_label | default('not recorded') }}</dd>
           <dt>Last temperature collection attempt</dt><dd id="status-last-fast-metrics-at">{{ timestamp(status.get('last_fast_metrics_at'), 'never') }}</dd>
           <dt>Last full SMART collection attempt</dt><dd id="status-last-slow-metrics-at">{{ timestamp(status.get('last_slow_metrics_at'), 'never') }}</dd>
           <dt>Last backup</dt><dd id="status-last-backup-at">{{ timestamp(status.get('last_backup_at'), 'never') }}</dd>

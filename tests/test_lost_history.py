@@ -31,6 +31,8 @@ from history_service.backup_archive.policy import load_backup_policy
 from history_service.backup_scheduler.main import build_scheduler
 from history_service.collector import HistoryCollector
 from history_service.config import get_history_settings
+from history_service.failed_disks import FailedDisk, FailedDiskMemory
+from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import ScheduledBackupRunner
 from history_service.segment_catalog import activation_pending_path
 from history_service.segment_migration import migrate_segmented_history
@@ -540,6 +542,63 @@ class LostHistoryTests(unittest.TestCase):
             self.pages()
             for place in ("Backups page", "main health"):
                 self.assertIn("run Verify on it", self.texts[place])
+
+    def test_a_start_that_waits_for_the_folder_still_sees_the_loss(self) -> None:
+        """The first try made the database and then found the folder locked (#2099)."""
+        self.history()
+        self.nights(-2)
+        self.lose()
+        locked = HistoryStore._locked_write_connection
+        tries = []
+
+        def busy_at_first(store, **options):
+            tries.append(store.file_path.exists())
+            if len(tries) <= 3:
+                raise HistoryWriteLockBusy("locked")
+            return locked(store, **options)
+
+        get_history_settings.cache_clear()
+        with patch.object(HistoryStore, "_locked_write_connection", busy_at_first):
+            self.settings, self.store = history_main.open_history_runtime(attempts=1, sleep=lambda _seconds: None)
+        get_history_settings.cache_clear()
+        self.assertGreater(len(tries), 3)
+        self.read()
+        self.nights(1)
+        self.assert_said(True, date=self.start - timedelta(days=2))
+
+    def test_an_unavailable_backup_status_and_a_lost_history_are_both_reported(self) -> None:
+        self.history()
+        self.nights(-2)
+        self.lose()
+        self.history()
+        self.nights(1)
+        for damaged in (False, True):
+            with self.subTest("one-shot status missing" if not damaged else "scheduler status incomplete"):
+                if damaged:
+                    payload = json.loads(self.archive.read_text())
+                    payload["targets"] = {"nas": "unreadable"}
+                    self.archive.write_text(json.dumps(payload))
+                self.oneshot.unlink(missing_ok=True)
+                problems = backup_archive_problems(self.archive)
+                self.assertEqual(problems[0], "Backup status unavailable")
+                self.assertIn(GONE, problems[-1])
+
+    def test_starting_over_keeps_the_failed_disks_of_the_new_history(self) -> None:
+        self.history()
+        self.nights(-2)
+        self.lose()
+        store = self.history()
+        failed = FailedDisk((("primary", "enc1", 1),), "2026-01-05T00:00:00+00:00", serial="SYNTHETIC-1")
+        with store._locked_write_connection() as connection, connection:
+            FailedDiskMemory._save(connection, [failed])
+        self.nights(1)
+        self.assert_said(True)
+        self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+        self.nights(2)
+        self.assert_said(False)
+        memory = FailedDiskMemory(store)
+        memory.load()
+        self.assertEqual(memory.disks, [failed])
 
     def test_a_set_aside_database_keeps_its_own_words(self) -> None:
         self.history()

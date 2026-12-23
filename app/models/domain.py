@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.models.smart_health import gives_reason, shorten_words, smart_health_result
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
 
 
@@ -267,7 +268,11 @@ class SmartSummaryView(BaseModel):
     temperature_c: int | None = None
     warning_temperature_c: int | None = None
     critical_temperature_c: int | None = None
+    # FAILED for every source's failure words; any other word stays as it came
+    # and is healthy only if ``smart_health_result`` says so (#2072).
     smart_health_status: str | None = None
+    # The words of the source whose failure is shown, when they say more than FAILED.
+    smart_health_words: str | None = Field(default=None, exclude_if=lambda value: value is None)
     last_test_type: str | None = None
     last_test_status: str | None = None
     last_test_lifetime_hours: int | None = None
@@ -328,6 +333,35 @@ class SmartSummaryView(BaseModel):
     # absent field the source did report it, and it is never a zero.
     unread_fields: list[str] = Field(default_factory=list)
     message: str | None = None
+
+    @model_validator(mode="after")
+    def read_smart_health_words(self) -> SmartSummaryView:
+        words = (self.smart_health_status or "").strip()
+        if words.startswith("[") and words.endswith("]"):
+            words = words[1:-1].strip() or words  # QuantaStor's CLI writes [PASSED].
+        if words.upper() in ("N/A", "FAILED", "FAILED!"):
+            words = words.upper()
+        self.smart_health_status = shorten_words(words) or None
+        if words != "FAILED" and smart_health_result(words) == "failed":
+            self.smart_health_status = "FAILED"
+            self.smart_health_words = self.smart_health_words or words
+        if self.smart_health_words:
+            self.smart_health_words = shorten_words(self.smart_health_words)
+        return self
+
+    def add_smart_health(self, other: SmartSummaryView) -> None:
+        """Add what a second source says about the same disk (#2072).
+
+        A failure from either source wins. Otherwise the first one that says
+        anything stays; N/A, which QuantaStor shows for most good SATA disks,
+        says nothing.
+        """
+        failed, other_failed = self.smart_health_status == "FAILED", other.smart_health_status == "FAILED"
+        silent = self.smart_health_status in (None, "N/A") and other.smart_health_status is not None
+        if silent or (other_failed and not failed):
+            self.smart_health_status, self.smart_health_words = other.smart_health_status, other.smart_health_words
+        elif failed and other_failed and not gives_reason(self.smart_health_words):
+            self.smart_health_words = other.smart_health_words or self.smart_health_words
 
 
 # Match the largest enclosure profile accepted by configuration while keeping
@@ -445,9 +479,10 @@ class SourceStatus(BaseModel):
     enabled: bool
     ok: bool
     message: str | None = None
-    # SSH only (#927): True when every failed command was optional enrichment,
-    # so the bay map is complete although `ok` is False. None, and left out of
-    # the JSON, where nothing assessed it.
+    # True when only optional reads failed, so the source is partial, not down.
+    # Over SSH that also means the bay map is complete (#927). For the QuantaStor
+    # API, `platform_context.bays_unread` says when it isn't (#1962). None, and
+    # left out of the JSON, where nothing assessed it.
     required_ok: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     # A missing tool still leaves the bay map untrusted, even when it is not a service failure.
     unavailable_reason: Literal["storcli_missing"] | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -1252,8 +1287,6 @@ class SystemSetupRequest(BaseModel):
         "api_key",
         "api_user",
         "enclosure_filter",
-        "tls_ca_bundle_path",
-        "tls_server_name",
         "ssh_host",
         "ssh_user",
         "ssh_key_path",
@@ -1266,6 +1299,12 @@ class SystemSetupRequest(BaseModel):
     @classmethod
     def sanitize_text_fields(cls, value: str | None) -> str | None:
         return trim_optional_text(value, max_length=1024)
+
+    @field_validator("tls_ca_bundle_path", "tls_server_name")
+    @classmethod
+    def sanitize_tls_fields(cls, value: str | None) -> str | None:
+        # None keeps the saved value; an empty string clears it (#2077).
+        return None if value is None else trim_optional_text(value, max_length=1024) or ""
 
     @field_validator("api_password", "ssh_password", "ssh_sudo_password", "bmc_password")
     @classmethod
@@ -1445,8 +1484,22 @@ class TLSRemoteCertificateTrustRequest(BaseModel):
         return self
 
 
-class QuantastorNodeDiscoveryRequest(BaseModel):
+class _SetupStepRequest(BaseModel):
+    """A setup step that also runs before the system is saved."""
+
     system_id: str | None = None
+    # True for a system that isn't saved yet. It wins over a typed ID that is
+    # already in use: no trust file, saved secret or pin of that system applies.
+    new_system: bool = False
+
+    @model_validator(mode="after")
+    def drop_system_id_of_new_system(self) -> "_SetupStepRequest":
+        if self.new_system:
+            self.system_id = None
+        return self
+
+
+class QuantastorNodeDiscoveryRequest(_SetupStepRequest):
     truenas_host: str
     api_user: str
     api_password: str
@@ -1505,7 +1558,7 @@ class QuantastorNodeDiscoveryRequest(BaseModel):
         return self
 
 
-class SSHHostKeyTrustRequest(BaseModel, extra="forbid"):
+class SSHHostKeyTrustRequest(_SetupStepRequest, extra="forbid"):
     target_host: str = Field(alias="host", min_length=1, max_length=255)
     port: int = Field(strict=True, ge=1, le=65535)
     system_id: str | None = Field(default=None, max_length=128)
@@ -1536,7 +1589,7 @@ class SSHKeyGenerateRequest(BaseModel):
         return self
 
 
-class SystemSetupBootstrapRequest(BaseModel):
+class SystemSetupBootstrapRequest(_SetupStepRequest):
     # Trust follows the saved system, not the optional source of sudo commands.
     system_id: str | None = Field(default=None, max_length=128)
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
@@ -1629,8 +1682,7 @@ class SystemSetupBootstrapRequest(BaseModel):
         return self
 
 
-class ESXiHostPrepInstallRequest(BaseModel):
-    system_id: str | None = None
+class ESXiHostPrepInstallRequest(_SetupStepRequest):
     host: str
     port: int = 22
     user: str

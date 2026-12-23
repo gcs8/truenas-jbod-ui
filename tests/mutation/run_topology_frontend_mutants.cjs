@@ -10,7 +10,11 @@
 // (the innermost frame of its stack that names a file is under app/). The
 // tests run in the stages topology_frontend_tests.json lists, fastest first,
 // and a mutant stops at the first stage that kills it; a mutant that
-// survives every stage has run every listed test.
+// survives every stage has run every listed test. Before the stages, the one
+// test file that topology_frontend_killers.json names for the mutant runs
+// alone. Only a clean kill there counts; after any other result (it passes, it
+// errors, it no longer reads the script) the mutant runs the full stages as if
+// no file were named, so a stale entry costs time and never changes a verdict.
 //
 // The run fails when a listed test file is missing, when a topology test
 // file on disk is not in the list, when a listed file runs no test of its
@@ -28,6 +32,7 @@
 //
 // Usage: node tests/mutation/run_topology_frontend_mutants.cjs
 //   [--shard I/N] [--jobs N] [--only NAME,NAME] [--report FILE]
+//   [--write-killers]  (run every stage and refresh topology_frontend_killers.json)
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -40,6 +45,9 @@ const TRACE = path.join(__dirname, "read_trace", "trace.cjs");
 const MUTANTS = JSON.parse(fs.readFileSync(path.join(__dirname, "topology_frontend_mutants.json"), "utf8"));
 const EQUIVALENT = JSON.parse(fs.readFileSync(path.join(__dirname, "topology_equivalent_mutants.json"), "utf8")).frontend;
 const LISTED = JSON.parse(fs.readFileSync(path.join(__dirname, "topology_frontend_tests.json"), "utf8"));
+const KILLERS_FILE = path.join(__dirname, "topology_frontend_killers.json");
+const KILLERS = fs.existsSync(KILLERS_FILE) ? JSON.parse(fs.readFileSync(KILLERS_FILE, "utf8")) : {};
+const WRITE_KILLERS = process.argv.includes("--write-killers");
 const STAGE_TIMEOUT_MS = 20 * 60 * 1000;
 
 function option(name, fallback) {
@@ -90,6 +98,7 @@ function results(output, files) {
     const indent = `${match[1]}  `;
     let code = "";
     let failure = "";
+    let where = "";
     const stack = [];
     if (lines[index + 1] === `${indent}---`) {
       for (let next = index + 2; next < lines.length && lines[next] !== `${indent}...`; next += 1) {
@@ -97,6 +106,8 @@ function results(output, files) {
         if (field && !code) code = field[1];
         const type = lines[next].startsWith(`${indent}failureType: '`) ? /^\s*failureType: '([^']*)'/.exec(lines[next]) : null;
         if (type && !failure) failure = type[1];
+        const place = lines[next].startsWith(`${indent}location: '`) ? /^\s*location: '(.*):\d+:\d+'$/.exec(lines[next]) : null;
+        if (place && !where) where = place[1];
         if (lines[next] === `${indent}stack: |-` && !stack.length) {
           for (let frame = next + 1; frame < lines.length && lines[frame].startsWith(`${indent}  `); frame += 1) stack.push(lines[frame].trim());
         }
@@ -104,7 +115,7 @@ function results(output, files) {
     }
     const name = match[3].trim();
     const thrown = thrownFrom(stack);
-    found.push({ depth: match[1].length, ok: match[2] === "ok", name, code, failure, top: thrown.file || stack[0] || "", product: thrown.product, file: names.has(name) || names.has(path.basename(name)) });
+    found.push({ depth: match[1].length, ok: match[2] === "ok", name, code, failure, where, top: thrown.file || stack[0] || "", product: thrown.product, file: names.has(name) || names.has(path.basename(name)) });
   });
   return found;
 }
@@ -202,9 +213,22 @@ function run(files, mutant, trace = "") {
   });
 }
 
-async function judge(name, plan) {
+// The listed test file whose test caught the mutant; of several, the fastest
+// on the unmutated code.
+function killerOf(asserted, plan, seconds) {
+  const listed = new Set(plan.flat());
+  const files = asserted.map((entry) => path.relative(ROOT, entry.where).split(path.sep).join("/")).filter((file) => listed.has(file));
+  return [...new Set(files)].sort((a, b) => (seconds.get(a) ?? Infinity) - (seconds.get(b) ?? Infinity) || a.localeCompare(b))[0] || "";
+}
+
+async function judge(name, plan, seconds) {
   const mutant = MUTANTS[name];
   const steps = mutant.tests ? [mutant.tests] : plan;
+  const known = !mutant.tests && !WRITE_KILLERS && Object.hasOwn(KILLERS, name) && plan.flat().includes(KILLERS[name]) ? KILLERS[name] : "";
+  if (known) {
+    const result = await run([known], name);
+    if (!result.problem && result.asserted.length) return { name, verdict: "killed", detail: `${result.asserted.length} failures in ${path.basename(known)}, which caught it before`, killer: known };
+  }
   const counts = [];
   for (const files of steps) {
     const result = await run(files, name);
@@ -212,7 +236,8 @@ async function judge(name, plan) {
     if (result.problem) return { name, verdict: "error", detail: result.problem, tail: result.tail };
     if (result.asserted.length) {
       const thrown = result.asserted.filter((entry) => entry.code !== "ERR_ASSERTION").length;
-      return { name, verdict: "killed", detail: `${result.asserted.length - thrown} assertion failures and ${thrown} product exceptions in stage ${counts.length} (${counts.join(", ")} passed)` };
+      const killer = killerOf(result.asserted, plan, seconds);
+      return { name, verdict: "killed", detail: `${result.asserted.length - thrown} assertion failures and ${thrown} product exceptions in stage ${counts.length} (${counts.join(", ")} passed)${killer ? `, caught by ${killer}` : ""}`, killer };
     }
   }
   return { name, verdict: "survived", detail: `${counts.join(", ")} passed` };
@@ -235,7 +260,8 @@ function shardNames(names, index, shards) {
   // Approximate seconds from green run 47889305673: stock completion starts
   // the first four IDs, and each verdict starts the next ID in the old queue.
   const seconds = require("./topology_frontend_seconds.json");
-  const weight = (name) => Object.hasOwn(seconds, name) ? seconds[name] : 19; // Median for unmeasured mutants.
+  // A mutant with a known test file runs that one file, not the stages.
+  const weight = (name) => Object.hasOwn(KILLERS, name) && !WRITE_KILLERS ? 2 : Object.hasOwn(seconds, name) ? seconds[name] : 19; // Median for unmeasured mutants.
   const bins = Array.from({ length: Math.min(shards, names.length) }, () => ({ load: 0, names: [] }));
   // names is already sorted by ID, so stable sort breaks equal weights by ID.
   for (const name of [...names].sort((a, b) => weight(b) - weight(a))) {
@@ -269,10 +295,13 @@ async function main() {
   // named after the file), and every test must pass.
   const files = [...new Set([...plan.flat(), ...chosen.flatMap((name) => MUTANTS[name].tests || [])])];
   const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "topology-reads-"));
+  const seconds = new Map();
   const logs = files.map((_, i) => path.join(traceDir, `reads-${i}.log`));
   try {
     const failures = await pool(files, jobs, async (file, i) => {
+      const started = Date.now();
       const result = await run([file], "", logs[i]);
+      seconds.set(file, (Date.now() - started) / 1000);
       if (result.problem || result.fail !== 0 || result.pass !== result.tests) return `the unmutated ${file} does not pass: ${result.problem || `${result.fail} failing`}`;
       if (!result.entries.some((entry) => !entry.file)) return `${file} runs no test of its own`;
     });
@@ -289,7 +318,7 @@ async function main() {
   }
 
   const done = await pool(chosen, jobs, async (name) => {
-    const result = await judge(name, plan);
+    const result = await judge(name, plan, seconds);
     console.log(`${name.padEnd(28)} ${result.verdict.padEnd(9)} ${result.detail}`);
     if (result.tail) console.log(result.tail.split("\n").map((line) => `    ${line}`).join("\n"));
     return result;
@@ -300,6 +329,11 @@ async function main() {
   for (const name of survivors.filter((item) => !EQUIVALENT[item])) problems.push(`${name} survived and is not listed as equivalent`);
   for (const name of by("killed").filter((item) => EQUIVALENT[item])) problems.push(`${name} is listed as equivalent but was killed: remove it from the list`);
   console.log(`\n${by("killed").length} killed, ${survivors.length} survived (${survivors.map((name) => `${name}${EQUIVALENT[name] ? " (listed equivalent)" : ""}`).join(", ") || "none"}), ${by("error").length} errors, of ${chosen.length}`);
+  if (WRITE_KILLERS) {
+    const found = done.filter((item) => item.killer && !MUTANTS[item.name].tests).map((item) => [item.name, item.killer]);
+    const kept = Object.entries(KILLERS).filter(([name]) => MUTANTS[name] && !chosen.includes(name));
+    fs.writeFileSync(KILLERS_FILE, `${JSON.stringify(Object.fromEntries([...kept, ...found].sort(([a], [b]) => (a < b ? -1 : 1))), null, 1)}\n`);
+  }
   const report = option("--report", "");
   if (report) fs.writeFileSync(report, `${JSON.stringify({ shard: `${index}/${shards}`, results: done.map(({ tail, ...rest }) => rest).sort((a, b) => a.name.localeCompare(b.name)), problems }, null, 1)}\n`);
   for (const problem of problems) console.log(`FAIL ${problem}`);

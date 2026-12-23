@@ -59,7 +59,7 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **Admin may add keys to an external secret store, [M]** and never changes or deletes anything there. (#1794, not built yet)
 - **Setup grants all read permissions; write permissions sit behind one checkbox. [M]**
 - **The main UI works without History and Admin,** including every edit with a pencil. [M]
-- **Admin keeps running by default, and the auto-stop timer is opt-in. [M]** Not built yet. (#2051)
+- **Admin keeps running by default, and the auto-stop timer is opt-in. [M]** (#2051)
 - **An upgrade is a new image. [M]** The app migrates its own data.
 - **Only Admin may get the Docker socket. [C]**
 

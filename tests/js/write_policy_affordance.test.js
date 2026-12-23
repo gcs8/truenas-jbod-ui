@@ -154,8 +154,10 @@ function buildHarness(writePolicy) {
   const enclosureAliasForm = { querySelector: (selector) => (selector === SUBMIT_SELECTOR ? aliasSubmit : null) };
   const writePolicyNotice = { textContent: "", classList: classList(["hidden"]) };
   const state = { snapshotMode: false, writePolicy };
+  const body = { classList: classList([]) };
   const fns = loadFunctions(POLICY_FUNCTIONS, {
     state,
+    document: { body },
     ledButtons,
     diskInventorySyncButtons,
     clearMappingButton,
@@ -180,7 +182,7 @@ function buildHarness(writePolicy) {
     mappingSubmit,
     aliasSubmit,
   ];
-  return { fns, state, controls, writePolicyNotice, statuses };
+  return { fns, state, controls, writePolicyNotice, statuses, body };
 }
 
 test("a missing bootstrap policy means writes stay enabled (snapshot artifacts unaffected)", () => {
@@ -378,6 +380,14 @@ test("every inventory refresh re-syncs the write policy from the server", () => 
   fns.syncWritePolicyFromSnapshot({ write_policy: { enabled: false, mode: "basic", reason: "Sign in first." } });
   assert.equal(state.writePolicy.enabled, false);
   assert.equal(state.writePolicy.reason, "Sign in first.");
+});
+
+test("an open page follows UI_READ_ONLY with the next refresh (#1786)", () => {
+  const { fns, body } = buildHarness({ enabled: true, mode: "network", reason: "" });
+  for (const mode of ["read_only", "network"]) {
+    fns.syncWritePolicyFromSnapshot({ write_policy: { enabled: mode === "network", mode, reason: "" } });
+    assert.equal(body.classList.contains("read-only-display"), mode === "read_only");
+  }
 });
 
 test("other write failures do not change the policy", () => {
@@ -833,6 +843,7 @@ test("a policy refresh keeps the configured public origin for wrong-origin guida
   };
   const fns = loadFunctions([...POLICY_FUNCTIONS, "submitReadUiSignIn"], {
     state,
+    document: {},
     ledButtons: [control("led-identify")],
     clearMappingButton: control("clear-mapping"),
     importMappingsButton: control("import-mappings"),

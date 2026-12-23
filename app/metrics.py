@@ -5,13 +5,17 @@ import logging
 import os
 import platform
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, Info, generate_latest
+from prometheus_client import (
+    CONTENT_TYPE_LATEST, REGISTRY, CollectorRegistry, Counter, Gauge, Histogram, Info, generate_latest,
+)
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from starlette.responses import JSONResponse, Response
 
+from app.env_values import env_switch
 from app.logging_config import INCLUDE_TRACEBACK_FIELD
 from app.request_context import (
     REQUEST_ID_HEADER,
@@ -19,6 +23,7 @@ from app.request_context import (
     request_context,
     validate_request_id,
 )
+
 METRICS_NAMESPACE = "truenas_jbod_ui"
 DEFAULT_METRICS_PATH = "/metrics"
 HTTP_DURATION_BUCKETS = (
@@ -127,7 +132,7 @@ HISTORY_COLLECTION_FAILURE_BACKOFF_MAX_SECONDS = Gauge(
 )
 HISTORY_SMART_FAILURE_EVIDENCE_DISKS = Gauge(
     "history_smart_failure_evidence_disks",
-    "Physical disks with SMART failure or predictive-failure evidence in the latest complete evidence pass.",
+    "Physical disks whose last SMART reading had failure or predictive-failure evidence, also when that reading is old.",
     labelnames=("service",),
     namespace=METRICS_NAMESPACE,
 )
@@ -348,8 +353,7 @@ LED_RETIRED_GENERATION_FILTER_SATURATIONS_TOTAL = Counter(
 
 
 def metrics_enabled() -> bool:
-    raw_value = str(os.getenv("METRICS_ENABLED", "true")).strip().lower()
-    return raw_value not in {"0", "false", "no", "off"}
+    return env_switch("METRICS_ENABLED", default=True)
 
 
 def metrics_path() -> str:
@@ -359,7 +363,12 @@ def metrics_path() -> str:
     return raw_path.rstrip("/") or DEFAULT_METRICS_PATH
 
 
-def install_metrics(app: FastAPI, *, service_name: str, version: str) -> None:
+BackupAvailability = Callable[[dict[str, object] | None], bool | None]
+
+
+def install_metrics(
+    app: FastAPI, *, service_name: str, version: str, backup_availability: BackupAvailability | None = None,
+) -> None:
     if getattr(app, "_metrics_installed", False):
         return
     setattr(app, "_metrics_installed", True)
@@ -368,9 +377,15 @@ def install_metrics(app: FastAPI, *, service_name: str, version: str) -> None:
     metrics_mount_path = metrics_path()
 
     if enabled:
+        # Only the UI expects the status mount. Admin has the scheduler
+        # socket for control calls even when it cannot read the files.
+        registry = CollectorRegistry()
+        registry.register(REGISTRY)
+        registry.register(ScheduledBackupStatusCollector(backup_availability))
+
         @app.get(metrics_mount_path, include_in_schema=False)
         async def prometheus_metrics_endpoint() -> Response:
-            content = await asyncio.to_thread(generate_latest)
+            content = await asyncio.to_thread(generate_latest, registry)
             return Response(
                 content=content,
                 headers={"Content-Type": CONTENT_TYPE_LATEST},
@@ -553,9 +568,12 @@ def set_history_collection_status(service_name: str, status: dict[str, object]) 
     HISTORY_COLLECTION_FAILURE_BACKOFF_MAX_SECONDS.labels(service=service_name).set(
         max(1, _nonnegative_int(status.get("failure_backoff_max_seconds"), default=1))
     )
-    HISTORY_SMART_FAILURE_EVIDENCE_DISKS.labels(service=service_name).set(
-        _nonnegative_int(status.get("last_smart_failure_evidence_disks"))
-    )
+    if status.get("last_smart_failure_evidence_disks", 0) is None:
+        HISTORY_SMART_FAILURE_EVIDENCE_DISKS.remove(service_name)  # Not read is not 0 (#2063).
+    else:
+        HISTORY_SMART_FAILURE_EVIDENCE_DISKS.labels(service=service_name).set(
+            _nonnegative_int(status.get("last_smart_failure_evidence_disks"))
+        )
     max_temperature = status.get("last_max_temperature_celsius")
     if isinstance(max_temperature, int | float) and not isinstance(max_temperature, bool):
         HISTORY_MAX_TEMPERATURE_CELSIUS.labels(service=service_name).set(max_temperature)
@@ -624,20 +642,33 @@ def observe_history_retention_run(
         ).inc(max(0, int(count)))
 
 
-class ScheduledBackupStatusCollector:
-    @classmethod
-    def _read_status(cls) -> dict[str, object] | None:
-        raw_path = str(os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "")).strip()
-        if not raw_path:
-            return None
-        # Source-only fixture tooling is supported on Windows even though the
-        # configured scheduled-backup runtime still requires POSIX flock.
+def scheduled_backup_status() -> dict[str, object] | None:
+    raw_path = os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "").strip()
+    if not raw_path:
+        return None
+    try:
+        # Keep the POSIX backup runtime out of source-only tooling.
         from history_service.scheduled_backup import read_scheduled_backup_status
 
         return read_scheduled_backup_status(raw_path)
+    except Exception:  # noqa: BLE001 - advisory data must not break health or metrics
+        return None
+
+
+class ScheduledBackupStatusCollector:
+    def __init__(self, availability: BackupAvailability | None = None) -> None:
+        self.availability = availability
 
     def collect(self):
-        status = self._read_status()
+        status = scheduled_backup_status()
+        if self.availability is not None:
+            available = self.availability(status)
+            if available is not None:
+                yield GaugeMetricFamily(
+                    f"{METRICS_NAMESPACE}_backup_status_available",
+                    "Whether the UI can read all configured backup status files.",
+                    value=int(available),
+                )
         if status is None:
             return
         service_name = "enclosure-backup"
@@ -947,7 +978,3 @@ def _method_label(request: Request) -> str:
     if isinstance(method, str) and method in KNOWN_HTTP_METHODS:
         return method
     return OTHER_HTTP_METHOD_LABEL
-
-
-SCHEDULED_BACKUP_STATUS_COLLECTOR = ScheduledBackupStatusCollector()
-REGISTRY.register(SCHEDULED_BACKUP_STATUS_COLLECTOR)

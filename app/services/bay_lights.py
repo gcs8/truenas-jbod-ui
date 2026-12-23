@@ -375,3 +375,39 @@ class BayLights:
 
 def _position(drive: DiskRecord) -> tuple[Any, Any]:
     return drive.raw.get("bmc_controller_id"), drive.raw.get("bmc_physical_index")
+
+
+def led_readback_result(
+    requested_active: bool,
+    paths: list[dict[str, Any]],
+) -> dict[str, Any]:
+    observed = [
+        path["identify_active"]
+        for path in paths
+        if isinstance(path.get("identify_active"), bool)
+    ]
+    every_path_read = bool(observed) and len(observed) == len(paths)
+    # One path reading "on" means the light is on. "Off" needs every path:
+    # an unread path may still be lighting it, so that state is unknown.
+    if any(observed):
+        identify_active: bool | None = True
+    elif every_path_read:
+        identify_active = False
+    else:
+        identify_active = None
+    return {
+        "identify_active": identify_active,
+        "confirmed": every_path_read and identify_active is requested_active,
+        "readback_supported": True,
+        "paths": paths,
+    }
+
+
+def withhold_light_off(slot_label: str, result: dict[str, Any]) -> None:
+    """A node that was not read may still light the bay, so "off" is not known."""
+    if result["identify_active"] is not True:
+        result.update(identify_active=None)
+    result.update(
+        confirmed=False,
+        warning=f"Bay {slot_label}: one node couldn't be read, so this light may still be on. Check the light at the bay.",
+    )

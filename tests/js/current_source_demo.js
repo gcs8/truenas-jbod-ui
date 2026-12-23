@@ -4,7 +4,7 @@
 // so between releases it may embed older sources than the working tree. Tests
 // that assert behaviour of the generated demo read a throwaway build of the
 // current source instead, named by PUBLIC_DEMO_ARTIFACT. CI's "Checked-in public
-// demo artifact" job builds one and runs the unit tests with it set; without it
+// demo artifact" smoke leg builds one and runs these tests with it set; without it
 // these tests skip with the reason below rather than test stale bytes.
 
 const fs = require("node:fs");

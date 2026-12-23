@@ -127,7 +127,7 @@ def _entry(name: str, size: int, checked: object, database: object = None) -> di
     if found.get("history_started_at"):
         entry["history_started_at"] = found["history_started_at"]
     if database is not None and HISTORY_GROUP in (entry["contents"] or ()):
-        entry["history_database"] = str(database)
+        entry["history_database"] = str(Path(str(database)).absolute())
     return entry if _valid(name, entry) else {"size": size, "tries": 0}
 
 

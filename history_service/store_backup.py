@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from contextlib import closing, nullcontext
@@ -13,6 +14,8 @@ from history_service.segment_catalog import path_entry_exists
 if TYPE_CHECKING:
     from history_service.store import HistoryStore
 
+logger = logging.getLogger(__name__)
+
 HISTORY_UNUSABLE = (
     "History is missing, empty or damaged. Restore a backup in Admin. "
     "If there is none, restart History to start a new one."
@@ -21,6 +24,23 @@ HISTORY_UNUSABLE = (
 
 class HistoryBackupError(ValueError):
     """History, or the copy of it in the new archive, cannot be used."""
+
+
+class HistoryCheckError(ValueError):
+    """The check of a History copy failed, which says nothing about the data (#2102)."""
+
+
+def member_error(exc: Exception) -> ValueError:
+    """The refusal for a History copy in an archive whose check raised ``exc``."""
+    # sqlite3 raises exactly DatabaseError for a damaged file; its subclasses mean locked, full, unsupported and so on.
+    if not isinstance(exc, sqlite3.Error) or type(exc) is sqlite3.DatabaseError:
+        return HistoryBackupError("Backup bundle selected history_db member is invalid.")
+    code = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+    logger.error("The History copy in a backup could not be checked with SQLite %s.", sqlite3.sqlite_version, exc_info=exc)
+    return HistoryCheckError(
+        f"The History copy in this backup could not be checked ({code}, SQLite {sqlite3.sqlite_version}). "
+        "This does not mean that it is damaged. Check the free disk space and the SQLite version, then try again."
+    )
 
 
 def has_history(store: HistoryStore) -> bool:

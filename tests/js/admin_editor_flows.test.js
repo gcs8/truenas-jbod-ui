@@ -229,6 +229,7 @@ test("setup collection preserves saved SSH secrets and configured timeout", () =
   const state = { loadedSystemId: "saved-esxi", storageViews: [] };
   const bindings = {
     PRESERVE_SECRET_SENTINEL,
+    draftViewOrder: () => [],
     collectSshCommandUpdate: () => ({
       ssh_commands: [],
       ssh_commands_action: "preserve",
@@ -305,6 +306,7 @@ test("a clone sends its source system id whatever happens to the SSH commands", 
       ["collectSetupPayload"],
       {
         PRESERVE_SECRET_SENTINEL,
+        draftViewOrder: () => [],
         collectSshCommandUpdate: () => ({ ...sshUpdate }),
         collectTlsServerName: () => null,
         currentQuantastorHaNodes: () => [],
@@ -414,7 +416,11 @@ test("Quantastor discovery uses canonical preserved secrets and SSH timeout", as
 
   assert.deepEqual(JSON.parse(JSON.stringify(collectOptions[0])), { preserveRedactedSecrets: true });
   assert.deepEqual(collectOptions.slice(1), [undefined, undefined], "local comparisons do not request preservation authority");
-  assert.equal(requestBody.system_id, "saved-quantastor");
+  // A typed ID that is already in use is not the saved system.
+  assert.deepEqual([requestBody.system_id, requestBody.new_system], [null, true]);
+  setupPayload.replace_existing = true;
+  await discoverQuantastorHaNodes();
+  assert.deepEqual([requestBody.system_id, requestBody.new_system], ["saved-quantastor", false]);
   assert.equal(requestBody.api_password, PRESERVE_SECRET_SENTINEL);
   assert.equal(requestBody.ssh_password, PRESERVE_SECRET_SENTINEL);
   assert.equal(requestBody.ssh_timeout_seconds, 45);
@@ -452,8 +458,9 @@ test("failed ESXi install refreshes packages before restoring controls", async (
       currentStagedEsxiHostPrepPackages: () => state.esxiHostPrep.staged_packages,
       elements: sparseElements({
         setupEsxiHostPrepInstallButton: installButton,
-        setupEsxiHostPrepResult: { textContent: "" },
       }),
+      ESXI_TRANSFER_TIMEOUT_MS: 900000,
+      showEsxiHostPrepOutcome: () => {},
       fetchJson: async () => {
         throw new Error("synthetic install failure");
       },
@@ -466,7 +473,6 @@ test("failed ESXi install refreshes packages before restoring controls", async (
         state.esxiHostPrep.staged_packages = [];
       },
       renderEsxiHostPrepPackages: () => {},
-      setBanner: () => {},
       state,
       syncEsxiHostPrepFields: () => {
         installButton.disabled = state.esxiHostPrep.staged_packages.length === 0;
@@ -696,8 +702,14 @@ test("ESXi host prep uses canonical preserved secrets and configured timeout", (
     }
   );
 
+  // A typed ID that is already in use is not the saved system.
+  const draft = collectEsxiHostPrepInstallPayload();
+  assert.deepEqual([draft.system_id, draft.new_system], [null, true]);
+
+  setupPayload.replace_existing = true;
   const payload = collectEsxiHostPrepInstallPayload();
 
+  assert.equal(payload.new_system, false);
   assert.deepEqual(JSON.parse(JSON.stringify(collectOptions)), { preserveRedactedSecrets: true });
   assert.equal(payload.system_id, "saved-esxi");
   assert.equal(payload.password, PRESERVE_SECRET_SENTINEL);
@@ -748,6 +760,7 @@ function collectPayloadFor(state, fieldOverrides = {}) {
     ["collectSetupPayload"],
     {
       PRESERVE_SECRET_SENTINEL,
+      draftViewOrder: () => [],
       collectSshCommandUpdate: () => ({ ssh_commands: [], ssh_commands_action: "default" }),
       collectTlsServerName: () => null,
       currentQuantastorHaNodes: () => [],

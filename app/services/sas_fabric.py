@@ -24,6 +24,7 @@ from app.models.domain import (
     slot_occupancy,
 )
 from app.services.core_expander_counters import KeptCounterRead, ReadKey
+from app.services.disk_health import disk_health
 from app.services.parsers import (
     ParsedSSHData, bay_peer_devices, canonicalize_ssh_command, normalize_device_name, normalize_text, parse_camcontrol_devlist,
 )
@@ -1697,6 +1698,7 @@ def _build_platform_storage_fabric_snapshot(context: SasFabricBuildContext) -> S
                         "state": route["path_state"],
                         "member_state": route["path_state"],
                         "state_basis": "member-health-not-transport",
+                        **disk_health(slot, platform),
                         "device_name": slot.device_name,
                         "path_id": path_id,
                         "source": route.get("source"),
@@ -3153,6 +3155,12 @@ def _bmc_storage_route(
         path_label = f"BMC controller {path_label}"
     else:
         path_label = "BMC slot inventory"
+    # One controller node stands for the whole BMC: name every controller it covers.
+    controller_ids = {
+        str(value)
+        for item in snapshot.slots
+        if (value := (item.raw_status or {}).get("bmc_controller_id")) is not None
+    }
     return {
         "source": "bmc",
         "controller_identity": controller_name,
@@ -3160,7 +3168,7 @@ def _bmc_storage_route(
         "controller_id": f"controller:{controller_name}",
         "controller_name": controller_name,
         "controller_label": "BMC / IPMI",
-        "controller_device": raw_status.get("bmc_controller_id") or "ipmi",
+        "controller_device": ", ".join(sorted(controller_ids, key=lambda item: (len(item), item))) or "ipmi",
         "controller_status": "present" if slot_occupancy(slot) == "present" else "mapped",
         "controller_evidence": list(_BMC_INVENTORY_EVIDENCE),
         "controller_raw": {

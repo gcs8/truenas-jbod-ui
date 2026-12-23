@@ -61,7 +61,7 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
     @router.post("/api/admin/ssh-keys/trust-host")
     async def trust_ssh_host_key(payload: SSHHostKeyTrustRequest) -> JSONResponse:
         settings = routes.reload_app_settings()
-        host, path = routes.bootstrap_ssh_target(settings, payload.target_host, payload.system_id)
+        host, path = routes.bootstrap_ssh_target(settings, payload.target_host, payload.system_id, payload.new_system)
         service = routes.ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:
             await asyncio.to_thread(service.trust_host_key, host, payload.port,

@@ -73,7 +73,7 @@ groups:
           owner: operator-configure
         annotations:
           summary: SMART or predictive-failure evidence is present
-          description: The latest complete SMART evidence pass found one or more physical disks with failure evidence.
+          description: The last SMART reading of one or more physical disks had failure evidence. The history health check says when a reading is old.
 
       - alert: TrueNASJBODUIHighTemperature
         expr: >-

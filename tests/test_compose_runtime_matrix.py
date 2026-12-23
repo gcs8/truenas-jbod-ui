@@ -13,6 +13,8 @@ import urllib.parse
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+from tests.sudo_stand_in import without_sudo
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_SCRIPT = ROOT / "scripts" / "run_compose_runtime_matrix.py"
@@ -993,7 +995,7 @@ sys.argv = sys.argv[:3]
         ports = module.Ports(19080, 19081, 19082)
         prefix = ("docker", "compose", "--project-name", "matrix")
         events: list[str] = []
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir, without_sudo():
             root = Path(temp_dir)
             data = root / "data"
             data.mkdir()
@@ -1077,7 +1079,7 @@ sys.argv = sys.argv[:3]
             require_status.call_args_list,
         )
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir, without_sudo():
             root = Path(temp_dir)
             data = root / "data"
             data.mkdir()

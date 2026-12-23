@@ -144,6 +144,11 @@ class EsxiStorCLICapabilityTests(unittest.IsolatedAsyncioTestCase):
             b2 = await service._get_inventory_source_bundle(force_refresh=True)
             self.assertEqual(b2.sources["ssh"].unavailable_reason, "storcli_missing")
             self.assertFalse(service._esxi_storcli_swapped)
+            # The removed package left its binary, which prints XML and exits 0 on ESXi 8 (#1918).
+            answers.update({binary: (0, "<?xml version='1.0'?>")})
+            left_behind = await service._get_inventory_source_bundle(force_refresh=True)
+            self.assertEqual(left_behind.sources["ssh"].unavailable_reason, "storcli_missing")
+            self.assertTrue(any("StorCLI is not installed" in warning for warning in left_behind.warnings))
             answers.update({vib: (0, vib_with), binary: (0, drives), plugin: (1, "")})
             b3 = await service._get_inventory_source_bundle(force_refresh=True)
             self.assertTrue(b3.sources["ssh"].ok and not service._esxi_storcli_swapped)

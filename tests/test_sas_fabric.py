@@ -1848,8 +1848,8 @@ May 19 21:16:03 The-Archive (da44:mpr0:0:180:0): CAM status: CCB request complet
 
     def test_scsi_status_unknown_values_preserve_parser_fallback(self) -> None:
         # Bare numerals remain hexadecimal, not decimal; do not broaden accepted syntax.
-        for value, severity in (("0xff", "info"), ("ffh", "info"), ("64", "info"),
-                                ("0X40", "info"), ("unlisted status", "info"), ("unlisted error", "error")):
+        for value, severity in (("0xff", "warning"), ("ffh", "warning"), ("64", "warning"),
+                                ("0X40", "warning"), ("unlisted status", "warning"), ("unlisted error", "error")):
             with self.subTest(value=value):
                 events = parse_mpr_dmesg_events(f"(da60:mpr0:0:180:0): SCSI status: {value}")
                 row = events["by_device"]["da60"]["event_table"]["rows"][0]
