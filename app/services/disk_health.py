@@ -7,7 +7,6 @@ Storage Fabric payload grades each disk by it, so the two cannot disagree.
 from __future__ import annotations
 
 import re
-from typing import Any
 
 from app.models.domain import SlotState, SlotView
 from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_status_bytes, normalize_text
