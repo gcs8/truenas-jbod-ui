@@ -9,6 +9,7 @@ future, so that a new database is created between them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -31,6 +32,8 @@ from history_service.backup_scheduler.main import build_scheduler
 from history_service.collector import HistoryCollector
 from history_service.config import get_history_settings
 from history_service.scheduled_backup import ScheduledBackupRunner
+from history_service.segment_catalog import activation_pending_path
+from history_service.segment_migration import migrate_segmented_history
 from history_service.store import HistoryStore
 from history_service.system_backup import SystemBackupService
 from tests import test_scheduled_backup
@@ -55,6 +58,7 @@ class LostHistoryTests(unittest.TestCase):
         ))
         self.start = datetime.now(timezone.utc).replace(microsecond=0)
         self.said: str = ""
+        self.has_scheduler = True
 
     # -- what happens --
 
@@ -89,17 +93,17 @@ class LostHistoryTests(unittest.TestCase):
         scheduler._clock = lambda: self.start + timedelta(days=day)
         return closing(scheduler)
 
-    def nights(self, *days: float, one_shot: bool = True) -> None:
+    def nights(self, *days: float, scheduler: bool = True, works: bool = True) -> None:
         for day in days:
-            with self.scheduler(day) as scheduler:
-                scheduler.run_now("full")
-            if one_shot:
-                now = self.start + timedelta(days=day)
-                with patch.object(ScheduledBackupRunner, "_now", lambda _self, now=now: now), patch.object(
-                    scheduled_backup_main, "configure_service_logging"
-                ), self.assertLogs(scheduled_backup_main.logger) as logs:
-                    self.assertEqual(scheduled_backup_main.main(), 0)
-                self.said = "\n".join(logs.output)
+            if scheduler:
+                with self.scheduler(day) as job, contextlib.nullcontext() if works else self.assertRaises(ValueError):
+                    job.run_now("full")
+            now = self.start + timedelta(days=day)
+            with patch.object(ScheduledBackupRunner, "_now", lambda _self, now=now: now), patch.object(
+                scheduled_backup_main, "configure_service_logging"
+            ), self.assertLogs(scheduled_backup_main.logger) as logs:
+                self.assertEqual(scheduled_backup_main.main(), 0 if works else 1)
+            self.said = "\n".join(logs.output)
 
     def files(self) -> dict[str, set[str]]:
         folders = {"scheduler": self.archive.parents[1] / "local" / "full", "one-shot": self.dest}
@@ -108,9 +112,11 @@ class LostHistoryTests(unittest.TestCase):
     # -- what a person sees --
 
     def admin(self, method: str, path: str, body: object = None) -> tuple[int, dict]:
-        """Admin's real route, over the real scheduler."""
-        with self.scheduler() as scheduler:
+        """Admin's real route, over the real scheduler if there is one."""
+        with self.scheduler() if self.has_scheduler else contextlib.nullcontext() as scheduler:
             def request(*_args, **_options) -> SimpleNamespace:
+                if scheduler is None:
+                    raise admin_routes.SchedulerUnavailableError("not running")
                 return SimpleNamespace(status=200, payload=json.loads(json.dumps(scheduler.library())))
 
             get_history_settings.cache_clear()
@@ -184,7 +190,7 @@ class LostHistoryTests(unittest.TestCase):
                     self.assertEqual(len(names), 4, f"{job}: the new ones still rotate")
                 self.assert_said(
                     True, date=self.start - timedelta(days=2),
-                    but=() if aware else ("History health", "History page", "one-shot log"),
+                    but=() if aware else ("History health", "History page"),
                 )
                 # Settings are still backed up.
                 with self.scheduler(5) as scheduler:
@@ -211,12 +217,16 @@ class LostHistoryTests(unittest.TestCase):
             self.assert_said(False)
             self.assertEqual([len(names) for names in self.files().values()], [2, 2])
 
-        with self.subTest("a second copy on another folder"):
-            first = self.db
-            self.history(HISTORY_SQLITE_PATH=str(first.parents[1] / "second" / "history.db"), HISTORY_BACKUP_DIR="",
-                         SCHEDULED_BACKUP_STATUS_FILE="")
-            self.assertIsNone(lost_history.known_loss(self.store, self.settings))
-            self.assertIs(self.store.quarantine_recovery_status()["history_recovery_required"], False)
+        first = self.db
+        for shared in (self.archive, self.oneshot):
+            with self.subTest("a second copy on another folder that shares a status file", file=shared.name):
+                hidden = {"BACKUP_ARCHIVE_STATUS_FILE", "SCHEDULED_BACKUP_STATUS_FILE"} - {
+                    name for name in os.environ if os.environ[name] == str(shared)
+                }
+                store = self.history(HISTORY_SQLITE_PATH=str(first.parents[1] / shared.stem / "history.db"),
+                                     HISTORY_BACKUP_DIR="", **dict.fromkeys(hidden, ""))
+                self.assertIsNone(lost_history.known_loss(store, self.settings))
+                self.assertIs(store.quarantine_recovery_status()["history_recovery_required"], False)
 
         with self.subTest("a restore to a new server"):
             self.setUp()
@@ -230,6 +240,7 @@ class LostHistoryTests(unittest.TestCase):
     def restore(self, bundle: Path) -> None:
         SystemBackupService(get_history_settings(), HistoryStore(
             str(self.db), recover_unreadable_database=False, initialize=False,
+            segment_catalog_path=os.environ.get("HISTORY_SEGMENT_CATALOG_PATH"),
         )).import_bundle_from_file(bundle, passphrase="synthetic-passphrase")
 
     def test_an_installation_that_never_used_history_is_not_warned_after_the_update(self) -> None:
@@ -306,7 +317,7 @@ class LostHistoryTests(unittest.TestCase):
         self.assertEqual(len(list(self.own.glob("*.sqlite3"))), 4)
         self.nights(2)
         self.assert_said(True, date=datetime(2026, 1, 12, tzinfo=timezone.utc))
-        lost_history.start_over(store)
+        lost_history.settle(store)
         store.create_backup(self.own, snapshot_label=(self.start + timedelta(days=20)).isoformat(), retention_count=2)
         self.assertEqual(len(list(self.own.glob("*.sqlite3"))), 2)
 
@@ -323,6 +334,8 @@ class LostHistoryTests(unittest.TestCase):
                 status, refused = self.admin("POST", "/api/admin/history/start-over", {"confirm": True})
                 self.assertEqual(status, 409)
                 self.assertIn("Start History first", refused["detail"])
+                self.assertFalse(self.offered())
+                self.assertIn("or start History for a new one", self.pages() and self.texts["Backups page"])
                 self.history()
                 self.nights(2)
                 self.assert_said(True)
@@ -347,6 +360,186 @@ class LostHistoryTests(unittest.TestCase):
                 self.assert_said(False)
                 for job, names in self.files().items():
                     self.assertFalse(names & good[job], f"{job}: the usual limits apply again")
+
+    BLIND = {"BACKUP_ARCHIVE_STATUS_FILE": "", "SCHEDULED_BACKUP_STATUS_FILE": ""}
+    START_OVER = ("POST", "/api/admin/history/start-over", {"confirm": True})
+
+    def offered(self) -> bool:
+        return self.admin("GET", "/api/admin/backups")[1]["can_start_over"]
+
+    def test_the_one_shot_job_and_admin_say_it_without_a_scheduler(self) -> None:
+        """History has an older Compose file and cannot see the status files."""
+        self.has_scheduler = False
+        self.history()
+        self.nights(-3, -2, scheduler=False)
+        good = self.files()["one-shot"]
+        self.assert_said(False)
+        self.assertFalse(self.offered())
+        self.lose()
+        self.history(readings=3, **self.BLIND)
+        self.assertTrue(self.offered())  # before the next night, too
+        self.nights(1, 2, 3, scheduler=False)
+        self.assertLessEqual(good, self.files()["one-shot"])
+        self.assert_said(True, date=self.start - timedelta(days=2), but=("main health", "History health", "History page"))
+        with self.subTest("a backup that was moved away is not named"):
+            newest = self.dest / sorted(good)[-1]
+            newest.rename(self.dest.parent / newest.name)
+            self.nights(4, scheduler=False)
+            self.assert_said(
+                True, date=self.start - timedelta(days=3), but=("main health", "History health", "History page"))
+            (self.dest.parent / newest.name).rename(newest)
+        with self.subTest("History says it as well once it can see the files"):
+            self.history(readings=0)
+            self.assert_said(True, but=("main health",))
+        self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+        self.assertFalse(self.offered())
+        self.nights(5, 6, scheduler=False)
+        self.assert_said(False)
+        self.assertFalse(self.files()["one-shot"] & good, "the usual limits apply again")
+
+    def test_a_record_without_a_path_keeps_the_backups_but_is_no_proof(self) -> None:
+        """What an older version remembered may be about another History."""
+        self.has_scheduler = False
+        for second_sign in (False, True):
+            with self.subTest(second_sign=second_sign):
+                if second_sign:
+                    self.setUp()
+                    self.has_scheduler = False
+                store = self.history()
+                self.nights(-3, -2, scheduler=False)
+                remembered = self.oneshot.with_name("scheduled-files.json")
+                payload = json.loads(remembered.read_text())
+                for entry in payload["archives"].values():
+                    entry.pop("history_database")
+                remembered.write_text(json.dumps(payload))
+                good = self.files()["one-shot"]
+                if second_sign:
+                    copy = store.create_backup(self.own, snapshot_label="2026-01-05T00:00:00+00:00", retention_count=2)
+                    os.utime(copy, (1767571200, 1767571200))
+                self.lose("history.db", "history.db-wal", "history.db-shm")
+                self.history(readings=3)
+                self.nights(1, 2, 3, scheduler=False)
+                self.assertLessEqual(good, self.files()["one-shot"])
+                self.assert_said(second_sign, date=self.start - timedelta(days=2) if second_sign else None,
+                                 but=("main health",))
+
+    def test_copies_of_a_history_without_readings_are_no_sign(self) -> None:
+        """An older version, switched on but without a reading so far, already copied its empty database."""
+        store = HistoryStore(str(self.db))
+        store.create_backup(self.own, snapshot_label="2026-01-05T00:00:00+00:00", retention_count=2)
+        self.history(readings=0)
+        self.assert_said(False)
+
+    def test_starting_over_never_touches_a_pause_for_damage(self) -> None:
+        self.history()
+        self.nights(-2)
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                if lost:
+                    self.lose()
+                    self.history()
+                self.store.record_collection_pause(self.start)
+                before = self.db.read_bytes(), sorted(self.db.parent.iterdir())
+                status, refused = self.admin(*self.START_OVER)
+                self.assertEqual(status, 409)
+                self.assertIn("paused because its database was damaged", refused["detail"])
+                self.assertTrue(self.store.read_collection_pause()[0])
+                self.assertEqual((self.db.read_bytes(), sorted(self.db.parent.iterdir())), before)
+                self.assertFalse(self.offered())
+        self.assertIn("can't start over while History is paused", self.pages() and self.texts["Backups page"])
+        self.store.clear_collection_pause()
+        marker = activation_pending_path(self.db)
+        marker.write_text("{}")
+        self.assertIn("interrupted", self.admin(*self.START_OVER)[1]["detail"])
+        marker.unlink()
+        self.assertIs(self.store.quarantine_recovery_status()["history_recovery_required"], True)
+        self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+
+    def test_a_lost_segmented_history_starts_over_only_where_it_works_afterwards(self) -> None:
+        folder = self.db.parent / "segments"
+        segmented = {"HISTORY_SEGMENT_CATALOG_PATH": str(folder / "catalog.json")}
+        for way in ("restore", "turn it off", "only history.db is gone"):
+            with self.subTest(way):
+                if way != "restore":
+                    self.setUp()
+                    folder = self.db.parent / "segments"
+                    segmented = {"HISTORY_SEGMENT_CATALOG_PATH": str(folder / "catalog.json")}
+                self.history()
+                with closing(sqlite3.connect(self.db)) as history:
+                    history.execute("PRAGMA journal_mode=DELETE")
+                migrate_segmented_history(
+                    source=self.db, segments_directory=folder, cutoff="2025-06-01T00:00:00+00:00", key_id="k", apply=True)
+                self.enterContext(patch.dict(os.environ, segmented))
+                self.history()
+                self.nights(-3, -2)
+                good = self.files()
+                if way == "only history.db is gone":
+                    self.lose("history.db", "history.db-wal", "history.db-shm")
+                    self.history()
+                    self.nights(1)
+                    self.assert_said(True)
+                    self.assertTrue(self.offered())
+                    self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+                else:
+                    self.lose()
+                    self.history()
+                    self.nights(1, works=False)
+                    self.assert_said(True, date=self.start - timedelta(days=2))
+                    for place, text in self.texts.items():
+                        self.assertIn("first turn segmented History off", text, place)
+                    self.assertFalse(self.offered())
+                    status, refused = self.admin(*self.START_OVER)
+                    self.assertEqual(status, 409)
+                    self.assertIn("HISTORY_SEGMENT_CATALOG_PATH", refused["detail"])
+                    with patch("sys.stderr"):
+                        self.assertEqual(recovery.main(["acknowledge"], store=self.store), recovery.EXIT_REFUSED)
+                    self.assert_said(True)
+                if way == "restore":
+                    self.restore(self.archive.parents[1] / "local" / "full" / sorted(good["scheduler"])[-1])
+                elif way == "turn it off":
+                    os.environ.pop("HISTORY_SEGMENT_CATALOG_PATH")
+                    self.history()
+                    self.assert_said(True)
+                    self.assertTrue(self.offered())
+                    self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+                self.history()
+                self.nights(3, 4)
+                self.assert_said(False)
+                for job, names in self.files().items():
+                    self.assertFalse(names & good[job], f"{job}: full backups work, and the usual limits apply again")
+
+    def test_what_cannot_be_seen_is_not_called_fine(self) -> None:
+        self.history()
+        self.nights(-3, -2)
+        with self.subTest("an unreadable database does not end the message"):
+            self.lose()
+            self.history()
+            self.nights(1)
+            content = self.db.read_bytes()
+            self.db.write_bytes(b"")
+            with self.scheduler(1) as scheduler:
+                self.assertIsNotNone(scheduler._lost_history())
+            self.has_scheduler = False
+            self.assertIn("could not be read just now", self.admin("GET", "/api/admin/backups")[1]["problems"][-1])
+            self.assertFalse(self.offered())
+            self.has_scheduler = True
+            self.db.write_bytes(content)
+        with self.subTest("the folder was emptied while History ran on"):
+            self.db.unlink()
+            with closing(sqlite3.connect(self.db)) as history:
+                history.execute("PRAGMA journal_mode=WAL")
+            self.assertFalse(self.offered())
+            self.assertIn("Start History first", self.admin(*self.START_OVER)[1]["detail"])
+            self.assertIn(GONE, self.admin("GET", "/api/admin/backups")[1]["problems"][-1])
+            self.db.write_bytes(content)
+        with self.subTest("backups that failed their check are named as such"):
+            with self.scheduler(1) as scheduler:
+                for record in scheduler.catalog.list(backup_class="full"):
+                    scheduler.catalog.mark_unverified(record.artifact_id)
+                scheduler._write_status()
+            self.pages()
+            for place in ("Backups page", "main health"):
+                self.assertIn("run Verify on it", self.texts[place])
 
     def test_a_set_aside_database_keeps_its_own_words(self) -> None:
         self.history()

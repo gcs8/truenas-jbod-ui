@@ -92,7 +92,15 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
-from history_service.lost_history import Signs, is_another_history, live_history, newest_own_copy
+from history_service.lost_history import (
+    GOOD,
+    UNCHECKED,
+    Backup,
+    find_loss,
+    is_another_history,
+    live_history,
+    newest_own_copy,
+)
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
@@ -661,12 +669,14 @@ class BackupScheduler:
                 payload["verified_full"] = verified_full
             else:
                 self._status.pop("verified_full", None)
-            with_history = self._fulls_with_history(checked=True)
+            with_history = self._history_backups()
             store = getattr(self.backup_service, "store", None)
             if with_history and store is not None:
                 # For History's next start: an empty folder is then not a first start (#2059).
+                newest = next((backup for backup in with_history if backup.state == GOOD), with_history[0])
                 payload["history_backup"] = {
-                    "at": _iso(with_history[0][0].created_at), "database": str(store.file_path.absolute()),
+                    "at": _iso(newest.made), "began": newest.began, "verified": newest.state == GOOD,
+                    "database": str(store.file_path.absolute()),
                 }
             payload["lost_history"] = self._published_loss = self._lost_history()
             self._loss_checked = self._monotonic()
@@ -1007,29 +1017,33 @@ class BackupScheduler:
                 self._save_meta()
             return
 
-    def _lost_history(self) -> dict[str, str | None] | None:
-        """What is left of a History that new FULLs no longer contain, until someone decides."""
-        metadata = self._metadata_snapshot()
-        fulls = [known_contents(r, metadata.get(r.artifact_id) or {}) for r in self.catalog.list(backup_class="full")]
-        newest = next((contents for contents in reversed(fulls) if contents is not None), None)
-        store = getattr(self.backup_service, "store", None)
-        if store is None or newest is None or HISTORY_GROUP in newest:
-            return None
-        live = live_history(store)
-        checked = self._fulls_with_history(checked=True)
-        another = is_another_history(live.started_at, [(r.created_at, m.get("history_started_at")) for r, m in checked])
-        if live.kind not in ("missing", "lost") and not (checked and live.kind == "empty") and not another:
-            return None
-        copy_at = newest_own_copy(
-            self.paths.history_backup_dir, self.paths.history_long_term_backup_dir,
-            self.paths.history_database_stem, live.since,
-        )
-        usable = [
-            record.created_at for record, _ in checked
-            if record.verified and (record.location == LOCAL_LOCATION or self.policy.target(record.location))
+    def _history_backups(self) -> list[Backup]:
+        return [
+            Backup(
+                record.created_at, meta.get("history_started_at"),
+                state=GOOD if record.verified and (
+                    record.location == LOCAL_LOCATION or self.policy.target(record.location)
+                ) else UNCHECKED,
+            )
+            for record, meta in self._fulls_with_history(checked=True)
         ]
-        found = Signs(max(usable, default=None), copy_at)
-        return found.as_dict() if found or checked or live.kind == "lost" else None
+
+    def _lost_history(self) -> dict[str, Any] | None:
+        """What is left of a History that is gone, until someone decides."""
+        store = getattr(self.backup_service, "store", None)
+        if store is None:
+            return None
+        paths = self.paths
+        try:
+            live = live_history(store)
+            if live.kind == "unknown":
+                return self._published_loss  # Not being able to look settles nothing.
+            return find_loss(store, live, self._history_backups(), lambda before: newest_own_copy(
+                paths.history_backup_dir, paths.history_long_term_backup_dir, paths.history_database_stem, before,
+            ))
+        except Exception as exc:  # noqa: BLE001 - never fail a backup or the list of backups on this
+            logger.warning("Could not check whether an earlier History is missing (%s).", type(exc).__name__)
+            return self._published_loss
 
     def _clean_up_after_backup(self, record: ArtifactRecord, can_replace_history: bool) -> None:
         grooming_succeeded = False

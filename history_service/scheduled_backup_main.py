@@ -62,13 +62,15 @@ def main() -> int:
             archive_format=settings.archive_format,
             rotation=OneShotRotation,
         )
-        result = runner.run_once()
+        try:
+            result = runner.run_once()
+        finally:
+            warn_about_lost_history(history_settings, store)
         logger.info(
             "Scheduled state backup completed: size_bytes=%d retention_removed=%d",
             int(result.get("last_size_bytes") or 0),
             int(result.get("last_retention_removed") or 0),
         )
-        warn_about_lost_history(history_settings, store)
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI must return a bounded failure status
         logger.error("Scheduled state backup failed: %s", describe_error(exc))

@@ -250,8 +250,8 @@
             for (const problem of Array.isArray(payload.problems) ? payload.problems : []) {
               els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(problem) }));
             }
-            // #2059: the last problem is the lost History. Shown until someone restores it or starts over.
-            if (payload.lost_history === true) els.status.append(" ", button("Start over", { action: "start-over" }));
+            // #2059: offered beside the lost History, unless starting over would not help.
+            if (payload.can_start_over === true) els.status.append(" ", button("Start over", { action: "start-over" }));
             // Why older copies stay (#1965). Not a problem, so no problem colour.
             for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
               els.status.append(" ", el("span", { text: scrubText(notice) }));

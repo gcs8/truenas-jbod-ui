@@ -1595,7 +1595,8 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 def check_jobs() -> None:
                     self._both_jobs(success=success, advice=label != "restore interrupted")
                     kept, library = copies()
-                    lost = label == "folder empty"
+                    # An undone restore over a file without a byte leaves one without a table.
+                    lost = not self.db.exists() or (label == "no bytes" and self.db.stat().st_size > 0)
                     self.assertEqual(good in kept, not contains, "only a FULL with History replaces one with it")
                     self.assertEqual(list(kept.values()), [True] if contains or not success else [True, False])
                     self.assertEqual(bool(backup_archive_problems(self.archive)), lost or not success)

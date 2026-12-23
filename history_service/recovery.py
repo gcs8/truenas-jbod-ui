@@ -90,8 +90,12 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
     except HistoryStartupError as error:
         print(f"Refusing to acknowledge: {error}", file=sys.stderr)
         return EXIT_REFUSED
+    refusal = lost_history.segments_missing(store)
+    if refusal is not None and lost_history.live_history(store).kind == "lost":
+        print(f"Refusing to acknowledge: {refusal}", file=sys.stderr)
+        return EXIT_REFUSED
     cleared_pause = store.clear_collection_pause()
-    acknowledged_quarantine = lost_history.start_over(store)
+    acknowledged_quarantine = lost_history.settle(store)
     after = _status(store)
     print(
         json.dumps(

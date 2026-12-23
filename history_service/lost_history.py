@@ -31,22 +31,21 @@ _RECOVERY_STATE_NAME, _PENDING, _DECIDED = "quarantine_recovery", "ready", "cons
 _INSERT = "INSERT INTO history_maintenance_state (name, backup_at, state) VALUES (?, ?, ?)"
 
 
+GOOD, UNCHECKED, GONE = "good", "unchecked", "gone"
+SEGMENTED, PAUSED, NOT_STARTED = "segmented", "paused", "not started"
+
+
 @dataclass(frozen=True)
-class Signs:
-    """What still shows that History existed before."""
+class Backup:
+    """A backup with History, as the catalogue or a status file remembers it."""
 
-    backup_at: datetime | None = None  # the newest backup that has it
-    copy_at: datetime | None = None  # the newest of History's own copies
-    leftovers: bool = False
-
-    def __bool__(self) -> bool:
-        return bool(self.backup_at or self.copy_at or self.leftovers)
-
-    def as_dict(self) -> dict[str, str | None]:
-        return {
-            "backup_at": self.backup_at.isoformat() if self.backup_at else None,
-            "copy_at": self.copy_at.isoformat() if self.copy_at else None,
-        }
+    made: datetime
+    # When the History in it began, if nobody had decided about that one.
+    began: str | None = None
+    # Whether it was made from this database. None: an older record, which does not say.
+    ours: bool | None = True
+    # ``unchecked``: it did not pass its last check. ``gone``: it is not in its folder now.
+    state: str = GOOD
 
 
 @dataclass(frozen=True)
@@ -61,18 +60,36 @@ class LiveHistory:
 
 def describe(found: Mapping[str, Any]) -> str:
     """What to tell a person. The same words on every page, in health and in the log."""
+    if found.get("unreadable"):
+        return (
+            "The History database could not be read just now, so it is not known whether the earlier History is "
+            "still there. Check the History page."
+        )
     backup_at, copy_at = parse_time(found.get("backup_at")), parse_time(found.get("copy_at"))
+    blocked = found.get("blocked")
+    restore = "restore a backup you kept elsewhere"
     if backup_at is not None:
         where = f"The newest backup that has it is from {backup_at:%Y-%m-%d %H:%M} UTC."
         restore = "restore that backup"
-    elif copy_at is not None:
+    elif copy_at is not None and blocked != SEGMENTED:  # Those copies lack the segments.
         where = f"The newest copy of it is from {copy_at:%Y-%m-%d %H:%M} UTC, in History's own backups folder."
         restore = "put that copy back"
+    elif found.get("unchecked"):
+        where = "No backup that has it passed its last check. If one is still there, run Verify on it."
     else:
-        where, restore = "No backup that has it was found.", "restore a backup you kept elsewhere"
+        where = "No backup that has it was found."
+    otherwise = {
+        SEGMENTED: (
+            f"{restore}. To start over instead, first turn segmented History off: remove "
+            "HISTORY_SEGMENT_CATALOG_PATH from .env and recreate the containers. "
+            "Then start over in Admin under Backups."
+        ),
+        NOT_STARTED: f"{restore}, or start History for a new one and then start over in Admin under Backups.",
+        PAUSED: f"{restore}. You can't start over while History is paused because its database was damaged.",
+    }.get(str(blocked), f"{restore}, or start over in Admin under Backups.")
     return (
         f"The earlier History is gone. {where} If its folder is on a drive or share, check that it is mounted "
-        f"and restart History. Otherwise {restore}, or start over in Admin under Backups."
+        f"and restart History. Otherwise {otherwise}"
     )
 
 
@@ -103,6 +120,8 @@ def never_used(connection: sqlite3.Connection) -> bool:
 
 
 def _marks(connection: sqlite3.Connection) -> dict[str, tuple[str, str]]:
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'history_maintenance_state'").fetchone():
+        return {}  # Older than v0.22.2, or emptied while History was running.
     rows = connection.execute(
         "SELECT name, backup_at, state FROM history_maintenance_state WHERE name IN (?, ?)",
         (START_STATE_NAME, _RECOVERY_STATE_NAME),
@@ -131,6 +150,13 @@ def is_another_history(started_at: str | None, earlier: Iterable[tuple[datetime,
     return start is not None and any(made < start and began != started_at for made, began in earlier)
 
 
+def _has_segments(store: HistoryStore) -> bool:
+    try:
+        return store.segment_catalog_path is not None and bool(store.segment_catalog_path.lstat().st_size)
+    except FileNotFoundError:
+        return False
+
+
 @contextmanager
 def _look(path: Path) -> Iterator[sqlite3.Connection]:
     """Read the live database without leaving a file beside it, which could lock History out."""
@@ -149,6 +175,8 @@ def live_history(store: HistoryStore, *, own: bool = False) -> LiveHistory:
         if not store.file_path.lstat().st_size:
             return LiveHistory("unknown")
         with store._readonly_connection(timeout=1) if own else _look(store.file_path) as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                return LiveHistory("missing")  # A file that nothing has set up, as after its folder was emptied.
             marks = _marks(connection)
             recovery_at, recovery = marks.get(_RECOVERY_STATE_NAME, (None, None))
             started_at, start = marks.get(START_STATE_NAME, (None, None))
@@ -157,7 +185,7 @@ def live_history(store: HistoryStore, *, own: bool = False) -> LiveHistory:
                 return LiveHistory(kind, parse_time(recovery_at), started_at)
             if recovery == _DECIDED:
                 return LiveHistory("fine")
-            unused = store.segment_catalog_path is None and never_used(connection)
+            unused = not _has_segments(store) and never_used(connection)
             return LiveHistory("empty" if unused else "fine", started_at=started_at)
     except FileNotFoundError:
         return LiveHistory("missing")
@@ -171,52 +199,117 @@ def live_history(store: HistoryStore, *, own: bool = False) -> LiveHistory:
 def newest_own_copy(
     folder: str | Path | None, long_term: str | Path | None, stem: str, before: datetime | None = None
 ) -> datetime | None:
-    """The date of the newest copy that History made of itself, before ``before``."""
+    """The date of the newest used copy that History made of itself, before ``before``."""
     roots = [Path(folder)] if folder else []
     roots += [Path(long_term) / "weekly", Path(long_term) / "monthly"] if long_term else []
-    dates = []
+    copies = []
     for root in roots:
         try:
             for path in root.glob(f"{stem}-*.sqlite3"):
                 metadata = path.lstat()
                 if metadata.st_size:
-                    dates.append(datetime.fromtimestamp(metadata.st_mtime, tz=timezone.utc))
+                    copies.append((datetime.fromtimestamp(metadata.st_mtime, tz=timezone.utc), path))
         except OSError:
             continue
-    return max((at for at in dates if before is None or at < before), default=None)
+    for at, path in sorted(copies, reverse=True):
+        if before is None or at < before:
+            try:
+                with _look(path) as connection:
+                    unused = never_used(connection)
+            except (OSError, sqlite3.Error):
+                unused = False
+            if not unused:  # History also copies a database that has no readings yet.
+                return at
+    return None
 
 
-def _backup_dates(settings: HistorySettings, *, proven: bool) -> list[datetime | None]:
-    """Dates of backups with History, from the status files that the backup jobs share."""
+def _own_copies(settings: HistorySettings) -> Callable[[datetime | None], datetime | None]:
+    stem = Path(settings.sqlite_path).stem
+    return lambda before: newest_own_copy(settings.backup_dir, settings.long_term_backup_dir, stem, before)
+
+
+def recorded_backups(settings: HistorySettings) -> list[Backup]:
+    """Backups with History, from the status files that both backup jobs share."""
     from history_service.backup_scheduler.service import read_archive_status
     from history_service.scheduled_backup import read_scheduled_backup_status
-    from history_service.scheduled_rotation import read_history_dates
+    from history_service.scheduled_rotation import read_history_backups
 
-    dates: list[datetime | None] = []
+    found: list[Backup] = []
+    database = str(Path(settings.sqlite_path).absolute())
+
+    def add(made: object, **details: Any) -> None:
+        if (at := parse_time(made)) is not None:
+            found.append(Backup(at, **details))
+
     status = read_archive_status(settings.backup_archive_status_file) if settings.backup_archive_status_file else None
     known = (status or {}).get("history_backup")
     if isinstance(known, dict):
-        # Another History, in another folder, may share this status file.
-        if known.get("database") == str(Path(settings.sqlite_path).absolute()):
-            dates.append(parse_time(known.get("at")))
-    elif status and not proven and isinstance(status.get("verified_full"), dict):
-        dates.append(parse_time(status["verified_full"].get("created_at")))
+        add(
+            known.get("at"), began=known.get("began"), ours=known.get("database") == database,
+            state=UNCHECKED if known.get("verified") is False else GOOD,
+        )
+    elif status and isinstance(status.get("verified_full"), dict):
+        add(status["verified_full"].get("created_at"), ours=None)
     if settings.scheduled_backup_status_file:
-        archives = read_history_dates(settings.scheduled_backup_status_file)
-        dates += archives or []
-        run = None if proven or archives is not None else read_scheduled_backup_status(settings.scheduled_backup_status_file)
+        archives = read_history_backups(settings.scheduled_backup_status_file, database)
+        found += archives or []
+        run = read_scheduled_backup_status(settings.scheduled_backup_status_file) if archives is None else None
         # The scheduler writes this file too, and says more in its own.
         if run and status is None and HISTORY_GROUP in set(run["included_groups"]) - set(run["last_absent_groups"]):
-            dates.append(parse_time(run["last_success_at"]))
-    return dates
+            add(run["last_success_at"], ours=None)
+    return found
 
 
-def find_signs(
-    settings: HistorySettings, *, before: datetime | None = None, leftovers: bool = False, proven: bool = False
-) -> Signs:
-    dates = [at for at in _backup_dates(settings, proven=proven) if at and (before is None or at < before)]
-    copy_at = newest_own_copy(settings.backup_dir, settings.long_term_backup_dir, Path(settings.sqlite_path).stem, before)
-    return Signs(max(dates, default=None), copy_at, leftovers)
+# -- the rule -----------------------------------------------------------------------------
+
+
+def find_loss(
+    store: HistoryStore, live: LiveHistory, backups: Iterable[Backup],
+    newest_copy: Callable[[datetime | None], datetime | None], *, leftovers: bool = False,
+) -> dict[str, Any] | None:
+    """What is left of a History that is gone, or None. The one rule for History, both backup jobs and Admin.
+
+    A record that does not name its database is no proof: it may be about another
+    History. It counts only beside another sign.
+    """
+    if live.kind == "set aside" or (live.kind == "fine" and live.started_at is None):
+        return None
+    known = [backup for backup in backups if backup.ours is not False]
+    if live.kind == "unknown":
+        return {"unreadable": True} if any(backup.ours for backup in known) else None
+    if live.started_at is not None:
+        known = [backup for backup in known if is_another_history(live.started_at, [(backup.made, backup.began)])]
+    if live.kind == "fine" and not known:
+        return None
+    copy_at = newest_copy(parse_time(live.started_at))
+    if not (live.kind == "lost" or leftovers or copy_at or any(backup.ours for backup in known)):
+        return None
+    good = max((backup.made for backup in known if backup.state == GOOD), default=None)
+    return {
+        "backup_at": good.isoformat() if good else None,
+        "copy_at": copy_at.isoformat() if copy_at else None,
+        "unchecked": good is None and any(backup.state == UNCHECKED for backup in known),
+        "blocked": _blocked(store) or (NOT_STARTED if live.kind == "missing" else None),
+    }
+
+
+def _blocked(store: HistoryStore) -> str | None:
+    """Why starting over would not give a History that collects and can be backed up."""
+    if store.segment_catalog_path is not None and not _has_segments(store):
+        return SEGMENTED
+    return PAUSED if store.read_collection_pause()[0] else None
+
+
+def can_start_over(loss: Mapping[str, Any] | None) -> bool:
+    return loss is not None and not loss.get("blocked") and not loss.get("unreadable")
+
+
+def known_loss(store: HistoryStore, settings: HistorySettings, *, own: bool = False) -> dict[str, Any] | None:
+    """The rule, with what the status files and folders of this service show."""
+    live = live_history(store, own=own)
+    if own and live.kind == "unknown":
+        return None  # History reports that itself.
+    return find_loss(store, live, recorded_backups(settings), _own_copies(settings))
 
 
 # -- History's own start ------------------------------------------------------------------
@@ -243,20 +336,28 @@ def look_before_start(settings: HistorySettings) -> Before:
 def record_start(store: HistoryStore, settings: HistorySettings, before: Before) -> None:
     """Note once when a new database was created, and mark it if an earlier History is missing.
 
-    A database that was there already is only looked at when it was never used: an
-    earlier start may have been killed before this note.
+    A database that was there already is only looked at when it was never used, as
+    an earlier start may have been killed before this note, or when History could not
+    see the earlier backups then and can now.
     """
-    if before.database and store.segment_catalog_path is not None:
+    if before.database and _has_segments(store):
         return
     with store._readonly_connection() as connection:
-        if _marks(connection) or (before.database and not never_used(connection)):
+        marks = _marks(connection)
+        if _RECOVERY_STATE_NAME in marks or (not marks and before.database and not never_used(connection)):
             return
-    signs = find_signs(settings, leftovers=before.leftovers, proven=before.database)
-    now = datetime.now(timezone.utc).isoformat()
+    started_at = marks.get(START_STATE_NAME, (None,))[0]
+    live = LiveHistory("fine", started_at=started_at) if started_at else LiveHistory("missing")
+    leftovers = before.leftovers and not started_at
+    loss = find_loss(store, live, recorded_backups(settings), _own_copies(settings), leftovers=leftovers)
+    if started_at and loss is None:
+        return
+    at = started_at or datetime.now(timezone.utc).isoformat()
     with store._locked_write_connection() as connection, connection:
-        connection.execute(_INSERT, (START_STATE_NAME, now, STARTED_AFTER_LOSS if signs else STARTED))
-        if signs:
-            connection.execute(_INSERT, (_RECOVERY_STATE_NAME, now, _PENDING))
+        connection.execute("DELETE FROM history_maintenance_state WHERE name = ?", (START_STATE_NAME,))
+        connection.execute(_INSERT, (START_STATE_NAME, at, STARTED_AFTER_LOSS if loss else STARTED))
+        if loss:
+            connection.execute(_INSERT, (_RECOVERY_STATE_NAME, at, _PENDING))
 
 
 def open_and_note_start(settings: HistorySettings, build: Callable[[HistorySettings], HistoryStore]) -> HistoryStore:
@@ -266,24 +367,65 @@ def open_and_note_start(settings: HistorySettings, build: Callable[[HistorySetti
     return store
 
 
-def known_loss(store: HistoryStore, settings: HistorySettings, *, own: bool = False) -> dict[str, str | None] | None:
-    """What is left of a History that is gone, as far as this service can see, until someone decides."""
-    live = live_history(store, own=own)
-    if live.kind not in ("missing", "lost"):
+# -- starting over ------------------------------------------------------------------------
+
+
+class StartOverRefused(ValueError):
+    """Starting over is not possible now. The message says what to do."""
+
+
+def segments_missing(store: HistoryStore) -> str | None:
+    """Why a lost segmented History can only be restored, or None."""
+    if _blocked(store) != SEGMENTED:
         return None
-    signs = find_signs(settings, before=live.since)
-    return signs.as_dict() if signs or live.kind == "lost" else None
+    return (
+        "Segmented History can't start over: without its catalog it would not collect, and full backups would fail. "
+        "Restore a backup, or turn segmented History off first: remove HISTORY_SEGMENT_CATALOG_PATH from .env and "
+        "recreate the containers."
+    )
 
 
-def start_over(store: HistoryStore) -> bool:
-    """Go on with this database on purpose. Returns whether a decision was waiting."""
-    if store.acknowledge_quarantine_recovery():
-        return True
-    with store._locked_write_connection() as connection, connection:
+def _require_start_over_possible(store: HistoryStore) -> None:
+    from history_service.startup import HistoryStartupError
+
+    live = live_history(store)
+    if store.read_collection_pause()[0]:
+        raise StartOverRefused("History is paused because its database was damaged. Restore a backup with History.")
+    if live.kind == "missing":
+        raise StartOverRefused("There is no new History yet. Start History first, or restart it if it runs. Then start over.")
+    if (refusal := segments_missing(store)) is not None:
+        raise StartOverRefused(refusal)
+    try:
+        store._require_no_pending_quarantine_intent()
+        store._require_no_pending_lifecycle_markers()
+    except (HistoryStartupError, sqlite3.OperationalError) as exc:
+        raise StartOverRefused(
+            "An interrupted restore or repair of History has to be finished first. Check the History page."
+        ) from exc
+    if live.kind in ("unknown", "set aside") or store.quick_check() != "ok":
+        raise StartOverRefused("History could not be read or needs recovery. Restore a backup, or check the History page.")
+
+
+def start_over(store: HistoryStore) -> None:
+    """Go on with this database on purpose. Everything is checked before anything is changed."""
+    from history_service.migration_lock import history_write_lock
+
+    _require_start_over_possible(store)
+    with history_write_lock(store.file_path, blocking=False):
+        _require_start_over_possible(store)
+        settle(store, migration_lock_held=True)
+
+
+def settle(store: HistoryStore, *, migration_lock_held: bool = False) -> bool:
+    """Write the decision down. Returns whether one was waiting."""
+    waiting = False
+    while store.acknowledge_quarantine_recovery(migration_lock_held=migration_lock_held):
+        waiting = True
+    with store._locked_write_connection(migration_lock_held=migration_lock_held) as connection, connection:
         # A backup job can know of an earlier History that History itself had no sign of.
         if _RECOVERY_STATE_NAME not in _marks(connection):
             connection.execute(_INSERT, (_RECOVERY_STATE_NAME, datetime.now(timezone.utc).isoformat(), _DECIDED))
-    return False
+    return waiting
 
 
 def removable_copies(store: HistoryStore, copies: Iterable[Path], keep: int) -> list[Path]:
