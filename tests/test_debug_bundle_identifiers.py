@@ -1,0 +1,458 @@
+"""With "Remove disk serial numbers", no raw disk identifier leaves the app in a debug bundle (#2063)."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import typing
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel
+
+from app.config import EnclosureProfileConfig, Settings
+from app.models.domain import ManualMapping, MultipathView, SasFabricAlias, SlotView, SmartSummaryView
+from app.services.slot_detail_store import SlotDetailCacheEntry
+from history_service import debug_scrubber
+from history_service.config import HistorySettings
+from history_service.domain import build_disk_identity_key
+from history_service.metric_observations import prepare_observation_write
+from history_service.segment_migration import migrate_segmented_history
+from history_service.store import HistoryStore
+from history_service.system_backup import BACKUP_GROUP_METADATA, DebugScrubber, SystemBackupService
+
+PASSPHRASE = "synthetic debug bundle passphrase"
+IDENTIFIER_FIELDS = getattr(debug_scrubber, "IDENTIFIER_FIELDS", {})
+
+# Every model that is written to a file of the bundle, and its fields that hold no disk identifier of their own.
+# A note or a label can still mention one: the search by value covers that.
+# A new text field fails the test below. If it holds a serial number, WWN, LUN, UUID, SAS address, device or
+# multipath name, add it to IDENTIFIER_FIELDS in history_service/debug_scrubber.py. If not, add it here.
+MODELS = (Settings, EnclosureProfileConfig, ManualMapping, SasFabricAlias, SlotDetailCacheEntry, SlotView, SmartSummaryView)
+FIELDS_WITHOUT_AN_IDENTIFIER = {
+    "AdminSurfaceConfig": "service_url public_url",
+    "AppConfig": "public_origin release_check_repo log_level",
+    "BMCConfig": "host username password",
+    "EnclosureProfileConfig": (
+        "id label eyebrow summary panel_title edge_label face_style latch_edge bay_size slot_hints face_variant"
+    ),
+    "HANodeConfig": "system_id label host",
+    "HistoryConfig": "service_url",
+    "ManualMapping": "system_id enclosure_id notes source",
+    "MultipathMember": "state mode controller_label",
+    "MultipathView": "mode state provider_state bus",
+    "ObservedBayPaths": "source",
+    "PathConfig": (
+        "runtime_overrides_file mapping_file sas_fabric_alias_file log_file profile_file slot_detail_cache_file"
+    ),
+    "SSHConfig": "host extra_hosts user key_id key_path password sudo_password known_hosts_path commands",
+    "SasFabricAlias": "system_id enclosure_id object_id object_kind label source",
+    "SasPortView": "attached_type attached_reason negotiated_link_rate",
+    "SataPhyEventView": "name value",
+    "Settings": "default_system_id config_file",
+    "SlotDetailCacheEntry": (
+        "system_id enclosure_id slot_fields smart_fields smart_updated_at unavailable_since collection_binding "
+        "updated_at"
+    ),
+    "SlotView": (
+        "slot_label enclosure_id enclosure_label enclosure_name smart_device_type model size_human "
+        "persistent_id_label pool_name vdev_name vdev_class topology_label health last_smart_test_type "
+        "last_smart_test_status transport_protocol scsi_hctl phy_identifier target_port_protocol "
+        "enclosure_identifier led_backend led_reason led_notices ssh_ses_device ssh_ses_targets mapping_source "
+        "mapping_reason mapping_revision mapping_clear_revision notes search_text operator_context raw_status"
+    ),
+    "SmartSummaryView": (
+        "unavailable_since smart_health_status last_test_type last_test_status form_factor firmware_version "
+        "protocol_version transport_protocol negotiated_link_rate smartctl_status_flags unread_fields message"
+    ),
+    "StorageViewBindingConfig": "target_system_id enclosure_ids pool_names pcie_addresses",
+    "StorageViewConfig": "id label template_id profile_id",
+    "StorageViewLayoutOverridesConfig": "slot_labels slot_sizes",
+    "SystemConfig": "id label default_profile_id enclosure_profiles view_order",
+    "TrueNASConfig": (
+        "host api_key api_user api_password token_id token_secret_file tls_leaf_sha256 api_version "
+        "tls_ca_bundle_path tls_server_name enclosure_filter"
+    ),
+}
+COLUMNS_WITHOUT_AN_IDENTIFIER = {
+    "slot_state_current": (
+        "system_id system_label enclosure_key enclosure_id enclosure_label slot_label state model "
+        "persistent_id_label pool_name vdev_name health topology_label multipath_mode multipath_state "
+        "multipath_active_controllers multipath_passive_controllers multipath_failed_controllers last_seen_at"
+    ),
+    "slot_events": (
+        "observed_at system_id system_label enclosure_key enclosure_id enclosure_label slot_label event_type "
+        "persistent_id_label"
+    ),
+    "metric_samples": (
+        "observed_at system_id system_label enclosure_key enclosure_id enclosure_label slot_label metric_name "
+        "model state persistent_id_label"
+    ),
+    "metric_rollups": (
+        "bucket_start system_id system_label enclosure_key enclosure_id enclosure_label slot_label metric_name "
+        "last_observed_at model state persistent_id_label"
+    ),
+    "history_table_counts": "table_name",
+    "history_maintenance_state": "name backup_at state",
+}
+# Read by row, because their content depends on the event or is JSON.
+COLUMNS_READ_BY_ROW = {
+    "slot_events": "previous_value current_value details_json", "slot_state_current": "metric_observations_json",
+}
+
+
+def models_in(annotation: typing.Any) -> list[type[BaseModel]]:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return [annotation]
+    return [model for part in typing.get_args(annotation) for model in models_in(part)]
+
+
+def holds_text(annotation: typing.Any) -> bool:
+    if annotation in (str, typing.Any):
+        return True
+    if typing.get_origin(annotation) is typing.Literal:
+        return False
+    return any(holds_text(part) for part in typing.get_args(annotation))
+
+
+def all_models() -> dict[str, type[BaseModel]]:
+    found: dict[str, type[BaseModel]] = {}
+    todo = list(MODELS)
+    while todo:
+        model = todo.pop()
+        if found.setdefault(model.__name__, model) is model and model not in todo:
+            todo += [
+                child for field in model.model_fields.values() for child in models_in(field.annotation)
+                if child.__name__ not in found
+            ]
+    return found
+
+
+def is_identifier(model: str, field: str) -> bool:
+    return field in IDENTIFIER_FIELDS or (model, field) == ("MultipathView", "name")
+
+
+def history_schema(connection: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    return {
+        table: {row[1]: row[2] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for (table,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'"
+        ).fetchall()
+    }
+
+
+class Planter:
+    """Puts its own made-up value in every disk field, and one of those values in every other text."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.raw: list[str] = []
+        self.mention = 0
+
+    def value(self) -> str:
+        self.count += 1
+        # Serial number, WWN and UUID shapes in turn. None is written out here, so none looks real.
+        text = (
+            f"SYN{self.count:04d}QX{self.count:04d}",
+            f"5000c5{self.count:010x}",
+            f"{self.count:08x}-aaaa-4bbb-8ccc-{self.count:012x}",
+        )[self.count % 3]
+        self.raw.append(text)
+        return text
+
+    def text(self) -> str:
+        """Another spelling of a value that a disk field holds."""
+        self.mention += 1
+        raw = self.raw[self.mention % len(self.raw)]
+        if raw.startswith("SYN"):
+            return (f"disk {raw.lower()}, checked", f"ata-MODEL_{raw}-part1", f"line\n{raw}")[self.mention % 3]
+        if "-" in raw:
+            return (f"gptid/{raw.upper()}", f"see {raw}.", f"part {raw.replace('-', '')}")[self.mention % 3]
+        pairs = ":".join(re.findall("..", raw))
+        return (f"wwn-0x{raw.upper()}", f"naa.{raw} replaced", f"scsi-3{raw}", f"at {pairs}")[self.mention % 4]
+
+    def model(self, model: type[BaseModel]) -> dict[str, typing.Any]:
+        payload = {}
+        for name, field in model.model_fields.items():
+            children = models_in(field.annotation)
+            text = self.value if is_identifier(model.__name__, name) else self.text
+            outer = str(field.annotation)
+            if children:
+                child: typing.Any = self.model(children[0])
+            elif holds_text(field.annotation):
+                child = text()
+            else:
+                continue
+            if "dict[" in outer:
+                child = {self.text(): child}
+            elif "list[" in outer:
+                child = [child]
+            payload[name] = child
+        return payload
+
+
+class DebugBundleIdentifierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="bundle-identifiers-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.database = self.root / "history.db"
+        HistoryStore(str(self.database))
+        with closing(sqlite3.connect(self.database)) as connection:
+            prepare_observation_write(connection)
+            connection.commit()
+
+    def service(self, segments: Path | None = None) -> SystemBackupService:
+        settings = HistorySettings(sqlite_path=str(self.database), backup_dir=str(self.root / "backups"),
+                                   segment_catalog_path=str(segments) if segments else None, startup_grace_seconds=0)
+        app_settings = Settings.model_validate({
+            "systems": [{"id": "lab-1", "label": "Lab"}], "default_system_id": "lab-1",
+            "config_file": str(self.root / "config.yaml"),
+            "paths": {key: str(self.root / name) for key, name in (
+                ("runtime_overrides_file", "overrides.yaml"), ("profile_file", "profiles.yaml"),
+                ("mapping_file", "mappings.json"), ("sas_fabric_alias_file", "aliases.json"),
+                ("slot_detail_cache_file", "details.json"), ("log_file", "app.log"))},
+        })
+        service = SystemBackupService(settings, HistoryStore(str(self.database), segment_catalog_path=segments))
+        service._load_app_settings = lambda: app_settings  # type: ignore[method-assign]
+        return service
+
+    def write(self, name: str, payload: object) -> None:
+        dump = yaml.safe_dump if name.endswith(".yaml") else json.dumps
+        (self.root / name).write_text(dump(payload), encoding="utf-8")
+
+    def insert(self, table: str, **values: object) -> None:
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                               tuple(values.values()))
+
+    def unpack(self, artifact) -> Path:
+        """The finished bundle, opened with the ordinary tools."""
+        self.addCleanup(artifact.cleanup)
+        target = Path(tempfile.mkdtemp(prefix="unpacked-", dir=self.root))
+        name = artifact.path.name
+        if name.endswith(".7z"):
+            subprocess.run(["7z", "x", f"-p{PASSPHRASE}", f"-o{target}", str(artifact.path)], check=True, capture_output=True)
+        elif name.endswith(".tar.zst"):
+            import zstandard
+
+            tar = io.BytesIO()
+            with artifact.path.open("rb") as source:
+                zstandard.ZstdDecompressor().copy_stream(source, tar)
+            (target.parent / f"{target.name}.tar").write_bytes(tar.getvalue())
+            shutil.unpack_archive(target.parent / f"{target.name}.tar", target, "tar", filter="data")
+        elif name.endswith(".zip"):
+            shutil.unpack_archive(artifact.path, target, "zip")
+        else:
+            shutil.unpack_archive(artifact.path, target, "gztar", filter="data")
+        return target
+
+    def export(self, packaging: str = "zip", segments: Path | None = None, **options: object) -> Path:
+        encrypt = packaging == "7z"
+        return self.unpack(self.service(segments).export_debug_bundle_to_file(
+            packaging=packaging, encrypt=encrypt, passphrase=PASSPHRASE if encrypt else None,  # type: ignore[arg-type]
+            **{"scrub_secrets": False, **options},  # type: ignore[arg-type]
+        ))
+
+    @staticmethod
+    def left(root: Path, values: list[str]) -> dict[str, set[str]]:
+        """Which values are still in which file, in any case and with or without separators."""
+        wanted = re.compile("|".join(sorted(
+            {form for value in values for form in (value.lower(), re.sub("[-:]", "", value.lower()))}, reverse=True)))
+        found = {}
+        for path in root.rglob("*"):
+            text = str(path.relative_to(root)).lower()
+            if path.is_file():
+                raw = path.read_bytes().decode("latin-1").lower()
+                text += "\0" + raw + "\0" + re.sub(r"(?<=[0-9a-f]{2}):(?=[0-9a-f]{2})", "", raw)
+                if values := set(wanted.findall(text)):
+                    found[str(path.relative_to(root))] = values
+        return found
+
+    def plant_everywhere(self) -> Planter:
+        planter = Planter()
+        for _ in range(12):  # Every spelling has a value before the first text needs one.
+            planter.value()
+        first = {"slot_fields": {"serial": planter.raw[:12]}}
+        self.write("config.yaml", planter.model(Settings))
+        self.write("overrides.yaml", planter.model(Settings))
+        self.write("profiles.yaml", {"profiles": [planter.model(EnclosureProfileConfig)]})
+        self.write("mappings.json", {"version": 1, "slot_mappings": {planter.text(): planter.model(ManualMapping)}})
+        self.write("aliases.json", {"version": 1, "sas_fabric_aliases": {planter.text(): planter.model(SasFabricAlias)}})
+        self.write("details.json", {"version": 1, "slot_details": {"0": first, planter.text(): {
+            **planter.model(SlotDetailCacheEntry),
+            "slot_fields": planter.model(SlotView), "smart_fields": planter.model(SmartSummaryView)}}})
+        with closing(sqlite3.connect(self.database)) as connection:
+            schema = history_schema(connection)
+        for table, columns in schema.items():
+            for number, event_type in enumerate(
+                ("slot_identity_changed", "slot_multipath_changed", "slot_topology_changed", "slot_new_kind")
+                if table == "slot_events" else ("ready",) if table != "history_table_counts" else ()
+            ):
+                values: dict[str, object] = {}
+                for column, declared in columns.items():
+                    if column == "disk_identity_key":
+                        values[column] = build_disk_identity_key(planter.value(), "GPTID", planter.value())
+                    elif column in IDENTIFIER_FIELDS:
+                        values[column] = planter.value()
+                    elif column.endswith("_json"):
+                        values[column] = json.dumps({"serial": {"label": "Serial", "previous": planter.value()},
+                                                     planter.text(): planter.text()})
+                    elif column.endswith(("_at", "_start")):
+                        values[column] = f"2025-01-0{number + 1}T00:00:00+00:00"
+                    elif declared != "TEXT":
+                        values[column] = number + 1
+                    else:
+                        values[column] = planter.text()
+                if table == "slot_events":
+                    values["event_type"] = event_type
+                    plant = planter.text if event_type == "slot_topology_changed" else planter.value
+                    values["previous_value"] = plant()
+                    values["current_value"] = "no multipath"
+                    if event_type == "slot_multipath_changed":
+                        values["previous_value"] = (
+                            f"{plant()} / DEGRADED / active {plant()}, {plant()} / failed {values['previous_value']}")
+                if table == "history_maintenance_state":
+                    values["state"] = "ready"
+                self.insert(table, **values)
+        return planter
+
+    def test_no_identifier_is_left_in_any_format(self) -> None:
+        planter = self.plant_everywhere()
+        state = {"runtime_payload": {"containers": [{"detail": planter.text()}]},
+                 "maintenance_payload": {planter.text(): planter.text()}}
+        for packaging in ("zip", "tar.gz", "tar.zst", "7z"):
+            with self.subTest(packaging):
+                if packaging == "7z" and shutil.which("7z") is None:
+                    self.skipTest("7z is not installed")
+                for secrets in (True, False):
+                    root = self.export(packaging, scrub_secrets=secrets, **state)
+                    self.assertEqual(self.left(root, planter.raw), {})
+                with closing(sqlite3.connect(root / "history/history.sqlite3")) as connection:
+                    self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+        # The same search finds every value in a bundle that keeps them.
+        kept = self.left(self.export(scrub_disk_identifiers=False, **state), planter.raw)
+        self.assertEqual(set(kept), {
+            "config/config.yaml", "config/runtime-overrides.yaml", "config/profiles.yaml", "data/slot_mappings.json",
+            "data/sas_fabric_aliases.json", "data/slot_detail_cache.json", "history/history.sqlite3", "debug/state.json"})
+        self.assertEqual({value.replace("-", "") for values in kept.values() for value in values},
+                         {value.replace("-", "").lower() for value in planter.raw})
+
+    def test_history_segments_hold_no_identifier(self) -> None:
+        planter = self.plant_everywhere()
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("PRAGMA journal_mode = DELETE")
+        segments = self.root / "segments"
+        migrate_segmented_history(source=self.database, segments_directory=segments,
+                                  cutoff="2025-01-03T00:00:00+00:00", key_id="synthetic-key-1", apply=True)
+        root = self.export(segments=segments / "catalog.json")
+        self.assertTrue(list(root.glob("history/segments/*.sqlite3")))
+        self.assertEqual(self.left(root, planter.raw), {})
+
+    def test_the_bundle_stays_readable_and_can_be_matched(self) -> None:
+        serial, short, number = Planter().value().replace("5000c5", "SYNSER"), "AB12", "20260101"
+        view = MultipathView(name="mpatha", device_name="dm-3", uuid="synthetic-uuid-77", path_device_name="sda",
+                             alternate_path_device="sdb", lunid="synthetic-lun-77")
+        self.write("details.json", {"slot_details": {"lab-1:shelf:0": {
+            "system_id": "lab-1", "enclosure_id": "shelf", "slot": 0, "slot_fields": {
+                "serial": serial, "gptid": "N/A", "device_name": "sda", "model": "SYNMODEL-9000", "logical_unit_id": "0",
+                "size_bytes": 12026010112, "multipath": view.model_dump(mode="json")}},
+            "lab-1:shelf:1": {"slot_fields": {"serial": "SYNMODEL-9000"}}, "lab-1:shelf:2": {"slot_fields": {"serial": short}},
+            "lab-1:shelf:3": {"slot_fields": {"serial": "lab-1", "sas_address": number}}}})
+        note = f"sda and da1 in lab-1, AB12, SYNMODEL-9000, 0, N/A, 2026-01-01T00:00:00Z 120260101 {serial.lower()}."
+        self.write("mappings.json", {"slot_mappings": {"lab-1:shelf:0": {"notes": note, "slot": 0}}})
+        self.write("config.yaml", {"systems": [{"id": "lab-1", "storage_views": [{
+            "id": "v", "binding": {"serials": [serial], "device_names": ["sda"]}}]}]})
+        self.insert("slot_events", id=1, observed_at="2025-01-01T00:00:00+00:00", system_id="lab-1", enclosure_key="shelf",
+                    slot=0, slot_label="00", event_type="slot_identity_changed", previous_value=serial, current_value="sda",
+                    serial=serial, details_json="{}")
+        root = self.export()
+        details = json.loads((root / "data/slot_detail_cache.json").read_text())["slot_details"]["lab-1:shelf:0"]
+        fields = details["slot_fields"]
+        alias, device = fields["serial"], fields["device_name"]
+        self.assertRegex(alias, r"^serial-[0-9a-f]{12}$")
+        self.assertEqual((fields["model"], fields["size_bytes"], details["system_id"]), ("SYNMODEL-9000", 12026010112, "lab-1"))
+        self.assertEqual(fields["multipath"]["path_device_name"], device)
+        self.assertNotIn("synthetic-", json.dumps(fields))
+        self.assertEqual(json.loads((root / "data/slot_mappings.json").read_text())["slot_mappings"]["lab-1:shelf:0"]["notes"],
+                         note.replace(serial.lower(), alias))
+        binding = yaml.safe_load((root / "config/config.yaml").read_text())["systems"][0]["storage_views"][0]["binding"]
+        self.assertEqual(binding, {"serials": [alias], "device_names": [device]})
+        with closing(sqlite3.connect(root / "history/history.sqlite3")) as connection:
+            self.assertEqual(connection.execute("SELECT serial, previous_value, current_value, system_id, enclosure_key, "
+                                                "observed_at FROM slot_events").fetchone(),
+                             (alias, alias, device, "lab-1", "shelf", "2025-01-01T00:00:00+00:00"))
+        self.assertIn("This can't find:", (root / "debug/README.txt").read_text())
+
+    def test_damaged_json_is_replaced_whole_with_either_option(self) -> None:
+        self.insert("slot_events", id=1, observed_at="2025-01-01T00:00:00+00:00", system_id="lab-1", enclosure_key="shelf",
+                    slot=0, slot_label="00", event_type="slot_identity_changed", details_json="{broken SYN0001QX0001")
+        for secrets, identifiers in ((True, False), (False, True), (False, False)):
+            with self.subTest(secrets=secrets, identifiers=identifiers):
+                root = self.export(scrub_secrets=secrets, scrub_disk_identifiers=identifiers)
+                with closing(sqlite3.connect(root / "history/history.sqlite3")) as connection:
+                    details = connection.execute("SELECT details_json FROM slot_events").fetchone()[0]
+                self.assertEqual(details, "REDACTED-DETAILS_JSON" if secrets or identifiers else "{broken SYN0001QX0001")
+
+    def test_a_full_backup_is_never_scrubbed(self) -> None:
+        planter = self.plant_everywhere()
+        # A restorable config: the full backup checks it, a debug bundle only copies it.
+        for name in ("config.yaml", "overrides.yaml", "profiles.yaml", "mappings.json", "aliases.json"):
+            (self.root / name).unlink()
+        root = self.unpack(self.service().export_bundle_to_file(
+            packaging="zip", included_paths=["slot_detail_file", "history_db"]))
+        self.assertEqual((root / "data/slot_detail_cache.json").read_bytes(), (self.root / "details.json").read_bytes())
+        self.assertIn("history/history.sqlite3", self.left(root, planter.raw))
+
+    def test_somebody_decided_about_every_text_field(self) -> None:
+        undecided, gone = [], []
+        for name, model in all_models().items():
+            fine = set(FIELDS_WITHOUT_AN_IDENTIFIER.get(name, "").split())
+            fields = {field for field, info in model.model_fields.items()
+                      if holds_text(info.annotation) and not models_in(info.annotation)}
+            undecided += [f"{name}.{field}" for field in fields - fine if not is_identifier(name, field)]
+            gone += [f"{name}.{field}" for field in fine if field not in fields or is_identifier(name, field)]
+        with closing(sqlite3.connect(self.database)) as connection:
+            schema = history_schema(connection)
+        for table, columns in schema.items():
+            fine = set(f"{COLUMNS_WITHOUT_AN_IDENTIFIER.get(table, '')} {COLUMNS_READ_BY_ROW.get(table, '')}".split())
+            texts = {column for column, declared in columns.items() if declared not in {"INTEGER", "REAL"}}
+            undecided += [f"{table}.{column}" for column in texts - fine if column not in IDENTIFIER_FIELDS]
+            gone += [f"{table}.{column}" for column in fine if column not in texts or column in IDENTIFIER_FIELDS]
+        self.assertEqual(sorted(undecided), [], "Decide whether these hold a disk identifier. See the top of this file.")
+        self.assertEqual(sorted(gone), [], "These are gone or are identifiers now. Remove them from the lists.")
+        # A new source needs its models in MODELS and its file in plant_everywhere.
+        self.assertEqual({key for key, group in BACKUP_GROUP_METADATA.items() if "debug" in group["bundle_types"]}, {
+            "config_file", "runtime_overrides_file", "profile_file", "mapping_file", "sas_fabric_alias_file",
+            "slot_detail_file", "history_db", "ssh_keys", "tls_trust", "known_hosts", "debug_state", "debug_readme"})
+
+    def test_search_by_value(self) -> None:
+        scrubber = DebugScrubber()
+        wwn, uuid = "5000c5" + "0a" * 5, "1234abcd-" + "-".join(("1a2b",) * 3) + "-" + "0c" * 6
+        fields = scrubber.scrub_payload({"lunid": f"3{wwn}", "logical_unit_id": f"0x{wwn.upper()}", "uuid": uuid,
+                                         "serial": "SYNX12", "sas_address": "123456789012", "gptid": "UNKNOWN"})
+        self.assertEqual(fields["lunid"], fields["logical_unit_id"])
+        lun, serial = fields["lunid"], fields["serial"]
+        for text, expected in (
+            (f"naa.{wwn}", lun), (f"NAA.{wwn.upper()}!", f"{lun}!"), (f"/dev/disk/by-id/wwn-0x{wwn}", f"/dev/disk/by-id/wwn-{lun}"),
+            (f"scsi-3{wwn}-part1", f"scsi-{lun}-part1"), (f"x{wwn}y", f"x{lun}y"),
+            (" ".join((wwn[0], wwn[1:7], wwn[7:])), lun), ("é" + "-".join(re.findall("..", wwn)), f"é{lun}"),
+            ("x" + ":".join(re.findall("..", wwn)) + "p1", f"x{lun}p1"),
+            (f"{{{uuid.upper()}}}", f"{{{fields['uuid']}}}"), (uuid.replace("-", ""), fields["uuid"]),
+            ("synx12/SYNX12", f"{serial}/{serial}"), ("SYNX123", "SYNX123"), ("status unknown", "status unknown"),
+            ("n123456789012", f"n{fields['sas_address']}"), ("a" * 64, "a" * 64),
+        ):
+            with self.subTest(text):
+                self.assertEqual(scrubber.sweep(text), expected)
+        self.assertEqual(scrubber.sweep({wwn: 1, wwn.upper(): 123456789012, "n": 7}),
+                         {lun: 1, f"{lun}-2": fields["sas_address"], "n": 7})
+
+
+if __name__ == "__main__":
+    unittest.main()

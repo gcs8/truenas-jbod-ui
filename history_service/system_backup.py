@@ -83,7 +83,7 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailCacheEntry
 from app.services.storage_views import resolve_system_storage_views
 from history_service.config import HistorySettings
-from history_service.debug_scrubber import DebugScrubber, build_scrubbed_history_snapshot_file
+from history_service.debug_scrubber import README_LINES, DebugScrubber
 from history_service.metric_observations import (
     MetricObservationValidationError,
     require_valid_metric_observations,
@@ -3166,23 +3166,9 @@ class SystemBackupService:
                     history_snapshot_path = self._build_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
-            if history_snapshot_path is not None and scrubber is not None:
-                history_snapshot_path = self._build_scrubbed_history_snapshot_file(
-                    history_snapshot_path,
-                    scrubber,
-                    workspace / "history-scrub.sqlite3",
-                )
-                if history_segment_paths:
-                    scrubbed_segment_root = workspace / "history-segment-scrub"
-                    scrubbed_segment_root.mkdir(mode=0o700)
-                    history_segment_paths = tuple(
-                        self._build_scrubbed_history_snapshot_file(
-                            segment_path,
-                            scrubber,
-                            scrubbed_segment_root / segment_path.name,
-                        )
-                        for segment_path in history_segment_paths
-                    )
+            history_paths = (history_snapshot_path, *history_segment_paths) if history_snapshot_path is not None else ()
+            if scrubber is not None:
+                scrubber.learn_history(history_paths)
             bundle_groups, bundle_members = self._collect_debug_bundle(
                 app_settings,
                 history_snapshot_path,
@@ -3193,6 +3179,11 @@ class SystemBackupService:
                 exported_at=exported_at,
                 source_snapshot=_ExportSourceSnapshot(workspace / "sources"),
             )
+            if scrubber is not None:
+                # Now every source was read, so the databases can be searched for all identifiers.
+                for path in history_paths:
+                    os.replace(self._build_scrubbed_history_snapshot_file(
+                        path, scrubber, workspace / "history-scrub.sqlite3"), path)
             if segmented_snapshot is not None:
                 segment_digests = segmented_snapshot.segment_digests if scrubber is None else None
                 bundle_members.append(
@@ -3225,6 +3216,8 @@ class SystemBackupService:
                             verified_sha256=verified[1] if verified is not None else None,
                         )
                     )
+            if scrubber is not None:
+                scrubber.sweep_members(bundle_members)
             manifest = self._build_manifest(
                 format_name=DEBUG_BUNDLE_FORMAT,
                 app_settings=app_settings,
@@ -3238,6 +3231,8 @@ class SystemBackupService:
                     "scrub_disk_identifiers": scrub_disk_identifiers,
                 },
             )
+            if scrubber is not None:
+                manifest = scrubber.sweep(manifest, numbers=False)
             stem = f"jbod-debug-bundle-{exported_at.strftime('%Y%m%dT%H%M%SZ')}"
             filename = f"{stem}{ARCHIVE_FILE_SUFFIXES[normalized_packaging]}"
             archive_path = workspace / filename
@@ -7155,7 +7150,7 @@ class SystemBackupService:
         scrubber: DebugScrubber,
         target_path: Path,
     ) -> Path:
-        return build_scrubbed_history_snapshot_file(snapshot_path, scrubber, target_path)
+        return scrubber.scrub_history_file(snapshot_path, target_path)
 
     def _build_debug_state_bytes(
         self,
@@ -7234,5 +7229,6 @@ class SystemBackupService:
             f"Secrets scrub: {'enabled' if scrub_secrets else 'disabled'}",
             f"Disk identifier scrub: {'enabled' if scrub_disk_identifiers else 'disabled'}",
             "Scrubbing is best-effort and focuses on obvious secrets, connection details, and disk identity fields.",
+            *(README_LINES if scrub_disk_identifiers else ()),
         ]
         return "\n".join(lines).encode("utf-8")

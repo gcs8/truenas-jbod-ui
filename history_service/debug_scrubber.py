@@ -1,14 +1,127 @@
-"""Replaces secrets and disk identifiers in a debug bundle."""
+"""Replaces secrets and disk identifiers in a debug bundle.
+
+Disk identifiers go in two layers. Fields that are known to hold one get an
+alias, the same alias for the same value everywhere. Then every other text of
+the bundle is searched for the values that those fields held, because a note,
+a label or a field that somebody adds later can hold one too.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
-from pathlib import Path
+import string
+from collections.abc import Callable, Iterable
+from contextlib import closing
+from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+import yaml
+
+# Every field that holds a disk identifier, with the kind that names its alias.
+# A value found under several kinds gets the alias of the first one listed.
+# tests/test_debug_bundle_identifiers.py fails for a field nobody decided about.
+IDENTIFIER_FIELDS = {
+    "serial": "serial",
+    "serials": "serial",
+    "logical_unit_id": "logical_unit_id",
+    "gptid": "gptid",
+    "sas_address": "sas_address",
+    "lunid": "lunid",
+    "multipath_lunid": "multipath_lunid",
+    "uuid": "uuid",
+    "namespace_eui64": "namespace_eui64",
+    "namespace_nguid": "namespace_nguid",
+    "attached_sas_address": "attached_sas_address",
+    "persistent_id": "persistent_id",
+    "candidate_id": "candidate_id",
+    "disk_identity_key": "disk_identity_key",
+    **dict.fromkeys(
+        (
+            "device_name", "device_names", "smart_device_names", "sg_device",
+            "path_device_name", "alternate_path_device", "multipath_device",
+            "multipath_primary_path", "multipath_alternate_path", "multipath_active_paths",
+            "multipath_passive_paths", "multipath_failed_paths", "multipath_other_paths",
+        ),
+        "device",
+    ),
+    "identifiers": "identifier",
+    "transport_address": "transport_address",
+}
+_KIND_ORDER = {kind: order for order, kind in enumerate(dict.fromkeys(IDENTIFIER_FIELDS.values()))}
+# Replaced in their own field only: a PCI address names a socket, and the parts of a key are searched for.
+_ONLY_IN_ITS_FIELD = {"transport_address", "disk_identity_key"}
+
+README_LINES = (
+    "Serial numbers, WWN, LUN and GPT IDs, SAS addresses and multipath names have the same alias in every file,",
+    "also inside notes, labels and other text. This can't find:",
+    "- a value that no disk field in the selected files holds, such as a serial number in a note about a disk "
+    "that the app no longer lists",
+    "- short or ordinary values: under 6 letters and digits, plain words, numbers under 8 digits, kernel names "
+    "such as sda or da1, and values that are also a system ID or a model name. They are replaced only in disk fields",
+    "- a value of 6 or 7 characters, or a number under 12 digits, that touches other letters or digits",
+    "- a value that is shortened or encoded, as inside key and certificate files",
+    "Names and IDs of systems, shelves and bays stay, unless they contain a disk identifier.",
+    "An alias is a short hash. Someone who knows a serial number can check whether it is in this bundle.",
+    "Look through the bundle before you share it.",
+)
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+_NOT_ALNUM = re.compile(r"[^0-9a-z]+")
+_PATH_PREFIX = re.compile(r"^(?:/dev/)?(?:disk/by-[a-z]+/|gptid/|multipath/|mapper/)?")
+_ID_PREFIX = r"(?:(?:naa|eui|uuid)\.)?(?:0x)?"
+_PREFIXED_HEX = re.compile(rf"(?:wwn-)?{_ID_PREFIX}([0-9a-f]{{8,}})")
+_PREFIX_BEFORE = re.compile(rf"{_ID_PREFIX}(?:(?<![0-9a-z])3)?$")
+# 32 or 16 hex digits, also in groups: a UUID, 50:00:c5:..., or smartctl's "5 000c50 0...".
+_GROUPED_HEX = tuple(re.compile(rf"[0-9a-f](?:[ :-]?[0-9a-f]){{{digits - 1}}}") for digits in (32, 16))
+_GROUPED_HEX_ANYWHERE = tuple(re.compile(rf"(?=({grouped.pattern}))") for grouped in _GROUPED_HEX)
+_HEX_ID = re.compile(r"[0-9a-f]{16}|[0-9a-f]{32}")
+_SCSI_ID = re.compile(r"3(?:[0-9a-f]{16}|[0-9a-f]{32})")
+_GROUP_SEPARATORS = re.compile(r"[ :-]")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_KERNEL_NAME = re.compile(
+    r"(?:sd|hd|vd|xvd|da|ada|nda|nvd|nvme|disk|dm-|mpath|md|mmcblk|pass|sg|ses|bsg|cd|sr|loop|zd|zram|mfid|mfisyspd|"
+    r"aacd|c\d{1,2}t)[a-z]{0,3}\d{0,4}(?:[a-z]{1,2}\d{1,3}){0,3}"
+)
+_PLACEHOLDERS = {
+    "notavailable", "notreported", "notspecified", "notapplicable", "unavailable", "undefined", "unsupported",
+    "defaultstring", "tobefilledbyoem", "serialnumber", "noserial", "virtualdisk", "harddisk",
+}
+# Events that describe a bay or a pool. Any other event names a disk in its values.
+_EVENTS_WITHOUT_A_DISK = {"slot_state_changed", "slot_topology_changed"}
+_SEED = 6
+
+
+def _lower(text: str) -> str:
+    """Lower case for ASCII only, so that every character keeps its place."""
+    return text.lower() if text.isascii() else text.translate(_ASCII_LOWER)
+
+
+def _plain(text: str) -> str:
+    """One spelling for a value: lower case, without a path, ``0x``, ``naa.`` or separators in a hex number."""
+    plain = _PATH_PREFIX.sub("", _lower(text.strip()), count=1)
+    if match := _PREFIXED_HEX.fullmatch(plain):
+        plain = match[1]
+    else:
+        for grouped in _GROUPED_HEX:
+            if grouped.fullmatch(plain):
+                return _GROUP_SEPARATORS.sub("", plain)
+    # scsi_id and multipath put a 3 before the same WWN.
+    return plain[1:] if _SCSI_ID.fullmatch(plain) else plain
+
+
+def _each_text(value: Any, change: Callable[[Any], Any]) -> Any:
+    """Apply ``change`` to a field: one value, a list, or the old and new value of an event."""
+    if isinstance(value, dict):
+        return {str(key): child if key == "label" else _each_text(child, change) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_each_text(child, change) for child in value]
+    return change(value)
 
 
 class DebugScrubber:
@@ -44,22 +157,7 @@ class DebugScrubber:
         "runtime_private_path",
         "runtime_public_path",
     }
-    DEVICE_NAME_FIELD_NAMES = {"device_name", "multipath_device"}
-    DEVICE_IDENTIFIER_FIELD_NAMES = {
-        "serial",
-        "gptid",
-        "disk_identity_key",
-        "logical_unit_id",
-        "sas_address",
-        "attached_sas_address",
-        "transport_address",
-        "persistent_id",
-        "candidate_id",
-        "multipath_lunid",
-    }
     HOST_LIST_FIELD_NAMES = {"extra_hosts", "ssh_extra_hosts"}
-    DEVICE_NAME_LIST_FIELD_NAMES = {"smart_device_names"}
-    IDENTIFIER_LIST_FIELD_NAMES = {"identifiers"}
 
     def __init__(
         self,
@@ -72,14 +170,38 @@ class DebugScrubber:
         self._host_aliases: dict[str, str] = {}
         self._path_aliases: dict[str, str] = {}
         self._user_aliases: dict[str, str] = {}
-        self._device_name_aliases: dict[str, str] = {}
+        self._device_count = 0
+        # Plain spelling -> (order of its kind, spelling as read, kind), and the alias once it is used.
+        self._known: dict[str, tuple[int, str, str]] = {}
+        self._aliases: dict[str, str] = {}
+        self._spellings: dict[str, str] = {}
+        self._systems: set[str] = set()
+        self._models: set[str] = set()
+        self._shelves: set[str] = set()
+        self._search: dict[str, list[int]] | None = None
+        self._inside_words: dict[str, bool] = {}
+        self._replaced: dict[str, str] = {}
+        self._history_values: dict[Path, dict[str, dict[str, set[Any]]]] = {}
+
+    @staticmethod
+    def _kind(key: str, parent_key: str | None) -> str | None:
+        if key == "name" and parent_key == "multipath":
+            return "device"
+        return IDENTIFIER_FIELDS.get(key)
 
     def scrub_payload(self, value: Any, *, parent_key: str | None = None) -> Any:
+        """Replace the known fields. ``sweep`` covers the rest once every source was read."""
+        if self.scrub_disk_identifiers:
+            self._learn_payload(value, parent_key)
+        return self._scrub_fields(value, parent_key)
+
+    def _scrub_fields(self, value: Any, parent_key: str | None = None) -> Any:
         if isinstance(value, dict):
             scrubbed: dict[str, Any] = {}
             for key, child in value.items():
                 key_text = str(key)
                 normalized_key = key_text.lower()
+                kind = self._kind(normalized_key, parent_key) if self.scrub_disk_identifiers else None
                 if self.scrub_secrets and normalized_key in self.SECRET_FIELD_NAMES:
                     scrubbed[key_text] = self._secret_placeholder(normalized_key, child)
                 elif self.scrub_secrets and normalized_key in self.HOST_FIELD_NAMES:
@@ -88,36 +210,27 @@ class DebugScrubber:
                     scrubbed[key_text] = self.alias_user(child)
                 elif self.scrub_secrets and normalized_key in self.PATH_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_path(child)
-                elif self.scrub_disk_identifiers and normalized_key in self.DEVICE_NAME_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_device_name(child)
-                elif self.scrub_disk_identifiers and normalized_key in self.DEVICE_IDENTIFIER_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_identifier(normalized_key, child)
+                elif kind is not None:
+                    scrubbed[key_text] = _each_text(child, lambda item, kind=kind: self.alias_identifier(kind, item))
                 elif normalized_key == "details_json" and isinstance(child, str):
                     scrubbed[key_text] = self.scrub_json_text(child)
                 else:
-                    scrubbed[key_text] = self.scrub_payload(child, parent_key=normalized_key)
+                    scrubbed[key_text] = self._scrub_fields(child, normalized_key)
             return scrubbed
         if isinstance(value, list):
-            normalized_parent = str(parent_key or "").lower()
-            if self.scrub_secrets and normalized_parent in self.HOST_LIST_FIELD_NAMES:
+            if self.scrub_secrets and parent_key in self.HOST_LIST_FIELD_NAMES:
                 return [self.alias_host(item) for item in value]
-            if self.scrub_disk_identifiers and normalized_parent in self.DEVICE_NAME_LIST_FIELD_NAMES:
-                return [self.alias_device_name(item) for item in value]
-            if self.scrub_disk_identifiers and normalized_parent in self.IDENTIFIER_LIST_FIELD_NAMES:
-                return [self.alias_identifier("identifier", item) for item in value]
-            return [self.scrub_payload(item, parent_key=parent_key) for item in value]
+            return [self._scrub_fields(item, parent_key) for item in value]
         return value
 
-    def scrub_json_text(self, raw_text: str) -> str:
+    def scrub_json_text(self, raw_text: str | bytes, category: str = "details_json") -> str:
         if not self.scrub_secrets and not self.scrub_disk_identifiers:
             return raw_text
         try:
             decoded = json.loads(raw_text)
-        except json.JSONDecodeError:
-            if self.scrub_secrets:
-                return self._secret_placeholder("details_json", raw_text)
-            return raw_text
-        return json.dumps(self.scrub_payload(decoded), sort_keys=True)
+        except (ValueError, RecursionError):
+            return self._secret_placeholder(category, raw_text)
+        return json.dumps(self.sweep(self._scrub_fields(decoded)), sort_keys=True)
 
     def alias_host(self, value: Any) -> Any:
         text = str(value or "").strip()
@@ -154,20 +267,26 @@ class DebugScrubber:
             self._path_aliases[text] = f"/redacted/path-{len(self._path_aliases) + 1:02d}{suffix}"
         return self._path_aliases[text]
 
-    def alias_device_name(self, value: Any) -> Any:
+    def alias_identifier(self, kind: str, value: Any) -> Any:
         text = str(value or "").strip()
         if not text:
             return value
-        if text not in self._device_name_aliases:
-            self._device_name_aliases[text] = f"device-{len(self._device_name_aliases) + 1:02d}"
-        return self._device_name_aliases[text]
+        if kind == "device" and ", " in text:  # History joins the paths of a disk.
+            return ", ".join(self.alias_identifier(kind, name) for name in text.split(", "))
+        plain = _plain(text)
+        if plain not in self._aliases:
+            self._learn(kind, text)
+            _, spelling, kind = self._known[plain]
+            if kind == "device":
+                self._device_count += 1
+                self._aliases[plain] = f"device-{self._device_count:02d}"
+            else:
+                self._aliases[plain] = self._hashed(kind, spelling)
+        return self._aliases[plain]
 
     @staticmethod
-    def alias_identifier(category: str, value: Any) -> Any:
-        text = str(value or "").strip()
-        if not text:
-            return value
-        digest = hashlib.sha256(f"{category}:{text}".encode("utf-8")).hexdigest()[:12]
+    def _hashed(category: str, text: str) -> str:
+        digest = hashlib.sha256(f"{category}:{text}".encode("utf-8", "surrogatepass")).hexdigest()[:12]
         return f"{category}-{digest}"
 
     @staticmethod
@@ -176,93 +295,371 @@ class DebugScrubber:
             return value
         return f"REDACTED-{category.upper()}"
 
+    # --- What the sources of this bundle hold ---
 
-def build_scrubbed_history_snapshot_file(
-    snapshot_path: Path,
-    scrubber: DebugScrubber,
-    target_path: Path,
-) -> Path:
-    shutil.copyfile(snapshot_path, target_path)
-    connection = sqlite3.connect(target_path)
-    try:
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA secure_delete=ON")
-        (
-            slot_state_rules,
-            slot_event_rules,
-            metric_sample_rules,
-            metric_rollup_rules,
-        ) = _history_scrubbing_rules(scrubber)
-        if slot_state_rules:
-            _scrub_history_table(connection, "slot_state_current", slot_state_rules)
-        if slot_event_rules:
-            _scrub_history_table(connection, "slot_events", slot_event_rules)
-        if metric_sample_rules:
-            _scrub_history_table(connection, "metric_samples", metric_sample_rules)
-        if metric_rollup_rules:
-            _scrub_history_table(connection, "metric_rollups", metric_rollup_rules)
-        connection.commit()
-        connection.execute("VACUUM")
-    finally:
-        connection.close()
-    return target_path
+    def _learn(self, kind: str, value: Any) -> None:
+        text = str(value or "").strip()
+        if not text:
+            return
+        if kind == "device" and ", " in text:
+            for name in text.split(", "):
+                self._learn(kind, name)
+            return
+        if kind == "disk_identity_key" and text.count("|") == 2:
+            serial, _, persistent_id = text.split("|")
+            self._learn("serial", serial)
+            self._learn("gptid", persistent_id)
+        plain = _plain(text)
+        # The smallest spelling, so that the alias doesn't depend on the order of reading.
+        entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
+        if plain not in self._known or entry < self._known[plain]:
+            self._known[plain] = entry
+            self._search = None
+        spelling = _PATH_PREFIX.sub("", _lower(text), count=1)
+        if spelling not in self._spellings:
+            self._spellings[spelling] = plain
+            self._search = None
 
+    def _learn_payload(self, value: Any, parent_key: str | None = None) -> None:
+        if isinstance(value, list):
+            for item in value:
+                self._learn_payload(item, parent_key)
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                name = str(key).lower()
+                kind = self._kind(name, parent_key)
+                if kind is not None:
+                    _each_text(child, lambda item, kind=kind: self._learn(kind, item))
+                elif name == "details_json" and isinstance(child, str):
+                    self._learn_json_text(child)
+                elif isinstance(child, str):
+                    self._learn_name("system_id" if (parent_key, name) == ("systems", "id") else name, child)
+                else:
+                    self._learn_payload(child, name)
 
-def _history_scrubbing_rules(
-    scrubber: DebugScrubber,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
-    slot_state_rules: dict[str, Any] = {}
-    slot_event_rules: dict[str, Any] = {}
-    metric_sample_rules: dict[str, Any] = {}
-    metric_rollup_rules: dict[str, Any] = {}
-    if scrubber.scrub_disk_identifiers:
-        common_rules = {
-            "device_name": scrubber.alias_device_name,
-            "serial": lambda value: scrubber.alias_identifier("serial", value),
-            "gptid": lambda value: scrubber.alias_identifier("gptid", value),
-            "persistent_id_label": lambda value: scrubber.alias_identifier("persistent_id", value),
-            "disk_identity_key": lambda value: scrubber.alias_identifier("disk_identity_key", value),
-            "logical_unit_id": lambda value: scrubber.alias_identifier("logical_unit_id", value),
-            "sas_address": lambda value: scrubber.alias_identifier("sas_address", value),
-        }
-        slot_state_rules.update(
-            {
-                **common_rules,
-                "multipath_device": scrubber.alias_device_name,
-                "multipath_lunid": lambda value: scrubber.alias_identifier("multipath_lunid", value),
+    def _learn_json_text(self, raw_text: Any) -> None:
+        if raw_text in {None, "", "{}"}:
+            return
+        try:
+            self._learn_payload(json.loads(raw_text))
+        except (TypeError, ValueError, RecursionError):
+            pass  # Replaced as a whole later.
+
+    def _learn_name(self, field: str, value: Any) -> None:
+        """Names that an ordinary text may hold, although a disk field holds the same."""
+        names = {
+            "system_id": self._systems, "default_system_id": self._systems, "model": self._models,
+            "enclosure_identifier": self._shelves,
+        }.get(field)
+        if names is not None and isinstance(value, str):
+            name = _plain(value) if names is self._shelves else _lower(value.strip())
+            if name not in names:
+                names.add(name)
+                self._search = None
+
+    # --- The search for those values in everything else ---
+
+    def _how_to_find(self, plain: str) -> bool | None:
+        """None: too ordinary to search for. True: also inside a longer word."""
+        _, spelling, kind = self._known[plain]
+        core = _NOT_ALNUM.sub("", plain)
+        if (
+            kind in _ONLY_IN_ITS_FIELD
+            or len(plain) < _SEED or len(core) < 6 or len(set(core)) < 3
+            or core in _PLACEHOLDERS
+            or (kind in {"device", "identifier"} and _KERNEL_NAME.fullmatch(plain))
+            # The slot details list the shelf's own ID among the identifiers of a disk.
+            or (kind == "identifier" and plain in self._shelves)
+            # A WWN or UUID is never taken for a name.
+            or (plain in self._systems | self._models and not _HEX_ID.fullmatch(plain))
+        ):
+            return None
+        if core.isalpha():
+            return False if kind != "device" and len(core) >= 8 and spelling.isupper() else None
+        if core.isdigit():
+            return None if len(core) < 8 else len(core) >= 12
+        return len(core) >= 8
+
+    def _searched(self) -> dict[str, list[int]]:
+        """The first characters of the values to search for, with the lengths that start so, longest first."""
+        if self._search is None:
+            how = {plain: self._how_to_find(plain) for plain in self._known}
+            spellings = {**self._spellings, **{plain: plain for plain in self._known}}
+            self._inside_words = {
+                spelling: bool(how[plain]) for spelling, plain in spellings.items() if how[plain] is not None
             }
-        )
-        slot_event_rules.update(common_rules)
-        metric_sample_rules.update(common_rules)
-        metric_rollup_rules.update(common_rules)
-    if scrubber.scrub_secrets or scrubber.scrub_disk_identifiers:
-        slot_event_rules["details_json"] = scrubber.scrub_json_text
-    return slot_state_rules, slot_event_rules, metric_sample_rules, metric_rollup_rules
+            lengths: dict[str, set[int]] = {}
+            for spelling in self._inside_words:
+                lengths.setdefault(spelling[:_SEED], set()).add(len(spelling))
+            self._search = {start: sorted(found, reverse=True) for start, found in lengths.items()}
+            self._replaced = {}
+        return self._search
 
+    def _alias_of(self, spelling: str) -> str:
+        plain = self._spellings.get(spelling, spelling)
+        return self.alias_identifier(self._known[plain][2], self._known[plain][1])
 
-def _scrub_history_table(
-    connection: sqlite3.Connection,
-    table_name: str,
-    scrubbing_rules: dict[str, Any],
-) -> None:
-    cursor = connection.execute(f"SELECT rowid AS _rowid_, * FROM {table_name}")
-    while rows := cursor.fetchmany(500):
-        for row in rows:
-            updates: dict[str, Any] = {}
-            for column_name, scrubber in scrubbing_rules.items():
-                if column_name not in row.keys():
-                    continue
-                value = row[column_name]
-                if value in {None, ""}:
-                    continue
-                scrubbed = scrubber(value)
-                if scrubbed != value:
-                    updates[column_name] = scrubbed
-            if not updates:
+    def sweep_text(self, text: str) -> str:
+        search = self._searched()
+        if not search or len(text) < _SEED:
+            return text
+        if (known := self._replaced.get(text)) is not None:
+            return known
+        result = text if _DIGEST.fullmatch(text) else self._replace(self._replace_grouped(text), search)
+        if len(text) <= 256:
+            if len(self._replaced) >= 100_000:
+                self._replaced.clear()
+            self._replaced[text] = result
+        return result
+
+    def _replace_grouped(self, text: str) -> str:
+        for grouped in _GROUPED_HEX_ANYWHERE:
+            lowered, start, end, parts = _lower(text), 0, 0, []
+            while match := grouped.search(lowered, start):
+                plain = _GROUP_SEPARATORS.sub("", match[1])
+                start = match.start() + 1
+                if plain in self._inside_words:
+                    prefix = _PREFIX_BEFORE.search(lowered, max(end, match.start() - 7), match.start())
+                    parts += text[end:prefix.start() if prefix else match.start()], self._alias_of(plain)
+                    start = end = match.end(1)
+            text = "".join((*parts, text[end:]))
+        return text
+
+    def _replace(self, text: str, search: dict[str, list[int]]) -> str:
+        lowered = _lower(text)
+        end, position, parts = 0, 0, []
+        last = len(text) - _SEED
+        while position <= last:
+            for length in search.get(lowered[position:position + _SEED], ()):
+                stop = position + length
+                value = lowered[position:stop]
+                if (inside_words := self._inside_words.get(value)) is not None and (inside_words or not (
+                    lowered[max(position - 1, 0):position].isalnum() or lowered[stop:stop + 1].isalnum()
+                )):
+                    prefix = _PREFIX_BEFORE.search(lowered, max(end, position - 7), position)
+                    parts += text[end:prefix.start() if prefix else position], self._alias_of(value)
+                    end = position = stop
+                    break
+            else:
+                position += 1
+        return "".join((*parts, text[end:])) if parts else text
+
+    def sweep(self, value: Any, *, numbers: bool = True) -> Any:
+        """Replace every known identifier in the texts, keys and numbers of ``value``."""
+        if not self.scrub_disk_identifiers:
+            return value
+        if isinstance(value, str):
+            return self.sweep_text(value)
+        if isinstance(value, bytes):
+            return self.sweep_text(value.decode("latin-1")).encode("latin-1")
+        if isinstance(value, dict):
+            swept: dict[Any, Any] = {}
+            for key, child in value.items():
+                new_key = self.sweep(key, numbers=numbers)
+                while new_key in swept:  # Two spellings of one value: keep both entries.
+                    new_key = f"{new_key}-2"
+                swept[new_key] = self.sweep(child, numbers=numbers)
+            return swept
+        if isinstance(value, (list, tuple)):
+            return [self.sweep(item, numbers=numbers) for item in value]
+        if numbers and type(value) is int and (text := self.sweep_text(str(value))) != str(value):
+            return text
+        return value
+
+    def sweep_members(self, members: Iterable[Any]) -> None:
+        """The last step before packing: no member keeps a known identifier, whatever wrote it.
+
+        The history databases went through ``scrub_history_file`` already.
+        """
+        if not self.scrub_disk_identifiers:
+            return
+        for member in members:
+            member.key, member.archive_path = self.sweep(member.key), self.sweep(member.archive_path)
+            member.source_path = self.sweep(member.source_path)
+            if member.file_path is not None and member.group_key == "history_db":
                 continue
-            set_clause = ", ".join(f"{column} = ?" for column in updates)
-            parameters = [updates[column] for column in updates] + [row["_rowid_"]]
-            connection.execute(
-                f"UPDATE {table_name} SET {set_clause} WHERE rowid = ?",
-                parameters,
-            )
+            raw = member.content
+            if raw is None:
+                if member.file_path is None:
+                    continue
+                raw = member.file_path.read_bytes()
+            swept = self._sweep_file(raw, PurePosixPath(member.archive_path).suffix)
+            if swept != raw:
+                member.content, member.file_path = swept, None
+                member.verified_size_bytes = member.verified_sha256 = None
+
+    def _sweep_file(self, raw: bytes, suffix: str) -> bytes:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw  # A binary key or certificate.
+        # By value: in the text of a file an escape such as \\n can touch the identifier.
+        try:
+            payload = json.loads(text) if suffix == ".json" else yaml.safe_load(text) if suffix == ".yaml" else None
+        except (ValueError, yaml.YAMLError):
+            payload = None  # A file that only has the name, in a copied directory.
+        if payload is None:
+            return self.sweep_text(text).encode("utf-8")
+        swept = self.sweep(payload)
+        if swept == payload:
+            return raw
+        if suffix == ".json":
+            return json.dumps(swept, indent=2, sort_keys=True).encode("utf-8")
+        return yaml.safe_dump(swept, sort_keys=False, default_flow_style=False, allow_unicode=False).encode("utf-8")
+
+    # --- History databases ---
+
+    def learn_history(self, paths: Iterable[Path]) -> None:
+        """Read every identifier of the databases before the first alias is written."""
+        if not self.scrub_disk_identifiers:
+            return
+        for path in paths:
+            with closing(sqlite3.connect(path)) as connection:
+                tables = {table: self._read_values(connection, table) for table in _tables(connection)}
+                self._history_values[path] = tables
+                for columns in tables.values():
+                    for column, values in columns.items():
+                        kind = IDENTIFIER_FIELDS.get(column)
+                        for value in values:
+                            if kind is not None:
+                                self._learn(kind, value)
+                            else:
+                                self._learn_name(column, value)
+                for table in tables:
+                    for _, column, *_ in connection.execute(f"PRAGMA table_info({_quoted(table)})").fetchall():
+                        if column.endswith("_json"):
+                            for (text,) in connection.execute(f"SELECT {_quoted(column)} FROM {_quoted(table)}"):
+                                self._learn_json_text(text)
+                if "slot_events" in tables:
+                    for event_type, old, new in connection.execute(
+                        "SELECT DISTINCT event_type, previous_value, current_value FROM slot_events"
+                    ):
+                        for value in (old, new):
+                            self._event_value(event_type, value, self._learn)
+
+    @staticmethod
+    def _read_values(connection: sqlite3.Connection, table: str) -> dict[str, set[Any]]:
+        """The different values of each column that holds text. JSON and event values are read by row."""
+        source = _quoted(table)
+        texts: list[str] = []
+        odd: dict[str, str] = {}
+        for _, column, declared, *_ in connection.execute(f"PRAGMA table_info({source})"):
+            if column.endswith("_json") or (table == "slot_events" and column in {"previous_value", "current_value"}):
+                continue
+            if "TEXT" not in declared.upper():
+                odd[column] = f"typeof({_quoted(column)}) IN ('text', 'blob')"
+            elif column.endswith(("_at", "_start")):
+                odd[column] = f"{_quoted(column)} GLOB '*[^-0-9T:.+Z ]*'"
+            else:
+                texts.append(column)
+        values: dict[str, set[Any]] = {column: set() for column in texts}
+        if texts:
+            for row in connection.execute(f"SELECT DISTINCT {', '.join(map(_quoted, texts))} FROM {source}"):
+                for column, value in zip(texts, row, strict=True):
+                    values[column].add(value)
+        # Numbers and times are far too many to list. Read only what is neither.
+        if odd and connection.execute(
+            f"SELECT EXISTS (SELECT 1 FROM {source} WHERE {' OR '.join(odd.values())})"
+        ).fetchone()[0]:
+            for column, check in odd.items():
+                values[column] = {
+                    value for (value,) in connection.execute(
+                        f"SELECT DISTINCT {_quoted(column)} FROM {source} WHERE {check}"
+                    )
+                }
+        return values
+
+    def _event_value(self, event_type: Any, value: Any, change: Callable[[str, Any], Any]) -> Any:
+        """The old or new value of an event, as ``summarize_record`` in domain.py writes it."""
+        if not isinstance(value, str) or not value or event_type in _EVENTS_WITHOUT_A_DISK:
+            return value
+        if event_type == "slot_multipath_changed":
+            first, *rest = value.split(" / ")
+            if first not in {"no multipath", "direct path set"}:
+                first = change("device", first)
+            for index, part in enumerate(rest):
+                word, _, names = part.partition(" ")
+                if word in {"active", "primary", "failed"} and names:
+                    rest[index] = f"{word} {change('device', names)}"
+            return " / ".join((str(first), *rest))
+        if value == "unknown disk":
+            return value
+        plain = _plain(value)
+        known = self._known.get(plain)
+        return change(known[2] if known else "device" if _KERNEL_NAME.fullmatch(plain) else "serial", value)
+
+    def _history_value(self, column: str, value: Any) -> Any:
+        if value in {None, ""}:
+            return value
+        if isinstance(value, bytes):
+            return self.sweep(value)
+        if (kind := IDENTIFIER_FIELDS.get(column)) is not None:
+            return self.alias_identifier(kind, value)
+        if column == "persistent_id_label":
+            return self._hashed("persistent_id", str(value).strip())
+        return self.sweep(value)
+
+    def _scrub_event(self, event_type: Any, value: Any) -> Any:
+        return self.sweep(self._event_value(event_type, value, self.alias_identifier))
+
+    def scrub_history_file(self, source: Path, target: Path) -> Path:
+        if source not in self._history_values:
+            self.learn_history([source])
+        tables = self._history_values.pop(source, {})
+        shutil.copyfile(source, target)
+        with closing(sqlite3.connect(target)) as connection:
+            connection.execute("PRAGMA secure_delete=ON")
+            # A trigger clears a bay's SMART notes when its disk changes. Here no disk changes.
+            connection.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+            connection.create_function("scrub_event", 2, self._scrub_event)
+            for table in _tables(connection):
+                self._scrub_table(connection, table, tables.get(table, {}))
+            connection.commit()
+            connection.execute("VACUUM")
+        return target
+
+    def _scrub_table(self, connection: sqlite3.Connection, table: str, columns: dict[str, set[Any]]) -> None:
+        changes = []
+        info = connection.execute(f"PRAGMA table_info({_quoted(table)})").fetchall()
+        for index, column, _, _, _, primary_key in info:
+            name, function = _quoted(column), f"scrub_{index}"
+            if column.endswith("_json") and (self.scrub_disk_identifiers or column == "details_json"):
+                connection.create_function(function, 1, partial(self._scrub_json_cell, column))
+            elif self.scrub_disk_identifiers and table == "slot_events" and column in {"previous_value", "current_value"}:
+                changes.append(f"{name} = scrub_event(event_type, {name})")
+                continue
+            elif changed := self._changed_values(column, columns.get(column, ()), unique=bool(primary_key)):
+                connection.create_function(function, 1, partial(_changed_value, changed))
+            else:
+                continue
+            changes.append(f"{name} = {function}({name})")
+        if changes:
+            connection.execute(f"UPDATE {_quoted(table)} SET {', '.join(changes)}")
+
+    def _changed_values(self, column: str, values: Iterable[Any], *, unique: bool) -> dict[Any, Any]:
+        changed: dict[Any, Any] = {}
+        taken: dict[Any, Any] = {}
+        for value in sorted(values, key=repr):
+            new = self._history_value(column, value)
+            while unique and taken.setdefault(new, value) != value:
+                new = f"{new}-2"  # Two spellings of one value: keep both rows.
+            if new != value:
+                changed[value] = new
+        return changed
+
+    def _scrub_json_cell(self, column: str, value: Any) -> Any:
+        return self.scrub_json_text(value, column) if value and isinstance(value, (str, bytes)) else value
+
+
+def _changed_value(changed: dict[Any, Any], value: Any) -> Any:
+    return changed.get(value, value)
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _tables(connection: sqlite3.Connection) -> list[str]:
+    return [name for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
+    )]
