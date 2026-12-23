@@ -280,84 +280,84 @@ class SecondSourceTests(unittest.TestCase):
                 self.assertEqual((summary.smart_health_status, summary.temperature_c), (status, 34))
 
 
-def reading(words: str | None, **values: object) -> dict:
-    return SmartSummaryView(available=True, smart_health_status=words, temperature_c=30, **values).model_dump(mode="json")
-
-
 class HistoryPassTests(unittest.TestCase):
-    """Several passes of History over the same bays: an unclear word ends no failure it counts."""
+    """Several passes of History: every failure text counts, all else is as before this change.
 
-    UNCLEAR = ("UNKNOWN!", "UNKNOWN", "STANDBY", "SMART Disabled", "N/A", WARM, COUNTER)
+    The expected counts are those of the plain word FAILED before #2072. None is
+    a pass that is not complete, so the last complete count stays.
+    """
+
+    # Proxmox's own two words count as a reading, any other unclear word as not read.
+    PROXMOX_NOT_READ = ("UNKNOWN!", "STANDBY", WARM)
+    READ_WITHOUT_RESULT = (
+        ("Proxmox", ("FAILED!", PREDICTED), "OK", ("UNKNOWN", "SMART Disabled")),
+        ("QuantaStor", ("FAILED", PREDICTED), "OK", ("[N/A]", "STANDBY", COUNTER)),
+        ("StorCLI", ("Failed",), "Onln", ("UGood", "GHS", "DHS", "Rbld")),
+        ("smartctl", ("FAILED", PREDICTED), "OK", ("UNKNOWN!", "STANDBY", "N/A", WARM)),
+    )
+    READERS = {
+        "Proxmox": lambda words: proxmox_inventory.smart_summary(proxmox_slot(words)),
+        "QuantaStor": quantastor_summary,
+        "StorCLI": esxi_summary,
+        "smartctl": lambda words: text_summary(SAS_LINE + words),
+    }
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = str(Path(temp.name) / "history.db")
-        self.restart()
 
-    def restart(self) -> None:
-        self.collector = HistoryCollector(HistorySettings(sqlite_path=self.path), HistoryStore(self.path))
+    def counts(self, source: str, *passes: tuple[tuple[str, str], ...]) -> list[int | None]:
+        """The count after each pass, where a pass is the (serial, words) of each bay."""
+        collector = HistoryCollector(HistorySettings(sqlite_path=self.path), HistoryStore(self.path))
+        counts: list[int | None] = []
+        for disks in passes:
+            scope = ScopeSnapshot("lin", None, "bay", None, {
+                "selected_system_id": "lin", "selected_system_platform": "linux", "selected_enclosure_id": "bay",
+                "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+                "slots": [{"slot": slot, "present": True, "serial": serial, "state": "healthy"}
+                          for slot, (serial, _words) in enumerate(disks)],
+            })
+            readings = {slot: self.READERS[source](words).model_dump(mode="json") | {"temperature_c": 30}
+                        for slot, (_serial, words) in enumerate(disks)}
+            before = collector.last_smart_failure_evidence_at
+            with (patch.object(collector, "_enumerate_scopes", return_value=[scope]),
+                  patch.object(collector, "_fetch_smart_summaries", return_value=readings)):
+                asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+            self.assertIsNone(collector.degraded_reason())
+            complete = collector.last_smart_failure_evidence_at != before
+            counts.append(collector.last_smart_failure_evidence_disks if complete else None)
+        return counts
 
-    def count(self, *readings: dict, complete: bool = True) -> int:
-        scope = ScopeSnapshot("lin", None, "bay", None, {
-            "selected_system_id": "lin", "selected_system_platform": "linux", "selected_enclosure_id": "bay",
-            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
-            "slots": [{"slot": slot, "present": True, "serial": f"SYNTHETIC-{slot}", "state": "healthy"}
-                      for slot in range(len(readings))],
-        })
-        before = self.collector.last_smart_failure_evidence_at
-        with (patch.object(self.collector, "_enumerate_scopes", return_value=[scope]),
-              patch.object(self.collector, "_fetch_smart_summaries", return_value=dict(enumerate(readings)))):
-            asyncio.run(self.collector.run_once(force_fast=True, include_due_intervals=False))
-        self.assertIsNone(self.collector.degraded_reason())
-        if complete:
-            self.assertIsNotNone(self.collector.last_smart_failure_evidence_at)
-        else:
-            self.assertEqual(self.collector.last_smart_failure_evidence_at, before)
-        return self.collector.last_smart_failure_evidence_disks
+    def test_an_unclear_reading_leaves_the_pass_complete_and_ends_a_failure(self) -> None:
+        for source, failures, healthy, unclear_words in self.READ_WITHOUT_RESULT:
+            for failed in failures:
+                for unclear in unclear_words:
+                    with self.subTest(source=source, failed=failed, unclear=unclear):
+                        self.assertEqual(self.counts(
+                            source, (("A", unclear),), (("A", failed),), (("A", unclear),), (("A", healthy),),
+                            (("A", unclear), ("B", failed)), (("A", unclear), ("B", healthy)),
+                        ), [0, 1, 0, 0, 1, 0])
 
-    def test_an_unclear_word_keeps_a_failure_until_a_healthy_reading(self) -> None:
-        for words in self.UNCLEAR:
-            for values in ({}, {"predictive_errors": 0}):
-                with self.subTest(words=words, values=values):
-                    self.restart()
-                    unclear, healthy = reading(words, **values), reading("OK")
-                    self.assertEqual(self.count(reading(PREDICTED, **values), healthy), 1)
-                    failed_at = self.collector.last_smart_failure_evidence_at
-                    self.assertEqual([self.count(unclear, healthy) for _ in range(3)], [1, 1, 1])
-                    # Its age stays visible: the time is that of the failed reading.
-                    self.assertEqual(self.collector.last_smart_failure_evidence_at, failed_at)
-                    self.assertEqual([self.count(healthy, healthy), self.count(unclear, healthy)], [0, 0])
+    def test_a_proxmox_word_that_was_never_a_reading_ends_no_failure(self) -> None:
+        for failed in ("FAILED!", PREDICTED):
+            for unclear in self.PROXMOX_NOT_READ:
+                with self.subTest(failed=failed, unclear=unclear):
+                    self.assertEqual(self.counts(
+                        "Proxmox", (("A", failed),), (("A", unclear),), (("A", unclear),), (("A", "OK"),),
+                        (("A", unclear),),
+                    ), [1, None, None, 0, None])
+                    # The word itself stays visible as the disk's health.
+                    self.assertEqual(proxmox_slot(unclear).health, unclear)
 
-    def test_a_disk_that_never_gives_a_clear_word_changes_nothing(self) -> None:
-        for words in (*self.UNCLEAR, "GHS", "DHS", "UGOOD"):
-            with self.subTest(words=words):
-                self.restart()
-                unclear = reading(words)
-                self.assertEqual([self.count(unclear), self.count(unclear)], [0, 0])
-                self.assertEqual([self.count(unclear, reading("OK")), self.count(unclear, reading("FAILED")),
-                                  self.count(unclear, reading("OK"))], [0, 1, 0])
-                self.restart()
-                self.assertEqual(self.count(unclear), 0)
-
-    def test_a_disk_the_controller_calls_good_again_is_no_longer_failed(self) -> None:
-        for words in ("UGOOD", "GHS", "DHS"):
-            with self.subTest(words=words):
-                self.assertEqual([self.count(reading("FAULT")), self.count(reading(words))], [1, 0])
-
-    def test_a_healthy_reading_in_an_incomplete_pass_is_not_forgotten(self) -> None:
-        unread = {"available": True, "temperature_c": 30}
-        self.assertEqual(self.count(reading("FAILED"), reading("OK")), 1)
-        self.assertEqual(self.count(reading("OK"), unread, complete=False), 1)
-        self.assertEqual(self.count(reading("STANDBY"), reading("OK")), 0)
-
-    def test_a_proxmox_disk_keeps_its_failure_through_unclear_words(self) -> None:
-        def answer(words):
-            return proxmox_inventory.smart_summary(proxmox_slot(words)).model_dump(mode="json") | {"temperature_c": 30}
-
-        self.assertEqual(self.count(answer(PREDICTED)), 1)
-        self.assertEqual([self.count(answer(words)) for words in ("UNKNOWN!", "STANDBY", WARM)], [1, 1, 1])
-        self.assertEqual(self.count(answer("OK")), 0)
+    def test_another_disk_in_the_bay_never_takes_over_a_failure(self) -> None:
+        # A removed Proxmox disk whose neighbour moves up, and a replaced QuantaStor disk.
+        for failed in ("FAILED!", PREDICTED):
+            with self.subTest(failed=failed):
+                good = ("GOOD", "SMART Disabled")
+                self.assertEqual(self.counts("Proxmox", (("BAD", failed), good), (good,), (good,)), [1, 0, 0])
+                self.assertEqual(
+                    self.counts("QuantaStor", (("BAD", failed),), (("NEW", "[N/A]"),), (("NEW", "[N/A]"),)), [1, 0, 0])
 
 
 if __name__ == "__main__":

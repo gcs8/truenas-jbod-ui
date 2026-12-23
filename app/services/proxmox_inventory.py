@@ -55,9 +55,13 @@ def view_runtime(system: SystemConfig, snapshot: InventorySnapshot, include_view
 
 
 def smart_summary(slot: SlotView) -> SmartSummaryView:
+    result = smart_health_result(slot.health)
+    # Any other word without a clear result is shown as the disk's health only.
+    # Here it means not read, so History doesn't take it for a good disk (#2072).
+    known = result is not None or slot.health in ("UNKNOWN", "SMART Disabled")
     return SmartSummaryView(
-        available=smart_health_result(slot.health) is not None,
-        smart_health_status=slot.health,
+        available=result is not None,
+        smart_health_status=slot.health if known else None,
         message="Proxmox API whole-disk health only; no SMART attributes were read.",
     )
 

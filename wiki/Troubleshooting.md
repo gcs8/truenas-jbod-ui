@@ -473,9 +473,8 @@ If a disk is read from two sources, for example QuantaStor and `smartctl` over
 SSH, a failure from either one counts. Otherwise the page shows what the first
 source said.
 
-A disk that failed before still counts as failed while it gives no clear
-result. It stops counting when it is read healthy, is replaced, or when History
-restarts and the disk still gives no clear result.
+On Proxmox VE, such a text appears in the Health row, and SMART Status shows
+`n/a`.
 
 ## The history button is missing
 
