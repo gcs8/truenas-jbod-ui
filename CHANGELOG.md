@@ -43,6 +43,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 
 ### Upgrade notes
 
+- **Don't share debug bundles for now.** A bundle can still contain real serial numbers, disk IDs and device names, even if **Remove disk serial numbers** is on, also bundles you have already shared. v0.24.7 has the same fault.
 - Check the bay number on the chassis before you pull a drive: on TrueNAS CORE,
   SCALE without SES data, QuantaStor, ESXi and IPMI, some bays now print one more
   than before. **No disk moved.** Assignments, notes, locate lights and History stay
