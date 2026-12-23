@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import builtins
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -495,7 +496,10 @@ class OperatorRecipeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must own"):
                     _require_source_owner(SimpleNamespace(st_uid=owner))
 
-    @unittest.skipUnless(os.name == "posix", "literal staging requires POSIX descriptor semantics")
+    @unittest.skipUnless(
+        os.name == "posix" and importlib.util.find_spec("fcntl") is not None,
+        "literal staging requires POSIX descriptor semantics",
+    )
     def test_literal_staging_root_and_nonroot_ownership_labels_and_refusals(self) -> None:
         from history_service.segment_rotation import _validate_backup_evidence
 

@@ -521,7 +521,8 @@ class CIWorkflowContractTests(unittest.TestCase):
         # Release fixture QA uses checkout plus the Python and Node setup actions.
         # Successful setup-builder browser QA also uploads its synthetic PNGs.
         # Test removal uses its own pinned Python setup.
-        self.assertEqual(action_count, 63)
+        # The Windows test list check adds a checkout and a Python setup (#2105).
+        self.assertEqual(action_count, 65)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
@@ -1295,18 +1296,19 @@ class CIWorkflowContractTests(unittest.TestCase):
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "pr-labels.yml"))
         triggers = workflow.get("on", workflow.get(True, {}))
 
-        self.assertEqual(
-            triggers["pull_request_target"]["types"],
-            ["opened", "edited", "reopened"],
-        )
+        # The Actions policy blocks pull_request_target here (#1915).
+        self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(workflow["jobs"]["label"]["if"], "github.ref == 'refs/heads/main'")
         self.assertEqual(workflow["permissions"], {"pull-requests": "write"})
+        self.assertNotIn("permissions", workflow["jobs"]["label"])
         for job_name, job in workflow["jobs"].items():
             for step in job["steps"]:
                 with self.subTest(job=job_name, step=step.get("name")):
                     self.assertNotIn("uses", step)
                     self.assertNotIn("${{", str(step.get("run", "")))
         label_step = workflow["jobs"]["label"]["steps"][0]
-        self.assertEqual(label_step["env"]["PR_TITLE"], "${{ github.event.pull_request.title }}")
+        self.assertEqual(set(label_step["env"]), {"GH_TOKEN", "GH_REPO"})
         for mapping in (
             "feat) want+=(enhancement)",
             "fix) want+=(bug)",
@@ -1320,7 +1322,7 @@ class CIWorkflowContractTests(unittest.TestCase):
             self.assertIn(mapping, label_step["run"])
         self.assertRegex(
             label_step["run"],
-            r"\*\)\s+echo \"Unknown conventional type.*\n\s+exit 0\n\s+;;",
+            r"\*\) return 0 ;;",
         )
 
     def test_pr_label_workflow_uses_rest_without_graphql_pr_commands(self) -> None:
@@ -1329,10 +1331,10 @@ class CIWorkflowContractTests(unittest.TestCase):
         script = label_step["run"]
 
         self.assertNotIn("gh pr ", script)
-        self.assertIn('gh api "repos/$GH_REPO/issues/$PR_NUMBER/labels?per_page=100"', script)
-        self.assertIn('gh api --method POST "repos/$GH_REPO/issues/$PR_NUMBER/labels"', script)
+        self.assertIn('gh api "repos/$GH_REPO/pulls?state=all&sort=updated&direction=desc&per_page=100"', script)
+        self.assertIn('gh api --method POST "repos/$GH_REPO/issues/$number/labels"', script)
         self.assertIn(
-            'gh api --method DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/$label"',
+            'gh api --method DELETE "repos/$GH_REPO/issues/$number/labels/$label"',
             script,
         )
 
@@ -1399,8 +1401,39 @@ class CIWorkflowContractTests(unittest.TestCase):
             "Changelog entry",
         ):
             self.assertIn(required_check, contributing)
-        self.assertIn("Coverage is report-only", contributing)
+        self.assertIn("The per-shard\ncollection itself is report-only", contributing)
         self.assertIn("CodeQL is report-only", contributing)
+
+
+class CoverageFloorTests(unittest.TestCase):
+    """#1514: the required 3.14 gate fails when a package loses coverage."""
+
+    def run_floor(self, totals: dict[str, str]) -> tuple[int, str]:
+        gate = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["python-source"]
+        step, = (step for step in gate["steps"] if "--format=total" in str(step.get("run", "")))
+        self.assertEqual(step["if"], "matrix.python-version == '3.14'")
+        self.assertNotIn("continue-on-error", step)
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "coverage"
+            cases = "".join(f"  *--include={package}/\\**) echo '{total}' ;;\n" for package, total in totals.items())
+            fake.write_text(f'#!/bin/sh\ncase "$*" in\n{cases}  *) exit 1 ;;\nesac\n', encoding="utf-8")
+            fake.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-e"], input=step["run"], text=True, capture_output=True, check=False,
+                env={**os.environ, "PATH": f"{raw}{os.pathsep}{os.environ['PATH']}"},
+            )
+        return result.returncode, result.stdout
+
+    def test_each_package_has_its_own_floor(self) -> None:
+        measured = {"app": "93.20", "admin_service": "88.98", "history_service": "89.10", "scripts": "73.28"}
+        self.assertEqual(self.run_floor(measured)[0], 0)
+        for package in measured:
+            for low in ("60.00", ""):
+                with self.subTest(package=package, total=low):
+                    code, output = self.run_floor({**measured, package: low})
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"::error::Coverage of {package} is", output)
+                    self.assertEqual(output.count("::error::"), 1)
 
 
 class CIRunsOncePerPullRequestTests(unittest.TestCase):
@@ -1453,6 +1486,7 @@ class CIRunsOncePerPullRequestTests(unittest.TestCase):
             "image-upgrade-smoke",
             "image-upgrade-scenarios",
             "topology-mutants",
+            "windows-portable-tests",
         ):
             job = workflow["jobs"][name]
             needs = job["needs"]
@@ -1492,8 +1526,7 @@ class CIRunsOncePerPullRequestTests(unittest.TestCase):
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "pr-labels.yml"))
         triggers = workflow.get("on", workflow.get(True, {}))
 
-        self.assertNotIn("synchronize", triggers["pull_request_target"]["types"])
-        self.assertEqual(triggers["pull_request_target"]["types"], ["opened", "edited", "reopened"])
+        self.assertFalse({"pull_request", "pull_request_target"} & set(triggers))
         self.assertIs(workflow["concurrency"]["cancel-in-progress"], False)
 
     def test_changelog_gate_advises_outside_contributors_instead_of_blocking(self) -> None:
