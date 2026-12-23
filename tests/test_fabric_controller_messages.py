@@ -42,6 +42,8 @@ FAULTS = (
     "Command timeout on target 4(0x000b), 60000 set, 60.1 elapsed",
     "Sending logical unit reset to target 4 lun 0",
     "mprsas_prepare_remove: Sending reset for target ID 4",
+    "clearing target 4 handle 0x000b",
+    "No pending commands: starting remove_device",
     "SMP command timed out during discovery for expander with SAS Address 112233445566778 and handle 0x9.",
     "PCIe Host Reset failed on DevHandle 0x11",
     "HBA is in Non Secure mode",
@@ -53,10 +55,52 @@ FAULTS = (
 )
 UNKNOWN = (
     "a text no list knows",
-    "clearing target 4 handle 0x000b",
     "Out of chain frames, consider increasing hw.mpr.max_chains.",
     "Found device <401<SspTarg>,End Device> <LinkRate Unknown> handle<0x000b> enclosureHandle<0x0002> slot 3",
     "Firmware: 16.00.12.00, Driver: 23.00.00.00-fbsd and something else",
+)
+
+# The same for the lines about one disk (sys/cam).
+DISK_NORMAL = (
+    "CAM status: CCB request completed without error",
+    "SCSI status: OK",
+    "SCSI sense: NO SENSE asc:0,0 (No additional sense information)",
+    "SCSI sense: UNIT ATTENTION asc:2a,1 (Mode parameters changed)",
+    "READ(10). CDB: 28 00 00 00 10 00 00 00 08 00 ",
+    "Info: 0x1000",
+    "Field Replaceable Unit: 2",
+)
+DISK_ERRORS = (
+    # The disk is gone.
+    "CAM status: Device Not Present",
+    "CAM status: Selection Timeout",
+    "CAM status: Initiator/Target Nexus Lost",
+    "Invalidating pack",
+    "Periph destroyed",
+    "SCSI sense: NOT READY asc:5,0 (Logical unit does not respond to selection)",
+    "SCSI sense: ILLEGAL REQUEST asc:25,0 (Logical unit not supported)",
+    "SCSI sense: UNIT ATTENTION asc:29,7 (I_T nexus loss occurred)",
+    "Error 5, Periph was invalidated",
+    # The kernel's own name of the key; no rule knows the code.
+    "SCSI sense: HARDWARE FAILURE asc:7f,7e (Unknown text)",
+    # A command line with more behind it is not only the command.
+    "READ(10). CDB: 28 00 00 00 10 00 00 00 08 00 length 4096 SMID 9 Command timeout on target 11(0x000b)",
+)
+DISK_WARNINGS = (
+    # Printed only when the kernel did not requeue the command.
+    "CAM status: Unconditionally Re-queue Request",
+    "CAM status: Auto-Sense Retrieval Failed",
+    "CAM status: SCSI Bus Reset Sent/Received",
+    "CAM status: Unknown (0x1f)",
+    "SCSI status: Queue Full",
+    "SCSI status: Unknown 0x1f",
+    "SCSI sense: NOT READY asc:3a,0 (Medium not present)",
+    "SCSI sense: ILLEGAL REQUEST asc:24,0 (Invalid field in CDB)",
+    "SCSI sense: UNIT ATTENTION asc:29,1 (Power on occurred)",
+    "SCSI sense: No sense data present",
+    "SCSI sense: NO SENSE asc:zz,0 (No additional sense information)",
+    "Attempting to start unit",
+    "a text no list knows",
 )
 
 
@@ -86,11 +130,19 @@ class ControllerMessageTests(unittest.TestCase):
                 with self.subTest(severity=severity, message=message):
                     self.assert_counts_as(f"mpr0: {message}", severity)
 
+    def test_a_disk_line_is_quiet_only_when_it_is_known_to_be_normal(self) -> None:
+        for severity, messages in (("info", DISK_NORMAL), ("error", DISK_ERRORS), ("warning", DISK_WARNINGS)):
+            for message in messages:
+                with self.subTest(severity=severity, message=message):
+                    self.assert_counts_as(f"(da3:mpr0:0:11:0): {message}", severity)
+
     def test_the_summary_line_says_how_many_controller_lines_are_errors(self) -> None:
         start = "\n".join(f"mpr0: {message}" for message in NORMAL[2:4])
         healthy = parse_mpr_dmesg_events(start)["by_controller"]["mpr0"]
         faulty = parse_mpr_dmesg_events(f"{start}\nmpr0: {FAULTS[0]}")["by_controller"]["mpr0"]
+        unknown = parse_mpr_dmesg_events(f"{start}\nmpr0: {UNKNOWN[0]}")["by_controller"]["mpr0"]
         self.assertEqual(healthy["operator_summary"], "Kernel reported 2 MPR/CAM events")
+        self.assertEqual(unknown["operator_summary"], "Kernel reported 3 MPR/CAM events: 1 warning")
         self.assertEqual(faulty["operator_summary"], "Kernel reported 3 MPR/CAM events: 1 error")
 
     def test_a_sense_event_has_its_decoded_severity_everywhere(self) -> None:

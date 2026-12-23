@@ -117,6 +117,18 @@ test("a chip two controllers read says one thing about a PHY, whichever read it 
   }
 });
 
+test("a PHY without errors that one controller read in part says so in either order", () => {
+  const { phy } = model(fixture("dual-domain-linux")).bays.flatMap((bay) => bay.ports).find((port) => port.phy && port.expanderId === SIX).phy;
+  for (const part of [SIX, SEVEN]) {
+    const item = fixture("dual-domain-linux");
+    for (const id of [SIX, SEVEN]) for (const key of COUNTERS) phyRow(item, id, phy)[key] = 0;
+    unread(phyRow(item, part, phy), COUNTERS[3]);
+    const built = model(item);
+    const chip = built.nodes.find((entry) => entry.kind === "expander" && entry.rows?.length > 1);
+    assert.match(rowOf(built, { kind: "node", id: chip.id }, `PHY ${phy}`)[2], /no errors read, PHY reset problem not read/, part);
+  }
+});
+
 // --- #2012, #2068, #2040: Disk Path ------------------------------------------------
 
 const diagnostics = (devices, targets, counts = {}) => ({

@@ -150,10 +150,11 @@ and the affected disks. Open a panel to see:
 - a table of the newest events with filters for text, event type, severity
   and confidence, and pages of 25.
 
-Messages the controller driver prints when it starts, finds a disk or shuts down
-are context, not errors. Its fault and recovery messages are errors. A message
-the app does not know is a warning. Target numbers are the controller's own, not
-bay numbers.
+Only messages known to be normal are context: what the controller driver prints
+when it starts, finds a disk or shuts down, a command that is done, and a changed
+disk setting. A failed command, a controller fault and a disk that is gone are
+errors. Everything else, also a message the app does not know, is a warning.
+Target numbers are the controller's own, not bay numbers.
 
 Only the newest events are collected, so the table says how many events the
 kernel log holds in total and how many are listed. If the log has no

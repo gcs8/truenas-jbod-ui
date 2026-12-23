@@ -4299,7 +4299,7 @@
       diagnosticNode ? focusButton({
         label: "Fault focus",
         title: displayLabel(diagnosticNode) || diagnosticNode.id,
-        meta: diagnosticSummary(diagnostics) || "Most kernel errors",
+        meta: diagnosticSummary(diagnostics) || (diagnostics?.error_count === 0 ? "Kernel messages to check" : "Most kernel errors"),
         ref: { kind: "node", id: diagnosticNode.id },
         mode: "trace",
         tone: diagnostics?.error_count === 0 ? "warning" : "error",

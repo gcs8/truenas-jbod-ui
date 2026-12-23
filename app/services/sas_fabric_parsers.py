@@ -833,24 +833,34 @@ def _mpr_dmesg_event_type(message: str) -> str:
 
 def _mpr_dmesg_severity(message: str) -> str:
     lowered = message.lower()
-    if any(token in lowered for token in ("error", "aborted", "nak", "timeout", "connection lost", "terminated")):
+    if lowered == "cam status: ccb request completed without error":
+        return "info"
+    if any(token in lowered for token in _DISK_FAULT_WORDS):
         return "error"
-    if lowered.startswith("scsi status:") and any(
-        token in lowered
-        for token in (
-            "check condition",
-            "busy",
-            "reservation conflict",
-            "task set full",
-            "aca active",
-        )
-    ):
-        return "warning"
-    if lowered.startswith("retrying"):
-        return "warning"
-    return "info"
+    normal = len(message) <= MAX_DIAGNOSTIC_TEXT_LENGTH and _DISK_NORMAL_MESSAGE.fullmatch(message)
+    return "info" if normal else "warning"
 
 
+# Words of a failed command, and what FreeBSD prints when a disk is gone.
+_DISK_FAULT_WORDS = (
+    "error", "aborted", "nak", "timeout", "connection lost", "terminated", "hardware failure",
+    "device not present", "device not there", "nexus lost", "invalidating pack", "periph destroyed",
+)
+# The disk lines of FreeBSD's cam(4) that report nothing wrong: a command that
+# is done, sense data without a sense key, and the values printed beside a
+# status or sense line, which is rated itself. "Unconditionally Re-queue Request"
+# is not here: the kernel prints it only when it did not requeue the command.
+_DISK_NORMAL_MESSAGE = re.compile(
+    r"SCSI status: (?:OK|Good|Condition Met|Intermediate(?:-Condition Met)?)"
+    r"|SCSI sense: NO SENSE asc:[0-9a-f]{1,2},[0-9a-f]{1,2} \(.*\)"
+    r"|[^:]+\. CDB: [0-9a-f]{2}(?: [0-9a-f]{2})*"
+    r"|(?:Info|Command Specific Info): (?:0|0x[0-9a-f]+)"
+    r"|(?:Field Replaceable Unit|Actual Retry Count): \d+"
+    r"|Sense Key Specific: (?:0|0x[0-9a-f]+),(?:0|0x[0-9a-f]+)"
+    r"|Descriptor 0x[0-9a-f]+:(?: [0-9a-f]{2})*"
+    r"|Block Command Sense Data: ILI",
+    re.IGNORECASE,
+)
 # What FreeBSD's mpr(4) driver and the bus print when a controller attaches, its
 # disks are found, and it shuts down (sys/dev/mpr, releases 11.3 to 14.1). A line
 # is normal only when the whole line has this form, link rate included.
@@ -874,6 +884,8 @@ _MPR_FAULT_WORDS = (
     "cannot", "unable", "invalid", "null", "corrupt", "conflict", "controller reported", "loginfo", "log_info",
     "not supported", "not fully", "does not", "no scsi io", "unknown state", "exceed", "greater than", "unaligned",
     "warning", "celsius", "unhandled", "non secure", "0 slots", "is zero", "wiping", "cm_flags",
+    # The driver is taking a disk away.
+    "clearing target", "remove_device", "devq for target", "missing from",
 )
 
 

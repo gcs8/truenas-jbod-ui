@@ -869,8 +869,64 @@ function portPhyOwner(model, port) {
     return { ok: true, why: "", owner };
   }
 
+// A port's PHY as the checks read it: the worst observation by severity,
+// each counter read or not, a disagreement between observations said.
+function phyErrorsRow(model, port) {
+    const phy = port.phy;
+    if (!phy || !port.expanderId) return { label: "PHY errors", value: `${context.NOT_READ}: ${port.why}`, warn: "" };
+    const reading = context.phyReading(model, port.expanderId, phy.phy);
+    const own = context.portPhyOwner(model, port);
+    if (!own.ok) return { label: "PHY errors", value: `${own.why}; PHY ${phy.phy}'s counters are said on its ${own.owner?.known ? "bay" : "expander"}`, warn: "" };
+    const worst = reading.worst || phy;
+    const counts = context.PHY_COUNTERS.map(([key, label]) => `${worst.counters?.[key] ?? context.NOT_READ} ${label}`).join(" · ");
+    const read = context.PHY_COUNTERS.some(([key]) => worst.counters?.[key] !== null && worst.counters?.[key] !== undefined);
+    const value = !read ? `${context.NOT_READ} (${worst.counterReason || worst.counterState})` : `${counts}${reading.read ? "" : `; ${context.NOT_READ} on every observation`}${context.disagreement(reading)}`;
+    return { label: "PHY errors", value, warn: reading.tier };
+  }
+
+function portRows(model, port) {
+    const chip = context.chipOfNode(model, port.expanderId);
+    const phy = port.phy;
+    const tone = context.pathTone(port.state, port.basis);
+    const role = model.roleOf?.get(port.controllerId) || model.roleOf?.get(port.controller);
+    const rows = [
+      ...(role ? [{ label: "Head end", value: `${role.head}: ${role.role === "active" ? "active (pool owner)" : role.role || `role ${context.NOT_READ}`}` }] : []),
+      { label: "State", value: `${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, warn: tone === "fault" || tone === "missing" },
+      { label: "Path", value: `${port.controller || `${model.sideWord} not reported`} → ${chip ? `${chip.label}${chip.address ? ` (${chip.address})` : ""}` : `expander ${context.NOT_READ}`}${phy ? ` PHY ${phy.phy}${port.phyBasis ? ` (${port.phyBasis})` : ""}${port.expanderId && !context.portPhyOwner(model, port).ok ? ` (not read as this path's: ${context.portPhyOwner(model, port).why})` : ""}` : port.pathPhy !== null && port.pathPhy !== undefined ? ` PHY ${port.pathPhy} (from the device path)` : ""}` },
+    ];
+    if (port.protocol) rows.push({ label: "Disk", value: port.protocol === "SATA" ? "SATA: one port" : "SAS" });
+    rows.push(
+      // A disk port's rate is the drive's own: the expander PHY's maximum is
+      // not the drive's, so the rate is shown and never judged.
+      // A PHY whose owner, or whose port of its bay, is not read gives the
+      // port no rate.
+      { label: "Rate", value: phy && port.expanderId && !context.portPhyOwner(model, port).ok ? `${context.NOT_READ} (${context.portPhyOwner(model, port).why})`
+        : phy ? `${context.rateText(phy.rate)} (drive maximum not read)` : port.rate !== null ? `${port.rate} Gb/s (drive maximum not read)` : context.NOT_READ },
+      phyErrorsRow(model, port),
+      { label: "Port SAS address", value: port.sasAddress || context.NOT_READ },
+    );
+    // What the disk itself reports (Linux SES): never an expander's own PHY.
+    if (port.attached && !port.fromPath && !phy) rows.push({ label: "Attached to", value: port.attached });
+    if (port.diskPhy) rows.push({ label: "Disk PHY", value: `${port.diskPhy} (the disk's own PHY; the expander PHY is ${phy ? `PHY ${phy.phy}` : context.NOT_READ})` });
+    if (port.hctl) rows.push({ label: "SCSI address", value: `${port.hctl}${port.sg ? ` · ${port.sg}` : ""}` });
+    return rows;
+  }
+
+function portBrief(port, model = null) {
+    const phy = port.phy;
+    const reading = phy && port.expanderId && model ? context.phyReading(model, port.expanderId, phy.phy) : null;
+    // A PHY that is not this path's own is named with why, never measured.
+    const own = reading ? context.portPhyOwner(model, port) : null;
+    const seen = phy && own && !own.ok ? `PHY ${phy.phy} · ${own.why || `owner ${context.NOT_READ}`}`
+      : phy ? `PHY ${phy.phy} · ${context.rateText(phy.rate)} · ${reading?.tier ? `${context.counterText(reading.worst)}${context.disagreement(reading)}` : !(reading ? reading.read : phy.measured) ? `errors ${context.NOT_READ}` : "no PHY errors"}`
+      : port.fromPath ? `expander ${port.attached} PHY ${port.pathPhy} (from the device path)` : port.attached ? `expander PHY ${context.NOT_READ}` : `transport ${context.NOT_READ}`;
+    return [`${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, port.sasAddress && !phy ? `port ${port.sasAddress}` : "", port.attached && !port.fromPath && !phy ? `attached to ${port.attached}` : "", seen, port.hctl ? `SCSI ${port.hctl}` : ""].filter(Boolean).join(" · ");
+  }
+
   Object.defineProperties(context, {
     phyRoles: { configurable: true, get: () => phyRoles },
+    portRows: { configurable: true, get: () => portRows },
+    portBrief: { configurable: true, get: () => portBrief },
     ROLE_WORDS: { configurable: true, get: () => ROLE_WORDS },
     KIND_WORDS: { configurable: true, get: () => KIND_WORDS },
     targetWords: { configurable: true, get: () => targetWords },

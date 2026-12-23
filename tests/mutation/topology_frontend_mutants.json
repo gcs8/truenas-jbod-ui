@@ -184,8 +184,8 @@
   "to": "const chipPhys = (view) => view.phys.map((row) => row.phy);"
  },
  "A1": {
-  "from": "TIER_RANK[item.tier] > TIER_RANK[best.tier] || (TIER_RANK[item.tier] === TIER_RANK[best.tier] && item.row.errors > best.row.errors)",
-  "to": "item.row.errors > best.row.errors"
+  "from": "TIER_RANK[item.tier] - TIER_RANK[best.tier] || item.row.errors - best.row.errors",
+  "to": "item.row.errors - best.row.errors"
  },
  "B1": {
   "from": "(measured || (named !== null && !named.includes(key)))",
