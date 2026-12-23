@@ -445,9 +445,10 @@ class SourceStatus(BaseModel):
     enabled: bool
     ok: bool
     message: str | None = None
-    # SSH only (#927): True when every failed command was optional enrichment,
-    # so the bay map is complete although `ok` is False. None, and left out of
-    # the JSON, where nothing assessed it.
+    # True when only optional reads failed, so the source is partial, not down.
+    # Over SSH that also means the bay map is complete (#927). For the QuantaStor
+    # API, `platform_context.bays_unread` says when it isn't (#1962). None, and
+    # left out of the JSON, where nothing assessed it.
     required_ok: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     # A missing tool still leaves the bay map untrusted, even when it is not a service failure.
     unavailable_reason: Literal["storcli_missing"] | None = Field(default=None, exclude_if=lambda value: value is None)
