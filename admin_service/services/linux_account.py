@@ -1,0 +1,176 @@
+"""Create the service account on Linux and QuantaStor, and undo it if setup stops.
+
+This runs as root on other people's servers. The undo removes only what this run
+made and can prove it made. Everything else stays, and setup names it.
+"""
+
+import re
+
+
+# Read-only. Which groups would useradd put a new account in? A group can also
+# still list the name of an account that was removed.
+PLANNED_GROUPS = r"""
+planned_groups() {
+    defaults=$(useradd -D 2>/dev/null || :)
+    own=$(cat /usr/etc/login.defs /etc/login.defs /etc/login.defs.d/*.defs 2>/dev/null |
+        awk '$1 == "USERGROUPS_ENAB" { gsub(/"/, "", $2); own=tolower($2) } END { print own }')
+    planned=$({ timeout 10 getent group 2>/dev/null || cat /etc/group; } | awk -F: -v user="$svc_user" -v own="$own" \
+        -v base="$(printf '%s\n' "$defaults" | sed -n 's/^GROUP=//p')" \
+        -v extra="$(printf '%s\n' "$defaults" | sed -n 's/^GROUPS=//p')" '
+        BEGIN {
+            n=split(extra, list, ","); for (i=1;i<=n;i++) given[list[i]]=1
+            if (own != "yes" && length(base)) given[base]=1
+        }
+        {
+            hit=(($1 in given) || ($3 in given))
+            n=split($4, list, ","); for (i=1;i<=n;i++) if (list[i] == user) hit=1
+            if (hit && $1 !~ / /) print $1 ":" $3
+        }')
+    groups=$(printf '%s\n' "$planned" | cut -d: -f1 | tr '\n' ' ')
+    gids=$(printf '%s\n' "$planned" | cut -d: -f2 | tr '\n' ' ')
+    if [ "$own" = yes ]; then groups="$groups $svc_user"; fi
+}
+"""
+
+# Every step notes what it is about to make, so that undo_setup can tell this
+# run's work from what was there before. Undo in reverse order.
+UNDO = r"""
+made_dirs=
+key_step=0
+keys_new=0
+key_added=0
+account_made=0
+home_new=0
+home_listing=
+mail_new=
+make_dirs() {
+    [ ! -d "$1" ] || return 0
+    case ${1%/*} in ''|"$1") ;; *) make_dirs "${1%/*}" || return 1 ;; esac
+    # Without -p, success proves that the folder is this run's own.
+    if mkdir "$1"; then made_dirs=$(printf '%s\n%s' "$1" "$made_dirs"); else [ -d "$1" ]; fi
+}
+passwd_entry() { awk -F: -v user="$svc_user" '$1 == user' /etc/passwd; }
+list_home() {
+    { find "$home_dir" -type d -exec stat -c '%i %u %n' {} +
+      find "$home_dir" ! -type d -exec stat -c '%i %u %s %Y %Z %n' {} +; } 2>/dev/null | sort
+}
+home_unchanged() {
+    [ -d "$home_dir" ] && [ ! -L "$home_dir" ] && [ -n "$home_listing" ] && [ "$(list_home)" = "$home_listing" ]
+}
+undo_key() {
+    [ "$key_step" = 1 ] || return 0
+    if [ "$keys_new" = 1 ] && [ -f "$authorized_keys_path" ] && [ ! -L "$authorized_keys_path" ]; then
+        # The whole key, or the start of it if the disk was full.
+        case $pubkey in "$(cat "$authorized_keys_path")"*) rm -f "$authorized_keys_path" ;; esac
+    fi
+    if [ "$key_added" = 1 ] && [ -e "$authorized_keys_path" ]; then echo "TNJ_LEFT=key:$authorized_keys_path"; fi
+}
+undo_account() {
+    [ "$account_made" != 0 ] || return 0
+    # userdel without -r: it would also delete a home folder or mailbox that was there before.
+    if [ -z "$(passwd_entry)" ] && ! id -u "$svc_user" >/dev/null 2>&1; then :
+    elif [ "$account_made" = 1 ] && [ "$name_used" = 0 ] && [ "$(passwd_entry)" = "$account_entry" ] &&
+       { [ "$home_new" = 0 ] || home_unchanged; } &&
+       userdel "$svc_user" >/dev/null 2>&1 && [ -z "$(passwd_entry)" ]; then
+        echo TNJ_REMOVED=account
+        if [ "$home_new" = 1 ]; then rm -rf --one-file-system "$home_dir" 2>/dev/null; fi
+        for box in $mail_new; do
+            if [ -f "$box" ] && [ ! -L "$box" ] && [ ! -s "$box" ]; then rm -f "$box"; fi
+        done
+    elif [ "$account_made" = 1 ] && [ "$name_used" = 1 ]; then
+        echo TNJ_LEFT=listed_account
+    else
+        echo TNJ_LEFT=account
+    fi
+    if [ "$home_new" = 1 ] && [ -e "$home_dir" ]; then echo "TNJ_LEFT=home:$home_dir"; fi
+    for box in $mail_new; do if [ -e "$box" ]; then echo "TNJ_LEFT=mail:$box"; fi; done
+}
+undo_setup() {
+    trap '' HUP INT TERM PIPE
+    set +e
+    undo_key
+    printf '%s\n' "$made_dirs" | while IFS= read -r dir; do
+        [ -n "$dir" ] && ! rmdir "$dir" 2>/dev/null && [ -d "$dir" ] || continue
+        # A backup that has to stay names its own folder.
+        case "$dir" in /var/lib/truenas-jbod-ui*) ;; *) echo "TNJ_LEFT=folder:$dir" ;; esac
+    done
+    undo_account
+    echo TNJ_UNDO=done
+}
+"""
+
+# account_made=maybe: useradd can fail after it wrote the account, and then
+# nothing proves whose account it is.
+CREATE = r"""
+create_account() {
+    export LC_ALL=C
+    # userdel would also drop older entries for this name, so keep the account if there are any.
+    name_used=0
+    if grep -Eqs "(^|[:,])$svc_user([:,]|\$)" /etc/group /etc/gshadow /etc/shadow /etc/subuid /etc/subgid; then name_used=1; fi
+    base=$(useradd -D 2>/dev/null) || base=HOME=/home
+    base=$(printf '%s\n' "$base" | sed -n 's,/*$,,; s/^HOME=//p')
+    planned_home=$base/$svc_user
+    home_dir=$planned_home
+    # home_listing stays empty unless the new folder is provably this run's own.
+    [ -e "$home_dir" ] || [ -L "$home_dir" ] || home_new=1
+    for box in "/var/mail/$svc_user" "/var/spool/mail/$svc_user"; do
+        [ -e "$box" ] || [ -L "$box" ] || mail_new="$mail_new $box"
+    done
+    base_there=0
+    if [ -d "$base" ]; then base_there=1; fi
+    account_made=maybe
+    useradd -m -s "$svc_shell" "$svc_user" >/dev/null 2>&1 || return 1
+    account_made=1
+    account_entry=$(passwd_entry)
+    home_dir=$(printf '%s\n' "$account_entry" | cut -d: -f6)
+    if [ "$home_dir" != "$planned_home" ]; then home_new=1
+    elif [ "$home_new$base_there" = 11 ]; then home_listing=$(list_home); fi
+}
+"""
+
+_PATH = r"/[A-Za-z0-9_.@+/-]{1,512}"
+_LEFT = re.compile(rf"TNJ_LEFT=(account|listed_account|created|saved|saved_key|(?:key|folder|home|mail|sudo_file|sudo_backup|archive):{_PATH})")
+
+
+def setup_notes(stdout: str, platform: str, user: str, *, refused: bool, home: str | None = None) -> str:
+    """Say what a stopped setup removed and what it left, from bounded markers only."""
+    lines = stdout.splitlines()
+    left = []
+    for line in lines:
+        if not line.startswith("TNJ_LEFT="):
+            continue
+        if not (match := _LEFT.fullmatch(line)):
+            left.append(f"Something in the home folder of {user} whose name can't be shown here.")
+            continue
+        kind, _, path = match[1].partition(":")
+        left.append({
+            "account": f"The account {user}. If nobody else made or uses it, run as root: userdel {user}",
+            "listed_account": f"The account {user}. The host's group or ID files already named it, and userdel would drop those "
+                              f"entries too. If you don't need them, run as root: userdel {user}",
+            "created": f"The account {user}{f' and its home folder {home}' if home else ''}, made by this run. "
+                       "If you don't need it, delete the user in Accounts > Users, then the folder.",
+            "saved": f"The SSH key and the sudo commands, already saved for {user}. If you don't want them, edit the user in "
+                     "Credentials > Users: remove this app's key and clear Allowed sudo commands with no password.",
+            "saved_key": f"The SSH key, already saved for {user}. If you don't want it, remove it from the user in Credentials > Users.",
+            "key": f"This app's SSH key. Delete its line in {path}",
+            "folder": f"The folder {path}. If it isn't needed, empty it and run as root: rmdir {path}",
+            "home": f"The home folder {path}. Check that it holds nothing you need, then run as root: rm -r {path}",
+            "mail": f"The mailbox {path}. If it is empty, run as root: rm {path}",
+            "sudo_file": f"This app's sudo rules. Run as root: rm {path}",
+            "sudo_backup": f"An older sudo file that couldn't be put back. It is in {path}; move it back to its sudoers.d folder.",
+            "archive": f"Files from an earlier interrupted setup, moved to {path}. Delete them if you don't need them.",
+        }[kind])
+    notes = f"\nSetup removed the new account {user} again." if "TNJ_REMOVED=account" in lines else ""
+    if left:
+        # The page appends its own sentence. Never let that run on from a command.
+        notes += "\nStill on the host:\n- " + "\n- ".join(left) + "\nThen run Check setup again."
+    if "TNJ_UNDO=done" in lines:
+        return notes if left else notes + "\nNothing from this run is left on the host."
+    if refused and platform in {"core", "scale"}:
+        return notes
+    # No report came back, so nothing is known about what the host kept.
+    where = {
+        "core": f"the user {user} in Accounts > Users",
+        "scale": f"the SSH key and sudo commands of {user} in Credentials > Users",
+    }.get(platform, f"the account {user}, its home folder and SSH key, and truenas-jbod-ui-{user} in /etc/sudoers.d")
+    return f"{notes}\nSetup may have stopped halfway. Look on the host for {where}. Then run Check setup and set up the user again."

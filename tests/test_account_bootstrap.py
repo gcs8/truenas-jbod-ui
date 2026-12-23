@@ -1442,7 +1442,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 block += 'echo "TNJ_ACCOUNT=present"; permission_target=\n'
             dev = root / "dev"
             dev.mkdir()
-            for name in devices:
+            for name in devices or (("sda",) if preflight else ()):
                 (dev / name).parent.mkdir(parents=True, exist_ok=True)
                 (dev / name).touch()
             for link, target in symlinks:
@@ -1678,7 +1678,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             with self.subTest(validator=validator):
                 result, _, _ = self.run_policy('#includedir /etc/sudoers.d\n', validator=validator)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stdout, 'TNJ_UNDO=done\n')
 
     def test_mocked_ssh_success_without_policy_receipt_is_not_grant_success(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1861,6 +1861,7 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
             slot_view = SimpleNamespace(
                 slot=3,
                 slot_label="03",
+                raw_status={},
                 led_reason=None,
                 ssh_ses_targets=[
                     {

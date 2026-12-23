@@ -30,12 +30,11 @@ from history_service.hot_summary_counts import (
 )
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
-    SCOPE_HISTORY_UNION_MAX_SLOTS,
     build_scope_coverage_query,
     build_scope_events_query,
     build_scope_metric_rollups_query,
     build_scope_metric_samples_query,
-    min_rows_for_union_all,
+    scope_density_probe_limits,
 )
 from history_service.metric_observations import (
     apply_observations,
@@ -4267,12 +4266,14 @@ class HistoryStore:
         event_limit: int = 12,
         metric_limits: dict[str, int] | None = None,
         since: str | None = None,
+        now: datetime | None = None,
     ) -> dict[int, dict[str, Any]]:
         since = validate_store_scope_request(
             slots=slots,
             event_limit=event_limit,
             metric_limits=metric_limits,
             since=since,
+            now=now,
         )
         segmented_reader = self._segmented_reader()
         if segmented_reader is not None:
@@ -4283,6 +4284,7 @@ class HistoryStore:
                 event_limit=event_limit,
                 metric_limits=metric_limits,
                 since=since,
+                now=now,
             )
         enclosure_key = enclosure_id or ""
         slot_numbers = sorted({int(slot) for slot in (slots or [])})
@@ -4308,15 +4310,9 @@ class HistoryStore:
             # slot-discovery query budget for bounded coverage metadata,
             # rollup presence discovery, and O(1) table row counts.
             if metric_limits:
-                scope_count_limits: dict[str, int] | None = None
-                if 1 <= len(slot_numbers) <= SCOPE_HISTORY_UNION_MAX_SLOTS:
-                    scope_count_limits = {}
-                    if event_limit > 0:
-                        scope_count_limits["slot_events"] = min_rows_for_union_all(len(slot_numbers), event_limit)
-                    for metric_name, limit in metric_limits.items():
-                        threshold = min_rows_for_union_all(len(slot_numbers), limit)
-                        scope_count_limits[f"metric_samples:{metric_name}"] = threshold
-                        scope_count_limits[f"metric_rollups:{metric_name}"] = threshold
+                scope_count_limits = scope_density_probe_limits(
+                    len(slot_numbers), event_limit=event_limit, metric_limits=metric_limits,
+                )
                 coverage_sql, coverage_parameters = build_scope_coverage_query(
                     system_id,
                     enclosure_key,

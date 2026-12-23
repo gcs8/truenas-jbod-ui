@@ -117,6 +117,9 @@ APP_PUBLIC_ORIGIN=https://storage-ui.example.local
 ADMIN_PUBLIC_ORIGIN=https://storage-admin.example.local
 ```
 
+**System Setup** in the main UI opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
+
 The same credentials protect main-UI mutation endpoints and all admin HTML,
 static assets, and APIs. Main-UI inventory, history, SMART, export, and
 import-preview reads remain anonymous. Main-UI `/livez`, `/healthz`, and the

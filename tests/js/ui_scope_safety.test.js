@@ -167,6 +167,33 @@ test("locate completion keeps and patches the originating result after a scope c
   assert.equal(state.mutationResults[JSON.stringify([JSON.stringify(["a", "one"]), "sendLedAction"])].succeeded, true);
 });
 
+for (const loaded of [true, false]) {
+  test(`a saved assignment keeps its light warning on another shelf that is ${loaded ? "loaded" : "still loading"}`, async () => {
+    const pending = deferred(), statuses = [], light = "Saved mapping. Bay 00: this light may still be on.";
+    const shelf = (id, label) => ({selected_system_id: "a", selected_system_label: "System A", selected_enclosure_id: id, selected_enclosure_label: label, slots: []});
+    const state = {
+      snapshot: shelf("one", "Shelf One"), selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0,
+      latestRefreshToken: 1, mappingDraftRevision: 0, snapshotReuseCache: {}, mappingFormScopeKey: "a|one||0", mappingFormBaseRevision: "r",
+    };
+    const c = load([...guardNames, "applyMappingChangeSnapshot", "mappingFormScopeKey", "saveMapping"], {
+      state, mappingForm: {}, FormData: class { get() { return "draft"; } }, writeBlockedByPolicy: () => false,
+      getSlotById: () => ({slot: 0, slot_label: "00", mapping_revision: "r"}), sendScopedRequest: () => pending.promise,
+      setStatus(...args) { statuses.push(args); }, handleWriteRejection() {}, invalidateHistoryCaches() {}, invalidateSmartRequests() {},
+      resetSasFabricData() {}, fetchStorageViewRuntime() {}, renderScopeAvailability() {}, renderAll() {},
+    });
+    const run = c.saveMapping({preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    state.selectedEnclosureId = "two";
+    if (loaded) state.snapshot = shelf("two", "Shelf Two");
+    pending.resolve({warning: light, snapshot: shelf("one", "Shelf One")});
+    await run;
+    const shown = `System A / Shelf One: ${light}`;
+    // While the other shelf loads, the refresh that finishes shows the warning last.
+    if (loaded) assert.deepEqual(statuses.at(-1), [shown, "warning"]);
+    else assert.equal(state.mappingReadback.light, shown);
+  });
+}
+
 for (const outcome of ["confirmed", "unconfirmed", "failed"]) {
   test(`a late ${outcome} locate result names its origin shelf after a scope change`, async () => {
     const pending = deferred();

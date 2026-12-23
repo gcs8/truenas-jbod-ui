@@ -118,6 +118,8 @@ test("the API chip names the platform's own API", () => {
     ["core", { enabled: true, ok: true }, "TrueNAS API: OK", "status-chip ok"],
     ["scale", { enabled: true, ok: false }, "TrueNAS API: error", "status-chip error"],
     ["quantastor", { enabled: true, ok: true }, "QuantaStor API: OK", "status-chip ok"],
+    // Some requests failed, the others answered (#1962).
+    ["quantastor", { enabled: true, ok: false, required_ok: true }, "QuantaStor API: partial", "status-chip partial"],
     ["esxi", { enabled: false, ok: true }, "ESXi API: not used", "status-chip"],
     ["ipmi", { enabled: false, ok: true }, "API: not used", "status-chip"],
     // Older payloads without `enabled` keep the TrueNAS behaviour.
