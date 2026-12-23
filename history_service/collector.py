@@ -34,7 +34,6 @@ from history_service.scope_enumeration import (
     skip_entry,
     skipped_scope_entry,
 )
-from history_service.storcli_unread import storcli_unread_text
 from history_service.diagnostics import (
     COLLECTION_FAILURE_CONTEXT_ATTRIBUTE,
     COLLECTION_FAILURE_EVENT,  # noqa: F401
@@ -71,6 +70,7 @@ from history_service.domain import (
 from history_service.backup_scheduler.service import read_archive_status
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
+from history_service.storcli_unread import storcli_unread_text
 from history_service.store import (
     HistoryIndexBuildCancelled,
     HistoryIndexBuildSpaceError,
