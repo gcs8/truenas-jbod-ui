@@ -991,7 +991,7 @@ test('TLS suggestion button after save retains dirty protection', async ({page})
  await expect(page.locator('[data-tls-server-name="tls.example.test"]')).toBeVisible();
  await page.locator('#setup-system-label').fill('Submitted A');
  const r=await save(page,p);
- expect(r.body.tls_server_name).toBe(null);
+ expect(r.body.tls_server_name).toBe('');
  await page.locator('[data-tls-server-name="tls.example.test"]').click();
  await expect(page.locator('#setup-tls-server-name')).toHaveValue('tls.example.test');
  await acknowledge(r); await finished(page);
