@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from history_service.domain import SlotStateRecord
+from history_service.domain import SlotStateRecord, history_utc_instant
 from history_service.scope_enumeration import ScopeSnapshot
 
 if TYPE_CHECKING:
@@ -21,33 +21,32 @@ def storcli_unread_text(
     now: datetime,
 ) -> str:
     """Which recorded disks can't be read because StorCLI is missing, since when, and what helps (#1918)."""
-    seen = {
-        (row["system_id"], row["enclosure_key"]): str(row["last_seen_at"])
-        for row in store.list_scopes(include_activity_counts=False)
-    }
+    # A renamed system or shelf has one row per name.
+    seen: dict[tuple[str, str], list[datetime]] = {}
+    for row in store.list_scopes(include_activity_counts=False):
+        if read := history_utc_instant(row["last_seen_at"]):
+            seen.setdefault((row["system_id"], row["enclosure_key"]), []).append(read)
     disks: dict[str, set[str]] = {}
-    last_read: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    reads: dict[str, list[datetime]] = {}
     for scope, reason in skipped:
         if reason != "storcli_missing":
             continue
         found = {disk_key(disk) for disk in store.get_slot_states(scope.system_id, scope.enclosure_id).values()} & unread
         if found:
-            label = scope.system_label or scope.system_id
-            disks.setdefault(label, set()).update(found)
-            last_read[label] = max(last_read.get(label, ""), seen.get((scope.system_id, scope.enclosure_id or ""), ""))
-    sentences = []
-    for label, found in disks.items():
-        one = len(found) == 1
-        sentences.append(
-            f"{len(found)} disk{'' if one else 's'} on {label} can't be read because StorCLI is missing there."
-            f"{_last_read_text(last_read[label], now)}"
-        )
+            disks.setdefault(scope.system_id, set()).update(found)
+            labels[scope.system_id] = scope.system_label or scope.system_id
+            reads.setdefault(scope.system_id, []).extend(seen.get((scope.system_id, scope.enclosure_id or ""), []))
+    sentences = [
+        f"{len(found)} disk{'' if len(found) == 1 else 's'} on {labels[system_id]} can't be read "
+        f"because StorCLI is missing there.{_last_read_text(max(reads[system_id], default=None), now)}"
+        for system_id, found in disks.items()
+    ]
     return " ".join([*sentences, f"Install StorCLI on the host{'s' if len(disks) > 1 else ''}."])
 
 
-def _last_read_text(value: str, now: datetime) -> str:
-    try:
-        read = datetime.fromisoformat(value)
-    except ValueError:
+def _last_read_text(read: datetime | None, now: datetime) -> str:
+    if read is None:
         return ""
-    return f" Last read on {read:%b} {read.day}{'' if read.year == now.year else f', {read.year}'}."
+    # The server doesn't know the reader's time zone, so the date says which one it uses.
+    return f" Last read on {read:%b} {read.day}{'' if read.year == now.year else f', {read.year}'} (UTC)."
