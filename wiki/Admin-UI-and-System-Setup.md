@@ -73,6 +73,9 @@ path, and restrict port reachability with firewall rules or segmentation.
 Segmentation limits reachability but does not authenticate a client. See
 [[Advanced Configuration|Advanced-Configuration]] for the full explanation.
 
+**System Setup** in the main UI then opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
+
 With the shipped Compose file, the Admin service:
 
 - listens on port `8082`

@@ -39,7 +39,7 @@ async def validation_error_handler(_: Request, exc: RequestValidationError) -> J
         {key: error[key] for key in ("type", "loc", "msg")}
         for error in exc.errors()
     ]
-    return JSONResponse(status_code=422, content={"detail": detail})
+    return admin_error_response(detail, 422)
 
 
 def create_app() -> FastAPI:

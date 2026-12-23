@@ -12,6 +12,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, His
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from starlette.responses import JSONResponse, Response
 
+from app.env_values import env_switch
 from app.logging_config import INCLUDE_TRACEBACK_FIELD
 from app.request_context import (
     REQUEST_ID_HEADER,
@@ -348,8 +349,7 @@ LED_RETIRED_GENERATION_FILTER_SATURATIONS_TOTAL = Counter(
 
 
 def metrics_enabled() -> bool:
-    raw_value = str(os.getenv("METRICS_ENABLED", "true")).strip().lower()
-    return raw_value not in {"0", "false", "no", "off"}
+    return env_switch("METRICS_ENABLED", default=True)
 
 
 def metrics_path() -> str:

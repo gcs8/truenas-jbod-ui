@@ -117,6 +117,8 @@ The UI, history sidecar, and Admin service create a new 32-character lowercase h
 
 A caller-provided value never becomes the service's request ID. When valid, it can appear as `parent_request_id`, which lets you follow internal calls across services. Internal clients forward the server-issued ID in `X-Request-ID`.
 
+An API error reply of any service is `{"ok": false, "detail": "...", "request_id": "..."}`, sometimes with extra fields such as `limit`. Quote its `request_id`, which is also in the `X-Request-ID` header, to find the request in the log.
+
 Completion records contain:
 
 - component and release

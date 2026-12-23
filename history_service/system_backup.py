@@ -30,7 +30,6 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Literal, NamedTuple
-from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 from cryptography.exceptions import InvalidTag
@@ -84,6 +83,7 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailCacheEntry
 from app.services.storage_views import resolve_system_storage_views
 from history_service.config import HistorySettings
+from history_service.debug_scrubber import README_LINES, DebugScrubber
 from history_service.metric_observations import (
     MetricObservationValidationError,
     require_valid_metric_observations,
@@ -529,7 +529,7 @@ def restore_configuration_folders(settings: Settings | None = None) -> tuple[Pat
     config_path = Path(
         settings.config_file
         if settings is not None
-        else os.getenv("APP_CONFIG_PATH", Settings().config_file)
+        else os.getenv("APP_CONFIG_PATH") or Settings().config_file
     )
     candidates: list[Path] = []
     if settings is not None:
@@ -2247,172 +2247,6 @@ def describe_bundle_groups(
     return descriptions
 
 
-class DebugScrubber:
-    SECRET_FIELD_NAMES = {
-        "api_key",
-        "api_password",
-        "refresh_token",
-        "password",
-        "sudo_password",
-        "passphrase",
-        "bootstrap_password",
-        "bootstrap_sudo_password",
-        "public_key",
-    }
-    HOST_FIELD_NAMES = {"host", "truenas_host", "ssh_host", "tls_server_name", "connect_host", "server_hostname"}
-    USER_FIELD_NAMES = {"api_user", "ssh_user", "bootstrap_user", "service_user"}
-    PATH_FIELD_NAMES = {
-        "key_path",
-        "known_hosts_path",
-        "tls_ca_bundle_path",
-        "config_file",
-        "runtime_overrides_file",
-        "profile_file",
-        "mapping_file",
-        "sas_fabric_alias_file",
-        "slot_detail_cache_file",
-        "log_file",
-        "history_db",
-        "bundle_path",
-        "source_path",
-        "private_path",
-        "public_path",
-        "runtime_private_path",
-        "runtime_public_path",
-    }
-    DEVICE_NAME_FIELD_NAMES = {"device_name", "multipath_device"}
-    DEVICE_IDENTIFIER_FIELD_NAMES = {
-        "serial",
-        "gptid",
-        "disk_identity_key",
-        "logical_unit_id",
-        "sas_address",
-        "attached_sas_address",
-        "transport_address",
-        "persistent_id",
-        "candidate_id",
-        "multipath_lunid",
-    }
-    HOST_LIST_FIELD_NAMES = {"extra_hosts", "ssh_extra_hosts"}
-    DEVICE_NAME_LIST_FIELD_NAMES = {"smart_device_names"}
-    IDENTIFIER_LIST_FIELD_NAMES = {"identifiers"}
-
-    def __init__(
-        self,
-        *,
-        scrub_secrets: bool = True,
-        scrub_disk_identifiers: bool = True,
-    ) -> None:
-        self.scrub_secrets = scrub_secrets
-        self.scrub_disk_identifiers = scrub_disk_identifiers
-        self._host_aliases: dict[str, str] = {}
-        self._path_aliases: dict[str, str] = {}
-        self._user_aliases: dict[str, str] = {}
-        self._device_name_aliases: dict[str, str] = {}
-
-    def scrub_payload(self, value: Any, *, parent_key: str | None = None) -> Any:
-        if isinstance(value, dict):
-            scrubbed: dict[str, Any] = {}
-            for key, child in value.items():
-                key_text = str(key)
-                normalized_key = key_text.lower()
-                if self.scrub_secrets and normalized_key in self.SECRET_FIELD_NAMES:
-                    scrubbed[key_text] = self._secret_placeholder(normalized_key, child)
-                elif self.scrub_secrets and normalized_key in self.HOST_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_host(child)
-                elif self.scrub_secrets and normalized_key in self.USER_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_user(child)
-                elif self.scrub_secrets and normalized_key in self.PATH_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_path(child)
-                elif self.scrub_disk_identifiers and normalized_key in self.DEVICE_NAME_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_device_name(child)
-                elif self.scrub_disk_identifiers and normalized_key in self.DEVICE_IDENTIFIER_FIELD_NAMES:
-                    scrubbed[key_text] = self.alias_identifier(normalized_key, child)
-                elif normalized_key == "details_json" and isinstance(child, str):
-                    scrubbed[key_text] = self.scrub_json_text(child)
-                else:
-                    scrubbed[key_text] = self.scrub_payload(child, parent_key=normalized_key)
-            return scrubbed
-        if isinstance(value, list):
-            normalized_parent = str(parent_key or "").lower()
-            if self.scrub_secrets and normalized_parent in self.HOST_LIST_FIELD_NAMES:
-                return [self.alias_host(item) for item in value]
-            if self.scrub_disk_identifiers and normalized_parent in self.DEVICE_NAME_LIST_FIELD_NAMES:
-                return [self.alias_device_name(item) for item in value]
-            if self.scrub_disk_identifiers and normalized_parent in self.IDENTIFIER_LIST_FIELD_NAMES:
-                return [self.alias_identifier("identifier", item) for item in value]
-            return [self.scrub_payload(item, parent_key=parent_key) for item in value]
-        return value
-
-    def scrub_json_text(self, raw_text: str) -> str:
-        if not self.scrub_secrets and not self.scrub_disk_identifiers:
-            return raw_text
-        try:
-            decoded = json.loads(raw_text)
-        except json.JSONDecodeError:
-            if self.scrub_secrets:
-                return self._secret_placeholder("details_json", raw_text)
-            return raw_text
-        return json.dumps(self.scrub_payload(decoded), sort_keys=True)
-
-    def alias_host(self, value: Any) -> Any:
-        text = str(value or "").strip()
-        if not text:
-            return value
-        if text in self._host_aliases:
-            return self._host_aliases[text]
-        alias_host = f"redacted-host-{len(self._host_aliases) + 1:02d}.invalid"
-        if "://" in text:
-            parsed = urlsplit(text)
-            alias_netloc = alias_host
-            if parsed.port:
-                alias_netloc = f"{alias_netloc}:{parsed.port}"
-            alias_value = urlunsplit((parsed.scheme or "https", alias_netloc, parsed.path, parsed.query, parsed.fragment))
-        else:
-            alias_value = alias_host
-        self._host_aliases[text] = alias_value
-        return alias_value
-
-    def alias_user(self, value: Any) -> Any:
-        text = str(value or "").strip()
-        if not text:
-            return value
-        if text not in self._user_aliases:
-            self._user_aliases[text] = f"user-{len(self._user_aliases) + 1:02d}"
-        return self._user_aliases[text]
-
-    def alias_path(self, value: Any) -> Any:
-        text = str(value or "").strip()
-        if not text:
-            return value
-        if text not in self._path_aliases:
-            suffix = Path(text).suffix
-            self._path_aliases[text] = f"/redacted/path-{len(self._path_aliases) + 1:02d}{suffix}"
-        return self._path_aliases[text]
-
-    def alias_device_name(self, value: Any) -> Any:
-        text = str(value or "").strip()
-        if not text:
-            return value
-        if text not in self._device_name_aliases:
-            self._device_name_aliases[text] = f"device-{len(self._device_name_aliases) + 1:02d}"
-        return self._device_name_aliases[text]
-
-    @staticmethod
-    def alias_identifier(category: str, value: Any) -> Any:
-        text = str(value or "").strip()
-        if not text:
-            return value
-        digest = hashlib.sha256(f"{category}:{text}".encode("utf-8")).hexdigest()[:12]
-        return f"{category}-{digest}"
-
-    @staticmethod
-    def _secret_placeholder(category: str, value: Any) -> Any:
-        if value in {None, ""}:
-            return value
-        return f"REDACTED-{category.upper()}"
-
-
 class _PreadView:
     """Read-only, bounded slice access to a file for the strict TAR preflight.
 
@@ -3332,23 +3166,9 @@ class SystemBackupService:
                     history_snapshot_path = self._build_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
-            if history_snapshot_path is not None and scrubber is not None:
-                history_snapshot_path = self._build_scrubbed_history_snapshot_file(
-                    history_snapshot_path,
-                    scrubber,
-                    workspace / "history-scrub.sqlite3",
-                )
-                if history_segment_paths:
-                    scrubbed_segment_root = workspace / "history-segment-scrub"
-                    scrubbed_segment_root.mkdir(mode=0o700)
-                    history_segment_paths = tuple(
-                        self._build_scrubbed_history_snapshot_file(
-                            segment_path,
-                            scrubber,
-                            scrubbed_segment_root / segment_path.name,
-                        )
-                        for segment_path in history_segment_paths
-                    )
+            history_paths = (history_snapshot_path, *history_segment_paths) if history_snapshot_path is not None else ()
+            if scrubber is not None:
+                scrubber.learn_history(history_paths)
             bundle_groups, bundle_members = self._collect_debug_bundle(
                 app_settings,
                 history_snapshot_path,
@@ -3359,6 +3179,11 @@ class SystemBackupService:
                 exported_at=exported_at,
                 source_snapshot=_ExportSourceSnapshot(workspace / "sources"),
             )
+            if scrubber is not None:
+                # Now every source was read, so the databases can be searched for all identifiers.
+                for path in history_paths:
+                    os.replace(self._build_scrubbed_history_snapshot_file(
+                        path, scrubber, workspace / "history-scrub.sqlite3"), path)
             if segmented_snapshot is not None:
                 segment_digests = segmented_snapshot.segment_digests if scrubber is None else None
                 bundle_members.append(
@@ -3391,6 +3216,8 @@ class SystemBackupService:
                             verified_sha256=verified[1] if verified is not None else None,
                         )
                     )
+            if scrubber is not None:
+                scrubber.sweep_members(bundle_members)
             manifest = self._build_manifest(
                 format_name=DEBUG_BUNDLE_FORMAT,
                 app_settings=app_settings,
@@ -3404,6 +3231,8 @@ class SystemBackupService:
                     "scrub_disk_identifiers": scrub_disk_identifiers,
                 },
             )
+            if scrubber is not None:
+                manifest = scrubber.sweep_manifest(manifest)
             stem = f"jbod-debug-bundle-{exported_at.strftime('%Y%m%dT%H%M%SZ')}"
             filename = f"{stem}{ARCHIVE_FILE_SUFFIXES[normalized_packaging]}"
             archive_path = workspace / filename
@@ -7321,96 +7150,7 @@ class SystemBackupService:
         scrubber: DebugScrubber,
         target_path: Path,
     ) -> Path:
-        shutil.copyfile(snapshot_path, target_path)
-        connection = sqlite3.connect(target_path)
-        try:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA secure_delete=ON")
-            (
-                slot_state_rules,
-                slot_event_rules,
-                metric_sample_rules,
-                metric_rollup_rules,
-            ) = self._history_scrubbing_rules(scrubber)
-            if slot_state_rules:
-                self._scrub_history_table(connection, "slot_state_current", slot_state_rules)
-            if slot_event_rules:
-                self._scrub_history_table(connection, "slot_events", slot_event_rules)
-            if metric_sample_rules:
-                self._scrub_history_table(connection, "metric_samples", metric_sample_rules)
-            if metric_rollup_rules:
-                self._scrub_history_table(connection, "metric_rollups", metric_rollup_rules)
-            if scrubber.scrub_disk_identifiers and connection.execute(  # The oldest segments don't have this table.
-                "SELECT 1 FROM sqlite_master WHERE name = 'history_maintenance_state'"
-            ).fetchone():
-                # The name of a failed disk's row is JSON with its identifiers (#2063). Other names have no brace.
-                self._scrub_history_table(connection, "history_maintenance_state", {"name": lambda name: (
-                    name[:name.index("{")] + scrubber.scrub_json_text(name[name.index("{"):]) if "{" in name else name)})
-            connection.commit()
-            connection.execute("VACUUM")
-        finally:
-            connection.close()
-        return target_path
-
-    @staticmethod
-    def _history_scrubbing_rules(
-        scrubber: DebugScrubber,
-    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
-        slot_state_rules: dict[str, Any] = {}
-        slot_event_rules: dict[str, Any] = {}
-        metric_sample_rules: dict[str, Any] = {}
-        metric_rollup_rules: dict[str, Any] = {}
-        if scrubber.scrub_disk_identifiers:
-            common_rules = {
-                "device_name": scrubber.alias_device_name,
-                "serial": lambda value: scrubber.alias_identifier("serial", value),
-                "gptid": lambda value: scrubber.alias_identifier("gptid", value),
-                "persistent_id_label": lambda value: scrubber.alias_identifier("persistent_id", value),
-                "disk_identity_key": lambda value: scrubber.alias_identifier("disk_identity_key", value),
-                "logical_unit_id": lambda value: scrubber.alias_identifier("logical_unit_id", value),
-                "sas_address": lambda value: scrubber.alias_identifier("sas_address", value),
-            }
-            slot_state_rules.update(
-                {
-                    **common_rules,
-                    "multipath_device": scrubber.alias_device_name,
-                    "multipath_lunid": lambda value: scrubber.alias_identifier("multipath_lunid", value),
-                }
-            )
-            slot_event_rules.update(common_rules)
-            metric_sample_rules.update(common_rules)
-            metric_rollup_rules.update(common_rules)
-        if scrubber.scrub_secrets or scrubber.scrub_disk_identifiers:
-            slot_event_rules["details_json"] = scrubber.scrub_json_text
-        return slot_state_rules, slot_event_rules, metric_sample_rules, metric_rollup_rules
-
-    @staticmethod
-    def _scrub_history_table(
-        connection: sqlite3.Connection,
-        table_name: str,
-        scrubbing_rules: dict[str, Any],
-    ) -> None:
-        cursor = connection.execute(f"SELECT rowid AS _rowid_, * FROM {table_name}")
-        while rows := cursor.fetchmany(500):
-            for row in rows:
-                updates: dict[str, Any] = {}
-                for column_name, scrubber in scrubbing_rules.items():
-                    if column_name not in row.keys():
-                        continue
-                    value = row[column_name]
-                    if value in {None, ""}:
-                        continue
-                    scrubbed = scrubber(value)
-                    if scrubbed != value:
-                        updates[column_name] = scrubbed
-                if not updates:
-                    continue
-                set_clause = ", ".join(f"{column} = ?" for column in updates)
-                parameters = [updates[column] for column in updates] + [row["_rowid_"]]
-                connection.execute(
-                    f"UPDATE {table_name} SET {set_clause} WHERE rowid = ?",
-                    parameters,
-                )
+        return scrubber.scrub_history_file(snapshot_path, target_path)
 
     def _build_debug_state_bytes(
         self,
@@ -7489,5 +7229,6 @@ class SystemBackupService:
             f"Secrets scrub: {'enabled' if scrub_secrets else 'disabled'}",
             f"Disk identifier scrub: {'enabled' if scrub_disk_identifiers else 'disabled'}",
             "Scrubbing is best-effort and focuses on obvious secrets, connection details, and disk identity fields.",
+            *(README_LINES if scrub_disk_identifiers else ()),
         ]
         return "\n".join(lines).encode("utf-8")
