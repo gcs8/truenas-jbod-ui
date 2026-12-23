@@ -303,6 +303,7 @@
     setupEsxiHostPrepInstallButton: document.getElementById("setup-esxi-host-prep-install-button"),
     setupEsxiHostPrepResult: document.getElementById("setup-esxi-host-prep-result"),
     setupEsxiHostPrepDetail: document.getElementById("setup-esxi-host-prep-detail"),
+    setupEsxiHostPrepOutcome: document.getElementById("setup-esxi-host-prep-outcome"),
     setupSshCommands: document.getElementById("setup-ssh-commands"),
     setupSshCommandsNote: document.getElementById("setup-ssh-commands-note"),
     setupLoadRecommendedButton: document.getElementById("setup-load-recommended-button"),
@@ -5136,13 +5137,23 @@
   }
 
   function describeEsxiHostPrepInstall(result) {
-    const verification = result?.verification?.summary || result?.verification;
+    const verification = result?.verification?.summary?.detail || "";
     return [
       result?.remote_path ? `Copied to ${result.remote_path}.` : "",
-      result?.install_ok === false ? "The install command failed." : "",
-      typeof verification === "string" && verification ? verification : "",
+      (result?.detail || "").includes(verification) ? "" : verification, // The main message can name it already.
       result?.cleanup_result?.ok === false ? `Remote cleanup failed (${result.cleanup_result.reason || "unknown"}; exit ${result.cleanup_result.exit_code ?? "unknown"}).` : "",
     ].filter(Boolean).join(" ");
+  }
+
+  // What the last upload or install did. The hint and file details above it follow the
+  // file picker and never replace it; only the next action or another system does.
+  function showEsxiHostPrepOutcome(text, tone = "", banner = text) {
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = text;
+    }
+    if (tone) {
+      setBanner(banner, tone);
+    }
   }
 
   function renderEsxiHostPrepPackages(preferredToken = state.selectedEsxiHostPrepToken || "") {
@@ -5157,6 +5168,9 @@
       elements.setupEsxiHostPrepPackageSelect.innerHTML = '<option value="">No staged ESXi packages yet</option>';
       elements.setupEsxiHostPrepPackageSelect.value = "";
       state.selectedEsxiHostPrepToken = "";
+      if (elements.setupEsxiHostPrepDetail) {
+        elements.setupEsxiHostPrepDetail.textContent = "";
+      }
       return;
     }
     const selectedToken = packages.some((item) => item.token === preferredToken)
@@ -5211,11 +5225,8 @@
       elements.setupEsxiHostPrepInstallButton.disabled = !sshEnabled || !packages.length;
     }
     if (elements.setupEsxiHostPrepResult) {
-      if (!sshEnabled) {
-        elements.setupEsxiHostPrepResult.textContent = "Turn on SSH first.";
-      } else if (!packages.length) {
-        elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
-      }
+      const ready = packages.length ? "Press Install on host when you are ready." : "Upload a .zip or .vib first.";
+      elements.setupEsxiHostPrepResult.textContent = sshEnabled ? ready : "Turn on SSH first.";
     }
   }
 
@@ -5571,6 +5582,9 @@
     if (elements.setupEsxiHostPrepResult) {
       elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
     }
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
+    }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
@@ -5732,8 +5746,8 @@
     if (elements.setupEsxiHostPrepFileLabel) {
       elements.setupEsxiHostPrepFileLabel.textContent = "No file selected";
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = "";
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
     }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
@@ -6698,6 +6712,8 @@
   }
 
   const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+  // The longest copy to an ESXi host; esxi_host_prep.py stops it after the same time.
+  const ESXI_TRANSFER_TIMEOUT_MS = 15 * 60 * 1000;
   // Backup and debug downloads and restore uploads move whole archives and may
   // stop and restart containers, so they get a long limit instead of 60 s.
   const BACKUP_TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
@@ -6820,9 +6836,7 @@
     if (elements.setupEsxiHostPrepUploadButton) {
       elements.setupEsxiHostPrepUploadButton.disabled = true;
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = `Uploading ${file.name} into the admin host-prep temp area...`;
-    }
+    showEsxiHostPrepOutcome(`Uploading ${file.name} into the admin host-prep temp area...`);
     try {
       const arrayBuffer = await file.arrayBuffer();
       const response = await fetchJson(
@@ -6831,6 +6845,7 @@
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
           body: arrayBuffer,
+          timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
         }
       );
       state.esxiHostPrep = {
@@ -6845,19 +6860,10 @@
       if (elements.setupEsxiHostPrepFileLabel) {
         elements.setupEsxiHostPrepFileLabel.textContent = response.package?.filename || file.name;
       }
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `Uploaded ${response.package?.filename || file.name}. Press Install on host when you are ready.`;
-      }
-      if (elements.setupEsxiHostPrepDetail) {
-        elements.setupEsxiHostPrepDetail.textContent = describeStagedPackage(response.package);
-      }
       syncEsxiHostPrepFields();
-      setBanner(`Uploaded ${response.package?.filename || file.name}.`, "success");
+      showEsxiHostPrepOutcome(`Uploaded ${response.package?.filename || file.name}.`, "success");
     } catch (error) {
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `ESXi package upload failed: ${error.message || error}`;
-      }
-      setBanner(`ESXi package upload failed: ${error.message || error}`, "error");
+      showEsxiHostPrepOutcome(`ESXi package upload failed: ${error.message || error}`, "error");
     } finally {
       if (elements.setupEsxiHostPrepUploadButton) {
         elements.setupEsxiHostPrepUploadButton.disabled = Boolean(state.sessionStopped);
@@ -6870,48 +6876,42 @@
     try {
       payload = collectEsxiHostPrepInstallPayload();
     } catch (error) {
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = error.message || String(error);
-      }
-      setBanner(error.message || String(error), "error");
+      showEsxiHostPrepOutcome(error.message || String(error), "error");
       return;
     }
-    const selectedPackage = getSelectedEsxiHostPrepPackage();
+    const filename = getSelectedEsxiHostPrepPackage()?.filename || "the staged package";
     if (elements.setupEsxiHostPrepInstallButton) {
       elements.setupEsxiHostPrepInstallButton.disabled = true;
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = `Uploading ${selectedPackage?.filename || "the staged package"} to ${payload.host} and running the ESXi install command...`;
-    }
+    showEsxiHostPrepOutcome(`Uploading ${filename} to ${payload.host} and running the ESXi install command...`);
     try {
       const result = await fetchJson("/api/admin/esxi-host-prep/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        // Longer than every step on the host together (connect, clear, copy, install, verify, clean up).
+        timeoutMs: ESXI_TRANSFER_TIMEOUT_MS + 8 * payload.timeout_seconds * 1000,
       });
       state.esxiHostPrep = {
         ...(state.esxiHostPrep || {}),
         staged_packages: Array.isArray(result.packages) ? result.packages : currentStagedEsxiHostPrepPackages(),
       };
-      renderEsxiHostPrepPackages(payload.upload_token);
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = result.detail || "ESXi host prep finished.";
-      }
-      if (elements.setupEsxiHostPrepDetail) {
-        elements.setupEsxiHostPrepDetail.textContent = describeEsxiHostPrepInstall(result);
-      }
-      syncEsxiHostPrepFields();
-      setBanner(result.detail || "ESXi host prep finished.", result.install_ok ? "success" : "error");
+      const detail = result.detail || "ESXi host prep finished.";
+      showEsxiHostPrepOutcome(
+        `${payload.host}: ${detail} ${describeEsxiHostPrepInstall(result)}`.trim(), result.install_ok ? "success" : "error", detail,
+      );
     } catch (error) {
       try {
         await refreshState({ quiet: true });
       } catch {
         // Keep the install error primary when the follow-up state refresh also fails.
       }
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `ESXi host prep failed: ${error.message || error}`;
-      }
-      setBanner(`ESXi host prep failed: ${error.message || error}`, "error");
+      const unknown = `It is unknown whether ${filename} was installed on ${payload.host}. `
+        + `${error.timedOut ? "Admin did not answer in time." : error.message} `
+        + "Check the installed software on the host before you install it again.";
+      showEsxiHostPrepOutcome(
+        error.outcomeUnknown ? unknown : `ESXi host prep failed: ${error.message || error}`, "error",
+      );
     } finally {
       syncEsxiHostPrepFields();
     }

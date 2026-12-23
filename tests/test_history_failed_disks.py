@@ -941,7 +941,23 @@ class FailedDiskTests(unittest.TestCase):
         fleet.systems, fleet.failed = {"s": {"s1": {0: A}}}, set()
         self.assertEqual(fleet.step(), (0, None))
         fleet.sources = {"s": missing}
-        self.assertRegex(fleet.step(restart=True, startup=True)[1] or "OK", "scopes were unavailable")
+        self.assertRegex(fleet.step(restart=True, startup=True)[1] or "OK", "^1 disk on s can't be read because StorCLI")
+
+    def test_a_failed_disk_behind_missing_storcli_is_named_with_its_host_until_storcli_is_back(self) -> None:
+        missing = {"ssh": {"enabled": True, "ok": False, "required_ok": False, "unavailable_reason": "storcli_missing"}}
+        for restart in (True, False):
+            with self.subTest(restart=restart):
+                fleet = self.fleet(platform="esxi", t={"t1": {0: D}})
+                disks = len(fleet.systems["s"]["s1"] or {})
+                fleet.sources = {"s": missing}
+                said = (1, f"{disks} disks on s can't be read because StorCLI is missing there. Last read on Jan 1 (UTC). "
+                           f"Install StorCLI on the host. {OLD}")
+                self.assertEqual(fleet.step(restart=restart), said)
+                self.assertEqual(fleet.step(startup=True), said)  # Only the ESXi host.
+                fleet.systems = dict(reversed(fleet.systems.items()))
+                self.assertEqual(fleet.step(startup=True), said)  # Only the other one.
+                fleet.sources = {}
+                self.assertEqual(fleet.step(), (1, None))
 
     def test_the_failure_is_known_before_the_first_pass(self) -> None:
         fleet = self.fleet()

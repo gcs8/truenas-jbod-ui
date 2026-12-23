@@ -17,6 +17,8 @@ from unittest.mock import Mock, patch
 
 import yaml
 
+from tests.sudo_stand_in import without_sudo
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = ROOT / "scripts" / "run_private_qa_restore.py"
@@ -1045,7 +1047,7 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
                 self.assertEqual(results.get("history_live_pass", False), live)
 
     def test_observed_state_paths_follow_restored_config_and_stay_in_mounts(self) -> None:
-        with tempfile.TemporaryDirectory() as raw_root:
+        with tempfile.TemporaryDirectory() as raw_root, without_sudo():
             runtime = Path(raw_root)
             (runtime / "config").mkdir()
             config = {
@@ -1092,7 +1094,7 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
         self.assertNotIn("private", run.call_args_list[1].args[0])
 
     def test_observed_profile_count_excludes_builtin_catalog_profiles(self) -> None:
-        with tempfile.TemporaryDirectory() as raw_root:
+        with tempfile.TemporaryDirectory() as raw_root, without_sudo():
             runtime = Path(raw_root)
             for name in ("config/ssh", "config/tls", "data", "history"):
                 (runtime / name).mkdir(parents=True, exist_ok=True)

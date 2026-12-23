@@ -336,6 +336,33 @@ class FrontendRunnerTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertRegex(out, r"m\s+killed")
 
+    def test_a_known_test_file_is_tried_first_and_a_stale_one_changes_no_verdict(self) -> None:
+        kill = {"m": {"from": "value: () => 1", "to": "value: () => 2"}}
+        killers = self.tree / "tests" / "mutation" / "topology_frontend_killers.json"
+        code, out = self.run_runner(kill, "m", "--write-killers")
+        self.assertEqual(code, 0, out)
+        right = {"m": "tests/js/fabric_topology_selftest.test.js"}
+        self.assertEqual(json.loads(killers.read_text(encoding="utf-8")), right)
+        code, out = self.run_runner(kill, "m")
+        self.assertEqual(code, 0, out)
+        self.assertIn("in fabric_topology_selftest.test.js, which caught it before", out)
+        # A file that passes or is gone, and a mutant nothing catches.
+        for stale in ("tests/js/fabric_linux_sas_transport.test.js", "tests/js/gone.test.js"):
+            with self.subTest(stale=stale):
+                killers.write_text(json.dumps({"m": stale}), encoding="utf-8")
+                code, out = self.run_runner(kill, "m")
+                self.assertEqual(code, 0, out)
+                self.assertRegex(out, r"m\s+killed.*in stage 1")
+        killers.write_text(json.dumps(right), encoding="utf-8")
+        code, out = self.run_runner({"m": {"from": "other: () => 3", "to": "other: () => 4"}}, "m")
+        self.assertEqual(code, 1, out)
+        self.assertIn("m survived and is not listed as equivalent", out)
+        # The known file fails in test code: the full run reports the error.
+        self.write_test("fabric_topology_selftest.test.js", "assert.equal(load().value().toFixed(0), \"1\");")
+        code, out = self.run_runner({"m": {"from": "value: () => 1", "to": "value: () => null"}}, "m")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"m\s+error")
+
     def test_a_topology_test_file_the_list_does_not_name_fails_the_run(self) -> None:
         self.write_test("fabric_topology_unlisted.test.js", "assert.equal(1, 1);")
         code, out = self.run_runner({"m": {"from": "value: () => 1", "to": "value: () => 2"}}, "m")

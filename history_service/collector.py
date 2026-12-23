@@ -31,6 +31,7 @@ from history_service.scope_enumeration import (
     build_storage_view_scopes,
     can_reuse_root_snapshot,
     fresh_read_key,
+    scope_activity_label,
     scope_skip_reason,
     skip_entry,
     skipped_scope_entry,
@@ -78,6 +79,7 @@ from history_service.domain import (
 from history_service.backup_scheduler.service import read_archive_status
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
+from history_service.storcli_unread import storcli_unread_text
 from history_service.store import (
     HistoryIndexBuildCancelled,
     HistoryIndexBuildSpaceError,
@@ -530,7 +532,7 @@ class HistoryCollector:
         for scope_index, scope in enumerate(scopes, start=1):
             self._raise_if_stopping()
             self._enter_failure_stage("slot_state_write", scope.system_id)
-            scope_label = self._scope_activity_label(scope)
+            scope_label = scope_activity_label(scope)
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
@@ -751,6 +753,7 @@ class HistoryCollector:
         elif smart_scopes_succeeded or collect_fast or collect_slow:
             self._smart_metric_degraded_reason = SMART_METRICS_PARTIAL_REASON
 
+        failed_at = {self._smart_evidence_disk_key(disk): disk.read_at for disk in self._failed_disks.disks}
         if update_smart_evidence:
             # Failure and temperature are separate readings with their own
             # times: a summary may carry one without the other.
@@ -764,10 +767,8 @@ class HistoryCollector:
                     smart_temperature_observed.add(key)
                     smart_temperatures[key] = temperature[0]
                     temperature_at[key] = temperature[1]
-            for disk in self._failed_disks.disks:
-                key = self._smart_evidence_disk_key(disk)
-                smart_failure_health_observed.add(key)
-                failure_at[key] = disk.read_at
+            smart_failure_health_observed.update(failed_at)
+            failure_at.update(failed_at)
             evidence_disks = smart_evidence_expected | storcli_unread
             if evidence_disks.issubset(smart_failure_health_observed):
                 self._smart_failure_by_disk = failure_at
@@ -888,15 +889,18 @@ class HistoryCollector:
                 backup_at=retention_backup_at,
             )
         self._enter_failure_stage("completion")
-        if not root_only and not has_trusted_scopes and untrusted_scopes:
-            self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
-        elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
-            full_pass_reason = self._scope_collection_degraded_reason if root_only else None
-            self._scope_collection_degraded_reason = full_pass_reason or (
-                "Some history inventory scopes were unavailable; collection was partial."
-            )
-        elif not root_only and not enumeration_failed:
-            self._scope_collection_degraded_reason = None
+        remembered = self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()
+        # A pass over one system keeps the last full pass's reason. A failed disk is named even if remembered.
+        if not (root_only and self._scope_collection_degraded_reason):
+            if not root_only and not has_trusted_scopes and untrusted_scopes:
+                self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
+            elif unread := storcli_unread if storcli_unread & failed_at.keys() else storcli_unread - remembered:
+                other = f"{self._scope_collection_degraded_reason} " if enumeration_failed else ""
+                self._scope_collection_degraded_reason = other + storcli_unread_text(
+                    self.store, zip(scopes, skip_reasons, strict=True), unread, self._smart_evidence_disk_key, run_started,
+                )
+            elif not enumeration_failed:
+                self._scope_collection_degraded_reason = None
         self.last_success_at = observed_at
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
@@ -1974,12 +1978,6 @@ class HistoryCollector:
         if started_at.tzinfo is None:
             started_at = started_at.replace(tzinfo=timezone.utc)
         return max(0, int((utcnow() - started_at.astimezone(timezone.utc)).total_seconds()))
-
-    @staticmethod
-    def _scope_activity_label(scope: ScopeSnapshot) -> str:
-        system_label = scope.system_label or scope.system_id or "unknown system"
-        enclosure_label = scope.enclosure_label or scope.enclosure_id or "default view"
-        return f"{system_label} / {enclosure_label}"
 
     def _record_slot_changes(self, slot_records: list[SlotStateRecord], observed_at: str) -> None:
         suppressed_topology_degradations = 0
