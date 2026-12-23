@@ -331,10 +331,10 @@ class ProxmoxClient:
             member.disks.append(disk)
             try:
                 data = get(prefix + "/disks/smart?" + urlencode({"disk": path, "healthonly": 1}))
-                health = text(data.get("health")) if isinstance(data, dict) else None
+                health = (text(data.get("health")) or "").strip() if isinstance(data, dict) else None
                 if health == "FAILED!":
                     health = "FAILED"
-                if health not in ("PASSED", "OK", "FAILED", "SMART Disabled", "UNKNOWN"):
+                if not health:
                     raise ReadFailure("unknown")
                 disk.smart_state = "observed"
                 disk.health = health
