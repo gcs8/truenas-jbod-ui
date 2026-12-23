@@ -226,6 +226,10 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
         ({**s1(UNREAD), "t": {"t1": [gC], "view": [mute(B)]}}, (1, 1)),
         ({**s1(EMPTY), "t": {"t1": [gC], "view": [UNREAD]}}, (1, 1)),
     ]),
+    ("moved, serial+model, then only a view reads it as failed", [
+        (s1(good(WEAK), EMPTY, view=[good(WEAK)]), (0, 0)), (s1(UNREAD, good(WEAK), view=[good(WEAK)]), (0, 0)),
+        (s1(UNREAD, UNREAD, view=[bad(WEAK)]), (1, 0)), (s1(UNREAD, UNREAD, view=[UNREAD]), (1, 1)),
+    ]),
     ("replaced, no result", [(s1(gA, bB), (1, 0)), (s1(gA, mute(D)), (0, 0))]),
     ("unnamed disk in the bay, no result", [(s1(gA, bB), (1, 0)), (s1(gA, mute(NONAME)), (1, 1))]),
     ("unnamed disk in the bay, healthy", [(s1(gA, bB), (1, 0)), (s1(gA, good(NONAME)), (0, 0))]),
