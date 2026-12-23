@@ -18,7 +18,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from app import main as app_main
 from app import routes as app_routes
@@ -1107,7 +1107,7 @@ class MappingReadRefusalRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.headers.get("Retry-After"), "1")
         body = json.loads(response.body)
-        self.assertEqual(body, {"ok": False, "error": MAPPING_READ_BUSY, "detail": refusal_type.public_detail})
+        self.assertEqual(body, {"ok": False, "error": MAPPING_READ_BUSY, "detail": refusal_type.public_detail, "request_id": ANY})
         self.assertNotIn("/app/data", response.body.decode("utf-8"))
 
 

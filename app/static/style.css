@@ -986,6 +986,27 @@ textarea {
   padding: 0 16px;
 }
 
+/* UI_READ_ONLY=true: the server refuses these, so they are not offered (#1786).
+   Admin's stopped note goes too: a display cannot start it. */
+.read-only-display :is(
+  #refresh-button,
+  #sas-fabric-refresh-button,
+  #enclosure-alias-edit-button,
+  #disk-inventory-sync-controls,
+  #detail-led-controls,
+  #mapping-panel,
+  #bootstrap-write-notice,
+  #upgrade-notice,
+  #admin-launch-stopped,
+  .fabric-alias-edit-button
+) {
+  display: none;
+}
+
+.read-only-display .write-policy-notice[data-tone="error"] {
+  color: inherit;
+}
+
 .upgrade-notice {
   display: flex;
   align-items: center;
@@ -6357,8 +6378,9 @@ button.fabric-trace-crumb:hover {
   min-width: 0;
 }
 
-/* Saved copies hide the Bay assignment editor, leaving two cards. */
-.detail-secondary-grid-snapshot {
+/* Saved copies and read-only displays hide the Bay assignment editor, leaving two cards. */
+.detail-secondary-grid-snapshot,
+.read-only-display .detail-secondary-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
@@ -7003,7 +7025,8 @@ button.fabric-trace-crumb:hover {
   }
 
   .detail-secondary-grid,
-  .detail-secondary-grid-snapshot {
+  .detail-secondary-grid-snapshot,
+  .read-only-display .detail-secondary-grid {
     grid-template-columns: 1fr;
   }
 

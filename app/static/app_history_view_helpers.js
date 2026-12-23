@@ -477,6 +477,16 @@
       .join("");
   }
 
+  function normalizePersistedHistoryWindowHours(value, fallbackValue) {
+    if (value === null || value === "all") {
+      return null;
+    }
+    const numericValue = Number(value);
+    return Number.isFinite(numericValue) && numericValue > 0
+      ? numericValue
+      : fallbackValue;
+  }
+
   return {
     historyEventTypeLabel,
     formatHistoryScalar,
@@ -504,5 +514,6 @@
     buildHistoryChartPoints,
     escapeSvgTitle,
     buildHistoryPointHoverMarkup,
+    normalizePersistedHistoryWindowHours,
   };
 });

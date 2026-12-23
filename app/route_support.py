@@ -32,9 +32,11 @@ from app.config import (
 from app.settings_reload import SettingsGeneration, SettingsRuntime, config_reload_problems
 from app.services.profile_registry import build_profile_reference_warnings
 from app.services.ssh_key_manager import configured_key_paths, configured_platform_keys, private_key_warnings
+from app.error_replies import error_reply
 from app.http_auth import (
     basic_auth_matches,
     browser_write_origin_decision,
+    configured_origin_identity,
     unlisted_host_rejection_detail,
 )
 from app.logging_config import configure_logging
@@ -188,7 +190,7 @@ async def mapped_exception_handler(
         return templates.TemplateResponse(request, "inventory_unavailable.html", {
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
         }, status_code=spec.status_code, headers=spec.headers_for(exc))
-    payload: dict[str, object] = {"ok": False, "detail": spec.detail_for(exc)}
+    payload: dict[str, object] = {}
     if isinstance(exc, InventoryDiscoveryUnavailable):
         payload.update(
             error="inventory_discovery_unavailable", selected_system_id=exc.snapshot.selected_system_id,
@@ -208,25 +210,14 @@ async def mapped_exception_handler(
             enclosure_id=exc.enclosure_id,
             member_enclosure_ids=list(exc.member_ids),
         )
-    return JSONResponse(
-        payload,
-        status_code=spec.status_code,
-        headers=spec.headers_for(exc),
-    )
+    return error_reply(spec.detail_for(exc), spec.status_code, headers=spec.headers_for(exc), **payload)
 
 
 async def mapping_scope_conflict_exception_handler(
     _: Request,
     _exc: Exception,
 ) -> JSONResponse:
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": "mapping_scope_conflict",
-            "detail": MappingScopeConflict.public_detail,
-        },
-        status_code=409,
-    )
+    return error_reply(MappingScopeConflict.public_detail, 409, error="mapping_scope_conflict")
 
 
 async def mapping_read_busy_exception_handler(
@@ -237,14 +228,8 @@ async def mapping_read_busy_exception_handler(
     # wait for a writer, so this is a prompt, retryable refusal; the log line
     # carries the configured file, the response does not.
     logger.warning("%s", getattr(exc, "operator_message", MappingReadBusy.public_detail))
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": MappingReadBusy.error_code,
-            "detail": MappingReadBusy.public_detail,
-        },
-        status_code=503,
-        headers={"Retry-After": "1"},
+    return error_reply(
+        MappingReadBusy.public_detail, 503, headers={"Retry-After": "1"}, error=MappingReadBusy.error_code
     )
 
 
@@ -252,14 +237,7 @@ async def mapping_durability_exception_handler(
     _: Request,
     _exc: Exception,
 ) -> JSONResponse:
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": "mapping_durability_indeterminate",
-            "detail": MappingDurabilityError.public_detail,
-        },
-        status_code=503,
-    )
+    return error_reply(MappingDurabilityError.public_detail, 503, error="mapping_durability_indeterminate")
 
 
 @dataclass(slots=True)
@@ -699,6 +677,7 @@ async def _load_live_enclosure_export_sources(
     return snapshots_by_enclosure, smart_summaries_by_enclosure
 
 
+READ_UI_READ_ONLY_REASON = "This display is read-only. Ask the person who runs it to make changes, or to turn off UI_READ_ONLY."
 READ_UI_SIGN_IN_REQUIRED_REASON = "Sign in to make changes."
 READ_UI_WRITE_POLICY_UNAVAILABLE_REASON = "Changes are disabled because the sign-in settings could not be read."
 
@@ -710,6 +689,12 @@ def build_read_ui_write_policy(auth_settings: Any | None) -> dict[str, object]:
     the operator signs in. Missing or unknown settings fail closed.
     """
 
+    if getattr(auth_settings, "ui_read_only", False) is True:
+        return {
+            "enabled": False,
+            "mode": "read_only",
+            "reason": READ_UI_READ_ONLY_REASON,
+        }
     auth_mode = getattr(auth_settings, "auth_mode", None)
     if auth_mode == "basic":
         return {
@@ -758,6 +743,13 @@ def require_read_ui_basic_credentials(request: Request) -> None:
 
 
 def require_read_ui_mutation_authorization(request: Request) -> None:
+    """Sign-in and origin first, then read-only, in the same order as Admin."""
+    _require_read_ui_sign_in_and_origin(request)
+    if getattr(request.app.state.operator_auth_settings, "ui_read_only", False) is True:
+        raise HTTPException(status_code=403, detail=READ_UI_READ_ONLY_REASON)
+
+
+def _require_read_ui_sign_in_and_origin(request: Request) -> None:
     auth_settings = request.app.state.operator_auth_settings
     if auth_settings.auth_mode == "network":
         # #779, #737: the Host-derived origin is only trusted for IPs, localhost and listed names.
@@ -1142,9 +1134,13 @@ def resolve_admin_launch_url(request: Request, settings: Settings) -> AdminLaunc
         return AdminLaunchState(url=None, stopped=True)
 
     public_url = str(settings.admin.public_url or "").strip()
+    hostname = request.url.hostname
+    if not public_url and hostname and hostname == (configured_origin_identity(settings.app.public_origin) or ("", ""))[1]:
+        # Opened at the main UI's public address: Admin's is the one that goes with it (#2021).
+        origin = getattr(getattr(request.app.state, "operator_auth_settings", None), "public_origin", None)
+        public_url = origin if configured_origin_identity(origin) else ""
     if public_url:
         return AdminLaunchState(url=public_url.rstrip("/"), stopped=False)
-    hostname = request.url.hostname
     # URL.hostname strips the brackets required around an IPv6 authority.
     authority_host = f"[{hostname}]" if hostname and ":" in hostname else hostname
     return AdminLaunchState(

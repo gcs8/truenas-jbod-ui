@@ -1,0 +1,10 @@
+# Who is asked to review a pull request from someone else. This only requests a
+# review; merging without it stays possible until branch protection requires
+# code-owner review (#1515). The tests and workflows are listed because a fix
+# must not loosen the check that raised it unseen.
+/.github/                 @gcs8
+/tests/                   @gcs8
+/admin_service/           @gcs8
+/app/http_auth.py         @gcs8
+/Dockerfile               @gcs8
+/scripts/run_test_shard.py @gcs8

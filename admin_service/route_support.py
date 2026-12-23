@@ -19,6 +19,7 @@ from admin_service.config import AdminSettings, get_admin_settings
 from admin_service.services.backup_receipts import BackupInspectionReceiptStore
 from admin_service.services.backup_scheduler_client import BackupSchedulerClient
 from admin_service.services.esxi_host_prep import (
+    PACKAGES_FOLDER,
     ESXiHostPrepService,
 )
 from admin_service.services.maintenance import AdminMaintenanceService
@@ -32,6 +33,7 @@ from app.config import (
     get_settings,
     runtime_behavior_settings_payload,
 )
+from app.env_values import env_log_level
 from app.logging_config import configure_service_logging
 from app.http_auth import (
     BrowserWriteOriginDecision,
@@ -121,7 +123,7 @@ async def run_file_export_worker(
 
 
 configure_service_logging(
-    log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+    log_level=env_log_level(),
     log_format=os.getenv("LOG_FORMAT", "text"),
     service_name="enclosure-admin",
 )
@@ -142,13 +144,14 @@ def admin_request_id() -> str:
 
 
 def admin_error_response(
-    detail: str,
+    detail: Any,
     status_code: int,
     *,
     headers: dict[str, str] | None = None,
     log_level: int = logging.WARNING,
     exc_info: Any = None,
     state: str | None = None,
+    code: str | None = None,
 ) -> JSONResponse:
     """One admin error surface: the correlation id in the body, header and log.
 
@@ -170,6 +173,8 @@ def admin_error_response(
     body = {"ok": False, "detail": detail, "request_id": request_id}
     if state:
         body["state"] = state
+    if code:
+        body["code"] = code
     return JSONResponse(
         body,
         status_code=status_code,
@@ -577,7 +582,8 @@ def get_maintenance_service() -> AdminMaintenanceService:
 def get_esxi_host_prep_service() -> ESXiHostPrepService:
     admin_settings = get_admin_settings()
     return ESXiHostPrepService(
-        admin_settings.host_prep_temp_dir,
+        str(Path(admin_settings.host_prep_temp_dir) / PACKAGES_FOLDER),
+        work_root=admin_settings.host_prep_temp_dir,
         stale_ttl_seconds=admin_settings.host_prep_stale_ttl_seconds,
         max_staged_packages=admin_settings.host_prep_max_packages,
         max_staged_bytes=admin_settings.host_prep_max_bytes,
@@ -676,6 +682,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "release_status": release_status,
         "admin": {
             "title": admin_settings.app_name,
+            "config_managed": admin_settings.config_managed,
             "started_at": SERVICE_STARTED_AT.isoformat(),
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,

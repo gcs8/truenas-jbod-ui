@@ -151,7 +151,7 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
             "An API key from TrueNAS (top-right user menu > API Keys).",
         ),
         "optional": (
-            "An SSH login on the host for bay positions, bay lights and SMART details. This app can create one for you in step 3.",
+            "An SSH login on the host for bay positions, bay lights and SMART details. Create the user in TrueNAS first, with a home under /mnt or /home. Step 3 then adds its key and permissions.",
             "nvme-cli on the host if you want NVMe details.",
         ),
         "guidance": "",

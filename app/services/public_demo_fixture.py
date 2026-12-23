@@ -1070,7 +1070,7 @@ def _smart_summary(source: PublicDemoSlot | PublicDemoStorageSlot) -> SmartSumma
     return SmartSummaryView(
         available=bool(getattr(source, "state", None) != SlotState.empty and getattr(source, "occupied", True)),
         temperature_c=source.temperature_c,
-        smart_health_status=source.health,
+        smart_health_status="PASSED" if source.health else None,
         power_on_hours=source.power_on_hours,
         power_on_days=int((source.power_on_hours or 0) / 24),
         logical_block_size=512,

@@ -12793,7 +12793,7 @@ Enclosure Status diagnostic page:
             set(getattr(inventory_module, "SMART_SUMMARY_VALUE_FIELDS", ())),
             set(SmartSummaryView.model_fields)
             - {"available", "message", "unavailable_since", "unavailable_reason",
-               "smartctl_exit_status", "smartctl_status_flags", "unread_fields"},
+               "smartctl_exit_status", "smartctl_status_flags", "unread_fields", "smart_health_words"},
         )
 
 
@@ -22597,15 +22597,19 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
             update={"binding": StorageViewBindingConfig(mode="pool", pool_names=["  "])}
         )
 
-        with patch.object(service, "_candidate_match_reasons", return_value=["serial", "device"]):
-            self.assertFalse(service._candidate_matches_storage_view(pool_view, {}))
-            self.assertTrue(service._candidate_matches_storage_view(auto_view, {}))
-            self.assertTrue(service._candidate_matches_storage_view(unnamed_pool_view, {}))
-        with patch.object(service, "_candidate_match_reasons", return_value=["pool", "serial"]):
-            self.assertTrue(service._candidate_matches_storage_view(pool_view, {}))
-        with patch.object(service, "_candidate_match_reasons", return_value=[]):
-            self.assertFalse(service._candidate_matches_storage_view(pool_view, {}))
-            self.assertFalse(service._candidate_matches_storage_view(unnamed_pool_view, {}))
+        saved = {"serials": ["SER-A"], "device_names": ["ada1"]}
+        views = [
+            view.model_copy(update={"binding": view.binding.model_copy(update=saved)})
+            for view in (pool_view, auto_view, unnamed_pool_view)
+        ]
+        for drive, expected in (
+            ({"serial": "ser-a", "device_names": ["/dev/ada1"], "pool_name": "other"}, [False, True, True]),
+            ({"serial": "SER-A", "pool_name": "tank"}, [True, True, True]),
+            ({"serial": "SER-B", "pool_name": "tank"}, [True, False, False]),
+            ({"serial": "SER-B"}, [False, False, False]),
+        ):
+            with self.subTest(drive=drive):
+                self.assertEqual([service._candidate_matches_storage_view(view, drive) for view in views], expected)
 
     @staticmethod
     def _core_ssh_only_service(temp_dir: str, ssh_outputs: dict[str, str], **system_overrides) -> InventoryService:

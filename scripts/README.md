@@ -79,6 +79,7 @@ explicitly approved target; they are not part of ordinary offline source checks.
 | `check_public_demo_artifact.py` | Validate local demo artifact bytes and provenance in a maintainer checkout. |
 | `check_public_demo_deployment.py` | Network readback of an explicitly selected published demo against expected artifact bytes. |
 | `check_public_screenshots.py` | Validate public screenshot bytes and fixture provenance in a maintainer checkout. |
+| `check_windows_portable_tests.py` | Run the Windows portable test list on Linux with `fcntl` blocked. |
 | `check_public_docs.py` | Check README/wiki navigation, examples and screenshot inventory in a checkout. |
 | `changelog_fragments.py` | Changelog fragments under `changelog.d/` in a development checkout, no Git needed: `check` validates them, `preview` prints `## Unreleased` with them merged in, `collect --version --date` writes them into `CHANGELOG.md` at release time with the `(#N)` of each file name and deletes only files whose bytes are still the ones it read. |
 | `check_changelog_entry.py` | PR changelog admission check in CI or a maintainer checkout with explicit PR/change inputs: requires an added valid fragment named for the pull request, refuses one named for another number and any change to a fragment already on the base without `changelog-edit-ok`; advisory mode softens only a missing or invalid entry. |
