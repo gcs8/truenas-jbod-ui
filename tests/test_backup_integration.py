@@ -279,7 +279,7 @@ class PolicyTests(unittest.TestCase):
             load_backup_policy(self.config, {"BACKUP_CONFIG_LOCAL_KEEP": "0"})
         problems = caught.exception.problems
         self.assertTrue(any(p.startswith("backups.config.debounce_seconds in ") and "whole number" in p for p in problems), problems)
-        self.assertTrue(any(p.startswith("BACKUP_CONFIG_LOCAL_KEEP in the environment must be 1 or more") for p in problems), problems)
+        self.assertTrue(any(p.startswith("BACKUP_CONFIG_LOCAL_KEEP in .env must be 1 or more") for p in problems), problems)
         self.assertTrue(any("backups.full.schedule" in p and "cron" in p for p in problems), problems)
         for problem in problems:
             self.assertNotIn("\n", problem)
@@ -319,7 +319,7 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError) as caught:
             load_backup_policy(self.config, env)
         text = " ".join(caught.exception.problems)
-        self.assertIn("BACKUP_TARGETS_JSON[0] in the environment", text)
+        self.assertIn("BACKUP_TARGETS_JSON[0] in .env", text)
         self.assertIn("*_file", text)
         self.assertNotIn("\"x\"", text)
         self.assertEqual(sum("must be unique" in p for p in caught.exception.problems), 2)

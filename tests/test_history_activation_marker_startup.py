@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import ANY
 
 from history_service.segment_catalog import (
     MIGRATION_PENDING_MARKER,
@@ -470,7 +471,7 @@ class PendingActivationRuntimeTests(unittest.TestCase):
             self.assertEqual(result["responses"]["/livez"][0], 200)
             api_status, api_body = result["responses"]["/api/history/overview"]
             self.assertEqual(api_status, 503)
-            self.assertEqual(json.loads(api_body), {"detail": result["unavailable_detail"]})
+            self.assertEqual(json.loads(api_body), {"ok": False, "detail": result["unavailable_detail"], "request_id": ANY})
 
             # Isolation: every path the process wrote, created or opened with
             # SQLite is inside this test's directory, and the hook was live.

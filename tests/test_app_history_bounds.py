@@ -5,7 +5,7 @@ import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 from starlette.requests import Request
@@ -54,7 +54,7 @@ class AppHistoryBoundsTests(unittest.TestCase):
         self.assertEqual(response.headers["retry-after"], "1")
         self.assertEqual(
             json.loads(response.body),
-            {"detail": "History read capacity is temporarily busy; retry later."},
+            {"ok": False, "detail": "History read capacity is temporarily busy; retry later.", "request_id": ANY},
         )
 
     def test_scope_route_rejects_missing_window_and_slots_before_backend(self) -> None:

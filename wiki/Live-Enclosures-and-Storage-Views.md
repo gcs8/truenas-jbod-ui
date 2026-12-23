@@ -44,6 +44,8 @@ Open Admin and select `Add Storage View`. Use this flow to create:
 
 Admin saves configuration-backed views and bindings. It does not create or emulate live hardware.
 
+If two shown views name the same disk, the first one in the saved order shows it. A view that is disabled or hidden from the main page never takes a disk from a view that is shown.
+
 For a `ses_enclosure` view, select the profile that should render the saved view. The view keeps its own `profile_id`, so it can remain on a layout such as `Generic Front 24` even when the live enclosure uses a different profile.
 
 ## Understand profiles and views

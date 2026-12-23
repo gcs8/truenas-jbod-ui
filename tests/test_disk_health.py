@@ -1,0 +1,58 @@
+"""How each platform's words and flags for a disk are graded (#1994)."""
+
+from __future__ import annotations
+
+import unittest
+
+from app.models.domain import SlotState, SlotView
+from app.services.disk_health import disk_health
+from app.services.inventory import InventoryService
+
+
+def _grade(health: str | None = None, *, platform: str = "quantastor", state: SlotState = SlotState.healthy, **raw: object) -> str:
+    slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True, state=state, health=health, raw_status=raw)
+    return disk_health(slot, platform)["health_grade"]
+
+
+class DiskHealthTests(unittest.TestCase):
+    def test_only_a_whole_known_good_word_is_good(self) -> None:
+        for word in ("ONLINE", "OK", "Normal", "Optimal", "PASSED", "AVAIL", "OK (0x01 0x00 0x00 0x00)", "OK (0x11 0x00 0x00 0x00)"):
+            self.assertEqual(_grade(word), "good", word)
+        for word in (
+            "OK / Noncritical", "OK (non-critical)", "OK (warning)", "OK (rebuilding)", "OK - missing", "OK, 0 faults",
+            "0 faults", "no fault", "Noncritical", "unhealthy", "UNKNOWN", "Rebuilding", "OK (0x07 0x00 0x00 0x00)",
+        ):
+            self.assertEqual(_grade(word), "unknown", word)
+        self.assertEqual(_grade(None), "not_read", "the bay's own state is no health reading")
+
+    def test_every_word_the_inventory_calls_a_fault_is_one_here(self) -> None:
+        failed = ("1 fault", "10 faults", "FAILED!", "UNAVAIL", "OFFLINE", "REMOVED", "Critical", "Offln", "UBad", "0 faults, 1 failure")
+        for word in failed:
+            self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("critical", True), word)
+        for word in ("DEGRADED", "Dgrd"):
+            self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("warning", True), word)
+        for word in ("ONLINE", "0 faults", "no fault", "Noncritical", "non-critical", None):
+            self.assertFalse(InventoryService._health_is_bad(word), word)
+
+    def test_enclosure_flags_and_status_bytes_outrank_a_good_word(self) -> None:
+        self.assertEqual(_grade("OK (0x51 0x00 0x00 0x40)"), "critical")
+        self.assertEqual(_grade("OK (0x41 0x00 0x00 0x00)"), "warning")
+        self.assertEqual(_grade("ONLINE", ses_fault_sensed=True), "critical")
+        self.assertEqual(_grade("ONLINE", ses_predicted_failure=True), "warning")
+        self.assertEqual(_grade("Normal", status="Critical"), "critical")
+        self.assertEqual(_grade("Normal", status="Noncritical", ses_fault_sensed=False), "good")
+        # The bay is marked Fault for its pool: never a pass, and not the disk's own fault.
+        self.assertEqual(_grade("Normal", state=SlotState.fault), "warning")
+
+    def test_a_health_the_inventory_fills_in_is_not_a_reading(self) -> None:
+        self.assertEqual(_grade("ONLINE", platform="linux"), "not_read")
+        self.assertEqual(_grade("good", platform="linux"), "good")
+        for state, grade in (("Onln", "good"), ("DHS", "good"), ("Dgrd", "warning"), ("UBad", "critical"), ("Rbld", "unknown"), ("", "not_read")):
+            drive = {"slot_key": "8:0", "state": state}
+            self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive=drive), grade, state)
+        for alert in ({"smart_alert": "Yes"}, {"predictive_errors": 2}):
+            self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive={"state": "Onln", **alert}), "warning")
+
+
+if __name__ == "__main__":
+    unittest.main()

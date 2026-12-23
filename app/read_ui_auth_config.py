@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import json
 import os
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error
+from app.env_values import env_text
 from app.http_auth import parse_allowed_hosts
 from app.secret_files import load_secret_environment_value
 
@@ -18,6 +18,8 @@ class ReadUiAuthSettings(BaseModel):
 
     public_origin: str | None = None
     auth_mode: Literal["network", "basic"] = "network"
+    # A display that refuses every change (#1786). Only the main UI reads it, so it is not in AUTH_ENV_OVERRIDES.
+    ui_read_only: bool = False
     auth_username: str | None = None
     auth_password: SecretStr | None = None
     # Host names that may make changes when no public origin is set (#779).
@@ -53,28 +55,23 @@ AUTH_ENV_OVERRIDES = {
     "ADMIN_AUTH_PASSWORD": "auth_password",
     "ADMIN_ALLOWED_HOSTS": "allowed_hosts",
 }
-TEXT_AUTH_FIELDS = frozenset({"auth_username", "auth_password", "allowed_hosts"})
+EXACT_AUTH_FIELDS = frozenset({"auth_username", "auth_password"})
 
 
-def _parse_scalar(value: str):
-    stripped = value.strip()
-    lowered = stripped.lower()
-    if lowered in {"true", "false"}:
-        return lowered == "true"
-    try:
-        return int(stripped)
-    except ValueError:
-        pass
-    try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        return stripped
-
+def parse_auth_text(field_name: str, raw: str) -> str:
+    """Credentials are used exactly. The main UI always took the other values in double quotes too."""
+    if field_name in EXACT_AUTH_FIELDS:
+        return raw
+    value = raw.strip()
+    return value[1:-1] if len(value) > 1 and value[0] == value[-1] == '"' else value
 
 
 def load_read_ui_auth_settings() -> ReadUiAuthSettings:
     """Read only shared auth inputs; never initialize admin directories or services."""
     payload = {}
+    # Blank means off, also without Compose. Double quotes are allowed, as for the values below.
+    if read_only := env_text("UI_READ_ONLY", "").strip('"'):
+        payload["ui_read_only"] = read_only
     for env_name, field_name in AUTH_ENV_OVERRIDES.items():
         raw_value = (
             load_secret_environment_value(env_name)
@@ -82,12 +79,9 @@ def load_read_ui_auth_settings() -> ReadUiAuthSettings:
             else os.getenv(env_name)
         )
         if raw_value is not None:
-            payload[field_name] = (
-                raw_value
-                if field_name in TEXT_AUTH_FIELDS
-                else _parse_scalar(raw_value)
-            )
+            payload[field_name] = parse_auth_text(field_name, raw_value)
     field_to_env = {field_name: env_name for env_name, field_name in AUTH_ENV_OVERRIDES.items()}
+    field_to_env["ui_read_only"] = "UI_READ_ONLY"
     try:
         return ReadUiAuthSettings.model_validate(payload)
     except ValidationError as exc:

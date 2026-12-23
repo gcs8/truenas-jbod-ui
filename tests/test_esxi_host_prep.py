@@ -28,20 +28,48 @@ STORCLI_PATH_CHECK = (
 
 
 class FakeChannel:
-    def __init__(self, exit_code: int) -> None:
+    """A finished command: both outputs are waiting and, unless ``exit_code`` is None, so is the status."""
+
+    eof_received = True
+
+    def __init__(self, exit_code: int | None, stdout: str = "", stderr: str = "") -> None:
         self._exit_code = exit_code
+        self._output = {"out": stdout.encode("utf-8"), "err": stderr.encode("utf-8")}
+        self.closed = False
+
+    def _take(self, stream: str, size: int) -> bytes:
+        data, self._output[stream] = self._output[stream][:size], self._output[stream][size:]
+        return data
+
+    def recv_ready(self) -> bool:
+        return bool(self._output["out"])
+
+    def recv(self, size: int) -> bytes:
+        return self._take("out", size)
+
+    def recv_stderr_ready(self) -> bool:
+        return bool(self._output["err"])
+
+    def recv_stderr(self, size: int) -> bytes:
+        return self._take("err", size)
+
+    def exit_status_ready(self) -> bool:
+        return self._exit_code is not None
 
     def recv_exit_status(self) -> int:
+        assert self._exit_code is not None, "recv_exit_status() waits forever without a status"
         return self._exit_code
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeStream:
-    def __init__(self, content: str, exit_code: int = 0) -> None:
-        self._content = content.encode("utf-8")
-        self.channel = FakeChannel(exit_code)
+    def __init__(self, channel: FakeChannel) -> None:
+        self.channel = channel
 
-    def read(self) -> bytes:
-        return self._content
+    def close(self) -> None:
+        return None
 
 
 class FakeStdin:
@@ -69,7 +97,7 @@ class FakeSFTP:
 class FakeClient:
     def __init__(
         self,
-        command_results: dict[str, tuple[int, str, str]],
+        command_results: dict[str, tuple[int | None, str, str]],
         *,
         open_sftp_error: Exception | None = None,
         put_error: Exception | None = None,
@@ -86,6 +114,11 @@ class FakeClient:
         self.block_command = block_command
         self.block_entered = block_entered
         self.block_release = block_release
+        self.channels: list[FakeChannel] = []
+        self.transport = FakeChannel(None)
+
+    def get_transport(self) -> FakeChannel:
+        return self.transport
 
     def open_sftp(self) -> FakeSFTP:
         if self.open_sftp_error is not None:
@@ -103,7 +136,9 @@ class FakeClient:
             if not self.block_release.wait(timeout=5):
                 raise AssertionError("Timed out waiting to release blocked test command")
         exit_code, stdout, stderr = self.command_results.get(command, (0, "", ""))
-        return FakeStdin(), FakeStream(stdout, exit_code), FakeStream(stderr, exit_code)
+        self.channels.append(FakeChannel(exit_code, stdout, stderr))
+        stream = FakeStream(self.channels[-1])
+        return FakeStdin(), stream, stream
 
     def __enter__(self) -> "FakeClient":
         return self
@@ -963,17 +998,11 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             service = ESXiHostPrepService(temp_dir, probe_factory=FakeProbe)
             staged = service.stage_package("BCM-vmware-storcli64.zip", b"payload")
             remote_path = f"/tmp/truenas-jbod-ui-{staged['token'][:12]}-BCM-vmware-storcli64.zip"
-            install_command = f"esxcli software component apply -d {remote_path}"
             FakeProbe.next_client = FakeClient(
-                {
-                    f"rm -f {remote_path}": (0, "", ""),
-                },
-                command_errors={
-                    install_command: TimeoutError("timed out"),
-                },
+                {}, command_errors={f"rm -f {remote_path}": TimeoutError("timed out")},
             )
 
-            with self.assertRaisesRegex(ValueError, r"Timed out while installing or verifying .* after 15 seconds"):
+            with self.assertRaisesRegex(ValueError, r"^Unable to clear the previous ESXi temp file before upload: timeout"):
                 service.install_package(
                     ESXiHostPrepInstallRequest(
                         host="192.0.2.122",

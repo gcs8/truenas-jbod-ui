@@ -127,26 +127,6 @@ function transportNote(model) {
     return { measured, open };
   }
 
-function unmatchedTargets(model) {
-    const matched = new Set();
-    for (const port of model.portByKey.values()) {
-      if (port.phy) matched.add(`${context.chipOfNode(model, port.expanderId)?.id}|${port.phy.phy}`);
-    }
-    for (const entry of model.nodes) {
-      const record = entry.chipOf && !entry.mergedInto ? model.sas.expanders.get(entry.id) : null;
-      if (!record) continue;
-      entry.unmatched = record.phys.filter((row) => /^(SAS|SATA) Target$/.test(row.device) && row.handle && !matched.has(`${entry.id}|${row.phy}`));
-      if (!entry.unmatched.length) continue;
-      entry.unmatchedText = `${targetCount(entry.unmatched)} on PHY ${context.phyRanges(entry.unmatched.map((row) => row.phy))}`;
-      entry.facts.push(entry.unmatchedText, "not matched to a bay");
-    }
-  }
-
-function targetCount(rows) {
-    const kinds = [...new Set(rows.map((row) => row.device.replace(/ Target$/, "")))];
-    return context.plural(rows.length, `${kinds.length === 1 ? kinds[0] : "disk"} target`);
-  }
-
 function wiringChecks(model, fabric) {
     const { physical, sas } = model;
     if (!physical) return;
@@ -320,8 +300,16 @@ function wiringChecks(model, fabric) {
       const owners = [...controllers.map((entry) => entry.id), ""];
       const byOwner = new Map(owners.map((id) => [id, []]));
       const mapped = new Map();
+      // A source that reports each disk's own health says nothing of its path:
+      // checkDiskHealth shows it, and the path is not read.
+      const healthOnly = new Map();
       for (const bay of model.bays) {
         const states = bay.pathStates.filter((state) => {
+          if (state.basis === context.MEMBER_HEALTH) {
+            const name = state.controller || "a source not read";
+            if (bay.occupancy !== "no") healthOnly.set(name, (healthOnly.get(name) || new Set()).add(bay));
+            return false;
+          }
           const tone = context.pathTone(state.state, state.basis);
           if (!["mapped", "unmapped"].includes(tone)) return true;
           // Each slot counted as what it is: mapped with a disk, mapped and
@@ -346,7 +334,8 @@ function wiringChecks(model, fabric) {
           const size = Number.isSafeInteger(bay.notReadCounts?.path_states) ? bay.notReadCounts.path_states : null;
           cover.gap(["path", "paths"], `${bay.label} (past the producer's path limit)`, size);
         }
-        if (!states.length && bay.occupancy !== "no" && !bay.notRead.includes("path_states")) {
+        const health = bay.pathStates.some((state) => state.basis === context.MEMBER_HEALTH);
+        if (!states.length && !health && bay.occupancy !== "no" && !bay.notRead.includes("path_states")) {
           cover.gap(["path", "paths"], bay.occupancy === "yes" ? `${bay.label} (holds a disk; no path state is read for it)` : `${bay.label} (whether it holds a disk is not read)`, null);
         }
       }
@@ -365,6 +354,7 @@ function wiringChecks(model, fabric) {
         ].filter(Boolean);
         unread.push(`${name}: ${parts.join(", ")}; a slot mapping says where a disk is, not the state of its path, so the path state is not read`);
       }
+      for (const [name, bays] of healthOnly) unread.push(`${name}: reports the health of ${context.plural(bays.size, "disk")}, not the state of ${bays.size === 1 ? "its path" : "their paths"}, so the path state is not read`);
       if (context.readState(fabric, "paths") === "partial") unread.push("The path read was not reported complete, so a path may be unread rather than absent.");
       let read = 0;
       for (const [owner, items] of byOwner) {
@@ -378,13 +368,15 @@ function wiringChecks(model, fabric) {
         const blind = items.length - known.length;
         if (blind) unread.push(known.length ? `${label}: ${blind} of ${context.plural(items.length, "path")}: active or standby is not read` : `${label}: ${context.plural(items.length, "path")} present; active or standby is not read`);
         if (!known.length) continue;
-        const bad = known.filter((item) => ["fault", "missing"].includes(context.pathTone(item.state.state, item.state.basis)));
-        for (const item of known) (bad.includes(item) ? cover.bad : cover.ok)(item.key);
-        const text = `${label}: ${stateCounts(known.map((item) => item.state.state))}`;
+        const bad = known.filter((item) => context.pathGrade(item.state) === "bad");
+        const ungraded = known.filter((item) => context.pathGrade(item.state) === "ungraded");
+        for (const item of known) cover[{ good: "ok", bad: "bad" }[context.pathGrade(item.state)] || "unread"](item.key);
+        if (ungraded.length) unread.push(`${label}: ${context.statesWithBays(model, ungraded, () => true)}: whether such a path works is not known, so it is not graded`);
+        const text = `${label}: ${context.statesWithBays(model, known, (item) => context.pathGrade(item.state) === "bad")}`;
         lines.push(text);
         if (!bad.length) continue;
         flags.push(tiered(text, "critical"));
-        if (owner) flag("node", owner, `${context.plural(bad.length, "disk path")} failed or missing via ${labelOf(owner)}`, "critical");
+        if (owner) flag("node", owner, `${context.plural(bad.length, "disk path")} failed or missing via ${labelOf(owner)}: ${context.bayNames(model, bad.map((item) => item.bay))}`, "critical");
         else for (const item of bad) flag("bay", item.bay.bayId, `${item.bay.label}: a path whose HBA is not read is ${item.state.state}`, "critical");
       }
       const title = model.core ? "Disk path states per HBA side" : model.shared ? "Disk states per head end" : "Disk path states per source";
@@ -392,6 +384,8 @@ function wiringChecks(model, fabric) {
       if (!cover.total() && !unread.length && !cover.gaps().length) unread.push("no path state is in the payload");
       if ((unread.length || cover.gaps().length) && !flags.length && lines.length) unread.push(`Read: ${lines.join("; ")}`);
       check("path-states", title, flags, unread, lines.join("; "), notes, cover, { empty: true });
+      checking = "disk health";
+      if (healthOnly.size) context.checkDiskHealth(model, { coverage, check, flag, tiered });
     };
 
     // Two head ends on one backplane: what the two say of each bay is checked
@@ -1573,60 +1567,6 @@ function busRows(model, link) {
     ];
   }
 
-// A port's PHY as the checks read it: the worst observation by severity,
-// each counter read or not, a disagreement between observations said.
-function phyErrorsRow(model, port) {
-    const phy = port.phy;
-    if (!phy || !port.expanderId) return { label: "PHY errors", value: `${context.NOT_READ}: ${port.why}`, warn: "" };
-    const reading = context.phyReading(model, port.expanderId, phy.phy);
-    const own = context.portPhyOwner(model, port);
-    if (!own.ok) return { label: "PHY errors", value: `${own.why}; PHY ${phy.phy}'s counters are said on its ${own.owner?.known ? "bay" : "expander"}`, warn: "" };
-    const worst = reading.worst || phy;
-    const counts = context.PHY_COUNTERS.map(([key, label]) => `${worst.counters?.[key] ?? context.NOT_READ} ${label}`).join(" · ");
-    const read = context.PHY_COUNTERS.some(([key]) => worst.counters?.[key] !== null && worst.counters?.[key] !== undefined);
-    const value = !read ? `${context.NOT_READ} (${worst.counterReason || worst.counterState})` : `${counts}${reading.read ? "" : `; ${context.NOT_READ} on every observation`}${context.disagreement(reading)}`;
-    return { label: "PHY errors", value, warn: reading.tier };
-  }
-
-function portRows(model, port) {
-    const chip = context.chipOfNode(model, port.expanderId);
-    const phy = port.phy;
-    const tone = context.pathTone(port.state, port.basis);
-    const role = model.roleOf?.get(port.controllerId) || model.roleOf?.get(port.controller);
-    const rows = [
-      ...(role ? [{ label: "Head end", value: `${role.head}: ${role.role === "active" ? "active (pool owner)" : role.role || `role ${context.NOT_READ}`}` }] : []),
-      { label: "State", value: `${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, warn: tone === "fault" || tone === "missing" },
-      { label: "Path", value: `${port.controller || `${model.sideWord} not reported`} → ${chip ? `${chip.label}${chip.address ? ` (${chip.address})` : ""}` : `expander ${context.NOT_READ}`}${phy ? ` PHY ${phy.phy}${port.phyBasis ? ` (${port.phyBasis})` : ""}${port.expanderId && !context.portPhyOwner(model, port).ok ? ` (not read as this path's: ${context.portPhyOwner(model, port).why})` : ""}` : port.pathPhy !== null && port.pathPhy !== undefined ? ` PHY ${port.pathPhy} (from the device path)` : ""}` },
-    ];
-    if (port.protocol) rows.push({ label: "Disk", value: port.protocol === "SATA" ? "SATA: one port" : "SAS" });
-    rows.push(
-      // A disk port's rate is the drive's own: the expander PHY's maximum is
-      // not the drive's, so the rate is shown and never judged.
-      // A PHY whose owner, or whose port of its bay, is not read gives the
-      // port no rate.
-      { label: "Rate", value: phy && port.expanderId && !context.portPhyOwner(model, port).ok ? `${context.NOT_READ} (${context.portPhyOwner(model, port).why})`
-        : phy ? `${context.rateText(phy.rate)} (drive maximum not read)` : port.rate !== null ? `${port.rate} Gb/s (drive maximum not read)` : context.NOT_READ },
-      phyErrorsRow(model, port),
-      { label: "Port SAS address", value: port.sasAddress || context.NOT_READ },
-    );
-    // What the disk itself reports (Linux SES): never an expander's own PHY.
-    if (port.attached && !port.fromPath && !phy) rows.push({ label: "Attached to", value: port.attached });
-    if (port.diskPhy) rows.push({ label: "Disk PHY", value: `${port.diskPhy} (the disk's own PHY; the expander PHY is ${phy ? `PHY ${phy.phy}` : context.NOT_READ})` });
-    if (port.hctl) rows.push({ label: "SCSI address", value: `${port.hctl}${port.sg ? ` · ${port.sg}` : ""}` });
-    return rows;
-  }
-
-function portBrief(port, model = null) {
-    const phy = port.phy;
-    const reading = phy && port.expanderId && model ? context.phyReading(model, port.expanderId, phy.phy) : null;
-    // A PHY that is not this path's own is named with why, never measured.
-    const own = reading ? context.portPhyOwner(model, port) : null;
-    const seen = phy && own && !own.ok ? `PHY ${phy.phy} · ${own.why || `owner ${context.NOT_READ}`}`
-      : phy ? `PHY ${phy.phy} · ${context.rateText(phy.rate)} · ${reading?.tier ? context.counterText(reading.worst) : !(reading ? reading.read : phy.measured) ? `errors ${context.NOT_READ}` : "no PHY errors"}`
-      : port.fromPath ? `expander ${port.attached} PHY ${port.pathPhy} (from the device path)` : port.attached ? `expander PHY ${context.NOT_READ}` : `transport ${context.NOT_READ}`;
-    return [`${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, port.sasAddress && !phy ? `port ${port.sasAddress}` : "", port.attached && !port.fromPath && !phy ? `attached to ${port.attached}` : "", seen, port.hctl ? `SCSI ${port.hctl}` : ""].filter(Boolean).join(" · ");
-  }
-
 function cardFor(model, ref) {
     if (!model || !ref) return null;
     context.tailDigits = model.tailDigits || 4;
@@ -1639,15 +1579,15 @@ function cardFor(model, ref) {
       const port = model.portByKey.get(ref.id);
       if (!port) return null;
       const bay = model.bayById.get(port.bayId);
-      card = { title: `${bay?.label || port.bayId} path via ${port.controller || `a ${model.sideWord} not reported`}${port.device ? ` (${context.deviceShort(port.device)})` : ""}`, rows: portRows(model, port) };
+      card = { title: `${bay?.label || port.bayId} path via ${port.controller || `a ${model.sideWord} not reported`}${port.device ? ` (${context.deviceShort(port.device)})` : ""}`, rows: context.portRows(model, port) };
     } else if (ref.kind === "bay") {
       const bay = model.bayById.get(ref.id);
       if (!bay) return null;
       const rows = bay.ports.map((port) => ({
         // The device is named where it tells two paths of one source apart, or is short.
         label: `via ${port.controller || "?"}${port.device && (context.deviceShort(port.device).length <= 12 || bay.ports.filter((other) => other.controllerId === port.controllerId && other.controller === port.controller).length > 1) ? ` (${context.deviceShort(port.device)})` : ""}`,
-        value: `${{ active: "active head · ", standby: "standby head · " }[(model.roleOf?.get(port.controllerId) || model.roleOf?.get(port.controller))?.role] || ""}${portBrief(port, model)}`,
-        warn: ["fault", "missing"].includes(context.pathTone(port.state, port.basis)) ? "critical" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? "" : context.phyTier(port.phy),
+        value: `${{ active: "active head · ", standby: "standby head · " }[(model.roleOf?.get(port.controllerId) || model.roleOf?.get(port.controller))?.role] || ""}${context.portBrief(port, model)}`,
+        warn: ["fault", "missing"].includes(context.pathTone(port.state, port.basis)) ? "critical" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? "" : port.phy && port.expanderId ? context.phyReading(model, port.expanderId, port.phy.phy).tier : context.phyTier(port.phy),
       }));
       if (!rows.length) rows.push({ label: "Paths", value: bay.occupancy === "yes" ? "none reported for this disk" : bay.occupancy === "no" ? "none: no disk" : context.NOT_READ });
       card = { title: `${bay.label}${bay.deviceName ? ` · ${model.shared ? context.deviceShort(bay.deviceName) : bay.deviceName}` : ` · ${{ yes: "disk present", no: "empty", unknown: "occupancy not read" }[bay.occupancy]}`}${bay.protocol === "SATA" ? " · SATA: one port" : bay.protocol ? ` · ${bay.protocol}` : ""}`, rows };
@@ -1710,10 +1650,17 @@ function otherReading(model, reading, ownId) {
     return `; via ${via} this PHY reads ${context.counterText(worst.row)}`;
   }
 
-function phyLine(row) {
+// A counter not read is named, never taken as 0, and hides none that was read.
+function phyCounters(row) {
+    if (row.measured) return row.errors ? context.counterText(row) : "no errors";
+    if (!Object.values(row.counters || {}).some((value) => value !== null)) return `counters ${context.NOT_READ}`;
+    return `${row.errors ? "" : "no errors read, "}${context.counterText(row)}`;
+  }
+
+function phyLine(row, counted = row) {
     const disk = /^(SAS|SATA) Target$|^End device \(disk/.test(row.device);
     const range = disk ? " (drive maximum not read)" : row.min !== null && row.max !== null ? ` (PHY ${row.min}–${row.max})` : "";
-    return `${context.rateText(row.rate)}${range} · ${!row.measured ? `counters ${context.NOT_READ}` : row.errors ? context.counterText(row) : "no errors"}`;
+    return `${context.rateText(row.rate)}${range} · ${phyCounters(counted)}`;
   }
 
 function detailFor(model, ref) {
@@ -1737,7 +1684,7 @@ function detailFor(model, ref) {
       rows.length = 0;
       for (const port of bay.ports) {
         const name = `via ${port.controller || "an HBA not reported"}`;
-        for (const row of portRows(model, port)) rows.push(kvRow(`${name} · ${row.label}`, row.value, row.warn));
+        for (const row of context.portRows(model, port)) rows.push(kvRow(`${name} · ${row.label}`, row.value, row.warn));
         rows.push(kvRow(`${name} · HBA device`, [port.device, port.handle ? `handle ${port.handle}` : ""].filter(Boolean).join(" · ") || context.NOT_READ));
       }
       if (!bay.ports.length) {
@@ -1775,7 +1722,7 @@ function detailFor(model, ref) {
           // Another HBA's observation of the same PHY is said as that, never
           // in its place.
           const row = owner.reading.observations.find((item2) => item2.owner === item.id)?.row || item.row;
-          rows.push(kvRow(`${end} PHY ${item.phy}`, row ? `${context.rateText(row.rate)}${row.max !== null ? ` (max ${row.max})` : ""} · ${!row.measured ? `counters ${context.NOT_READ}` : row.errors ? context.counterText(row) : "no errors"}${otherReading(model, owner.reading, item.id)}` : context.NOT_READ,
+          rows.push(kvRow(`${end} PHY ${item.phy}`, row ? `${context.rateText(row.rate)}${row.max !== null ? ` (max ${row.max})` : ""} · ${phyCounters(row)}${otherReading(model, owner.reading, item.id)}` : context.NOT_READ,
             below(item) ? "critical" : owner.reading.tier));
         }
         for (const lane of link.lanes.rows) {
@@ -1784,7 +1731,7 @@ function detailFor(model, ref) {
           const far = owner.known && owner.link?.id === link.id ? owner.reading.observations.find((item) => item.owner === link.target)?.row || null : null;
           const slow = membership.read && lane.rate !== null && cap !== null && lane.rate < cap;
           // A maximum is stated only for a lane whose membership is read.
-          rows.push(kvRow(`Lane PHY ${lane.source} ↔ ${lane.target}`, `${context.rateText(lane.rate)}${!membership.read ? `; membership ${context.NOT_READ}` : cap !== null ? ` (both ends ${cap})` : " (a maximum not read)"} · target PHY: ${far ? `${!far.measured ? `counters ${context.NOT_READ}` : far.errors ? context.counterText(far) : "no errors"}${otherReading(model, owner.reading, link.target)}` : owner.text || `not this cable's: membership ${context.NOT_READ}`}`,
+          rows.push(kvRow(`Lane PHY ${lane.source} ↔ ${lane.target}`, `${context.rateText(lane.rate)}${!membership.read ? `; membership ${context.NOT_READ}` : cap !== null ? ` (both ends ${cap})` : " (a maximum not read)"} · target PHY: ${far ? `${phyCounters(far)}${otherReading(model, owner.reading, link.target)}` : owner.text || `not this cable's: membership ${context.NOT_READ}`}`,
             slow ? "critical" : far ? owner.reading.tier : ""));
         }
       } else {
@@ -1809,9 +1756,15 @@ function detailFor(model, ref) {
         }
       } else if (entry.kind === "expander" && model.sas.expanders.has(entry.id)) {
         title = "Expander SAS detail";
-        for (const row of model.sas.expanders.get(entry.id).phys) {
-          const linked = row.rate !== null || row.handle;
-          rows.push(kvRow(`PHY ${row.phy}`, linked ? `${phyPeer(model, entry.id, row)} · ${phyLine(row)}` : `${row.device || "no device"}${row.errors ? ` · ${context.counterText(row)}` : ""}`, context.phyTier(row)));
+        // Counters as the summary reads them, the worst observation of the
+        // chip; the device and rate stay this expander's own.
+        for (const phy of context.chipPhyNumbers(model, entry.id)) {
+          const reading = context.phyReading(model, entry.id, phy);
+          const row = (reading.observations.find((item) => item.owner === entry.id) || reading.observations[0])?.row;
+          const value = !row ? context.NOT_READ : row.rate !== null || row.handle ? `${phyPeer(model, entry.id, row)} · ${phyLine(row, reading.worst)}`
+            : `${row.device || "no device"}${reading.worst.errors ? ` · ${context.counterText(reading.worst)}` : ""}`;
+          const missing = reading.missing.map((id) => model.nodeById.get(model.nodeById.get(id)?.controllerId)?.label || id);
+          rows.push(kvRow(`PHY ${phy}`, `${value}${context.disagreement(reading)}${row && missing.length ? `; ${context.NOT_READ} via ${missing.join(", ")}` : ""}`, reading.tier));
         }
       } else if (entry.kind === "controller" && model.sas.controllers.has(entry.id)) {
         title = "HBA SAS detail";
@@ -2900,8 +2853,6 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
     slowLanes: { configurable: true, get: () => slowLanes },
     stateCounts: { configurable: true, get: () => stateCounts },
     transportNote: { configurable: true, get: () => transportNote },
-    unmatchedTargets: { configurable: true, get: () => unmatchedTargets },
-    targetCount: { configurable: true, get: () => targetCount },
     wiringChecks: { configurable: true, get: () => wiringChecks },
     flagTier: { configurable: true, get: () => flagTier },
     flagRows: { configurable: true, get: () => flagRows },
@@ -2914,8 +2865,6 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
     cableRows: { configurable: true, get: () => cableRows },
     busPorts: { configurable: true, get: () => busPorts },
     busRows: { configurable: true, get: () => busRows },
-    portRows: { configurable: true, get: () => portRows },
-    portBrief: { configurable: true, get: () => portBrief },
     cardFor: { configurable: true, get: () => cardFor },
     cardText: { configurable: true, get: () => cardText },
     cardHtml: { configurable: true, get: () => cardHtml },

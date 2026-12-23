@@ -397,6 +397,7 @@ test("timeout reports the last observed state and always unlocks the container c
       && /running=true/i.test(message)
       && /health=unhealthy/i.test(message)
       && /Up \(unhealthy\)/i.test(message)
+      && /Check `docker compose ps`/.test(message)
     )
   );
 });

@@ -16,10 +16,10 @@ from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
-from app.env_values import annotation_is_text, env_is_set
+from app.env_values import LOG_LEVELS, annotation_is_text, env_is_set, env_text, parse_env_scalar
 from app.secret_files import load_secret_environment_value
 from app.services.external_ssh_keys import platform_key_binding
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
@@ -149,8 +149,8 @@ class AppConfig(BaseModel):
     @classmethod
     def _validate_log_level(cls, value: str) -> str:
         # Logging consumers uppercase names, including Python's standard aliases.
-        if value.upper() not in {"NOTSET", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL"}:
-            raise ValueError("must be one of NOTSET, DEBUG, INFO, WARN, WARNING, ERROR, FATAL, CRITICAL")
+        if value.upper() not in LOG_LEVELS:
+            raise ValueError(f"must be one of {', '.join(LOG_LEVELS)}")
         return value
 
 
@@ -198,6 +198,9 @@ def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: 
     return PROXMOX_TOKEN_SECRET_PREFIX + hashlib.sha256(binding).hexdigest()
 
 
+PIN_NEEDS_HTTPS = "A pinned certificate needs an address that starts with https://. Change the address and save again."
+
+
 class TrueNASConfig(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -238,8 +241,10 @@ class TrueNASConfig(BaseModel):
     def validate_leaf_pin(self) -> "TrueNASConfig":
         if self.tls_pin_leaf:
             url = urlsplit(self.host if "://" in self.host else f"https://{self.host}")
+            if url.scheme != "https":
+                raise ValueError(f"tls_pin_leaf: {PIN_NEEDS_HTTPS}")
             if (self.platform not in {"core", "scale", "quantastor"} or not self.verify_ssl
-                    or url.scheme != "https" or not url.hostname or not (self.tls_ca_bundle_path or "").strip()):
+                    or not url.hostname or not (self.tls_ca_bundle_path or "").strip()):
                 raise ValueError("tls_pin_leaf requires verified HTTPS and a tls_ca_bundle_path for CORE, SCALE or QuantaStor.")
         return self
 
@@ -730,6 +735,19 @@ class Settings(BaseModel):
     paths: PathConfig = Field(default_factory=PathConfig)
     profiles: list[EnclosureProfileConfig] = Field(default_factory=list)
     config_file: str = Field(default_factory=_default_config_file)
+    # ``ssh`` becomes the default system's section after loading; this stays the top-level file.
+    _shared_known_hosts_path: str | None = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def remember_shared_known_hosts_path(self) -> "Settings":
+        self._shared_known_hosts_path = self.ssh.known_hosts_path
+        return self
+
+    def loaded_known_hosts_path(self, saved: str | None) -> str | None:
+        """The trust file the loader gives a system whose saved value is ``saved``."""
+        if is_placeholder_known_hosts_path(saved, known_hosts_placeholder_paths(self.config_file)):
+            return self._shared_known_hosts_path
+        return saved
 
     @model_validator(mode="after")
     def validate_proxmox_token_secret_bindings(self) -> "Settings":
@@ -901,24 +919,6 @@ RUNTIME_BEHAVIOR_APP_FIELDS: dict[str, dict[str, Any]] = {
     },
 }
 RUNTIME_BEHAVIOR_LEGACY_APP_FIELDS: set[str] = {"cache_ttl_seconds"}
-
-
-def _parse_scalar(value: str) -> Any:
-    lowered = value.strip().lower()
-    if lowered in {"true", "false"}:
-        return lowered == "true"
-    if lowered in {"none", "null"}:
-        return None
-
-    try:
-        return int(value)
-    except ValueError:
-        pass
-
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return value
 
 
 def _override_target_annotation(path: tuple[str, ...]) -> Any:
@@ -1824,7 +1824,7 @@ def apply_env_overrides(
         elif _override_is_text(target_path):
             parsed_value = raw_value.strip()
         else:
-            parsed_value = _parse_scalar(raw_value)
+            parsed_value = parse_env_scalar(raw_value)
         _set_path_value(merged, target_path, parsed_value)
         if applied is not None:
             applied.add(target_path)
@@ -1856,7 +1856,7 @@ def load_settings(
     # Let SSHConfig supply its runtime fallback on legacy single-system installs.
     # Admin needs model_fields_set to distinguish it from an explicit choice.
     defaults["ssh"].pop("key_path")
-    config_path = Path(os.getenv("APP_CONFIG_PATH", defaults["config_file"]))
+    config_path = Path(env_text("APP_CONFIG_PATH", defaults["config_file"]))
     yaml_config = _load_yaml_config(config_path, read_yaml_file, captured_files)
     merged = _deep_merge(defaults, yaml_config)
     raw_paths = merged.get("paths")

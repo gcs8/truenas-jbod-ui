@@ -724,6 +724,14 @@
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
   },
+  "tests/test_setup_leftovers.py": {
+    "findings": {
+      "private_posix_host_path": {
+        "sha256:4416ac89f72a0a4675b9f1ee157a7271e660377c429f3f5f1aacf177cad0bfbf": 2
+      }
+    },
+    "reason": "Made-up service home on the pretend setup host (#2064)."
+  },
   "tests/test_slot_bounds_routes.py": {
     "findings": {
       "sas_wwn_identifier": {
@@ -873,7 +881,7 @@
   "tests/fixtures/sas_fabric/topology_fabric.json": {
     "findings": {
       "sas_wwn_identifier": {
-        "sha256:3865d9207b8e5fac8ad9c5b51e1941d54004c897b4164cdd3c1fba7085e6ab57": 337
+        "sha256:00152f44347a0ac88131305f437b7364696394801f6a8838fc7f6a071ce18f0c": 442
       }
     },
     "reason": "Synthetic builder output from the Storage Fabric Topology test inputs; exact detector counts are pinned."

@@ -22,7 +22,8 @@ app:
   smart_cache_ttl_seconds: 300
   # Reuse window for discovered sg_ses enclosure device paths on Linux hosts.
   sg_ses_device_cache_ttl_seconds: 300
-  # Check GitHub for a newer release and show a notice in the main UI.
+  # Check GitHub for a newer release. This reaches the main UI and Admin only:
+  # set RELEASE_CHECK_ENABLED=false in .env to turn it off in History too.
   release_check_enabled: true
   release_check_repo: gcs8/truenas-jbod-ui
   release_check_interval_seconds: 86400
@@ -59,7 +60,8 @@ app:
   export_cache_ttl_seconds: 60
   export_cache_max_entries: 8
   export_cache_max_bytes: 33554432
-  # DEBUG, INFO, WARNING, or ERROR.
+  # DEBUG, INFO, WARNING, or ERROR, for the main UI. APP_LOG_LEVEL in .env sets
+  # it for every service.
   log_level: INFO
   # Extra diagnostic output in logs and responses. Leave off in normal use.
   debug: false

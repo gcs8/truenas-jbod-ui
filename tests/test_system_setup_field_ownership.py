@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN  # noqa: F401
 
 from admin_service.main import app as admin_app
+from admin_service.services.tls_trust import TLSTrustStoreService
 from app.config import (
     BMCConfig,
     HANodeConfig,
@@ -275,6 +276,39 @@ class LabelOnlySaveKeepsCallLimitTests(_ConfigMixin, unittest.TestCase):
         self.assertEqual(reloaded.label, "Renamed")
         self.assertEqual(reloaded.truenas.max_concurrent_calls, 1)
         self.assertEqual(effective_max_concurrent_calls(reloaded.truenas), 1)
+
+
+class TlsTrustChangeTests(_ConfigMixin, unittest.TestCase):
+    def _pinned(self) -> dict[str, Any]:
+        system = SystemConfig(id="lab", label="Lab", truenas=TrueNASConfig(
+            host="https://nas.example.test", api_key="synthetic-api-key", verify_ssl=True,
+            tls_ca_bundle_path="/synthetic/tls/pin.pem", tls_pin_leaf=True, tls_server_name="nas-cert.example.test",
+        ))
+        self._write(system)
+        return _label_only_request(system, "Lab")
+
+    def test_emptied_certificate_file_and_name_turn_the_pin_off(self) -> None:
+        """Moving to a public certificate works from Admin; checks stay on (#2077)."""
+        request = self._pinned()
+        kept = self._save({**request, "tls_ca_bundle_path": None, "tls_server_name": None})
+        self.assertTrue(kept.truenas.tls_pin_leaf)
+
+        cleared = {**request, "tls_ca_bundle_path": " ", "tls_server_name": ""}
+        with self.assertRaisesRegex(ValueError, "saved API key or password cannot be reused"):
+            self._save(cleared)  # A saved key is never sent under new trust settings.
+        saved = self._save({**cleared, "api_key": "synthetic-new-key"}).truenas
+
+        self.assertFalse(saved.tls_pin_leaf)
+        self.assertIsNone(saved.tls_ca_bundle_path)
+        self.assertIsNone(saved.tls_server_name)
+        self.assertTrue(saved.verify_ssl)
+
+    def test_pin_on_another_scheme_names_the_cause(self) -> None:
+        request = {**self._pinned(), "truenas_host": "wss://nas.example.test", "api_key": "synthetic-new-key"}
+        with self.assertRaisesRegex(ValueError, "starts with https://"):
+            self._save({**request, "tls_pin_leaf": True, "tls_ca_bundle_path": "/synthetic/tls/pin.pem"})
+        with self.assertRaisesRegex(ValueError, "starts with wss://. Change it to https://"):
+            TLSTrustStoreService(str(self.config_path)).inspect_remote_certificate("wss://nas.example.test")
 
 
 class FieldClassificationTests(unittest.TestCase):

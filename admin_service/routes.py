@@ -30,8 +30,8 @@ from pydantic import ValidationError
 from starlette.concurrency import iterate_in_threadpool
 
 from admin_service.config import get_admin_settings
+from admin_service.managed_config import unwritable_settings_folder
 from admin_service.route_support import (
-    AmbiguousKnownHosts,
     SERVICE_STARTED_AT,
     TemporaryFileResponse,
     _format_count,
@@ -66,7 +66,6 @@ from admin_service.route_support import (
     stream_limited_request_body_to_file,
     templates,
     validate_admin_export_policy,
-    known_hosts_path_for_target,
 )
 from admin_service.services.account_bootstrap import (
     BootstrapRefused,
@@ -80,6 +79,7 @@ from admin_service.services.esxi_host_prep import (
 )
 from admin_service.services.esxi_host_prep import (
     STAGING_QUOTA_ERROR,
+    HostPrepStagingLeftoverError,
     HostPrepStagingQuotaError,
 )
 from admin_service.services.runtime_control import (
@@ -127,7 +127,7 @@ from app.services.parsers import fixed_device_sg_ses_note, fixed_device_sg_ses_r
 from app.services.profile_builder import ProfileBuilderService
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
-from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
+from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService, new_system_known_hosts_path
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
@@ -221,8 +221,13 @@ class HistorySummaryScans:
         return entry.task.result(), 0
 
 
-def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -> tuple[str, str | None]:
+def bootstrap_ssh_target(
+    settings: Settings, host: str, system_id: str | None, new_system: bool = False,
+) -> tuple[str, str | None]:
     """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
+    if new_system:
+        # Never read or change a saved system's file, whatever ID was typed.
+        return host, new_system_known_hosts_path(settings)
     name = normalize_ssh_host(host)
     targets = [system.ssh for system in settings.systems if system_id is None or system.id == system_id]
     if system_id is not None and not targets:
@@ -237,13 +242,19 @@ def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -
     if system_id is not None:
         ssh = targets[0]
         return spelling(ssh) or host, ssh.known_hosts_path
-    # A draft (or older client) may omit the ID. Don't guess between trust files.
+    # An older client may omit the ID. Don't guess between trust files.
     matches = [(saved, ssh.known_hosts_path) for ssh in targets if (saved := spelling(ssh))]
     if len({path for _, path in matches}) > 1:
         raise HTTPException(status_code=409, detail=(
             "Save this system first. If it already exists, select the saved system before checking SSH trust."
         ))
-    return matches[0] if matches else (spelling(settings.ssh) or host, settings.ssh.known_hosts_path)
+    return matches[0] if matches else (host, new_system_known_hosts_path(settings))
+
+
+def setup_trust_file(settings: Settings, host: str, system_id: str | None, new_system: bool) -> str | None:
+    """The trust file for a setup step that also runs before the system is saved (#1848)."""
+    saved = system_id if any(system.id == system_id for system in settings.systems) else None
+    return bootstrap_ssh_target(settings, host, saved, new_system)[1]
 
 
 async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
@@ -384,6 +395,8 @@ def build_router(admin_settings: Any) -> APIRouter:
             {
                 "request": request,
                 "admin_bootstrap_json": json.dumps(bootstrap),
+                "config_managed": admin_settings.config_managed,
+                "unwritable_settings_folder": unwritable_settings_folder(bootstrap["paths"]["config_file"]),
             },
         )
 
@@ -645,18 +658,28 @@ def build_router(admin_settings: Any) -> APIRouter:
                 maintenance_service = get_maintenance_service()
 
                 def admitted_import() -> Any:
-                    def consume_admission(archive_digest: str, observed_mode: str) -> None:
+                    checked_digest = ""
+
+                    def use_receipt(*, check_only: bool = False) -> None:
+                        receipt_store.consume_digest(
+                            receipt,
+                            checked_digest,
+                            expected_encryption_mode=expected_mode,
+                            admission=admission,
+                            now=admission_started_at,
+                            check_only=check_only,
+                        )
+
+                    # Check the receipt before anything stops, but use it up only
+                    # when data is about to change: a refusal keeps it (#1861).
+                    def check_admission(archive_digest: str, observed_mode: str) -> None:
+                        nonlocal checked_digest
                         if observed_mode != expected_mode:
                             raise ValueError(
                                 "Backup inspection receipt encryption mode does not match the import mode."
                             )
-                        receipt_store.consume_digest(
-                            receipt,
-                            archive_digest,
-                            expected_encryption_mode=expected_mode,
-                            admission=admission,
-                            now=admission_started_at,
-                        )
+                        checked_digest = archive_digest
+                        use_receipt(check_only=True)
 
                     return maintenance_service.import_bundle_from_file(
                         archive_path,
@@ -665,7 +688,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                         stop_services=stop_services,
                         restart_services=restart_services,
                         confirm_unpaused=confirm_unpaused,
-                        admission_callback=consume_admission,
+                        admission_callback=check_admission,
+                        starting_callback=use_receipt,
                     )
 
                 try:
@@ -756,7 +780,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                     request,
                     max_bytes=reservation.max_bytes,
                     body_description="ESXi host-prep upload",
-                    workspace_parent=service.staging_root,
+                    workspace_parent=service.work_root,
                     workspace_prefix=reservation.workspace_prefix,
                 )
                 try:
@@ -787,10 +811,20 @@ def build_router(admin_settings: Any) -> APIRouter:
                         upload_path.parent.rmdir()
                     except FileNotFoundError:
                         pass
+        except HostPrepStagingLeftoverError as exc:
+            raise HTTPException(status_code=507, detail=(
+                f"Something in {service.packages_path} is not a complete ESXi package, so Admin accepts no new upload. "
+                "Look in that folder in the Admin container, move or remove what doesn't belong there, then upload again."
+            )) from exc
         except HostPrepStagingQuotaError as exc:
             raise HTTPException(status_code=507, detail=STAGING_QUOTA_ERROR) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=507, detail=(
+                f"Admin can't store the package in {service.packages_path}: {exc.strerror or exc}. Check that Admin "
+                f"can write there and in {service.work_root}, and that there is free space, then upload again."
+            )) from exc
 
     @router.post("/api/admin/esxi-host-prep/install")
     async def install_esxi_host_prep_package(payload: ESXiHostPrepInstallRequest) -> JSONResponse:
@@ -830,11 +864,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             result = await asyncio.to_thread(
                 service.install_package,
                 payload,
-                known_hosts_path=known_hosts_path_for_target(
-                    settings,
-                    system_id=payload.system_id,
-                    target_host=payload.host,
-                ),
+                known_hosts_path=setup_trust_file(settings, payload.host, payload.system_id, payload.new_system),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -987,21 +1017,11 @@ def build_router(admin_settings: Any) -> APIRouter:
         typed_hosts = quantastor_request_node_host_map(payload)
         for node in nodes:
             node["host"] = next(iter(typed_hosts.get(node["system_id"], [])), node["host"])
-        known_hosts_path = trust_problem = None
-        try:
-            known_hosts_path = known_hosts_path_for_target(
-                settings,
-                system_id=payload.system_id,
-                target_host=payload.ssh_host,
-            )
-        except AmbiguousKnownHosts as exc:
-            trust_problem = str(exc)  # Matters only if a node's host has to be read over SSH.
         host_discovery = await enrich_quantastor_nodes_from_ssh(
             payload,
             raw_data,
             nodes,
-            known_hosts_path=known_hosts_path,
-            trust_problem=trust_problem,
+            trust_file=lambda host: setup_trust_file(settings, host, payload.system_id, payload.new_system),
         )
         return JSONResponse({"ok": True, "nodes": nodes, "host_discovery": host_discovery})
 
@@ -1341,7 +1361,7 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
-        host, path = bootstrap_ssh_target(settings, payload.host, payload.system_id)
+        host, path = bootstrap_ssh_target(settings, payload.host, payload.system_id, payload.new_system)
         payload = payload.model_copy(update={"host": host})
         bootstrap_service = ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:

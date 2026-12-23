@@ -6875,7 +6875,7 @@ def _collector_store() -> MagicMock:
     def read_anchor() -> datetime | None:
         return recorded.get("anchor")
 
-    def start_wait(anchor: datetime) -> datetime:
+    def start_wait(anchor: datetime, *, segmented: bool = False) -> datetime:
         return recorded.setdefault("anchor", anchor.astimezone(timezone.utc))
 
     def clear_wait() -> None:
@@ -9095,7 +9095,10 @@ class HistoryCollectorTests(unittest.TestCase):
             first_at + timedelta(minutes=10),
         )
 
-        self.assertEqual(partial["last_smart_failure_evidence_disks"], 1)
+        # A itself was read healthy, which ends its failure (#2063); the fleet's
+        # evidence time still waits for every disk.
+        self.assertEqual(partial["last_smart_failure_evidence_disks"], 0)
+        self.assertEqual(partial["last_smart_failure_evidence_at"], isoformat_utc(first_at))
         self.assertEqual(partial["last_max_temperature_celsius"], 35)
         self.assertEqual(recovered["last_smart_failure_evidence_disks"], 0)
         self.assertEqual(recovered["last_max_temperature_celsius"], 35)

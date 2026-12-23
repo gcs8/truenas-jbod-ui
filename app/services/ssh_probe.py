@@ -994,6 +994,19 @@ class _CommandDeadline:
         self._timer.join()
 
 
+@contextmanager
+def ssh_deadline(client: paramiko.SSHClient, seconds: float):
+    """Close the connection when the work inside takes longer. It then raises TimeoutError."""
+    deadline = _CommandDeadline(client, seconds)
+    try:
+        yield
+    except Exception:
+        deadline.check()
+        raise
+    finally:
+        deadline.close()
+
+
 class _ConnectionDeferred(Exception):
     def __init__(self, retry_seconds: float) -> None:
         super().__init__("SSH connection budget exhausted; retry later.")
@@ -1177,6 +1190,13 @@ class SSHProbe:
         if not self.config.enabled:
             raise ValueError("SSH fallback is disabled.")
         return self._client()
+
+    def run_on_client(self, client: paramiko.SSHClient, command: str, timeout_seconds: float) -> SSHCommandResult:
+        """One command on a connection the caller owns, bounded in elapsed time and output size.
+
+        A result with ``local_failure`` means the command's own result was never read.
+        """
+        return self._run_single_command(client, command, timeout_seconds=timeout_seconds)
 
     async def run_commands(
         self,

@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -410,6 +411,7 @@ class RestoreEndsPauseTests(unittest.TestCase):
         self.assertEqual(target.service.store.read_collection_pause(), (False, None))
         self.assertNotIn("history_follow_up", result)
 
+    @unittest.skipUnless(shutil.which("7z"), "real 7z executable unavailable")  # a settings-only backup is a 7z file
     def test_restore_without_history_or_undone_or_refused_keeps_the_pause(self) -> None:
         # This database passes the check, but nobody restored it.
         source, other = self._service("settings"), self._service("other")

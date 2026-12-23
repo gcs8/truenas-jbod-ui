@@ -33,7 +33,9 @@ MAX_METRICS = len(ALLOWED_HISTORY_METRICS)
 MAX_EVENT_ROWS = 4096
 MAX_RETURNED_ROWS = 36000
 MAX_HISTORY_HOURS = 8760
-HISTORY_WINDOW_TRANSIT_TOLERANCE_SECONDS = 1
+# A one-year request ages while it waits for a worker and crosses to this
+# service (#1988). Another minute of history adds no meaningful work.
+HISTORY_WINDOW_TRANSIT_TOLERANCE_SECONDS = 60
 MAX_REQUEST_BYTES = 65536
 MAX_RESPONSE_BYTES = 25165824
 MAX_METRIC_LIMIT = 96
@@ -94,6 +96,7 @@ class HistoryReadPlan:
     scopes: tuple[HistoryScope, ...]
     metrics: tuple[str, ...]
     since: str
+    accepted_at: datetime
     event_limit: int
     metric_limit: int
     window_hours: int
@@ -240,7 +243,8 @@ def build_history_read_plan(
 
     normalized_event_limit = _strict_int(event_limit, "event_limit", minimum=0, maximum=MAX_EVENT_ROWS)
     normalized_metric_limit = _strict_int(metric_limit, "metric_limit", minimum=1, maximum=MAX_METRIC_LIMIT)
-    normalized_since, window_hours = _normalize_since(since, now=now or datetime.now(timezone.utc))
+    accepted_at = now or datetime.now(timezone.utc)
+    normalized_since, window_hours = _normalize_since(since, now=accepted_at)
     target_count = sum(len(scope.slots) for scope in normalized_scopes)
     projected_event_rows = target_count * normalized_event_limit
     if projected_event_rows > MAX_EVENT_ROWS:
@@ -256,6 +260,7 @@ def build_history_read_plan(
         scopes=tuple(normalized_scopes),
         metrics=tuple(normalized_metrics),
         since=normalized_since,
+        accepted_at=accepted_at,
         event_limit=normalized_event_limit,
         metric_limit=normalized_metric_limit,
         window_hours=window_hours,
@@ -272,7 +277,14 @@ def validate_store_scope_request(
     event_limit: object,
     metric_limits: Mapping[str, int] | None,
     since: object,
+    now: datetime | None = None,
 ) -> str:
+    """Check one enclosure's read and return its ``since`` as UTC text.
+
+    ``now`` is when the whole request was accepted. Without it the clock is
+    read again, and a slow first enclosure would age the next one's window out
+    of its limit (#1988).
+    """
     raw_slots = list(slots or [])
     if not raw_slots:
         raise HistoryRequestShapeError("Bulk history storage reads require explicit slots.")
@@ -297,7 +309,7 @@ def validate_store_scope_request(
             maximum=INTERNAL_HISTORY_METRIC_MAX_LIMITS[metric],
         )
         total_metric_rows += normalized_limit
-    normalized_since, _window_hours = _normalize_since(since, now=datetime.now(timezone.utc))
+    normalized_since, _window_hours = _normalize_since(since, now=now or datetime.now(timezone.utc))
     event_rows = len(normalized_slots) * normalized_event_limit
     if event_rows > MAX_EVENT_ROWS:
         raise HistoryBudgetExceeded("event_rows", event_rows, MAX_EVENT_ROWS)

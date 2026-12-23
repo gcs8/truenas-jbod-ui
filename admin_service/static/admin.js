@@ -4,7 +4,9 @@
     firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
     countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
-    normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
+    normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
+    splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
+    slugify, splitDelimitedLines, buildSequentialLayout, storageViewKindLabel,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   } = globalThis.AdminProfileModel;
@@ -23,6 +25,8 @@
     defaultSystemId: bootstrap.default_system_id || null,
     profiles: Array.isArray(bootstrap.profiles) ? bootstrap.profiles : [],
     siteFirstBay: Number(bootstrap.layout_slot_number_base) || 0,
+    // The layout Load put in the editor; empty while the selected card's applies.
+    profileBuilderSourceId: "",
     // First bay number of the numbers in the layout editor. Only Load and the
     // person change it; null until then, while the selected card's one applies.
     profileBuilderFirstBay: null,
@@ -35,7 +39,7 @@
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
     get restoreWithoutDocker() {
-      return !this.runtime?.available;
+      return !this.runtime?.available || this.runtime.can_pause_writers === false;
     },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
@@ -299,6 +303,7 @@
     setupEsxiHostPrepInstallButton: document.getElementById("setup-esxi-host-prep-install-button"),
     setupEsxiHostPrepResult: document.getElementById("setup-esxi-host-prep-result"),
     setupEsxiHostPrepDetail: document.getElementById("setup-esxi-host-prep-detail"),
+    setupEsxiHostPrepOutcome: document.getElementById("setup-esxi-host-prep-outcome"),
     setupSshCommands: document.getElementById("setup-ssh-commands"),
     setupSshCommandsNote: document.getElementById("setup-ssh-commands-note"),
     setupLoadRecommendedButton: document.getElementById("setup-load-recommended-button"),
@@ -692,7 +697,10 @@
   }
 
   function describeAutoStopDuration() {
-    const seconds = Number(state.admin.auto_stop_seconds) > 0 ? Number(state.admin.auto_stop_seconds) : 3600;
+    const seconds = Number(state.admin.auto_stop_seconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return "";
+    }
     if (seconds % 3600 === 0) {
       const hours = seconds / 3600;
       return hours === 1 ? "1 hour" : `${hours} hours`;
@@ -719,8 +727,9 @@
       } else {
         const command = document.createElement("code");
         command.textContent = ADMIN_START_COMMAND;
+        const duration = describeAutoStopDuration();
         elements.sessionBanner.replaceChildren(
-          `Admin has stopped (it stops itself after ${describeAutoStopDuration()}). To start it again run `,
+          `Admin has stopped${duration ? ` (it stops itself after ${duration})` : ""}. To start it again run `,
           command,
           ", then reload this page."
         );
@@ -1079,7 +1088,8 @@
     }
     const runtime = state.runtime || {};
     const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
-    const canControl = runtime.available === true && runtime.mode !== "kubernetes";
+    const managed = state.admin?.config_managed === true;
+    const canControl = runtime.available === true && runtime.mode !== "kubernetes" && !managed;
     for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
       toggle?.closest(".toggle-group")?.classList.toggle("hidden", !canControl);
     }
@@ -1093,6 +1103,8 @@
       ].filter(Boolean).join(" · ");
       detail = "Managed by Kubernetes. Restart or update services through your deployment.";
       if (identity) detail += ` ${identity}`;
+    } else if (managed) {
+      detail = "This installation is managed outside Admin. Start, stop and restart services where it is managed.";
     } else if (canControl) {
       detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
@@ -1361,7 +1373,31 @@
       return;
     }
     field.value = "";
-    field.placeholder = configured ? "Saved value retained unless replaced"
+    field.placeholder = savedSecretPlaceholder(configured);
+  }
+
+  // Each saved secret: box, saved flag, plain key, name, and whether the form uses it now.
+  function secretFields() {
+    const platform = currentSetupPlatform();
+    const ssh = platform !== "proxmox" && Boolean(elements.setupSshEnabled?.checked);
+    const bmc = platform === "ipmi" || (platform !== "proxmox" && Boolean(elements.setupBmcEnabled?.checked));
+    return [
+      [elements.setupApiKey, "api_key_configured", "api_key", "API key", ["core", "scale"].includes(platform)],
+      [elements.setupApiPassword, "api_password_configured", "api_password", "API password", platform === "quantastor"],
+      [elements.setupSshPassword, "ssh_password_configured", "ssh_password", "SSH password", ssh],
+      [elements.setupSshSudoPassword, "ssh_sudo_password_configured", "ssh_sudo_password", "sudo password", ssh && platformSupportsSavedSudo()],
+      [elements.setupBmcPassword, "bmc_password_configured", "bmc_password", "BMC password", bmc],
+    ];
+  }
+
+  function redactSecretFields(system) {
+    secretFields().forEach(([field, configuredKey, legacyKey]) => {
+      setRedactedSecretField(field, savedSecretConfigured(system, configuredKey, legacyKey));
+    });
+  }
+
+  function savedSecretPlaceholder(configured) {
+    return configured ? "Saved value retained unless replaced"
       : state.loadedSystemId ? "Not visible to Admin" : "";
   }
 
@@ -1388,8 +1424,7 @@
   }
 
   // Mirrors the server's API credential authority (platform, host, user, TLS
-  // settings). An empty bundle path or verify-as name keeps the saved value on
-  // save, so it is not a change here either.
+  // settings). Clearing the certificate file or verify-as name is a change too.
   function apiCredentialSettingsChanged(system) {
     if (!system) {
       return false;
@@ -1400,8 +1435,8 @@
       apiEndpointIdentity(elements.setupTruenasHost?.value),
       text(elements.setupApiUser?.value),
       Boolean(elements.setupVerifySsl?.checked),
-      text(elements.setupTlsCaBundlePath?.value) || text(system.tls_ca_bundle_path),
-      text(collectTlsServerName()) || text(system.tls_server_name),
+      text(elements.setupTlsCaBundlePath?.value),
+      text(collectTlsServerName()),
     ];
     const saved = [
       text(system.platform || "core").toLowerCase(),
@@ -1415,38 +1450,41 @@
   }
 
   // The server refuses to reuse a saved API key or password once the host, user,
-  // or TLS settings change; mark the empty secret field before Save, not after.
+  // or TLS settings change, and any saved secret under a new system ID (#1971).
+  // Mark the empty secret fields before Save, not after, and return their names.
   function syncApiSecretReentry() {
-    const system = isEditingLoadedSystem() ? getSystemById(state.loadedSystemId) : null;
-    const changed = apiCredentialSettingsChanged(system);
+    const system = getSystemById(state.loadedSystemId);
+    const copying = Boolean(system) && !isEditingLoadedSystem();
+    const changed = !copying && apiCredentialSettingsChanged(system);
     const pending = [];
-    [
-      [elements.setupApiKey, "api_key_configured", "api_key", "API key"],
-      [elements.setupApiPassword, "api_password_configured", "api_password", "API password"],
-    ].forEach(([field, configuredKey, legacyKey, label]) => {
+    secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
         return;
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
-      const needsReentry = Boolean(changed && saved && !String(field.value || "").trim());
+      const unusable = copying ? used : changed && configuredKey.startsWith("api_");
+      const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
       if (needsReentry) {
         field.setAttribute("aria-invalid", "true");
         field.placeholder = `Enter the ${label} again before saving`;
         pending.push(label);
-      } else if (wasMarked) {
+      } else if (system || wasMarked) {
         field.removeAttribute("aria-invalid");
-        field.placeholder = saved ? "Saved value retained unless replaced" : "";
+        field.placeholder = copying && saved ? "" : savedSecretPlaceholder(saved);
       }
     });
+    const names = pending.join(", ").replace(/, ([^,]*)$/, " and $1");
     const note = elements.setupApiSecretReentryNote;
     if (note) {
+      const reason = copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings";
       note.textContent = pending.length
-        ? `You changed the host, user, or TLS settings, so the saved ${pending.join(" and ")} can't be reused. Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
+        ? `${reason}, so the saved ${names} can't be reused. Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
         : "";
       note.classList.toggle("hidden", pending.length === 0);
     }
+    return copying ? names : "";
   }
 
   function collectSecretField(field, system, configuredKey, legacyKey, { preserve = false, trim = false } = {}) {
@@ -1766,6 +1804,13 @@
       return `This certificate is not valid until ${formatTlsValidityDate(leaf.not_valid_before)}. Pinning it won't work yet. Check the server's clock or certificate dates, then trust it again.`;
     }
     return "";
+  }
+
+  function clearTlsInspection() {
+    state.tlsInspection = null;
+    if (elements.setupTlsInspectionResult) {
+      elements.setupTlsInspectionResult.textContent = "Shows the certificate the server sends so you can compare its fingerprint before trusting it.";
+    }
   }
 
   function renderTlsInspection() {
@@ -2183,52 +2228,6 @@
     return BUILDER_ORDERING_LABELS[ordering] || BUILDER_ORDERING_LABELS["row-major-bottom"];
   }
 
-  function inferProfilePreviewLayoutMode(profile, rows, slotCount, driveScale) {
-    const rowCount = normalizeProfilePreviewRows(rows).length;
-    const faceStyle = profile?.face_style || "generic";
-    if (faceStyle === "nvme-carrier") {
-      return "nvme-carrier";
-    }
-    if (faceStyle === "boot-devices") {
-      return "boot-devices";
-    }
-    if (faceStyle === "unifi-drive") {
-      return rowCount > 1 ? "unifi-2row" : "unifi-1row";
-    }
-    if (slotCount <= 2) {
-      return "compact";
-    }
-    if (faceStyle === "top-loader") {
-      return driveScale === "2.5" ? "top-loader-2.5" : "top-loader-3.5";
-    }
-    if (faceStyle === "front-drive" || faceStyle === "rear-drive") {
-      if (slotCount >= 20) {
-        return driveScale === "2.5" ? "dense-2.5" : "dense-3.5";
-      }
-      if (slotCount >= 8) {
-        return driveScale === "2.5" ? "standard-2.5" : "standard-3.5";
-      }
-    }
-    return driveScale === "2.5" ? "compact" : "standard-3.5";
-  }
-
-  function buildProfilePreviewGeometry(profile, previewRows, columnCount) {
-    const rows = normalizeProfilePreviewRows(previewRows);
-    const slotCount = Number(profile?.slot_count) || countSlots(rows);
-    const driveScale = inferProfilePreviewDriveScale(profile, slotCount);
-    return {
-      faceStyle: profile?.face_style || "generic",
-      latchEdge: profile?.latch_edge || "bottom",
-      baySize: profile?.bay_size || null,
-      rowGroups: normalizeProfilePreviewRowGroups(profile),
-      rows,
-      columnCount: Math.max(1, Number(columnCount) || 1),
-      slotCount,
-      driveScale,
-      layoutMode: inferProfilePreviewLayoutMode(profile, rows, slotCount, driveScale),
-    };
-  }
-
   function applyProfilePreviewGeometry(grid, geometry) {
     if (!grid) {
       return;
@@ -2251,50 +2250,6 @@
     delete grid.dataset.driveScale;
     delete grid.dataset.layoutMode;
     delete grid.dataset.layoutRows;
-  }
-
-  function splitProfilePreviewRowIntoGroups(row, geometry) {
-    const groups = Array.isArray(geometry?.rowGroups) ? geometry.rowGroups : [];
-    if (!groups.length) {
-      return [row];
-    }
-    const totalColumns = groups.reduce((sum, value) => sum + value, 0);
-    if (totalColumns !== row.length) {
-      return [row];
-    }
-    const groupedRows = [];
-    let offset = 0;
-    groups.forEach((groupSize) => {
-      groupedRows.push(row.slice(offset, offset + groupSize));
-      offset += groupSize;
-    });
-    return groupedRows.filter((group) => group.length > 0);
-  }
-
-  function profilePreviewBreakpoints(rowGroups) {
-    if (!Array.isArray(rowGroups) || rowGroups.length <= 1) {
-      return [];
-    }
-    const breakpoints = [];
-    let offset = 0;
-    rowGroups.forEach((group, index) => {
-      offset += group.length;
-      if (index < rowGroups.length - 1) {
-        breakpoints.push(offset);
-      }
-    });
-    return breakpoints;
-  }
-
-  function profilePreviewFlatGroupedTemplate(slotCount, breakpoints) {
-    const columns = [];
-    for (let index = 0; index < slotCount; index += 1) {
-      columns.push("minmax(0, 1fr)");
-      if (breakpoints.includes(index + 1)) {
-        columns.push("8px");
-      }
-    }
-    return columns.join(" ");
   }
 
   function firstBayOf(profile) {
@@ -2452,9 +2407,15 @@
     return candidate;
   }
 
+  // A loaded draft keeps its own source; clicking another card only selects it (#2002).
   function currentBuilderSourceProfile() {
-    const current = previewProfile();
-    return current || state.profiles[0] || null;
+    return state.profileBuilderSourceId ? getProfileById(state.profileBuilderSourceId) : previewProfile();
+  }
+
+  function missingBuilderSourceText() {
+    return state.profileBuilderSourceId
+      ? "The layout this draft was loaded from is gone. Pick another one and press Load selected."
+      : "Pick a layout to preview it.";
   }
 
   function builderFirstBay() {
@@ -2549,6 +2510,7 @@
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
+    state.profileBuilderSourceId = "";
     state.profileBuilderFirstBay = null;
     state.profileBuilderFirstBayTyped = false;
     if (elements.profileBuilderId) {
@@ -2602,12 +2564,13 @@
     renderProfileBuilder();
   }
 
-  function loadProfileIntoBuilder(profile = currentBuilderSourceProfile()) {
+  function loadProfileIntoBuilder(profile = previewProfile()) {
     if (!profile) {
       setBanner("Choose a profile first so the builder has a source to clone.", "error");
       return;
     }
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
+    state.profileBuilderSourceId = profile.id;
     state.profileBuilderFirstBay = firstBayOf(profile);
     state.profileBuilderFirstBayTyped = false;
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
@@ -2688,7 +2651,7 @@
     if (!draft || !sourceProfile) {
       elements.profileBuilderBadge.textContent = "Layout";
       elements.profileBuilderPreviewBadge.textContent = "Draft";
-      elements.profileBuilderPreviewSummary.textContent = "Pick a layout to preview it.";
+      elements.profileBuilderPreviewSummary.textContent = missingBuilderSourceText();
       elements.profileBuilderPreviewGrid.innerHTML = "";
       elements.profileBuilderPreviewMeta.innerHTML = "";
       clearProfilePreviewGeometry(elements.profileBuilderPreviewGrid);
@@ -3186,14 +3149,6 @@
     return getSelectedStorageView();
   }
 
-  function buildSequentialLayout(rows, columns, slotCount) {
-    // Top-down, left-to-right numbering with every row padded to the full width.
-    const safeColumns = Math.max(1, Number(columns) || 1);
-    return buildRectangularProfileLayout(rows, safeColumns, slotCount, "row-major-top").map((row) =>
-      row.concat(Array.from({ length: safeColumns - row.length }, () => null))
-    );
-  }
-
   function storageViewProfile(storageView, { fallbackToPinned = true } = {}) {
     const explicitProfile = getProfileById(storageView?.profile_id);
     if (explicitProfile) {
@@ -3215,13 +3170,6 @@
       return template.slot_layout;
     }
     return buildSequentialLayout(template?.rows || 1, template?.columns || 1, template?.slot_count || 1);
-  }
-
-  function storageViewKindLabel(storageView) {
-    if (storageView?.kind === "ses_enclosure") {
-      return "Saved Chassis View";
-    }
-    return "Virtual Storage View";
   }
 
   function storageViewSlotLabel(storageView, slotValue) {
@@ -3433,27 +3381,34 @@
     return merged;
   }
 
+  // A copy can't show the old system's shelves, so it doesn't save them either.
+  function draftViewOrder() {
+    const saved = Array.isArray(state.viewOrder) ? state.viewOrder : [];
+    return saved.filter((key) => !state.loadedSystemId || isEditingLoadedSystem() || !key.startsWith("enclosure:"));
+  }
+
   function renderViewOrderEditor() {
     if (!elements.setupViewOrderList) return;
+    const savedOrder = draftViewOrder();
     const automaticOrder = currentAutomaticViewOrder();
     const entries = orderedAdminViewEntries(
       currentLiveEnclosures(),
       state.storageViews,
-      state.viewOrder,
+      savedOrder,
       automaticOrder || [],
     );
     // Without a saved order the list is only meaningful once the automatic
     // order has loaded; discovery order is not what the main page opens.
-    const movable = state.viewOrder.length > 0 || Array.isArray(automaticOrder);
+    const movable = savedOrder.length > 0 || Array.isArray(automaticOrder);
     if (elements.setupViewOrderStatus) {
-      elements.setupViewOrderStatus.textContent = state.viewOrder.length
+      elements.setupViewOrderStatus.textContent = savedOrder.length
         ? "Custom order. The first available entry opens by default."
         : movable
           ? "Automatic order: most occupied disks first; enclosures win ties."
           : "Automatic order: most occupied disks first. You can reorder once live enclosures load.";
     }
     if (elements.setupViewOrderResetButton) {
-      elements.setupViewOrderResetButton.disabled = state.viewOrder.length === 0;
+      elements.setupViewOrderResetButton.disabled = savedOrder.length === 0;
     }
     elements.setupViewOrderList.innerHTML = entries.length
       ? entries.map((entry, index) => `
@@ -3878,9 +3833,10 @@
     state.storageViewEditorValues = storageViewEditorValues();
   }
 
+  // Only the loaded system, and only under its own ID: a changed ID is a new
+  // system (#2002). The picker can name one that is not in this form (#2037).
   function currentStorageViewSystemId() {
-    const explicitId = state.loadedSystemId || elements.setupSystemId?.value?.trim() || state.selectedExistingSystemId || "";
-    return getSystemById(explicitId)?.id || "";
+    return isEditingLoadedSystem() ? getSystemById(state.loadedSystemId)?.id || "" : "";
   }
 
   function currentStorageViewTargetSystemId(storageView = getSelectedStorageView()) {
@@ -3930,6 +3886,8 @@
       renderStorageViews();
       return;
     }
+    // A refresh keeps this system's enclosures; another system's never stay (#2002).
+    if (state.liveEnclosuresSystemId !== systemId) resetLiveEnclosureState();
     const requestSeq = (state.liveEnclosuresRequestSeq || 0) + 1;
     state.liveEnclosuresRequestSeq = requestSeq;
     state.liveEnclosuresLoading = true;
@@ -3946,10 +3904,12 @@
         // A newer request (fast system switch) owns the state now; drop this response.
         return;
       }
+      if (payload.system_id && payload.system_id !== systemId) {
+        throw new Error("Enclosure response does not match the selected system.");
+      }
       state.liveEnclosures = Array.isArray(payload.enclosures) ? payload.enclosures : [];
       state.automaticViewOrder = Array.isArray(payload.automatic_view_order) ? payload.automatic_view_order : null;
-      state.liveEnclosuresSystemId = payload.system_id || systemId;
-      state.automaticViewOrderSystemId = state.liveEnclosuresSystemId;
+      state.automaticViewOrderSystemId = systemId;
       if (!quiet) {
         setBanner(`Loaded ${state.liveEnclosures.length} discovered live enclosure${state.liveEnclosures.length === 1 ? "" : "s"} for ${state.liveEnclosuresSystemId}.`, "success");
       }
@@ -4075,7 +4035,7 @@
       return;
     }
     if (!systemId) {
-      elements.setupStorageViewCandidatesHelp.textContent = "Save or select a system first so its drives can be listed.";
+      elements.setupStorageViewCandidatesHelp.textContent = "Save this system or open a saved one first, so its drives can be listed.";
       elements.setupStorageViewCandidatesList.innerHTML = "";
       return;
     }
@@ -4828,6 +4788,15 @@
     return "id_truenas";
   }
 
+  // The name offered for a new key follows this form until someone types one.
+  function offerKeyName() {
+    const field = elements.setupGenerateKeyName;
+    if (field && elements.setupSshKeyMode?.value === "generate"
+      && (!normalizeKeyName(field.value) || field.value === state.offeredKeyName)) {
+      field.value = state.offeredKeyName = suggestedKeyName();
+    }
+  }
+
   function sshKeyOption(key) {
     return key.source === "external" ? `external:${key.name}` : key.name;
   }
@@ -4845,6 +4814,7 @@
     state.missingSshKeyId = id && !matching ? id : "";
     if (elements.setupSshExistingKey) elements.setupSshExistingKey.value = "";
     if (elements.setupSshKeyPath) elements.setupSshKeyPath.value = path;
+    if (elements.setupGenerateKeyName) elements.setupGenerateKeyName.value = "";
     if (!elements.setupSshKeyMode) return;
     if (!system) {
       elements.setupSshKeyMode.value = defaultKeyMode();
@@ -4977,13 +4947,15 @@
     }
     if (elements.setupSshKeyPath) {
       elements.setupSshKeyPath.readOnly = mode !== "manual";
-      if (mode === "none") {
+      // The list filled the box in; a typed path stays for "Type a path".
+      const listedKey = mode === "generate" && state.shownSshKeyMode === "reuse"
+        && elements.setupSshKeyPath.value !== (isEditingLoadedSystem() && getSystemById(state.loadedSystemId)?.ssh_key_path);
+      if (mode === "none" || listedKey) {
         elements.setupSshKeyPath.value = "";
       }
     }
-    if (elements.setupGenerateKeyName && mode === "generate" && !elements.setupGenerateKeyName.value.trim()) {
-      elements.setupGenerateKeyName.value = suggestedKeyName();
-    }
+    state.shownSshKeyMode = mode;
+    offerKeyName();
     renderSshKeyOptions(selected);
     if (mode === "reuse") {
       applySelectedKey();
@@ -5156,13 +5128,23 @@
   }
 
   function describeEsxiHostPrepInstall(result) {
-    const verification = result?.verification?.summary || result?.verification;
+    const verification = result?.verification?.summary?.detail || "";
     return [
       result?.remote_path ? `Copied to ${result.remote_path}.` : "",
-      result?.install_ok === false ? "The install command failed." : "",
-      typeof verification === "string" && verification ? verification : "",
+      (result?.detail || "").includes(verification) ? "" : verification, // The main message can name it already.
       result?.cleanup_result?.ok === false ? `Remote cleanup failed (${result.cleanup_result.reason || "unknown"}; exit ${result.cleanup_result.exit_code ?? "unknown"}).` : "",
     ].filter(Boolean).join(" ");
+  }
+
+  // What the last upload or install did. The hint and file details above it follow the
+  // file picker and never replace it; only the next action or another system does.
+  function showEsxiHostPrepOutcome(text, tone = "", banner = text) {
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = text;
+    }
+    if (tone) {
+      setBanner(banner, tone);
+    }
   }
 
   function renderEsxiHostPrepPackages(preferredToken = state.selectedEsxiHostPrepToken || "") {
@@ -5177,6 +5159,9 @@
       elements.setupEsxiHostPrepPackageSelect.innerHTML = '<option value="">No staged ESXi packages yet</option>';
       elements.setupEsxiHostPrepPackageSelect.value = "";
       state.selectedEsxiHostPrepToken = "";
+      if (elements.setupEsxiHostPrepDetail) {
+        elements.setupEsxiHostPrepDetail.textContent = "";
+      }
       return;
     }
     const selectedToken = packages.some((item) => item.token === preferredToken)
@@ -5231,11 +5216,8 @@
       elements.setupEsxiHostPrepInstallButton.disabled = !sshEnabled || !packages.length;
     }
     if (elements.setupEsxiHostPrepResult) {
-      if (!sshEnabled) {
-        elements.setupEsxiHostPrepResult.textContent = "Turn on SSH first.";
-      } else if (!packages.length) {
-        elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
-      }
+      const ready = packages.length ? "Press Install on host when you are ready." : "Upload a .zip or .vib first.";
+      elements.setupEsxiHostPrepResult.textContent = sshEnabled ? ready : "Turn on SSH first.";
     }
   }
 
@@ -5458,7 +5440,7 @@
     state.loadedSystemId = null;
     state.trustedLeafPath = null;
     state.selectedProfileId = "";
-    state.tlsInspection = null;
+    clearTlsInspection();
     state.lastTlsValidation = null;
     state.haNodes = [];
     state.haNodesLoading = false;
@@ -5502,11 +5484,10 @@
     }
     if (elements.setupProxmoxToken) elements.setupProxmoxToken.value = "";
     if (elements.setupProxmoxPin) elements.setupProxmoxPin.value = "";
-    setRedactedSecretField(elements.setupApiKey, false);
+    redactSecretFields(null);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = "";
     }
-    setRedactedSecretField(elements.setupApiPassword, false);
     if (elements.setupBmcEnabled) {
       elements.setupBmcEnabled.checked = false;
     }
@@ -5516,7 +5497,6 @@
     if (elements.setupBmcUsername) {
       elements.setupBmcUsername.value = "";
     }
-    setRedactedSecretField(elements.setupBmcPassword, false);
     if (elements.setupBmcVerifySsl) {
       elements.setupBmcVerifySsl.checked = false;
     }
@@ -5539,8 +5519,6 @@
       elements.setupSshPort.value = "22";
     }
     loadSetupSshKey(null);
-    setRedactedSecretField(elements.setupSshPassword, false);
-    setRedactedSecretField(elements.setupSshSudoPassword, false);
     if (elements.setupSshStrictHostKey) {
       elements.setupSshStrictHostKey.checked = true;
     }
@@ -5594,6 +5572,9 @@
     }
     if (elements.setupEsxiHostPrepResult) {
       elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
+    }
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
     }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
@@ -5678,17 +5659,10 @@
     if (elements.setupEnclosureFilter) {
       elements.setupEnclosureFilter.value = system.enclosure_filter || "";
     }
-    setRedactedSecretField(
-      elements.setupApiKey,
-      savedSecretConfigured(system, "api_key_configured", "api_key")
-    );
+    redactSecretFields(system);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = system.api_user || "";
     }
-    setRedactedSecretField(
-      elements.setupApiPassword,
-      savedSecretConfigured(system, "api_password_configured", "api_password")
-    );
     if (elements.setupBmcEnabled) {
       elements.setupBmcEnabled.checked = Boolean(system.bmc_enabled);
     }
@@ -5698,10 +5672,6 @@
     if (elements.setupBmcUsername) {
       elements.setupBmcUsername.value = system.bmc_username || "";
     }
-    setRedactedSecretField(
-      elements.setupBmcPassword,
-      savedSecretConfigured(system, "bmc_password_configured", "bmc_password")
-    );
     if (elements.setupBmcVerifySsl) {
       elements.setupBmcVerifySsl.checked = Boolean(system.bmc_verify_ssl);
     }
@@ -5728,14 +5698,6 @@
     if (elements.setupSshPort) {
       elements.setupSshPort.value = String(system.ssh_port || 22);
     }
-    setRedactedSecretField(
-      elements.setupSshPassword,
-      savedSecretConfigured(system, "ssh_password_configured", "ssh_password")
-    );
-    setRedactedSecretField(
-      elements.setupSshSudoPassword,
-      savedSecretConfigured(system, "ssh_sudo_password_configured", "ssh_sudo_password")
-    );
     if (elements.setupSshStrictHostKey) {
       elements.setupSshStrictHostKey.checked = system.ssh_strict_host_key_checking !== false;
     }
@@ -5750,6 +5712,9 @@
     }
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.checked = false;
+    }
+    if (elements.setupBootstrapUser) {
+      elements.setupBootstrapUser.value = "root";
     }
     if (elements.setupBootstrapInstallSudo) {
       elements.setupBootstrapInstallSudo.checked = true;
@@ -5772,13 +5737,13 @@
     if (elements.setupEsxiHostPrepFileLabel) {
       elements.setupEsxiHostPrepFileLabel.textContent = "No file selected";
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = "";
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
     }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
-    state.tlsInspection = null;
+    clearTlsInspection();
     state.lastTlsValidation = null;
     if (elements.setupTlsCaFile) {
       elements.setupTlsCaFile.value = "";
@@ -5820,9 +5785,10 @@
     const sshEnabled = Boolean(elements.setupSshEnabled?.checked);
     const sshHost = normalizeConnectionHost(elements.setupSshHost?.value) || null;
     const sshKeyMode = normalizeKeyMode(elements.setupSshKeyMode?.value);
+    // A key that is still to be created has no path; the box can hold another key's (#1971).
     const sshKeyPath = sshKeyMode === "none"
       ? ""
-      : (elements.setupSshKeyPath?.value?.trim() || null);
+      : (sshKeyMode !== "generate" && elements.setupSshKeyPath?.value?.trim() || null);
     const bmcHost = normalizeConnectionHost(elements.setupBmcHost?.value) || null;
     const bmcEnabled = setupPlatformUsesBmcOnlyHost(platform) || Boolean(elements.setupBmcEnabled?.checked);
     const sshUser = elements.setupSshUser?.value?.trim() || null;
@@ -5846,9 +5812,9 @@
         preserve: preserveRedactedSecrets,
       }),
       verify_ssl: Boolean(elements.setupVerifySsl?.checked),
-      tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() || null,
+      tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() ?? null,
       tls_pin_leaf: draftPinsLeaf(),
-      tls_server_name: collectTlsServerName() || null,
+      tls_server_name: elements.setupTlsServerName?.value?.trim() ?? null,
       enclosure_filter: elements.setupEnclosureFilter?.value?.trim() || null,
       ssh_enabled: sshEnabled,
       ssh_host: sshHost,
@@ -5860,7 +5826,7 @@
       ssh_user: sshUser,
       // Omission preserves an unbound or unavailable selection on unrelated
       // edits. Password only still sends an explicit empty string.
-      ssh_key_path: loadedSystem && sshKeyMode === "reuse" && !sshKeyPath ? undefined : sshKeyPath,
+      ssh_key_path: loadedSystem && ["reuse", "generate"].includes(sshKeyMode) && !sshKeyPath ? undefined : sshKeyPath,
       ssh_password: collectSecretField(elements.setupSshPassword, loadedSystem, "ssh_password_configured", "ssh_password", {
         preserve: preserveRedactedSecrets,
       }),
@@ -5917,7 +5883,7 @@
                 }
               : null,
         })),
-      view_order: Array.isArray(state.viewOrder) ? state.viewOrder.slice() : [],
+      view_order: draftViewOrder(),
       ...(platform === "proxmox" ? {
         token_id: elements.setupProxmoxToken?.value.trim(),
         tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
@@ -5946,7 +5912,7 @@
     const platform = elements.setupPlatform?.value || "core";
     const saved = state.loadedSystemId ? getSystemById(state.loadedSystemId) : null;
     const savedPath = saved?.tls_ca_bundle_path?.trim();
-    const path = elements.setupTlsCaBundlePath?.value?.trim() || savedPath;
+    const path = elements.setupTlsCaBundlePath?.value?.trim() ?? savedPath;
     return Boolean(path && elements.setupVerifySsl?.checked
       && ["core", "scale", "quantastor"].includes(platform)
       && (!saved || saved.platform === platform)
@@ -6075,7 +6041,8 @@
         validateResult: validHaNodesResult,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          system_id: setupPayload.system_id,
+          system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+          new_system: !setupPayload.replace_existing,
           truenas_host: setupPayload.truenas_host,
           api_user: setupPayload.api_user,
           api_password: setupPayload.api_password,
@@ -6181,6 +6148,7 @@
     return {
       platform: setupPayload.platform,
       system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+      new_system: !setupPayload.replace_existing,
       host: bootstrapHost,
       port: setupPayload.ssh_port || 22,
       bootstrap_user: elements.setupBootstrapUser?.value?.trim() || "root",
@@ -6227,7 +6195,8 @@
     }
     const requestedTimeout = Number(setupPayload.ssh_timeout_seconds) || 15;
     return {
-      system_id: setupPayload.system_id,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+      new_system: !setupPayload.replace_existing,
       host: setupPayload.ssh_host,
       port: setupPayload.ssh_port || 22,
       user: setupPayload.ssh_user,
@@ -6240,9 +6209,14 @@
   }
 
   async function readJsonResponse(response, signal) {
+    // A proxy in front of Admin can refuse a request in its own words (#1863).
+    const refused = response.status >= 400;
+    const plainText = refused && /^text\/plain\b/i.test(response.headers?.get?.("Content-Type") || "");
+    let refusal = "";
     let payload;
     try {
-      payload = await response.json();
+      if (plainText) refusal = (await response.text()).replace(/\s+/g, " ").trim().slice(0, 300);
+      else payload = await response.json();
     } catch (_) {
       payload = null;
     }
@@ -6252,7 +6226,9 @@
     if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Object.keys(payload).length) {
       const rawId = validatedRequestId(response.headers?.get?.("X-Request-ID"));
       const requestId = rawId ? ` (request id ${rawId})` : "";
-      const error = new Error(`Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
+      const error = new Error(refused
+        ? `HTTP ${response.status}${refusal ? ` (${refusal})` : " without a readable reason"}. If a proxy in front of Admin sent this, ask the person who runs it.${requestId}`
+        : `Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
       error.requestId = requestId;
       throw error;
     }
@@ -6737,6 +6713,8 @@
   }
 
   const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+  // The longest copy to an ESXi host; esxi_host_prep.py stops it after the same time.
+  const ESXI_TRANSFER_TIMEOUT_MS = 15 * 60 * 1000;
   // Backup and debug downloads and restore uploads move whole archives and may
   // stop and restart containers, so they get a long limit instead of 60 s.
   const BACKUP_TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
@@ -6859,9 +6837,7 @@
     if (elements.setupEsxiHostPrepUploadButton) {
       elements.setupEsxiHostPrepUploadButton.disabled = true;
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = `Uploading ${file.name} into the admin host-prep temp area...`;
-    }
+    showEsxiHostPrepOutcome(`Uploading ${file.name} into the admin host-prep temp area...`);
     try {
       const arrayBuffer = await file.arrayBuffer();
       const response = await fetchJson(
@@ -6870,6 +6846,7 @@
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
           body: arrayBuffer,
+          timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
         }
       );
       state.esxiHostPrep = {
@@ -6884,19 +6861,10 @@
       if (elements.setupEsxiHostPrepFileLabel) {
         elements.setupEsxiHostPrepFileLabel.textContent = response.package?.filename || file.name;
       }
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `Uploaded ${response.package?.filename || file.name}. Press Install on host when you are ready.`;
-      }
-      if (elements.setupEsxiHostPrepDetail) {
-        elements.setupEsxiHostPrepDetail.textContent = describeStagedPackage(response.package);
-      }
       syncEsxiHostPrepFields();
-      setBanner(`Uploaded ${response.package?.filename || file.name}.`, "success");
+      showEsxiHostPrepOutcome(`Uploaded ${response.package?.filename || file.name}.`, "success");
     } catch (error) {
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `ESXi package upload failed: ${error.message || error}`;
-      }
-      setBanner(`ESXi package upload failed: ${error.message || error}`, "error");
+      showEsxiHostPrepOutcome(`ESXi package upload failed: ${error.message || error}`, "error");
     } finally {
       if (elements.setupEsxiHostPrepUploadButton) {
         elements.setupEsxiHostPrepUploadButton.disabled = Boolean(state.sessionStopped);
@@ -6909,48 +6877,42 @@
     try {
       payload = collectEsxiHostPrepInstallPayload();
     } catch (error) {
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = error.message || String(error);
-      }
-      setBanner(error.message || String(error), "error");
+      showEsxiHostPrepOutcome(error.message || String(error), "error");
       return;
     }
-    const selectedPackage = getSelectedEsxiHostPrepPackage();
+    const filename = getSelectedEsxiHostPrepPackage()?.filename || "the staged package";
     if (elements.setupEsxiHostPrepInstallButton) {
       elements.setupEsxiHostPrepInstallButton.disabled = true;
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = `Uploading ${selectedPackage?.filename || "the staged package"} to ${payload.host} and running the ESXi install command...`;
-    }
+    showEsxiHostPrepOutcome(`Uploading ${filename} to ${payload.host} and running the ESXi install command...`);
     try {
       const result = await fetchJson("/api/admin/esxi-host-prep/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        // Longer than every step on the host together (connect, clear, copy, install, verify, clean up).
+        timeoutMs: ESXI_TRANSFER_TIMEOUT_MS + 8 * payload.timeout_seconds * 1000,
       });
       state.esxiHostPrep = {
         ...(state.esxiHostPrep || {}),
         staged_packages: Array.isArray(result.packages) ? result.packages : currentStagedEsxiHostPrepPackages(),
       };
-      renderEsxiHostPrepPackages(payload.upload_token);
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = result.detail || "ESXi host prep finished.";
-      }
-      if (elements.setupEsxiHostPrepDetail) {
-        elements.setupEsxiHostPrepDetail.textContent = describeEsxiHostPrepInstall(result);
-      }
-      syncEsxiHostPrepFields();
-      setBanner(result.detail || "ESXi host prep finished.", result.install_ok ? "success" : "error");
+      const detail = result.detail || "ESXi host prep finished.";
+      showEsxiHostPrepOutcome(
+        `${payload.host}: ${detail} ${describeEsxiHostPrepInstall(result)}`.trim(), result.install_ok ? "success" : "error", detail,
+      );
     } catch (error) {
       try {
         await refreshState({ quiet: true });
       } catch {
         // Keep the install error primary when the follow-up state refresh also fails.
       }
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `ESXi host prep failed: ${error.message || error}`;
-      }
-      setBanner(`ESXi host prep failed: ${error.message || error}`, "error");
+      const unknown = `It is unknown whether ${filename} was installed on ${payload.host}. `
+        + `${error.timedOut ? "Admin did not answer in time." : error.message} `
+        + "Check the installed software on the host before you install it again.";
+      showEsxiHostPrepOutcome(
+        error.outcomeUnknown ? unknown : `ESXi host prep failed: ${error.message || error}`, "error",
+      );
     } finally {
       syncEsxiHostPrepFields();
     }
@@ -7045,11 +7007,7 @@
       setBanner("Enter the HTTPS host first.", "error");
       return;
     }
-    const existingPath = addMode
-      ? (elements.setupTlsCaBundlePath?.value?.trim()
-        || (typeof getSystemById === "function" ? getSystemById(state.loadedSystemId)?.tls_ca_bundle_path?.trim() : "")
-        || null)
-      : null;
+    const existingPath = addMode ? elements.setupTlsCaBundlePath?.value?.trim() || null : null;
     const owner = captureTlsEditorOperation("tls-trust-remote", host);
     if (elements.setupTrustRemoteTlsButton) {
       elements.setupTrustRemoteTlsButton.disabled = true;
@@ -7101,6 +7059,7 @@
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       syncApiSecretReentry();
+      const reentry = String(elements.setupApiSecretReentryNote?.textContent || "");
       const trusted = syncTlsTrustStatus(payload.validation || null);
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
@@ -7108,8 +7067,8 @@
           ? (addMode
             ? (payload.added === false
               ? `This server certificate is already in the pin file (${payload.certificate_count} pinned). Save changes to keep any other edits.`
-              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving.`)
-            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`)
+              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving. ${reentry}`.trim())
+            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving. ${reentry}`.trim())
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -7493,7 +7452,7 @@
     const containers = Array.isArray(state.runtime?.containers) ? state.runtime.containers : [];
     const label = containers.find((container) => container?.key === containerKey)?.label || containerKey;
     throw new Error(
-      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check the service status in your deployment or try again.`
+      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check \`docker compose ps\` or try again.`
     );
   }
 
@@ -7634,7 +7593,7 @@
       elements.backupExportResult.textContent = "Preparing backup bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
@@ -7713,7 +7672,7 @@
       elements.debugExportResult.textContent = "Preparing debug bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
@@ -8379,7 +8338,7 @@
       try {
         const saved = await fetchJson("/api/admin/ssh-keys/trust-host", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ host, port, system_id: systemId, action, fingerprint, previous_fingerprint: previous }),
+          body: JSON.stringify({ host, port, system_id: systemId, new_system: !systemId, action, fingerprint, previous_fingerprint: previous }),
           validateResult: (value) => value?.ok === true && value.action === action && value.fingerprint === fingerprint,
         });
         if (!owner.owns()) return;
@@ -8533,6 +8492,10 @@
       setBanner("System label and host are required before saving.", "error");
       return;
     }
+    if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
+      setBanner("Press Create key first, or choose another SSH key source.", "error");
+      return;
+    }
     if (
       payload.ssh_enabled
       && !(payload.replace_existing && payload.ssh_key_path === undefined)
@@ -8540,6 +8503,12 @@
       && !getSshKeyByName(elements.setupSshExistingKey?.value)
     ) {
       setBanner("Choose or create an SSH key first.", "error");
+      return;
+    }
+    const leftBehind = syncApiSecretReentry();
+    if (leftBehind && !window.confirm(
+      `Save ${payload.system_id || payload.label} without its ${leftBehind}?\n\nSaved keys and passwords stay with ${state.loadedSystemId} and are lost if you delete it. Press Cancel to enter them for the new system first.`
+    )) {
       return;
     }
     // Acknowledgement belongs to this visit and revision, not whichever form is
@@ -8565,9 +8534,16 @@
         body: JSON.stringify(payload),
       });
       requireMutationResult(validSystemSaveResult(result), "system save");
-      if (ownsDraft()) {
+      const savedThisDraft = ownsDraft();
+      // The next Save reads from this list which secrets are kept, also if the refresh below fails.
+      state.systems = result.systems;
+      if (savedThisDraft) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
+        // The server fills in or tidies the ID; the next Save must name this system.
+        if (elements.setupSystemId) elements.setupSystemId.value = state.loadedSystemId;
+        state.viewOrder = payload.view_order;
+        redactSecretFields(getSystemById(state.loadedSystemId));
         state.trustedLeafPath = null;
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
@@ -8584,6 +8560,7 @@
       updateCreateButton();
       setBanner(`${result.updated_existing ? "Updated" : "Created"} system ${result.system?.label || payload.label}.`, "success");
       await refreshState({ quiet: true });
+      syncApiSecretReentry();
       void fetchStorageViewCandidates({ quiet: true });
     } catch (error) {
       // The form draft is left untouched so a rejected save can be fixed and retried.
@@ -8728,7 +8705,7 @@
     const sourceProfile = currentBuilderSourceProfile();
     const draft = readProfileBuilderDraft();
     if (!sourceProfile) {
-      setBanner("Choose a source profile first so the builder has something to clone.", "error");
+      setBanner(missingBuilderSourceText(), "error");
       return;
     }
     if (!draft?.label || !draft?.id) {
@@ -9120,7 +9097,9 @@
       syncTlsTrustStatus();
       syncApiSecretReentry();
     });
-    [elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser].forEach((field) => {
+    [elements.setupSystemId, elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser,
+      elements.setupSshEnabled, elements.setupSshPassword, elements.setupSshSudoPassword,
+      elements.setupBmcEnabled, elements.setupBmcPassword].forEach((field) => {
       field?.addEventListener("input", () => {
         syncApiSecretReentry();
       });
@@ -9497,15 +9476,12 @@
     elements.setupGenerateKeyName?.addEventListener("input", syncKeyHelp);
     elements.setupSshKeyPath?.addEventListener("input", syncKeyHelp);
     elements.setupTruenasHost?.addEventListener("change", () => {
-      state.tlsInspection = null;
+      clearTlsInspection();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       syncTlsTrustStatus();
       syncApiSecretReentry();
       renderTlsInspection();
-      if (elements.setupTlsInspectionResult) {
-        elements.setupTlsInspectionResult.textContent = "Shows the certificate the server sends so you can compare its fingerprint before trusting it.";
-      }
       const suggestedHost = suggestedConnectionHost();
       if (elements.setupSshEnabled?.checked && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
         elements.setupSshHost.value = suggestedHost;
@@ -9516,9 +9492,7 @@
       if (elements.setupSshHostBmcWarning) {
         syncSshHostBmcWarning();
       }
-      if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
-        elements.setupGenerateKeyName.value = suggestedKeyName();
-      }
+      offerKeyName();
       syncKeyHelp();
     });
     const handleSshHostEdit = () => {
@@ -9536,13 +9510,19 @@
     });
     [elements.setupSystemLabel, elements.setupSystemId].forEach((field) => {
       field?.addEventListener("input", () => {
-        if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
-          elements.setupGenerateKeyName.value = suggestedKeyName();
-        }
+        offerKeyName();
         syncKeyHelp();
         updateCreateButton();
         renderExistingSystems();
       });
+    });
+    elements.setupSystemId?.addEventListener("input", () => {
+      if (!state.loadedSystemId) return;
+      // Its shelves and drives leave with the loaded ID and come back with it (#2002).
+      if (isEditingLoadedSystem() && state.liveEnclosuresSystemId !== state.loadedSystemId) {
+        void fetchLiveEnclosures({ quiet: true });
+      }
+      renderStorageViews();
     });
     elements.setupLoadRecommendedButton?.addEventListener("click", () => {
       const draftBefore = setupDraftSnapshot();
@@ -9603,7 +9583,7 @@
     elements.setupSshKeyPath.value = "";
   }
   if (elements.setupGenerateKeyName) {
-    elements.setupGenerateKeyName.value = suggestedKeyName();
+    elements.setupGenerateKeyName.value = state.offeredKeyName = suggestedKeyName();
   }
   if (elements.setupBootstrapUser && !elements.setupBootstrapUser.value.trim()) {
     elements.setupBootstrapUser.value = "root";

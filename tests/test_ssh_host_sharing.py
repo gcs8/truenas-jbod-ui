@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import HTTPException
 
 import app.routes as app_routes
-from admin_service.route_support import AmbiguousKnownHosts, enrich_quantastor_nodes_from_ssh, known_hosts_path_for_target
 from app.config import AppConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import DiskInventorySyncMode, QuantastorNodeDiscoveryRequest, SmartBatchRequest
 from app.services import ssh_probe as ssh_probe_module
@@ -25,6 +24,11 @@ from app.services.tls_context import TlsTrustConfigurationError
 from app.services.truenas_ws import TrueNASAPIError
 from tests import test_ssh_probe as probe_tests
 from tests.test_ssh_session_reuse import HOST, _fake_ssh_client, _service
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 SHOW = "sudo -n /usr/sbin/mprutil -u 0 show devices"
 CLIENT = "app.services.ssh_probe.paramiko.SSHClient"
@@ -195,7 +199,10 @@ class KeptConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tcp.socket.return_value.settimeout.call_args_list[0].args[0], wait)
 
 
+@unittest.skipIf(fcntl is None, "Admin needs fcntl")
 class TrustFileChoiceTests(unittest.TestCase):
+    """What the tests of the setup steps in test_bootstrap_write_capability don't cover (#1848)."""
+
     @staticmethod
     def settings(second_file: str) -> Settings:
         return Settings(ssh=SSHConfig(known_hosts_path="/srv/default"), systems=[
@@ -203,25 +210,36 @@ class TrustFileChoiceTests(unittest.TestCase):
             for name, host, path in (("a", "nas.example.test", "/srv/a"), ("b", "ssh://NAS.example.test", second_file))
         ])
 
-    def test_the_selected_system_wins_and_only_a_real_choice_is_refused(self) -> None:
-        settings = self.settings("/srv/b")
-        self.assertEqual(known_hosts_path_for_target(settings, system_id="b", target_host="nas.example.test"), "/srv/b")
-        with self.assertRaises(AmbiguousKnownHosts):
-            known_hosts_path_for_target(settings, system_id="not-saved", target_host="nas.example.test")
-        self.assertEqual(known_hosts_path_for_target(settings, target_host="new.example.test"), "/srv/default")
-        self.assertEqual(known_hosts_path_for_target(self.settings("/srv/a"), target_host="nas.example.test"), "/srv/a")
+    def test_only_a_real_choice_between_files_is_refused(self) -> None:
+        from admin_service.routes import setup_trust_file
 
-    def test_node_discovery_without_ssh_is_not_refused(self) -> None:
+        for host in ("nas.example.test", "NAS.example.test"):
+            with self.subTest(host=host):
+                self.assertEqual(setup_trust_file(self.settings("/srv/a"), host, None, False), "/srv/a")
+                self.assertEqual(setup_trust_file(self.settings("/srv/b"), host, "b", False), "/srv/b")
+                with self.assertRaises(HTTPException) as refused:
+                    setup_trust_file(self.settings("/srv/b"), host, "not-saved", False)
+                self.assertEqual(refused.exception.status_code, 409)
+
+    def test_node_discovery_refuses_only_the_host_concerned(self) -> None:
+        from admin_service.route_support import enrich_quantastor_nodes_from_ssh
+        from admin_service.routes import setup_trust_file
+
         payload = QuantastorNodeDiscoveryRequest(
             truenas_host="https://api.example.test", api_user="u", api_password="p", ssh_enabled=True,
-            ssh_host="nas.example.test", ssh_user="u", ssh_password="p")
-        for host, ok in (("192.0.2.9", True), (None, False)):
-            with patch("admin_service.route_support.SSHProbe") as probe:
+            ssh_host="nas.example.test", ssh_user="u", ssh_password="p",
+            ha_nodes=[{"system_id": "n", "host": "new.example.test"}])
+
+        def trust_file(host):
+            return setup_trust_file(self.settings("/srv/b"), host, None, False)
+
+        for host, dialled in (("192.0.2.9", []), (None, [("new.example.test", "/srv/default")])):
+            with self.subTest(host=host), patch("admin_service.route_support.SSHProbe", side_effect=OSError) as probe:
                 answer = asyncio.run(enrich_quantastor_nodes_from_ssh(
-                    payload, SimpleNamespace(), [{"system_id": "n", "host": host}], trust_problem="Select the saved system."))
-                self.assertEqual((answer["ok"], answer["attempted"]), (ok, False))
-                self.assertEqual("Select the saved system." in answer["message"], not ok)
-                probe.assert_not_called()
+                    payload, SimpleNamespace(), [{"system_id": "n", "host": host}], trust_file=trust_file))
+                self.assertEqual([(call.args[0].host, call.args[0].known_hosts_path) for call in probe.call_args_list], dialled)
+                self.assertEqual(answer["ok"], not dialled)
+                self.assertEqual("nas.example.test: Save this system first" in str(answer.get("failures")), bool(dialled))
 
 
 class SmartReadFailureTests(unittest.IsolatedAsyncioTestCase):

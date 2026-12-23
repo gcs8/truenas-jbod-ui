@@ -114,7 +114,7 @@ test("a stale-hit just past the cache TTL reads as refreshing, then one refetch 
   ]);
   await expect(statusText(page)).toContainText("3 min ago");
   await expect(statusText(page)).toHaveAttribute("data-tone", "info");
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await expect(chip(page)).not.toHaveClass(/partial|error/);
   await expect(statusText(page)).not.toContainText(/retained|stale/i);
   await capture(page, "stale-hit-young-refreshing");
@@ -124,7 +124,7 @@ test("a stale-hit just past the cache TTL reads as refreshing, then one refetch 
   await page.clock.runFor(2000);
   await expect.poll(() => http.fabricReads).toBe(2);
   await expect(statusText(page)).toHaveText("Loaded 3 traces for current selection.");
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await capture(page, "after-refetch-hit");
 
   // One refetch only: no polling loop.
@@ -174,7 +174,7 @@ test("a server-rendered stale-hit bootstrap reads as refreshing and refetches on
   const http = await openFabric(page, [{ cacheState: "hit", ageSeconds: 1 }], { bootstrapped: true });
   await expect(statusText(page)).toContainText("2 min ago");
   await expect(statusText(page)).toHaveAttribute("data-tone", "info");
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await page.clock.runFor(REFETCH_DELAY_MS + 1000);
   await expect.poll(() => http.fabricReads).toBe(1);
   await expect(statusText(page)).toHaveText("Loaded 3 traces for current selection.");
@@ -192,7 +192,7 @@ test("a young stale-hit that is still stale after the refetch turns STALE when i
   await expect.poll(() => http.fabricReads).toBe(2);
   await expect(statusText(page)).toHaveAttribute("data-tone", "info");
   await page.clock.runFor(104_000);
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await page.clock.runFor(1);
   await expect(chip(page)).toHaveText(/STALE$/);
   await expect(statusText(page)).toHaveAttribute("data-tone", "error");
@@ -206,7 +206,7 @@ test("persisted bfcache restore re-evaluates old evidence immediately and refetc
     { cacheState: "stale-hit", ageSeconds: 180 },
     { cacheState: "hit", ageSeconds: 1 },
   ]);
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
   await page.clock.runFor(180_000);
   expect(http.fabricReads).toBe(1);
@@ -227,11 +227,11 @@ test("persisted bfcache restore re-evaluates old evidence immediately and refetc
 
 test("young bfcache restore rearms the age check after its single stale refetch", async ({ page }) => {
   const http = await openFabric(page, [{ cacheState: "stale-hit", ageSeconds: 180 }]);
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
   await page.clock.runFor(60_000);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
-  await expect(chip(page)).toHaveText(/OK$/);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await page.clock.runFor(REFETCH_DELAY_MS);
   await expect.poll(() => http.fabricReads).toBe(2);
   await expect(statusText(page)).toHaveAttribute("data-tone", "info");

@@ -21,6 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app import __version__
+from app.env_values import env_log_level
+from app.error_replies import error_reply, install_error_replies
 from app.http_compression import SmartGZipMiddleware
 from app.logging_config import configure_service_logging
 from app.metrics import install_metrics
@@ -36,6 +38,7 @@ from history_service.collector import (
 )
 from history_service.config import HistorySettings, get_history_settings
 from history_service.domain import isoformat_utc, utcnow
+from history_service.failed_disks import old_failures_notice
 from history_service.operation_bounds import (
     HISTORY_READ_BUSY_DETAIL,
     HISTORY_READ_RETRY_AFTER_SECONDS,
@@ -60,6 +63,7 @@ from history_service.refresh_auth import (
 from history_service.startup import (
     DEFAULT_ATTEMPTS,
     DEFAULT_INITIAL_BACKOFF_SECONDS,
+    HistoryStartupBusy,
     HistoryStartupError,
     open_history_store_with_retries,
 )
@@ -74,7 +78,7 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 register_script_json_filters(templates.env)
 
 configure_service_logging(
-    log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+    log_level=env_log_level(),
     log_format=os.getenv("LOG_FORMAT", "text"),
     service_name="enclosure-history",
 )
@@ -161,6 +165,8 @@ def load_history_runtime(
         loaded, opened = open_history_runtime(**kwargs)  # type: ignore[arg-type]
     except HistoryStartupError as exc:
         return HistorySettings(), None, exc.reason
+    except HistoryStartupBusy:
+        raise SystemExit(1) from None  # Logged. A restart helps here, a traceback does not.
     return loaded, opened, None
 
 
@@ -206,6 +212,12 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "collector_starting",
     "retention_consecutive_failures",
     "collector_standby_notice",
+    # Failed disks and the age of that result (#2063). Without them a disk
+    # that cannot be read any more looks like no failed disk.
+    "last_smart_failure_evidence_disks",
+    "last_smart_failure_evidence_at",
+    "last_smart_failure_unread_disks",
+    "last_smart_failure_unread_at",
 )
 SLOT_HISTORY_METRIC_LIMITS: dict[str, int] = {
     "temperature_c": 96,
@@ -228,14 +240,8 @@ def _duplicate_key_rejector(pairs: list[tuple[str, object]]) -> dict[str, object
 
 def _history_error_response(exc: Exception) -> JSONResponse:
     if isinstance(exc, HistoryBudgetExceeded):
-        return JSONResponse(
-            {
-                "detail": f"History request exceeds {exc.limit_name} limit.",
-                "limit": exc.limit,
-            },
-            status_code=413,
-        )
-    return JSONResponse({"detail": "History request shape is invalid."}, status_code=422)
+        return error_reply(f"History request exceeds {exc.limit_name} limit.", 413, limit=exc.limit)
+    return error_reply("History request shape is invalid.", 422)
 
 
 def _normalized_optional_since(since: str | None) -> str | None:
@@ -318,13 +324,7 @@ def bounded_history_json_response(
 ) -> Response:
     encoded, response_bytes = _encode_bounded_history_payload(payload)
     if len(encoded) > max_bytes:
-        return JSONResponse(
-            {
-                "detail": "History response exceeds serialized byte limit.",
-                "limit": max_bytes,
-            },
-            status_code=413,
-        )
+        return error_reply("History response exceeds serialized byte limit.", 413, limit=max_bytes)
     if len(encoded) != response_bytes:
         raise RuntimeError("History response byte accounting mismatch.")
     return Response(content=encoded, media_type="application/json")
@@ -341,6 +341,7 @@ async def _execute_history_plan(plan: HistoryReadPlan) -> tuple[list[dict[str, o
             slots=list(scope.slots),
             event_limit=plan.event_limit,
             since=plan.since,
+            now=plan.accepted_at,
             metric_limits=dict(plan.metric_limits),
         )
         returned_rows += count_history_rows(histories.values())
@@ -385,10 +386,8 @@ def _finish_bulk_history_operation(operation: asyncio.Task[Response]) -> None:
 
 
 def _history_read_busy_response() -> JSONResponse:
-    return JSONResponse(
-        {"detail": HISTORY_READ_BUSY_DETAIL},
-        status_code=503,
-        headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)},
+    return error_reply(
+        HISTORY_READ_BUSY_DETAIL, 503, headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)}
     )
 
 
@@ -462,6 +461,23 @@ def skipped_scopes_label(value: object) -> str:
     return " ".join(parts)
 
 
+def failed_disks_label(status: Mapping[str, object]) -> str:
+    """How many disks SMART last reported as failed, and whether that result is old (#2063)."""
+
+    count = status.get("last_smart_failure_evidence_disks", "")
+    if count is None:
+        return "not read"
+    if not isinstance(count, int) or isinstance(count, bool):
+        return "not recorded"
+    if count == 0:
+        return "none" if status.get("last_smart_failure_evidence_at") else "not read"
+    old = status.get("last_smart_failure_unread_disks")
+    notice = old_failures_notice(old, status.get("last_smart_failure_unread_at"))
+    if notice is None:
+        return str(count)
+    return notice if old == count else f"{count} in total. {notice}"
+
+
 def refresh_cooldown_status() -> dict[str, object]:
     """Publish the full-refresh cooldown deadline the dashboard renders.
 
@@ -523,13 +539,14 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
+install_error_replies(app)
 
 
 @app.exception_handler(HistoryStorageUnavailableError)
 @app.exception_handler(sqlite3.Error)
 async def history_storage_unavailable(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("History storage read failed: %s", type(exc).__name__)
-    return JSONResponse({"detail": HISTORY_UNAVAILABLE_DETAIL}, status_code=503)
+    return error_reply(HISTORY_UNAVAILABLE_DETAIL, 503)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
 install_metrics(app, service_name="enclosure-history", version=__version__)
@@ -539,10 +556,7 @@ install_metrics(app, service_name="enclosure-history", version=__version__)
 async def _refuse_while_storage_is_unavailable(request: Request, call_next):
     """Answer 503 everywhere but the probes while the store could not open."""
     if store is None and request.url.path not in {"/healthz", "/livez", "/metrics"}:
-        return JSONResponse(
-            {"detail": HISTORY_UNAVAILABLE_DETAIL},
-            status_code=503,
-        )
+        return error_reply(HISTORY_UNAVAILABLE_DETAIL, 503)
     return await call_next(request)
 
 
@@ -697,6 +711,12 @@ async def healthz() -> JSONResponse:
         if recovery_required
         else await asyncio.to_thread(collector.degraded_reason)
     )
+    old_failures = old_failures_notice(
+        collector_status.get("last_smart_failure_unread_disks"), collector_status.get("last_smart_failure_unread_at")
+    )
+    if old_failures and old_failures not in (degraded_reason or ""):
+        # Another reason must not hide that the failed-disk result is old (#2063).
+        degraded_reason = f"{degraded_reason} {old_failures}" if degraded_reason else old_failures
     if not degraded_reason and busy:
         degraded_reason = "History storage is busy; recovery status is temporarily unknown."
     # Segmented history reads its catalog to size the database. A fresh
@@ -1032,11 +1052,13 @@ async def scopes_history_bundle(request: Request) -> Response:
         budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
         return bounded_history_json_response({"scopes": scope_payloads, "budget": budget})
 
-    # Execution failures are storage/server failures, never document admission.
+    # Other execution failures are storage/server failures, never document admission.
     try:
         return await _execute_admitted_history_plan(plan, render)
     except HistoryReadBusy:
         return _history_read_busy_response()
+    except (HistoryRequestShapeError, HistoryBudgetExceeded) as exc:
+        return _history_error_response(exc)
 
 
 def collector_state_label(status: dict[str, object]) -> str:
@@ -1245,6 +1267,7 @@ def build_dashboard_context(
         "latest_url": safe_http_url(release_payload.get("latest_url")),
         "backoff_label": f"{backoff_seconds}s remaining" if backoff_seconds > 0 else "inactive",
         "collector_state_label": collector_state_label(status),
+        "failed_disks_label": failed_disks_label(status),
         "skipped_scopes_label": skipped_scopes_label(status.get("last_skipped_scopes")),
         "current_collection_label": current_collection_label,
         "collector_banner_text": collector_banner_text,

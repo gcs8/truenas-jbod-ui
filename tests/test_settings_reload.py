@@ -536,7 +536,8 @@ class ConcurrencyTests(ConfigReloadTestCase):
         stop = threading.Event()
 
         def reader() -> None:
-            while not stop.is_set():
+            # A short wait, or four busy readers starve the reload they watch.
+            while not stop.wait(0.0005):
                 settings = runtime.current().settings
                 seen.add((settings.systems[0].label, settings.systems[1].label))
 

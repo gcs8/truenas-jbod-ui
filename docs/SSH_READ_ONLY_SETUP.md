@@ -228,7 +228,27 @@ Restore any temporary SSH settings after setup.
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
+| `linux_admin` | On Linux or QuantaStor, the account has admin rights, or a new account would get them from a group or an existing sudo rule. Change that rule or group, or use a limited account. |
+| `user_management_unavailable` | The account doesn't exist and the host has no `useradd`. Install it or create the account yourself. |
+| `sudo_no_devices` | Sudo is older than 1.9.10 and the host shows no supported disks or shelves. Check device access. |
+| `key_merge_failed` | TrueNAS did not return the account's SSH keys in a readable form. Check the account in TrueNAS. |
 | `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |
+
+### If setup stops halfway
+
+**Check setup** finds most problems before anything is changed. A few show up
+only once the account exists, such as a sudo rule that names it through an
+alias. The SSH key is installed last.
+
+On Linux and QuantaStor, setup then removes what this run created: the account,
+its home folder, the key, new folders and the sudo rules. It never removes an
+account, home folder, key file or sudo file that was there before. If setup
+can't be sure that something is its own, it leaves it. The message lists what is
+left and how to remove it. If the connection drops, the message says where to
+look on the host.
+
+On TrueNAS nothing is undone. The message names the account that was created or
+the key and sudo commands that were already saved.
 
 ## First Test Matrix
 

@@ -594,6 +594,10 @@ function reentryHarness(system, { apiKey = "", apiPassword = "" } = {}) {
       "apiEndpointIdentity",
       "apiCredentialSettingsChanged",
       "syncApiSecretReentry",
+      "savedSecretPlaceholder",
+      "secretFields",
+      "currentSetupPlatform",
+      "platformSupportsSavedSudo",
     ],
     { elements, state, collectTlsServerName: () => elements.setupTlsServerName.value.trim() }
   );
@@ -616,6 +620,7 @@ test("changing a TLS field on a saved system marks the stored API key for re-ent
     (elements) => { elements.setupPlatform.value = "scale"; },
     (elements) => { elements.setupVerifySsl.checked = false; },
     (elements) => { elements.setupTlsCaBundlePath.value = "/synthetic/tls/other.pem"; },
+    (elements) => { elements.setupTlsCaBundlePath.value = ""; },
     (elements) => { elements.setupTlsServerName.value = "truenas.example.test"; },
   ]) {
     const harness = reentryHarness(SAVED_WITH_KEY);
@@ -640,6 +645,22 @@ test("changing a TLS field on a saved system marks the stored API key for re-ent
     assert.equal(key.getAttribute("aria-invalid"), null);
     assert.equal(note.classes.has("hidden"), true);
   }
+});
+
+test("emptying the certificate file of a pinned system turns the pin off", () => {
+  const saved = { id: "nas", platform: "core", tls_pin_leaf: true, tls_ca_bundle_path: "/synthetic/tls/pin.pem" };
+  const elements = {
+    setupPlatform: new FakeElement({ value: "core" }),
+    setupTruenasHost: new FakeElement({ value: SYNTHETIC_HOST }),
+    setupVerifySsl: new FakeElement({ checked: true }),
+    setupTlsCaBundlePath: new FakeElement({ value: saved.tls_ca_bundle_path }),
+  };
+  const { draftPinsLeaf } = load(["draftPinsLeaf"], {
+    elements, state: { loadedSystemId: "nas" }, getSystemById: () => saved,
+  });
+  assert.equal(draftPinsLeaf(), true);
+  elements.setupTlsCaBundlePath.value = " ";
+  assert.equal(draftPinsLeaf(), false);
 });
 
 test("host spelling the server treats as the same does not ask for the key again", () => {
@@ -683,7 +704,7 @@ test("TLS, host, platform, and API credential edits refresh the re-entry marker"
   );
   assert.match(
     bind,
-    /\[elements\.setupApiKey, elements\.setupApiPassword, elements\.setupApiUser\]\.forEach\(\(field\) => \{\s*field\?\.addEventListener\("input", \(\) => \{\s*syncApiSecretReentry\(\);/,
+    /\[elements\.setupSystemId, elements\.setupApiKey, elements\.setupApiPassword, elements\.setupApiUser,[^\]]*\]\.forEach\(\(field\) => \{\s*field\?\.addEventListener\("input", \(\) => \{\s*syncApiSecretReentry\(\);/,
     "typing a replacement API key, password, or user must refresh the re-entry marker"
   );
   assert.match(functionSource("loadSystemIntoForm"), /syncApiSecretReentry\(\);/);
@@ -738,6 +759,7 @@ test("Add for other controller sends mode=add with existing bundle and fingerpri
     setupTrustRemoteTlsButton: new FakeElement(),
     setupAddPinnedTlsButton: new FakeElement(),
     setupSystemId: new FakeElement({ value: "ha-pair" }),
+    setupApiSecretReentryNote: new FakeElement(),
   };
   const state = { sessionStopped: false, trustedLeafPath: null, tlsInspection: { leaf: { sha256_fingerprint: "BB:CC" } } };
   let sentBody = null;
@@ -767,7 +789,7 @@ test("Add for other controller sends mode=add with existing bundle and fingerpri
     syncVerifySslHelp: () => {},
     syncTlsServerNameHelp: () => {},
     renderTlsServerNameSuggestions: () => {},
-    syncApiSecretReentry: () => {},
+    syncApiSecretReentry: () => { elements.setupApiSecretReentryNote.textContent = "Enter the API key again."; },
     syncTlsTrustStatus: (value) => Boolean(value && value.validated),
     buildTlsValidationSuggestion: (value) => String(value?.detail || ""),
     setBanner: () => {},
@@ -779,6 +801,6 @@ test("Add for other controller sends mode=add with existing bundle and fingerpri
   assert.equal(sentBody.expected_fingerprint, "BB:CC");
   assert.equal(elements.setupTlsCaBundlePath.value, "/synthetic/tls/pin-ab.pem");
   assert.equal(state.trustedLeafPath, "/synthetic/tls/pin-ab.pem");
-  assert.match(elements.setupTlsImportResult.textContent, /2 of 4 pinned/);
+  assert.match(elements.setupTlsImportResult.textContent, /2 of 4 pinned.*Enter the API key again\.$/);
   assert.equal(elements.setupAddPinnedTlsButton.disabled, false);
 });

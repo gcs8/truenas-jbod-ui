@@ -8,11 +8,107 @@ The SQL helpers and their released contract stay in store_retention.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from history_service.store import HistoryStore
+
+logger = logging.getLogger(__name__)
+
+
+def _wait_state_name(store_module: ModuleType, *, segmented: bool) -> str:
+    return store_module.SEGMENTED_RETENTION_WAIT_STATE_NAME if segmented else store_module.RETENTION_WAIT_STATE_NAME
+
+
+def _wait_anchor(
+    store_module: ModuleType, self: HistoryStore, connection: sqlite3.Connection, name: str,
+) -> datetime | None:
+    row = connection.execute(
+        """
+        SELECT backup_at, state
+        FROM history_maintenance_state
+        WHERE name = ?
+        """,
+        (name,),
+    ).fetchone()
+    if row is None:
+        return None
+    if str(row["state"]) != store_module.RETENTION_WAIT_STATE:
+        raise ValueError("History retention wait anchor state is invalid.")
+    return self._normalize_retention_backup_at(str(row["backup_at"]))[0]
+
+
+def read_retention_wait_anchor(store_module: ModuleType, self: HistoryStore) -> datetime | None:
+    with self._read_connection() as connection:
+        return _wait_anchor(store_module, self, connection, _wait_state_name(store_module, segmented=False))
+
+
+def start_retention_wait(
+    store_module: ModuleType,
+    self: HistoryStore,
+    anchor: datetime | str,
+    *,
+    segmented: bool,
+    migration_lock_held: bool,
+) -> datetime:
+    """First writer wins: a restart inside the window reads back the anchor it
+    already stored instead of restarting the wait."""
+
+    name = _wait_state_name(store_module, segmented=segmented)
+    candidate, serialized = self._normalize_retention_backup_at(anchor)
+    with self._locked_write_connection(migration_lock_held=migration_lock_held) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = _wait_anchor(store_module, self, connection, name)
+            if existing is not None:
+                connection.rollback()
+                return existing
+            connection.execute(
+                "INSERT INTO history_maintenance_state (name, backup_at, state) VALUES (?, ?, ?)",
+                (name, serialized, store_module.RETENTION_WAIT_STATE),
+            )
+            connection.commit()
+            return candidate
+        except BaseException:
+            connection.rollback()
+            raise
+
+
+def clear_retention_wait(
+    store_module: ModuleType, self: HistoryStore, *, segmented: bool, migration_lock_held: bool,
+) -> None:
+    with self._locked_write_connection(migration_lock_held=migration_lock_held) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                "DELETE FROM history_maintenance_state WHERE name = ?",
+                (_wait_state_name(store_module, segmented=segmented),),
+            )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+
+def segmented_wait_deadline(store: HistoryStore, now: datetime, *, current: str | None, window: timedelta) -> str:
+    """When health degrades because segmented cleanup waits for a FULL backup.
+
+    The start of the wait is stored, so restarts do not begin it again (#1914).
+    It only grades health and never permits pruning, so if it cannot be stored
+    the wait counts from this process, and the next pass tries again.
+    """
+
+    started_at = now if current is None else datetime.fromisoformat(current) - window
+    try:
+        started_at = min(started_at, store.start_retention_wait(started_at, segmented=True))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logger.warning("The start of the wait for a FULL backup could not be stored: %s", exc)
+    return (started_at + window).isoformat()
 
 
 def run_segmented_retention(
@@ -22,6 +118,8 @@ def run_segmented_retention(
     operation: Callable[[], dict[str, Any]],
 ) -> dict[str, Any] | None:
     with self.segmented_retention_write_lock():
+        # There is a recent FULL backup, used or not, so nothing waits for one.
+        self.clear_retention_wait(segmented=True, migration_lock_held=True)
         if not self.claim_segmented_retention_backup(
             backup_at,
             migration_lock_held=True,

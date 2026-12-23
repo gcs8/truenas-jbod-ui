@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import os
 import ssl
 import tempfile
@@ -416,7 +417,10 @@ class TLSCertificateValidityWindowTests(unittest.TestCase):
         create_connection.assert_not_called()
 
 
-@unittest.skipUnless(os.name == "posix", "Admin startup requires POSIX flock for segmented history migration")
+@unittest.skipUnless(
+    importlib.util.find_spec("fcntl") is not None,
+    "Admin startup requires POSIX flock for segmented history migration",
+)
 class SavedTLSBundleStatusRouteTests(unittest.TestCase):
     """#954: admin re-checks a saved bundle on load and returns the real failure reason."""
 
@@ -793,25 +797,28 @@ class ApplianceLeafPinTests(unittest.TestCase):
             store.trust_remote_certificate(host, tls_server_name=name, mode="add", existing_bundle_path=str(four_path))
 
         # Route rejects paths outside the saved pin and local trust store.
-        import tests.admin_test_env  # noqa: F401
-        from admin_service import routes as admin_routes
-        from admin_service.main import app as admin_app
-        from app.models.domain import TLSRemoteCertificateTrustRequest
-        from fastapi import HTTPException
-        route = next(r for r in admin_app.routes if getattr(r, "path", None) == "/api/admin/tls/trust-remote")
-        outside = root / "outside.pem"
-        outside.write_bytes(first.public_bytes(pem))
-        fake_settings = MagicMock(config_file=str(root / "settings.yaml"), systems=[])
-        with patch.object(admin_routes, "reload_app_settings", return_value=fake_settings):
-            with self.assertRaises(HTTPException) as refused_route:
-                asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
-                    host=host, tls_server_name=name, mode="add", existing_bundle_path=str(outside),
+        with self.subTest(route="trust-remote"):
+            if importlib.util.find_spec("fcntl") is None:
+                self.skipTest("the Admin routes require POSIX flock")
+            import tests.admin_test_env  # noqa: F401
+            from admin_service import routes as admin_routes
+            from admin_service.main import app as admin_app
+            from app.models.domain import TLSRemoteCertificateTrustRequest
+            from fastapi import HTTPException
+            route = next(r for r in admin_app.routes if getattr(r, "path", None) == "/api/admin/tls/trust-remote")
+            outside = root / "outside.pem"
+            outside.write_bytes(first.public_bytes(pem))
+            fake_settings = MagicMock(config_file=str(root / "settings.yaml"), systems=[])
+            with patch.object(admin_routes, "reload_app_settings", return_value=fake_settings):
+                with self.assertRaises(HTTPException) as refused_route:
+                    asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
+                        host=host, tls_server_name=name, mode="add", existing_bundle_path=str(outside),
+                    )))
+                self.assertEqual(refused_route.exception.status_code, 400)
+                ok_route = asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
+                    host=host, tls_server_name=name, mode="add", existing_bundle_path=str(first_path),
                 )))
-            self.assertEqual(refused_route.exception.status_code, 400)
-            ok_route = asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
-                host=host, tls_server_name=name, mode="add", existing_bundle_path=str(first_path),
-            )))
-            self.assertEqual(ok_route.status_code, 200)
+                self.assertEqual(ok_route.status_code, 200)
 
         present(regenerated)
         wrong_name = store.validate_bundle_for_host(host, str(saved), tls_pin_leaf=True, tls_server_name="other.example.test")

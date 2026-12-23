@@ -565,6 +565,70 @@ class HealthzTests(unittest.TestCase):
         registry.get_service.assert_called_once_with(None)
         return response.status_code, json.loads(response.body)
 
+    def test_missing_backup_status_degrades_only_when_expected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "missing.json")
+            for config in (
+                {"BACKUP_SCHEDULER_SOCKET": "scheduler.sock"},
+                {"SCHEDULED_BACKUP_STATUS_FILE": path},
+                {"BACKUP_ARCHIVE_STATUS_FILE": path},
+            ):
+                with (
+                    self.subTest(config=config),
+                    patch.dict(os.environ, config, clear=True),
+                    patch("app.services.backup_health.DEFAULT_STATUS_FILE", str(Path(temp) / "default.json")),
+                ):
+                    status, body = self.call_healthz(None)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body["status"], "degraded")
+                    self.assertEqual(body["problems"], ["Backup status unavailable"])
+
+    def test_default_archive_path_alone_does_not_enable_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "archive.json")
+            config = {"BACKUP_ARCHIVE_STATUS_FILE": path, "SCHEDULED_BACKUP_STATUS_FILE": " "}
+            with (
+                patch.dict(os.environ, config, clear=True),
+                patch("app.services.backup_health.DEFAULT_STATUS_FILE", path),
+            ):
+                self.assertEqual(self.call_healthz(None)[1]["status"], "ok")
+
+                for flag in ("BACKUP_CONFIG_ENABLED", "BACKUP_FULL_ENABLED"):
+                    with self.subTest(flag=flag), patch.dict(os.environ, {flag: "true"}):
+                        self.assertEqual(self.call_healthz(None)[1]["status"], "ok")
+
+    def test_archive_status_requires_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "archive.json"
+            for fields in (
+                {"enabled": True, "success_count": 1},
+                {"classes": {"full": "failure"}, "targets": {}},
+                {"classes": {}, "targets": {"copy": False}},
+            ):
+                with (
+                    self.subTest(fields=fields),
+                    patch.dict(os.environ, {"BACKUP_ARCHIVE_STATUS_FILE": str(path)}, clear=True),
+                ):
+                    path.write_text(json.dumps({"schema_version": 1, **fields}), encoding="utf-8")
+                    path.chmod(0o600)
+                    status, body = self.call_healthz(None)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body["problems"], ["Backup status unavailable"])
+
+    def test_missing_full_status_preserves_archive_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "archive.json"
+            archive.write_text(json.dumps({"schema_version": 1, "classes": {"full": {"ok": False}}}))
+            archive.chmod(0o600)
+            config = {
+                "BACKUP_ARCHIVE_STATUS_FILE": str(archive),
+                "SCHEDULED_BACKUP_STATUS_FILE": str(Path(temp) / "missing.json"),
+            }
+            with patch.dict(os.environ, config, clear=True):
+                status, body = self.call_healthz(None)
+                self.assertEqual(status, 200)
+                self.assertEqual(body["problems"], ["Backup status unavailable", "Full backup failed: no details recorded"])
+
     def test_empty_cache_is_waiting_not_a_problem(self) -> None:
         status, body = self.call_healthz(None)
         self.assertEqual(status, 200)
@@ -1255,15 +1319,51 @@ class AdminProbeHotPathTests(unittest.TestCase):
     def test_startup_warm_fills_the_cache_before_the_first_page(self) -> None:
         settings = Settings()
         settings.admin.service_url = self.URL
-        with patch.object(app_route_support, "_probe_admin_service", return_value=False) as probe:
-            app_main.warm_admin_probe(settings)
+        with (
+            patch.object(app_route_support, "_probe_admin_service", return_value=False) as probe,
+        ):
+            app_main.warm_admin_probe(settings, Mock(wait=Mock(return_value=False)))
             self.assertIn(self.URL, app_route_support.ADMIN_PROBE_CACHE)
+            probe.reset_mock()
             app_route_support.resolve_admin_launch_url(_request(), settings)
+        probe.assert_not_called()
+
+    def test_startup_warm_asks_again_while_admin_is_still_starting(self) -> None:
+        """Compose starts both together; the first page must not say Admin is down (#2051)."""
+        settings = Settings()
+        settings.admin.service_url = self.URL
+        with (
+            patch.object(app_route_support, "_probe_admin_service", side_effect=[False, False, True]) as probe,
+        ):
+            app_main.warm_admin_probe(settings, Mock(wait=Mock(return_value=False)))
+            state = app_route_support.resolve_admin_launch_url(_request(), settings)
+        self.assertEqual(probe.call_count, 3)
+        self.assertFalse(state.stopped)
+
+    def test_startup_warm_ends_when_the_app_stops(self) -> None:
+        with (
+            patch.dict("os.environ", {"ADMIN_SERVICE_URL": self.URL}),
+            patch.object(app_main, "warm_admin_probe") as warm,
+        ):
+            app = app_main.create_app()
+
+            async def run() -> threading.Event:
+                async with app.router.lifespan_context(app):
+                    stopping = warm.call_args.args[1]
+                    self.assertFalse(stopping.is_set())
+                return stopping
+
+            stopping = asyncio.run(run())
+        self.assertTrue(stopping.is_set())
+        settings = Settings()
+        settings.admin.service_url = self.URL
+        with patch.object(app_route_support, "_probe_admin_service", return_value=False) as probe:
+            app_route_support.warm_admin_probe(settings, stopping)
         self.assertEqual(probe.call_count, 1)
 
     def test_startup_warm_skips_an_unconfigured_admin(self) -> None:
         with patch.object(app_route_support, "_probe_admin_service") as probe:
-            app_main.warm_admin_probe(Settings())
+            app_main.warm_admin_probe(Settings(), threading.Event())
         probe.assert_not_called()
 
 
@@ -1300,14 +1400,14 @@ class IndexPageTests(unittest.TestCase):
         self.assertIn('id="admin-launch-stopped"', page)
         self.assertIn(">System Setup</button>", page)
         self.assertIn("disabled", page.split('id="admin-launch-stopped"', 1)[1].split("</button>", 1)[0])
-        self.assertIn("Admin is not running. It may have stopped on its own: the published Compose files stop it after an hour by default.", page)
+        self.assertIn("Admin is not answering. It stops on its own only if ADMIN_AUTO_STOP_SECONDS is set.", page)
         self.assertIn("docker compose up -d enclosure-admin", page)
         self.assertNotIn('href="http://testserver:8082"', page)
 
     def test_running_admin_keeps_the_link(self) -> None:
         page = self.render_index(app_route_support.AdminLaunchState(url="http://testserver:8082", stopped=False))
         self.assertIn('href="http://testserver:8082"', page)
-        self.assertNotIn("Admin is not running", page)
+        self.assertNotIn("Admin is not answering", page)
 
     def test_admin_profile_hint_never_hides_a_reachable_service(self) -> None:
         stopped = app_route_support.AdminLaunchState(url=None, stopped=True)

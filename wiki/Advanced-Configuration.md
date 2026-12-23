@@ -3,6 +3,31 @@
 This page adds optional security, enrichment, and tuning after the default
 API-only startup works.
 
+## Read-only displays and managed settings
+
+Both settings are off by default. Recreate the container after a change and
+reload open pages.
+
+| Setting | Service | Effect |
+| --- | --- | --- |
+| `UI_READ_ONLY=true` | Main UI | Refuses every change, also after sign-in, and hides the buttons for them and **Refresh Now**. |
+| `ADMIN_CONFIG_SOURCE=managed` | Admin | Refuses to change settings, to restore a backup, and to start, stop, restart or pause containers. |
+
+**Read-only display.** Reading, auto-refresh and History go on as usual. Reads
+with `force=true` can still ask the appliance for new data, because History
+needs them. Keep the rules of your proxy if it limits those reads.
+
+**Managed settings.** Use this when something else supplies `config.yaml`, for
+example a Kubernetes deployment. Make changes there. Checks, **Trust this host
+key**, exports that do not pause services, backup jobs and history maintenance
+still work, so this is not a read-only Admin: keep its port private. Setting up
+the user on the appliance also works, but only if Admin can write to its
+settings folder, where it records the result.
+
+Admin does not guess that settings are managed. If it cannot write to its
+settings folder, it says so at the top of the page and in the answer to a save
+that fails. Check the mount, owner and permissions of that folder.
+
 ## Optional authentication
 
 The default setup has no login. Anyone who can reach the published main or
@@ -41,6 +66,11 @@ write controls in the main UI. Main-UI inventory and history reads remain
 available without a login. Set each origin to the exact scheme, host, and port
 shown in the browser. Basic mode refuses to start the admin service when its
 origin is missing or invalid.
+
+**System Setup** in the main UI opens `ADMIN_PUBLIC_ORIGIN` when you opened the
+page at the host name in `APP_PUBLIC_ORIGIN`. If your proxy serves Admin under a
+path, set the full address, for example
+`ADMIN_PUBLIC_URL=https://nas.example.test/admin`.
 
 Each main-UI page starts signed out. The in-page sign-in keeps credentials in
 page memory and clears them on reload or sign-out. Basic credentials are only
@@ -123,6 +153,46 @@ one show **Saved. The main UI needs a restart to apply this.** with a
 ```bash
 docker compose restart enclosure-ui
 ```
+
+## How .env values are read
+
+The main UI, Admin, History and both backup jobs read a value the same way:
+
+- **On and off:** `true`, `yes`, `on` and `1`, or `false`, `no`, `off` and `0`,
+  in capitals or small letters.
+- **Spaces** around a value don't count, except in user names and passwords.
+- **A blank value** (`KEY=`) means "not set": `config.yaml` or the default
+  applies.
+- **A wrong value** stops the service. The last line of its log names the
+  setting and what it allows. Passwords, keys and tokens are never printed.
+  `METRICS_ENABLED`, `LOG_FORMAT`
+  and `SCHEDULED_BACKUP_ENABLED` never did that, so they log a warning and
+  count as `true`, `text` and `false`.
+
+A blank value means something else in these cases:
+
+| Blank setting | What happens | Why |
+| --- | --- | --- |
+| A number for Admin, for example `ADMIN_AUTO_STOP_SECONDS` | Admin doesn't start | It could switch off auto-stop without a word |
+| `ADMIN_AUTH_MODE`, `HISTORY_REFRESH_AUTH_MODE` | The service doesn't start | A blank must not mean "no sign-in" |
+| `HISTORY_PUBLISHED_BIND_ADDRESS` | Counts as open to the network | Docker publishes a blank address on every interface |
+| A `_FILE` variable | The service doesn't start | The secret it names can't be read |
+| `HISTORY_LONG_TERM_BACKUP_DIR` | No long-term copies | That is how to turn them off |
+| `ADMIN_DOCKER_SOCKET_PATH` | Admin doesn't control containers | That is how to turn it off |
+
+The published Compose files replace most blank values with the default before
+the service sees them.
+
+Two settings also exist in `config.yaml`, which not every service reads.
+History has no access to that file because it holds credentials:
+
+| Setting | In `.env` | In `config.yaml` |
+| --- | --- | --- |
+| Update check | `RELEASE_CHECK_*`: every service | `app.release_check_*`: main UI and Admin |
+| Log level | `APP_LOG_LEVEL`: every service | `app.log_level`: main UI |
+
+To stop the update check everywhere, set `RELEASE_CHECK_ENABLED=false` in
+`.env`.
 
 ## Single-system vs multi-system
 
@@ -511,8 +581,8 @@ When cleanup is due and a slow collection finds no usable FULL status, the
 History dashboard and `/healthz` report why cleanup is waiting. Check file
 access and the age of the last successful FULL against
 `HISTORY_SEGMENTED_BACKUP_MAX_AGE_SECONDS`. After two
-`HISTORY_RETENTION_INTERVAL_SECONDS` intervals from the first such check in
-this process, `/healthz` reports `degraded` (HTTP 200). This deadline never
+`HISTORY_RETENTION_INTERVAL_SECONDS` intervals from the first such check, also
+across restarts, `/healthz` reports `degraded` (HTTP 200). This deadline never
 authorizes pruning. Cleanup still requires a recent, unconsumed FULL backup.
 
 SQLite reuses pages released by pruning. The database file therefore plateaus

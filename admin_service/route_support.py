@@ -19,6 +19,7 @@ from admin_service.config import AdminSettings, get_admin_settings
 from admin_service.services.backup_receipts import BackupInspectionReceiptStore
 from admin_service.services.backup_scheduler_client import BackupSchedulerClient
 from admin_service.services.esxi_host_prep import (
+    PACKAGES_FOLDER,
     ESXiHostPrepService,
 )
 from admin_service.services.maintenance import AdminMaintenanceService
@@ -32,6 +33,7 @@ from app.config import (
     get_settings,
     runtime_behavior_settings_payload,
 )
+from app.env_values import env_log_level
 from app.logging_config import configure_service_logging
 from app.http_auth import (
     BrowserWriteOriginDecision,
@@ -47,7 +49,6 @@ from app.script_json import register_script_json_filters
 from app.models.domain import (
     QuantastorNodeDiscoveryRequest,
 )
-from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.combined_shelf_ids import combined_history_scope_warnings
 from app.services.inventory import InventoryService
 from app.services.profile_builder import collect_profile_references
@@ -122,7 +123,7 @@ async def run_file_export_worker(
 
 
 configure_service_logging(
-    log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+    log_level=env_log_level(),
     log_format=os.getenv("LOG_FORMAT", "text"),
     service_name="enclosure-admin",
 )
@@ -143,13 +144,14 @@ def admin_request_id() -> str:
 
 
 def admin_error_response(
-    detail: str,
+    detail: Any,
     status_code: int,
     *,
     headers: dict[str, str] | None = None,
     log_level: int = logging.WARNING,
     exc_info: Any = None,
     state: str | None = None,
+    code: str | None = None,
 ) -> JSONResponse:
     """One admin error surface: the correlation id in the body, header and log.
 
@@ -171,6 +173,8 @@ def admin_error_response(
     body = {"ok": False, "detail": detail, "request_id": request_id}
     if state:
         body["state"] = state
+    if code:
+        body["code"] = code
     return JSONResponse(
         body,
         status_code=status_code,
@@ -578,7 +582,8 @@ def get_maintenance_service() -> AdminMaintenanceService:
 def get_esxi_host_prep_service() -> ESXiHostPrepService:
     admin_settings = get_admin_settings()
     return ESXiHostPrepService(
-        admin_settings.host_prep_temp_dir,
+        str(Path(admin_settings.host_prep_temp_dir) / PACKAGES_FOLDER),
+        work_root=admin_settings.host_prep_temp_dir,
         stale_ttl_seconds=admin_settings.host_prep_stale_ttl_seconds,
         max_staged_packages=admin_settings.host_prep_max_packages,
         max_staged_bytes=admin_settings.host_prep_max_bytes,
@@ -677,6 +682,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "release_status": release_status,
         "admin": {
             "title": admin_settings.app_name,
+            "config_managed": admin_settings.config_managed,
             "started_at": SERVICE_STARTED_AT.isoformat(),
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,
@@ -791,6 +797,8 @@ def project_runtime_observation(runtime_payload: dict[str, Any] | None) -> dict[
     metadata = {}
     if mode in ("docker", "kubernetes", "unknown"):
         metadata["mode"] = mode
+    if "can_pause_writers" in payload:
+        metadata["can_pause_writers"] = payload["can_pause_writers"]
     if mode == "kubernetes":
         pod = payload.get("pod") or {}
         metadata["pod"] = {key: pod[key] for key in ("name", "namespace", "node") if pod.get(key)}
@@ -1077,56 +1085,12 @@ def serialize_quantastor_nodes(raw_data: Any) -> list[dict[str, Any]]:
     return nodes
 
 
-class AmbiguousKnownHosts(ValueError):
-    """Two saved systems share an SSH host but trust different key files."""
-
-
-def known_hosts_path_for_target(
-    settings: Settings,
-    *,
-    system_id: str | None = None,
-    target_host: str | None = None,
-) -> str | None:
-    """The known-hosts file a connection to a saved system should use.
-
-    A system may set its own ``ssh.known_hosts_path``; the default system's
-    value is only right for systems that do not. Match the saved system by id
-    first, then by the target host (primary, extra or HA node host), and fall
-    back to the top-level file for unsaved targets. Saved systems that share
-    the host but not the file raise ``AmbiguousKnownHosts``.
-    """
-    def spelling(host: str | None) -> str:
-        return normalize_ssh_host(host) or (normalize_text(host) or "").lower()
-
-    wanted_id = normalize_text(system_id)
-    wanted_host = spelling(target_host)
-    if wanted_id:
-        for system in settings.systems:
-            if system.id == wanted_id:
-                return system.ssh.known_hosts_path
-    if wanted_host:
-        paths = {
-            system.ssh.known_hosts_path for system in settings.systems
-            if wanted_host in map(spelling, (
-                system.ssh.host, *system.ssh.extra_hosts, *(node.host for node in system.ssh.ha_nodes)))
-        }
-        if len(paths) > 1:
-            raise AmbiguousKnownHosts(
-                "Saved systems use this SSH host with different files of trusted host keys. "
-                "Select the saved system, then try again."
-            )
-        if paths:
-            return paths.pop()
-    return settings.ssh.known_hosts_path
-
-
 async def enrich_quantastor_nodes_from_ssh(
     payload: QuantastorNodeDiscoveryRequest,
     raw_data: Any,
     nodes: list[dict[str, Any]],
     *,
-    known_hosts_path: str | None = None,
-    trust_problem: str | None = None,
+    trust_file: Callable[[str], str | None] = lambda _host: None,
 ) -> dict[str, Any]:
     missing_hosts = [node for node in nodes if not normalize_text(node.get("host"))]
     if not missing_hosts:
@@ -1161,12 +1125,14 @@ async def enrich_quantastor_nodes_from_ssh(
             ),
         }
 
-    if trust_problem:
-        return {"attempted": False, "ok": False, "message": trust_problem}
-
     command, stdin_data = build_quantastor_network_port_list_invocation(payload)
     failures: list[str] = []
     for seed_host in seed_hosts:
+        try:
+            known_hosts_path = trust_file(seed_host)
+        except HTTPException as exc:
+            failures.append(f"{seed_host}: {exc.detail}")
+            continue
         ssh_config = SSHConfig(
             enabled=True,
             host=seed_host,
