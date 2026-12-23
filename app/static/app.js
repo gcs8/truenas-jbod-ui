@@ -5544,9 +5544,9 @@
     }
 
     const health = String(data.smart_health_status || "").trim().toLowerCase();
-    if (health && !["passed", "pass", "ok", "healthy"].includes(health)) {
+    if (health && !["passed", "pass", "ok", "healthy", "n/a"].includes(health)) {
       score += 35;
-      reasons.push(`SMART ${data.smart_health_status}`);
+      reasons.push(`SMART ${formatSmartHealthStatusValue(entry.smartEntry)}`);
     }
 
     const temperature = heatmapSmartNumber(entry, "temperature_c", entry.slot?.temperature_c);

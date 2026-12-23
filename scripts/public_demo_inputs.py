@@ -17,6 +17,7 @@ PUBLIC_DEMO_INPUT_PATHS: tuple[Path, ...] = tuple(
             Path("app/main.py"),
             Path("app/metrics.py"),
             Path("app/models/domain.py"),
+            Path("app/models/smart_health.py"),
             Path("app/perf.py"),
             Path("app/request_context.py"),
             Path("app/script_json.py"),

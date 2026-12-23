@@ -319,6 +319,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_slot_bounds_routes",
             "tests.test_slot_detail_store",
             "tests.test_smart_grid_io",
+            "tests.test_smart_health_words",
             "tests.test_smart_unread_consumers",
             "tests.test_snapshot_export",
             "tests.test_snapshot_redaction",

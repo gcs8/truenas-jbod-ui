@@ -560,7 +560,7 @@ SMART_SUMMARY_UNREAD_FIELD = "unread_fields"
 SMART_SUMMARY_VALUE_FIELDS = tuple(
     field_name
     for field_name in SmartSummaryView.model_fields
-    if field_name not in {"available", "message", "unavailable_since", "unavailable_reason",
+    if field_name not in {"available", "message", "unavailable_since", "unavailable_reason", "smart_health_words",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
 OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
@@ -12321,9 +12321,6 @@ class InventoryService(
         slot_logical_block_size = self._unsigned_block_size(slot_view.logical_block_size)
         slot_physical_block_size = self._unsigned_block_size(slot_view.physical_block_size)
         form_factor = normalize_text(raw_disk.get("formFactor") or raw_disk.get("diskFormFactor"))
-        smart_health_status = normalize_text(raw_disk.get("smartHealthTest"))
-        if smart_health_status and smart_health_status.startswith("[") and smart_health_status.endswith("]"):
-            smart_health_status = smart_health_status[1:-1].strip() or smart_health_status
         transport_protocol = (
             normalize_text(raw_disk.get("transportType") or raw_disk.get("protocol") or raw_disk.get("mediaInterface"))
             or ("SAS" if normalize_text(raw_disk.get("sasAddress")) else None)
@@ -12332,7 +12329,7 @@ class InventoryService(
         summary = SmartSummaryView(
             available=True,
             temperature_c=temperature_c,
-            smart_health_status=smart_health_status,
+            smart_health_status=normalize_text(raw_disk.get("smartHealthTest")),
             power_on_hours=power_on_hours,
             power_on_days=(power_on_hours // 24) if isinstance(power_on_hours, int) else None,
             logical_block_size=(
@@ -17788,6 +17785,7 @@ class InventoryService(
         primary: SmartSummaryView,
         supplement: SmartSummaryView,
     ) -> SmartSummaryView:
+        primary.add_smart_health(supplement)
         for field_name in (*SMART_SUMMARY_VALUE_FIELDS, *SMART_SUMMARY_READ_METADATA_FIELDS):
             if getattr(primary, field_name) is None and getattr(supplement, field_name) is not None:
                 setattr(primary, field_name, getattr(supplement, field_name))
