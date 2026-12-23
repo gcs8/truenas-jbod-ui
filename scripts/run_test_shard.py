@@ -245,6 +245,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_core_fabric_legacy_controller",
         "test_core_numeric_coordinates",
         "test_core_reply_completeness",
+        "test_disk_health",
         "test_enclosure_aliases",
         "test_fabric_controller_messages",
         "test_fabric_topology_fixture",

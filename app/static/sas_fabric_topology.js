@@ -171,24 +171,6 @@ function isUnreadState(state) {
     return !value || value.toLowerCase() === "unknown" || value === STATE_UNREAD || notRead.includes("state");
   }
 
-const PATH_STATE_TONES = {
-    active: "active",
-    online: "active",
-    optimal: "active",
-    passive: "standby",
-    standby: "standby",
-    fail: "fault",
-    failed: "fault",
-    fault: "fault",
-    missing: "missing",
-    unknown: "unknown",
-    [STATE_UNREAD]: "unknown",
-    mapped: "mapped",
-    unmapped: "unmapped",
-    present: "member",
-    mixed: "member",
-  };
-
 const PATH_CAPTIONS = {
     block: "block device",
     nvme: "NVMe device",
@@ -2872,7 +2854,6 @@ function modelParts(fabric, core) {
     CACHE_FRESH: { configurable: true, get: () => CACHE_FRESH },
     STATE_UNREAD: { configurable: true, get: () => STATE_UNREAD },
     isUnreadState: { configurable: true, get: () => isUnreadState },
-    PATH_STATE_TONES: { configurable: true, get: () => PATH_STATE_TONES },
     PATH_CAPTIONS: { configurable: true, get: () => PATH_CAPTIONS },
     list: { configurable: true, get: () => list },
     isRecord: { configurable: true, get: () => isRecord },
@@ -2983,6 +2964,8 @@ function modelParts(fabric, core) {
     boardLabel: context.boardLabel,
     composeInspector: context.composeInspector,
     render: context.render,
+    criticalNote: context.criticalNote,
+    comparePathSeverity: context.comparePathSeverity,
     // After the drawing is in place: the band's height is held first, so
     // the page is as long as it stays when mount puts the view and the page
     // back; then the band is followed.

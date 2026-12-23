@@ -103,7 +103,8 @@ The chip in the status strip tells you how much to trust the map:
 
 | Chip | Meaning |
 | --- | --- |
-| `STORAGE OK` | Every enabled source answered and the map is current. |
+| `STORAGE DATA LOADED` | Every enabled source answered and the map is current. It says nothing about the health of disks or cables. |
+| `... · 1 CRITICAL` (red) | A Topology check found a failed path, cable or disk. The text next to the chip names the first bays, and the check on the Topology tab names all of them. It shows on every tab, and on a saved offline copy. |
 | `STORAGE PARTIAL` | A source failed or a warning needs attention. The text next to the chip says which. |
 | `STORAGE STALE` | The map was kept from an older snapshot because a fresh one was not available. |
 | `STORAGE OFF` | No map is available for this selection. The text says why. |

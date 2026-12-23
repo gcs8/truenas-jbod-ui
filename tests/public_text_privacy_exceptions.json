@@ -932,7 +932,7 @@
   "tests/fixtures/sas_fabric/topology_fabric.json": {
     "findings": {
       "sas_wwn_identifier": {
-        "sha256:3865d9207b8e5fac8ad9c5b51e1941d54004c897b4164cdd3c1fba7085e6ab57": 337
+        "sha256:00152f44347a0ac88131305f437b7364696394801f6a8838fc7f6a071ce18f0c": 442
       }
     },
     "reason": "Synthetic builder output from the Storage Fabric Topology test inputs; exact detector counts are pinned."

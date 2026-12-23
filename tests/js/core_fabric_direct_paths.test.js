@@ -26,6 +26,8 @@ function page(mode, data = payload) {
       querySelectorAll: () => [],
     },
   });
+  // Loaded before the page's own script, as the template does.
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_transport.js"), "utf8"), sandbox);
   const end = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));
   assert.ok(end > 0);
   vm.runInContext(`${source.slice(0, end)}

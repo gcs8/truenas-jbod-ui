@@ -9875,6 +9875,8 @@
         "controller": "storage-v2:86bacf459e77ffba8cf6d92c42a486bd8c5028ffb675e05ee108ad4b27d5a102",
         "controller_label": "Linux block",
         "device_name": "sda",
+        "health_grade": "warning",
+        "health_text": "fault in the bay view",
         "member_state": "fault",
         "path_id": "path:storage-v2:7f37a632588234ba19411c614dad7e3a4e6e4b88c8b0f48e661fd80fdbf4adb4",
         "path_type": "block",
@@ -9924,6 +9926,8 @@
         "controller": "storage-v2:86bacf459e77ffba8cf6d92c42a486bd8c5028ffb675e05ee108ad4b27d5a102",
         "controller_label": "Linux block",
         "device_name": "sdb",
+        "health_grade": "not_read",
+        "health_text": "",
         "member_state": "unmapped",
         "path_id": "path:storage-v2:7c1a181c0f61b998b6414116ee42dfa9280a8ce43cd35f968eea8206f025dcb9",
         "path_type": "block",
@@ -9974,6 +9978,8 @@
         "controller": "storage-v2:86bacf459e77ffba8cf6d92c42a486bd8c5028ffb675e05ee108ad4b27d5a102",
         "controller_label": "Linux block",
         "device_name": "sdc",
+        "health_grade": "good",
+        "health_text": "optimal",
         "member_state": "optimal",
         "path_id": "path:storage-v2:050c4d12e1aa1e9373bc164e9087c826a0d1181549f2c611d5d478525b88fe67",
         "path_type": "block",
@@ -10818,6 +10824,8 @@
         "controller": "storage-v2:86bacf459e77ffba8cf6d92c42a486bd8c5028ffb675e05ee108ad4b27d5a102",
         "controller_label": "Linux block",
         "device_name": "sda",
+        "health_grade": "not_read",
+        "health_text": "",
         "member_state": "healthy",
         "path_id": "path:storage-v2:7f37a632588234ba19411c614dad7e3a4e6e4b88c8b0f48e661fd80fdbf4adb4",
         "path_type": "block",
@@ -10869,6 +10877,8 @@
         "controller": "storage-v2:86bacf459e77ffba8cf6d92c42a486bd8c5028ffb675e05ee108ad4b27d5a102",
         "controller_label": "Linux block",
         "device_name": "sdb",
+        "health_grade": "not_read",
+        "health_text": "",
         "member_state": "healthy",
         "path_id": "path:storage-v2:7c1a181c0f61b998b6414116ee42dfa9280a8ce43cd35f968eea8206f025dcb9",
         "path_type": "block",
@@ -11095,6 +11105,1775 @@
      "ssh_ses_element_id": null,
      "ssh_ses_targets": [],
      "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    }
+   ],
+   "sources": {},
+   "summary": {
+    "disk_count": 0,
+    "duplicate_disk_view_count": 0,
+    "enclosure_count": 0,
+    "enclosure_source": "truenas",
+    "manual_mapping_count": 0,
+    "mapped_slot_count": 0,
+    "pool_count": 0,
+    "rendered_unique_disk_count": 0,
+    "source_disk_count": 0,
+    "ssh_slot_hint_count": 0,
+    "unplaced_disk_count": 0
+   },
+   "systems": [],
+   "warnings": []
+  }
+ },
+ "quantastor_health": {
+  "fabric": {
+   "aliases": [],
+   "available": true,
+   "controllers": [
+    {
+     "board": "Synthetic shelf",
+     "device": "5000c50000000f01",
+     "fabric_kind": "storage_quantastor",
+     "id": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "label": "Synthetic shelf",
+     "name": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "path_counts": {
+      "1 fault": 1,
+      "empty": 1,
+      "healthy": 1,
+      "normal": 1,
+      "ok (0x01 0x00 0x00 0x00)": 1,
+      "online": 2
+     },
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "source": "quantastor"
+    }
+   ],
+   "enclosures": [
+    {
+     "alias": null,
+     "display_label": null,
+     "id": "enclosure:5000c50000000f01",
+     "kind": "enclosure",
+     "label": "5000c50000000f01",
+     "legacy_alias_ids": [],
+     "logical_id": "5000c50000000f01",
+     "observations": [],
+     "raw_id": "5000c50000000f01",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "status": null
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_label": "Synthetic shelf",
+     "fabric_kind": "storage_quantastor",
+     "id": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "kind": "ses-enclosure",
+     "label": "Synthetic shelf",
+     "legacy_alias_ids": [
+      "ses-enclosure:quantastor-synthetic-shelf:5000c50000000f01"
+     ],
+     "raw_id": "/dev/sg11",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "ses_device": "/dev/sg11",
+     "source": "quantastor",
+     "status": null
+    }
+   ],
+   "expanders": [],
+   "links": [
+    {
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+     "kind": "controller-path",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "reported_lanes": null,
+     "slot": null,
+     "source": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "status": "mixed",
+     "target": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:0:0",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      0
+     ],
+     "reported_lanes": null,
+     "slot": 0,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:0"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:1:1",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      1
+     ],
+     "reported_lanes": null,
+     "slot": 1,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:1"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:2:2",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      2
+     ],
+     "reported_lanes": null,
+     "slot": 2,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:2"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:3:3",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      3
+     ],
+     "reported_lanes": null,
+     "slot": 3,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:3"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:4:4",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      4
+     ],
+     "reported_lanes": null,
+     "slot": 4,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:4"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:5:5",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      5
+     ],
+     "reported_lanes": null,
+     "slot": 5,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:5"
+    },
+    {
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure-bay:enclosure:5000c50000000f01->bay:6:6",
+     "kind": "enclosure-bay",
+     "related_slots": [
+      6
+     ],
+     "reported_lanes": null,
+     "slot": 6,
+     "source": "enclosure:5000c50000000f01",
+     "status": null,
+     "target": "bay:6"
+    },
+    {
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "kind": "host-controller",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "reported_lanes": null,
+     "slot": null,
+     "source": "host",
+     "status": null,
+     "target": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "kind": "path-storage-enclosure",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "reported_lanes": null,
+     "slot": null,
+     "source": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+     "status": "mixed",
+     "target": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:0:0",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      0
+     ],
+     "reported_lanes": null,
+     "slot": 0,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:0"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:1:1",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      1
+     ],
+     "reported_lanes": null,
+     "slot": 1,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:1"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:2:2",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      2
+     ],
+     "reported_lanes": null,
+     "slot": 2,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:2"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:3:3",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      3
+     ],
+     "reported_lanes": null,
+     "slot": 3,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:3"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:4:4",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      4
+     ],
+     "reported_lanes": null,
+     "slot": 4,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:4"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:5:5",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      5
+     ],
+     "reported_lanes": null,
+     "slot": 5,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:5"
+    },
+    {
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:6:6",
+     "kind": "storage-enclosure-bay",
+     "related_slots": [
+      6
+     ],
+     "reported_lanes": null,
+     "slot": 6,
+     "source": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "status": null,
+     "target": "bay:6"
+    }
+   ],
+   "nodes": [
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:0",
+     "kind": "bay",
+     "label": "Bay 01",
+     "metrics": {
+      "device_name": "sda",
+      "fabric_kind": "storage_quantastor",
+      "health": "ONLINE",
+      "pool_name": null,
+      "present": true,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "source": "quantastor"
+     },
+     "raw_id": null,
+     "related_slots": [
+      0
+     ],
+     "slot": 0,
+     "status": "online"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:1",
+     "kind": "bay",
+     "label": "Bay 02",
+     "metrics": {
+      "device_name": "sdb",
+      "fabric_kind": "storage_quantastor",
+      "health": "OK (0x01 0x00 0x00 0x00)",
+      "pool_name": null,
+      "present": true,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "source": "quantastor"
+     },
+     "raw_id": null,
+     "related_slots": [
+      1
+     ],
+     "slot": 1,
+     "status": "ok (0x01 0x00 0x00 0x00)"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:2",
+     "kind": "bay",
+     "label": "Bay 03",
+     "metrics": {
+      "device_name": "sdc",
+      "fabric_kind": "storage_quantastor",
+      "health": "Normal",
+      "pool_name": null,
+      "present": true,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "ses_fault_sensed": false,
+      "ses_predicted_failure": false,
+      "source": "quantastor",
+      "status": "OK"
+     },
+     "raw_id": null,
+     "related_slots": [
+      2
+     ],
+     "slot": 2,
+     "status": "normal"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:3",
+     "kind": "bay",
+     "label": "Bay 04",
+     "metrics": {
+      "device_name": "sdd",
+      "fabric_kind": "storage_quantastor",
+      "health": "ONLINE",
+      "pool_name": null,
+      "present": true,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "ses_fault_sensed": false,
+      "ses_predicted_failure": true,
+      "source": "quantastor",
+      "status": "OK"
+     },
+     "raw_id": null,
+     "related_slots": [
+      3
+     ],
+     "slot": 3,
+     "status": "online"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:4",
+     "kind": "bay",
+     "label": "Bay 05",
+     "metrics": {
+      "device_name": "sde",
+      "fabric_kind": "storage_quantastor",
+      "health": "1 fault",
+      "pool_name": null,
+      "present": true,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "source": "quantastor"
+     },
+     "raw_id": null,
+     "related_slots": [
+      4
+     ],
+     "slot": 4,
+     "status": "1 fault"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:5",
+     "kind": "bay",
+     "label": "Bay 06",
+     "metrics": {
+      "device_name": "sdf",
+      "fabric_kind": "storage_quantastor",
+      "health": null,
+      "pool_name": null,
+      "present": true,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "source": "quantastor"
+     },
+     "raw_id": null,
+     "related_slots": [
+      5
+     ],
+     "slot": 5,
+     "status": "healthy"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "bay:6",
+     "kind": "bay",
+     "label": "Bay 07",
+     "metrics": {
+      "device_name": null,
+      "fabric_kind": "storage_quantastor",
+      "health": null,
+      "pool_name": null,
+      "present": false,
+      "transport_protocol": null,
+      "vdev_name": null
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "operator_context": {},
+      "present": false,
+      "source": "quantastor",
+      "status": "Critical"
+     },
+     "raw_id": null,
+     "related_slots": [
+      6
+     ],
+     "slot": 6,
+     "status": "empty"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "kind": "controller",
+     "label": "Synthetic shelf",
+     "metrics": {
+      "fabric_kind": "storage_quantastor",
+      "path_counts": {
+       "1 fault": 1,
+       "empty": 1,
+       "healthy": 1,
+       "normal": 1,
+       "ok (0x01 0x00 0x00 0x00)": 1,
+       "online": 2
+      },
+      "source": "quantastor"
+     },
+     "raw": {
+      "board": "Synthetic shelf",
+      "device": "5000c50000000f01",
+      "fabric_kind": "storage_quantastor",
+      "fence_owner_label": null,
+      "io_fencing_enabled": null,
+      "legacy_alias_ids": [
+       "controller:quantastor-synthetic-shelf"
+      ],
+      "pool_owner_label": null,
+      "selected_view_label": "Synthetic shelf",
+      "source": "quantastor",
+      "visible_on_labels": null
+     },
+     "raw_id": "5000c50000000f01",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "slot": null,
+     "status": "online"
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "SES enclosure logical id"
+     ],
+     "id": "enclosure:5000c50000000f01",
+     "kind": "enclosure",
+     "label": "5000c50000000f01",
+     "metrics": {},
+     "raw": {
+      "legacy_alias_ids": [],
+      "logical_id": "5000c50000000f01",
+      "observations": []
+     },
+     "raw_id": "5000c50000000f01",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "slot": null,
+     "status": null
+    },
+    {
+     "alias": null,
+     "controller_id": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "host",
+     "kind": "host",
+     "label": "Synthetic QuantaStor",
+     "metrics": {
+      "fabric_domain": "storage_fabric",
+      "fabric_kind": "storage_quantastor",
+      "selected_disk_count": 6,
+      "slot_count": 7
+     },
+     "raw": {
+      "fabric_kind": "storage_quantastor",
+      "platform": "quantastor"
+     },
+     "raw_id": "synthetic-quantastor",
+     "related_slots": [],
+     "slot": null,
+     "status": null
+    },
+    {
+     "alias": null,
+     "controller_id": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+     "kind": "path",
+     "label": "/dev/sg11",
+     "metrics": {
+      "count": 7,
+      "fabric_kind": "storage_quantastor",
+      "member_state_counts": {
+       "1 fault": 1,
+       "empty": 1,
+       "healthy": 1,
+       "normal": 1,
+       "ok (0x01 0x00 0x00 0x00)": 1,
+       "online": 2
+      },
+      "path_type": "quantastor",
+      "state_basis": "member-health-not-transport"
+     },
+     "raw": {
+      "fabric_kind": "storage_quantastor",
+      "fence_owner_label": null,
+      "legacy_alias_ids": [
+       "path:quantastor-synthetic-shelf:sg11"
+      ],
+      "pool_owner_label": null,
+      "ses_device": "/dev/sg11",
+      "source": "quantastor",
+      "topology_label": null,
+      "visible_on_labels": null
+     },
+     "raw_id": null,
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "slot": null,
+     "status": "mixed"
+    },
+    {
+     "alias": null,
+     "controller_id": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "display_label": null,
+     "evidence": [
+      "sg_ses AES/EC"
+     ],
+     "id": "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+     "kind": "ses-enclosure",
+     "label": "Synthetic shelf",
+     "metrics": {
+      "fabric_kind": "storage_quantastor",
+      "selected_enclosure": true,
+      "slot_count": 7,
+      "source": "quantastor"
+     },
+     "raw": {
+      "enclosure_id": "5000c50000000f01",
+      "enclosure_label": "Synthetic shelf",
+      "fabric_kind": "storage_quantastor",
+      "legacy_alias_ids": [
+       "ses-enclosure:quantastor-synthetic-shelf:5000c50000000f01"
+      ],
+      "ses_device": "/dev/sg11",
+      "source": "quantastor"
+     },
+     "raw_id": "/dev/sg11",
+     "related_slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "slot": null,
+     "status": null
+    }
+   ],
+   "paths": [
+    {
+     "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "controller_id": "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+     "controller_label": "Synthetic shelf",
+     "count": 7,
+     "fabric_kind": "storage_quantastor",
+     "id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+     "label": "/dev/sg11",
+     "member_state_counts": {
+      "1 fault": 1,
+      "empty": 1,
+      "healthy": 1,
+      "normal": 1,
+      "ok (0x01 0x00 0x00 0x00)": 1,
+      "online": 2
+     },
+     "path_type": "quantastor",
+     "slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ],
+     "source": "quantastor",
+     "state": "mixed",
+     "state_basis": "member-health-not-transport"
+    }
+   ],
+   "platform": "quantastor",
+   "raw": {
+    "command_failures": [],
+    "fabric_domain": "storage_fabric",
+    "fabric_kind": "storage_quantastor",
+    "selected_bay_slots": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "selected_disk_slots": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   },
+   "selected_enclosure_id": "5000c50000000f01",
+   "selected_enclosure_label": "Synthetic shelf",
+   "snapshot_cache_state": "miss",
+   "source_cache_state": "miss",
+   "sources": {},
+   "system_id": "synthetic-quantastor",
+   "system_label": "Synthetic QuantaStor",
+   "traces": [
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:0",
+     "kind": "bay",
+     "label": "Bay 01",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:0:0",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:0:0"
+     ],
+     "metrics": {
+      "device_name": "sda",
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": "sda",
+        "health_grade": "good",
+        "health_text": "online",
+        "member_state": "online",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "online",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:0",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      0
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:1",
+     "kind": "bay",
+     "label": "Bay 02",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:1:1",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:1:1"
+     ],
+     "metrics": {
+      "device_name": "sdb",
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": "sdb",
+        "health_grade": "good",
+        "health_text": "ok",
+        "member_state": "ok (0x01 0x00 0x00 0x00)",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "ok (0x01 0x00 0x00 0x00)",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:1",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      1
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:2",
+     "kind": "bay",
+     "label": "Bay 03",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:2:2",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:2:2"
+     ],
+     "metrics": {
+      "device_name": "sdc",
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": "sdc",
+        "health_grade": "good",
+        "health_text": "normal",
+        "member_state": "normal",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "normal",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:2",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      2
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:3",
+     "kind": "bay",
+     "label": "Bay 04",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:3:3",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:3:3"
+     ],
+     "metrics": {
+      "device_name": "sdd",
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": "sdd",
+        "health_grade": "warning",
+        "health_text": "predicted failure",
+        "member_state": "online",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "online",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:3",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      3
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:4",
+     "kind": "bay",
+     "label": "Bay 05",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:4:4",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:4:4"
+     ],
+     "metrics": {
+      "device_name": "sde",
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": "sde",
+        "health_grade": "critical",
+        "health_text": "1 fault",
+        "member_state": "1 fault",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "1 fault",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:4",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      4
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:5",
+     "kind": "bay",
+     "label": "Bay 06",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:5:5",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:5:5"
+     ],
+     "metrics": {
+      "device_name": "sdf",
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": "sdf",
+        "health_grade": "not_read",
+        "health_text": "",
+        "member_state": "healthy",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "healthy",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:5",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      5
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "Quantastor REST",
+      "inventory snapshot",
+      "sg_ses AES/EC"
+     ],
+     "id": "bay:6",
+     "kind": "bay",
+     "label": "Bay 07",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "path-storage-enclosure:path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46->ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "storage-enclosure-bay:ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01->bay:6:6",
+      "enclosure-bay:enclosure:5000c50000000f01->bay:6:6"
+     ],
+     "metrics": {
+      "device_name": null,
+      "fabric_kind": "storage_quantastor",
+      "mpr_devices": [],
+      "path_states": [
+       {
+        "controller": "storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+        "controller_label": "Synthetic shelf",
+        "device_name": null,
+        "health_grade": "critical",
+        "health_text": "critical",
+        "member_state": "empty",
+        "path_id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+        "path_type": "quantastor",
+        "source": "quantastor",
+        "state": "empty",
+        "state_basis": "member-health-not-transport"
+       }
+      ],
+      "pool_name": null,
+      "vdev_name": null
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+      "ses-enclosure:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba:5000c50000000f01",
+      "bay:6",
+      "enclosure:5000c50000000f01"
+     ],
+     "slots": [
+      6
+     ]
+    },
+    {
+     "alias": null,
+     "display_label": null,
+     "evidence": [
+      "inventory snapshot"
+     ],
+     "id": "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46",
+     "kind": "path",
+     "label": "/dev/sg11",
+     "link_ids": [
+      "host-controller:host->controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "controller-path:controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba->path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46"
+     ],
+     "metrics": {
+      "count": 7,
+      "fabric_kind": "storage_quantastor",
+      "member_state_counts": {
+       "1 fault": 1,
+       "empty": 1,
+       "healthy": 1,
+       "normal": 1,
+       "ok (0x01 0x00 0x00 0x00)": 1,
+       "online": 2
+      },
+      "source": "quantastor",
+      "state": "mixed",
+      "state_basis": "member-health-not-transport"
+     },
+     "node_ids": [
+      "host",
+      "controller:storage-v2:c2b7297f4343ba99c55432b157c569c7c36a4d5fcd30eb9fd7d4345dff300fba",
+      "path:storage-v2:07e261c80cd000af3783d18ab25fbe05f2814895d3481b468f7d2726cc184e46"
+     ],
+     "slots": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+     ]
+    }
+   ],
+   "warnings": [
+    "Quantastor Storage Fabric is built from Quantastor storage-system, HA-node, pool, disk and optional SES data; controller and expander hops appear only when those sources report them."
+   ]
+  },
+  "snapshot": {
+   "capabilities": {},
+   "enclosures": [],
+   "last_updated": "2026-01-01T00:00:00Z",
+   "layout_columns": 0,
+   "layout_rows": [],
+   "layout_slot_count": 0,
+   "platform_context": {},
+   "refresh_interval_seconds": 30,
+   "selected_enclosure_id": "5000c50000000f01",
+   "selected_enclosure_label": "Synthetic shelf",
+   "selected_enclosure_name": null,
+   "selected_profile": null,
+   "selected_system_id": "synthetic-quantastor",
+   "selected_system_label": null,
+   "selected_system_platform": "quantastor",
+   "slots": [
+    {
+     "attached_sas_address": null,
+     "column_index": 0,
+     "device_name": "sda",
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": "ONLINE",
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": true,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 0,
+     "slot_label": "01",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 0,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 0
+      }
+     ],
+     "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    },
+    {
+     "attached_sas_address": null,
+     "column_index": 1,
+     "device_name": "sdb",
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": "OK (0x01 0x00 0x00 0x00)",
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": true,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 1,
+     "slot_label": "02",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 1,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 1
+      }
+     ],
+     "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    },
+    {
+     "attached_sas_address": null,
+     "column_index": 2,
+     "device_name": "sdc",
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": "Normal",
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": true,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01",
+      "ses_fault_sensed": false,
+      "ses_predicted_failure": false,
+      "status": "OK"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 2,
+     "slot_label": "03",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 2,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 2
+      }
+     ],
+     "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    },
+    {
+     "attached_sas_address": null,
+     "column_index": 3,
+     "device_name": "sdd",
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": "ONLINE",
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": true,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01",
+      "ses_fault_sensed": false,
+      "ses_predicted_failure": true,
+      "status": "OK"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 3,
+     "slot_label": "04",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 3,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 3
+      }
+     ],
+     "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    },
+    {
+     "attached_sas_address": null,
+     "column_index": 4,
+     "device_name": "sde",
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": "1 fault",
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": true,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 4,
+     "slot_label": "05",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 4,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 4
+      }
+     ],
+     "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    },
+    {
+     "attached_sas_address": null,
+     "column_index": 5,
+     "device_name": "sdf",
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": null,
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": true,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 5,
+     "slot_label": "06",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 5,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 5
+      }
+     ],
+     "state": "healthy",
+     "target_port_protocol": null,
+     "temperature_c": null,
+     "topology_label": null,
+     "transport_protocol": null,
+     "vdev_class": null,
+     "vdev_name": null
+    },
+    {
+     "attached_sas_address": null,
+     "column_index": 6,
+     "device_name": null,
+     "enclosure_id": "5000c50000000f01",
+     "enclosure_identifier": null,
+     "enclosure_label": null,
+     "enclosure_name": null,
+     "gptid": null,
+     "health": null,
+     "identify_active": false,
+     "identity_state": "known",
+     "last_smart_test_lifetime_hours": null,
+     "last_smart_test_status": null,
+     "last_smart_test_type": null,
+     "led_backend": null,
+     "led_reason": null,
+     "led_supported": false,
+     "logical_block_size": null,
+     "logical_unit_id": null,
+     "mapping_clear_revision": null,
+     "mapping_reason": null,
+     "mapping_revision": null,
+     "mapping_source": "unknown",
+     "mapping_supported": true,
+     "model": null,
+     "multipath": null,
+     "notes": null,
+     "operator_context": {},
+     "persistent_id_label": null,
+     "phy_identifier": null,
+     "physical_block_size": null,
+     "physical_location_known": true,
+     "pool_name": null,
+     "present": false,
+     "raw_status": {
+      "enclosure_id": "5000c50000000f01",
+      "present": false,
+      "status": "Critical"
+     },
+     "row_index": 0,
+     "sas_address": null,
+     "scsi_hctl": null,
+     "search_text": "",
+     "serial": null,
+     "sg_device": null,
+     "size_bytes": null,
+     "size_human": null,
+     "slot": 6,
+     "slot_label": "07",
+     "smart_device_names": [],
+     "smart_device_type": null,
+     "ssh_ses_device": "/dev/sg11",
+     "ssh_ses_element_id": 6,
+     "ssh_ses_targets": [
+      {
+       "ses_device": "/dev/sg11",
+       "ses_element_id": 6
+      }
+     ],
+     "state": "empty",
      "target_port_protocol": null,
      "temperature_c": null,
      "topology_label": null,
