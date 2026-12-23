@@ -83,6 +83,7 @@ from history_service.backup_archive.policy import (
     validate_filesystem_target_roots,
 )
 from history_service.backup_archive.settings import PROVIDERS
+from history_service.backup_archive.target_disk import TargetDisks
 from history_service.backup_archive.transport import (
     ArchiveDownloadTooLargeError,
     ArchivePublicationUncertainError,
@@ -125,6 +126,8 @@ _FETCH_WORKSPACE_FILE = "archive"
 # it: an empty directory proves nothing about who made it, this file does.
 _FETCH_WORKSPACE_MARKER = "fetch-workspace"
 _FETCH_WORKSPACE_QUARANTINE_PREFIX = f"{FETCH_WORKSPACE_PREFIX}quarantine-"
+# Left in place, but it holds no copy, so it doesn't count towards the limit.
+_EMPTY_WORKSPACE = "empty"
 # Every process sharing the state folder holds this file lock while it makes
 # and locks a fetch workspace, and while it removes one, so a scan never sees a
 # workspace its creator has not locked yet and nothing is swapped mid-removal.
@@ -319,7 +322,24 @@ class BackupScheduler:
         # Serialize snapshots through rename and directory durability, so a
         # concurrent verification cannot replace a newer ownership intent.
         with self._state_lock:
-            payload = self._meta if metadata is None else metadata
+            try:
+                self._write_meta(self._meta if metadata is None else metadata)
+            except BaseException:
+                if metadata is None:
+                    # The caller changed the live details first. Go back to what
+                    # a restart would read; keep them if that can't be read (#2045).
+                    with contextlib.suppress(OSError, ValueError):
+                        self._meta = self._load_meta()
+                raise
+
+    def _current_meta(self) -> dict[str, dict[str, Any]]:
+        """The details without those of copies that are gone. Recovery intents always stay (#2045)."""
+        with self._state_lock:
+            catalogued = {record.artifact_id for record in self.catalog.list()}
+            return {key: meta for key, meta in self._meta.items() if key in catalogued or "publication" in meta}
+
+    def _write_meta(self, payload: dict[str, dict[str, Any]]) -> None:
+        with self._state_lock:
             temporary = self._meta_path.with_name(f".{self._meta_path.name}.{uuid.uuid4().hex}.tmp")
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             try:
@@ -383,7 +403,8 @@ class BackupScheduler:
             # Stage the new intent without exposing it to later unrelated saves
             # when serialization, file durability or replacement fails. Once
             # replaced, _save_meta keeps it even if directory durability fails.
-            self._save_meta({**self._meta, artifact_id: artifact_meta})
+            # Details of deleted copies must not use up the size limit.
+            self._save_meta({**self._current_meta(), artifact_id: artifact_meta})
 
     def _pending_publications(self, metadata: Mapping[str, Any] | None = None) -> list[ArtifactRecord]:
         if metadata is None:
@@ -560,14 +581,10 @@ class BackupScheduler:
                     if state == "match":
                         self.catalog.add(record)
                 with self._state_lock:
-                    self._meta[record.artifact_id].pop("publication")
-                    try:
-                        self._save_meta()
-                    except (OSError, ValueError, sqlite3.Error):
-                        # Restore under the same lock if clearing did not persist.
-                        # A catalog record or tombstone still wins on startup.
-                        self._meta[record.artifact_id]["publication"] = intent
-                        raise
+                    # The intent stays if clearing did not persist. A catalog
+                    # record or tombstone still wins on startup.
+                    cleared = {key: value for key, value in self._meta[record.artifact_id].items() if key != "publication"}
+                    self._save_meta({**self._meta, record.artifact_id: cleared})
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
 
@@ -1173,6 +1190,9 @@ class BackupScheduler:
 
     # -- shipping ----------------------------------------------------------------------
 
+    def _target_disks(self) -> TargetDisks:
+        return TargetDisks(self.paths.state_dir)
+
     @contextlib.contextmanager
     def _open_configured_target(self, target: ArchiveTarget) -> Iterator[Any]:
         # Recheck immediately before every operation. This catches a symlink or
@@ -1263,6 +1283,7 @@ class BackupScheduler:
         for target in self.policy.enabled_targets():
             at = _iso(self._clock()) or ""
             try:
+                self._target_disks().require(target)
                 with self._open_configured_target(target) as remote:
                     stored = remote.put(local_path, record.name)
                     if not stored.verified:
@@ -1470,6 +1491,7 @@ class BackupScheduler:
                     target = self.policy.target(location)
                     if target is None:
                         raise LookupError(f"No archive target is configured for location {location!r}.")
+                    self._target_disks().require(target)
                     opened[location] = stack.enter_context(self._open_configured_target(target))
                 return opened[location]
 
@@ -1501,10 +1523,10 @@ class BackupScheduler:
 
     def _record_grooming_result(self, result: Any, *, retry_fulls: bool = True) -> None:
         with self._state_lock:
-            for item in (*result.deleted, *result.already_missing):
-                self._meta.pop(item.record.artifact_id, None)
-            if result.deleted or result.already_missing:
-                self._save_meta()
+            gone = {item.record.artifact_id for item in (*result.deleted, *result.already_missing)}
+            kept = {key: meta for key, meta in self._current_meta().items() if key not in gone}
+            if len(kept) != len(self._meta):
+                self._save_meta(kept)
         failed_locations = dict(result.failed_locations)
         if result.failed is not None and result.error and result.failed.record.location not in failed_locations:
             # A location that opened but then failed a deletion or claim stopped the run.
@@ -1880,6 +1902,7 @@ class BackupScheduler:
                         "Backup fetch workspaces: reclaimed %d, left %d in place (%s), %d in use.",
                         found.reclaimed, left, reasons, found.in_use,
                     )
+                left -= found.left.get(_EMPTY_WORKSPACE, 0)
                 if left >= MAX_ABANDONED_FETCH_WORKSPACES:
                     raise FetchWorkspaceLimitError(
                         f"Backup fetch refused: {left} abandoned fetch workspaces could not be reclaimed "
@@ -1977,6 +2000,7 @@ class BackupScheduler:
         if target is None:
             raise ArtifactNotFoundError("Target not found.")
         try:
+            self._target_disks().require(target)
             with self._open_configured_target(target) as remote:
                 return remote.test()
         except Exception as exc:  # noqa: BLE001 - connection failures are results, not errors
@@ -2224,19 +2248,20 @@ def _remove_fetch_workspace(root: int, name: str, descriptor: int) -> None:
     without replacement to an unpredictable quarantine name under ``root``.
     The quarantine entry must still be the opened directory before its final
     ``rmdir``. A swapped-in directory is retained under that name, never removed.
+    The marker goes last: if anything before it fails, a later fetch can still
+    tell whose directory this is and reclaim it (#1991).
     """
 
     checked = os.fstat(descriptor)
-    for child in (_FETCH_WORKSPACE_FILE, _FETCH_WORKSPACE_MARKER):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(child, dir_fd=descriptor)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(_FETCH_WORKSPACE_FILE, dir_fd=descriptor)
     current = os.stat(name, dir_fd=root, follow_symlinks=False)
     if (current.st_dev, current.st_ino) != (checked.st_dev, checked.st_ino):
         raise _WorkspaceMoved(errno.ESTALE, "The workspace name no longer names the checked directory.")
     for _ in range(100):
         quarantine = f"{_FETCH_WORKSPACE_QUARANTINE_PREFIX}{secrets.token_hex(8)}"
         try:
-            _rename_noreplace_in(root, name, quarantine)
+            _detach_fetch_workspace(root, name, quarantine)
         except FileExistsError:
             continue
         break
@@ -2245,7 +2270,27 @@ def _remove_fetch_workspace(root: int, name: str, descriptor: int) -> None:
     detached = os.stat(quarantine, dir_fd=root, follow_symlinks=False)
     if (detached.st_dev, detached.st_ino) != (checked.st_dev, checked.st_ino):
         raise _WorkspaceMoved(errno.ESTALE, "The detached workspace is not the checked directory.")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(_FETCH_WORKSPACE_MARKER, dir_fd=descriptor)
     os.rmdir(quarantine, dir_fd=root)
+
+
+def _detach_fetch_workspace(root: int, name: str, quarantine: str) -> None:
+    """Rename without replacement, also where the storage can't promise that (NFS, older ZFS)."""
+
+    try:
+        _rename_noreplace_in(root, name, quarantine)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise
+        # A plain rename could only replace an empty directory of that name. The
+        # name is random and nothing has it, so there is none to lose.
+        try:
+            os.stat(quarantine, dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            os.rename(name, quarantine, src_dir_fd=root, dst_dir_fd=root)
+        else:
+            raise FileExistsError(errno.EEXIST, "The quarantine name is in use.") from exc
 
 
 def _reclaim_fetch_workspaces(state_dir: Path, *, owner: int | None) -> _FetchReclaim:
@@ -2304,7 +2349,9 @@ def _reclaim_fetch_workspace(root: int, name: str, owner: int | None) -> str | N
         try:
             names = os.listdir(descriptor)
             # An empty directory proves nothing about who made it (#1290).
-            if not names or any(
+            if not names:
+                return _EMPTY_WORKSPACE
+            if any(
                 child not in (_FETCH_WORKSPACE_FILE, _FETCH_WORKSPACE_MARKER)
                 or not stat.S_ISREG(os.stat(child, dir_fd=descriptor, follow_symlinks=False).st_mode)
                 for child in names
