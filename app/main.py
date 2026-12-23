@@ -5,12 +5,15 @@ import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.config import current_service_role, get_settings
+from app.compose_profiles import profile_selected
+from app.config import Settings, current_service_role, get_settings
+from app.env_values import env_is_set
+from app.error_replies import error_reply, install_error_replies
 from app.http_compression import SmartGZipMiddleware
 from app.http_auth import configured_origin_identity
 from app.logging_config import configure_logging
@@ -49,6 +52,20 @@ from app.services.storage_writability import (
 )
 
 
+def warn_if_history_checks_releases(settings: Settings) -> None:
+    """History has no access to config.yaml, which holds credentials, so only .env reaches it (#2021)."""
+    if (
+        not settings.app.release_check_enabled
+        and not env_is_set("RELEASE_CHECK_ENABLED")
+        and settings.history.service_url
+        and profile_selected("history", settings.history.service_url) is not False
+    ):
+        logger.warning(
+            "app.release_check_enabled in config.yaml turns off the update check of the main UI and Admin only. "
+            "History can still ask GitHub. Set RELEASE_CHECK_ENABLED=false in .env to turn it off everywhere."
+        )
+
+
 def create_app() -> FastAPI:
     # A misspelled APP_SERVICE_ROLE stops startup, not every later API call (#1072).
     current_service_role()
@@ -62,6 +79,7 @@ def create_app() -> FastAPI:
             "APP_PUBLIC_ORIGIN must be an absolute HTTP(S) origin when ADMIN_AUTH_MODE=basic."
         )
     configure_logging(startup_settings)
+    warn_if_history_checks_releases(startup_settings)
     for warning in build_profile_reference_warnings(startup_settings):
         logger.warning("Configuration warning: %s", warning["message"])
 
@@ -139,21 +157,12 @@ def create_app() -> FastAPI:
     app.add_exception_handler(MappingDurabilityError, mapping_durability_exception_handler)
     app.add_exception_handler(MappingReadBusy, mapping_read_busy_exception_handler)
 
-    @app.exception_handler(HTTPException)
-    async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
-        return JSONResponse(
-            {"ok": False, "detail": exc.detail},
-            status_code=exc.status_code,
-            headers=exc.headers,
-        )
+    install_error_replies(app)
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
         logger.error("Unhandled application error", exc_info=(type(exc), exc, exc.__traceback__))
-        return JSONResponse(
-            {"ok": False, "detail": "Something went wrong on the server. The application log has details."},
-            status_code=500,
-        )
+        return error_reply("Something went wrong on the server. The application log has details.", 500)
 
     return app
 

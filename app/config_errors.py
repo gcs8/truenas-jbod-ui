@@ -63,6 +63,11 @@ def _unit_hint(subject: str) -> str:
     return _EXTRA_HINTS.get(subject, "")
 
 
+def _amount(value: Any, subject: str) -> str:
+    unit = next((hint for suffix, hint in _UNIT_HINTS if subject.upper().endswith(suffix)), "")
+    return f"{value}{unit.replace(' of ', ' ')}"
+
+
 def _strip_prefix(message: str) -> str:
     for prefix in ("Value error, ", "Assertion failed, "):
         if message.startswith(prefix):
@@ -84,7 +89,7 @@ def _requirement(error: Mapping[str, Any], subject: str) -> str:
     kind = str(error.get("type") or "")
     context = error.get("ctx") or {}
     unit = _unit_hint(subject)
-    if kind in {"int_type", "int_parsing", "int_from_float"}:
+    if kind in {"int_type", "int_parsing", "int_parsing_size", "int_from_float", "finite_number"}:
         return f"must be a whole number{unit}"
     if kind in {"float_type", "float_parsing"}:
         return f"must be a number{unit}"
@@ -99,16 +104,18 @@ def _requirement(error: Mapping[str, Any], subject: str) -> str:
     if kind in {"dict_type", "model_type", "model_attributes_type"}:
         return "must be a mapping of keys to values"
     if kind == "greater_than_equal":
-        return f"must be {context.get('ge')} or more{unit}"
+        return f"must be {_amount(context.get('ge'), subject)} or more"
     if kind == "greater_than":
-        return f"must be more than {context.get('gt')}{unit}"
+        return f"must be more than {_amount(context.get('gt'), subject)}"
     if kind == "less_than_equal":
-        return f"must be {context.get('le')} or less{unit}"
+        return f"must be {_amount(context.get('le'), subject)} or less"
     if kind == "less_than":
-        return f"must be less than {context.get('lt')}{unit}"
+        return f"must be less than {_amount(context.get('lt'), subject)}"
     if kind == "missing":
         return "is required"
     message = _strip_prefix(str(error.get("msg") or "is not valid"))
+    if message.startswith("must be "):
+        return message.rstrip(".")
     return f"is not valid: {message.rstrip('.')}"
 
 

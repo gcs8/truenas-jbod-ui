@@ -91,6 +91,36 @@ Good next steps:
 - confirm the SSH user can run the exact inventory commands shown in the admin
   setup page
 
+### BMC bays are unknown
+
+On `ipmi` systems, and on ESXi layouts that use the BMC's bay numbers, a bay
+is `Empty` only when a complete disk list was read. Otherwise it is `Unknown`,
+and a warning says what is missing:
+
+- **The BMC could not be read, or did not return the disks of a RAID
+  controller:** open the BMC's own storage page to see if it lists them, then
+  refresh.
+- **Disks fit no bay in this layout:** the BMC or RAID card uses other bay
+  numbers than the layout. Choose another enclosure layout in Admin, or find
+  the disk by its serial number at the chassis and assign the bay by hand.
+- **Disks listed by the BMC are not drawn:** the layout has no BMC bay numbers,
+  so the bays are filled in the order of the BMC's list, and a RAID controller
+  could not be read. Check the BMC's storage page, or choose a layout with BMC
+  bay numbers.
+
+If the BMC gives no list of RAID controllers, the app uses the disks from its
+Redfish interface. They have no serial numbers. On a layout without BMC bay
+numbers they can also be in another bay than shown, so check at the chassis.
+
+History keeps the last known disk of a bay that was not read.
+
+The app signs in to the BMC web page once per inventory refresh, light status
+check or light change, and signs out again. It waits at most three seconds for the
+sign-out. If the BMC doesn't answer it, that session stays open until the
+BMC's own session timeout. How many sessions a BMC allows depends on its
+firmware and is not documented here. If you can't sign in to a BMC page while
+the app is running, check its session list or session timeout.
+
 ### Legacy unscoped mappings after an upgrade
 
 Legacy `default:{slot}` mappings are used only when one system is configured and
@@ -455,6 +485,24 @@ Check whether:
 - SSH enrichment is enabled
 - `smartctl` sudo is allowed
 - `nvme-cli` sudo is allowed for Linux NVMe enhancement
+
+## SMART Status says "no clear result"
+
+The disk's health text is neither a pass nor a failure the app knows. The text
+in brackets is what the disk or the platform reported, for example
+`UNKNOWN!`, `STANDBY` or a temperature warning. Such a disk isn't shown as
+healthy and isn't counted as failed. To see more, run `smartctl -x` on the
+host for that disk.
+
+`FAILED` with a text in brackets is a failed disk, and the text is what the
+source that reported the failure said.
+
+If a disk is read from two sources, for example QuantaStor and `smartctl` over
+SSH, a failure from either one counts. Otherwise the page shows what the first
+source said.
+
+On Proxmox VE, `UNKNOWN` and `SMART Disabled` appear this way too. Any other such
+text appears only in the Health row, and there is no SMART Status row.
 
 ## The history button is missing
 

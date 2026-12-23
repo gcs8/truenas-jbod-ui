@@ -1298,7 +1298,7 @@ def check_storage_refusal_runtime(
                and "./history" in reason and "chown" not in reason,
                "ENOSPC history must report a disk-full diagnosis and space/inode recovery remedy")
     status, overview = get_json(f"http://127.0.0.1:{HISTORY_PORT}/api/history/overview", read_error_body=True)
-    expect(status == 503 and overview == {"detail": unavailable},
+    expect(status == 503 and overview.get("detail") == unavailable,
            f"{fault} history API must refuse rather than serve fresh active history")
     return identity
 

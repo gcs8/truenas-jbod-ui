@@ -839,8 +839,8 @@ Use `Debug Bundle` to capture selected local state for support inspection. It cr
 
 Choose the scrubbing controls before capture:
 
-- `Scrub obvious secrets` removes recognized secret values and keeps locked secret paths disabled.
-- `Scrub disk identifiers` masks recognized disk identifiers.
+- `Remove passwords and keys` removes recognized secret values and keeps locked secret paths disabled.
+- `Remove disk serial numbers` replaces serial numbers, WWN, LUN and GPT IDs, SAS addresses and multipath names with the same alias in every file, also inside notes; bundles made by v0.24.8 or earlier can still hold these values, and `debug/README.txt` lists what a search can't find, so look through every bundle before you share it.
 
 Scrubbing is bounded. Inspect the archive before sharing it. Do not include private keys, trust material, or unreviewed logs unless the recipient needs them and you intend to disclose them.
 

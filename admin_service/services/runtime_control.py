@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from admin_service.config import AdminSettings
-from admin_service.services.runtime_health import health_payload, port_answers
+from admin_service.services.runtime_health import health_payload, port_answers, with_history_problem
 from app.compose_profiles import kubernetes_runtime
 from app.request_context import request_id_headers
 
@@ -415,6 +415,11 @@ class DockerRuntimeService:
                 payload["running_version"] = self._probe_running_version(livez_url)
             except DockerRuntimeError as exc:
                 payload["version_probe_error"] = str(exc)
+                continue
+            if payload["key"] == "history":
+                payload["status_text"] = with_history_problem(
+                    payload["status_text"], livez_url, self.settings.container_version_probe_timeout_seconds,
+                )
 
     def _probe_running_version(self, livez_url: str) -> str:
         headers = request_id_headers(

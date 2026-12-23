@@ -15,6 +15,7 @@ and the traceback under `restart: unless-stopped`.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -30,6 +31,14 @@ T = TypeVar("T")
 
 DEFAULT_ATTEMPTS = 3
 DEFAULT_INITIAL_BACKOFF_SECONDS = 2.0
+# Another copy of History on the same folder holds the write lock for each write,
+# usually for milliseconds, but longer while it cleans up or is backed up (#2099).
+WRITE_LOCK_WAIT_SECONDS = 30.0
+WRITE_LOCK_RETRY_SECONDS = 0.25
+WRITE_LOCK_BUSY_REASON = (
+    "History did not start: another copy of History, a backup or a restore kept its folder locked "
+    f"for {WRITE_LOCK_WAIT_SECONDS:.0f} seconds. The container restarts and tries again."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +61,10 @@ class HistoryStartupError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+class HistoryStartupBusy(RuntimeError):
+    """The folder stayed locked. Unlike a HistoryStartupError, starting again helps."""
 
 
 class HistorySchemaVersionError(HistoryStartupError):
@@ -82,6 +95,25 @@ def _resolve_directory(directory: Path | str | Callable[[], Path | str]) -> Path
     return directory
 
 
+def _call_when_unlocked(factory: Callable[[], T], sleep: Callable[[float], None]) -> T:
+    waited = 0.0
+    while True:
+        try:
+            return factory()
+        except sqlite3.OperationalError as exc:
+            # Imported here so that this module still loads where fcntl does not exist.
+            from history_service.migration_lock import HistoryWriteLockBusy
+
+            if not isinstance(exc, HistoryWriteLockBusy):
+                raise
+            if waited >= WRITE_LOCK_WAIT_SECONDS:
+                raise HistoryStartupBusy(WRITE_LOCK_BUSY_REASON) from exc
+        if not waited:
+            logger.info("The History folder is locked by another process; waiting up to %.0f seconds.", WRITE_LOCK_WAIT_SECONDS)
+        sleep(WRITE_LOCK_RETRY_SECONDS)
+        waited += WRITE_LOCK_RETRY_SECONDS
+
+
 def open_history_store_with_retries(
     factory: Callable[[], T],
     *,
@@ -94,14 +126,19 @@ def open_history_store_with_retries(
 
     Anything else is raised unchanged on the first
     attempt: a pending lifecycle marker or a corrupt database is not something a
-    retry can fix.
+    retry can fix. A write lock held by another process is waited for, and does
+    not use up an attempt.
     """
     if attempts < 1:
         raise ValueError("attempts must be at least 1")
     backoff = initial_backoff_seconds
     for attempt in range(1, attempts + 1):
         try:
-            store = factory()
+            store = _call_when_unlocked(factory, sleep)
+        except HistoryStartupBusy:
+            _record(WRITE_LOCK_BUSY_REASON)
+            logger.error("%s", WRITE_LOCK_BUSY_REASON)
+            raise
         except HistoryStartupError as exc:
             # Already a terminal operator line (an unsupported schema version, for
             # example). Record it so /healthz reports the same words the log has.

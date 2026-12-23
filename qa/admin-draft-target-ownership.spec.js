@@ -3,6 +3,9 @@
 // Complete checked-in page and scripts, synthetic transport only. No live stack.
 const { test, expect } = require("@playwright/test");
 test.use({ serviceWorkers: "block" });
+// Every test has its own page and synthetic server state, so the file may use
+// all Playwright workers.
+test.describe.configure({ mode: "parallel" });
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");

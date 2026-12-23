@@ -32,6 +32,7 @@ from app.config import (
     get_settings,
     runtime_behavior_settings_payload,
 )
+from app.env_values import env_log_level
 from app.logging_config import configure_service_logging
 from app.http_auth import (
     BrowserWriteOriginDecision,
@@ -121,7 +122,7 @@ async def run_file_export_worker(
 
 
 configure_service_logging(
-    log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+    log_level=env_log_level(),
     log_format=os.getenv("LOG_FORMAT", "text"),
     service_name="enclosure-admin",
 )
@@ -142,7 +143,7 @@ def admin_request_id() -> str:
 
 
 def admin_error_response(
-    detail: str | list[dict[str, Any]],
+    detail: Any,
     status_code: int,
     *,
     headers: dict[str, str] | None = None,

@@ -13,7 +13,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'scripts/setup_builder'
 # The post-publish wrap, unlike the tag itself, records the immutable registry index and commit.
-TAG = 'v0.24.7'
+TAG = 'v0.24.8'
 
 
 def release_identity():

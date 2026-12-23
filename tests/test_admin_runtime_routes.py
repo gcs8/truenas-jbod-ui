@@ -224,6 +224,80 @@ class RuntimeHealthTests(unittest.TestCase):
                     if worker.daemon:
                         worker.join(1)
 
+    def test_the_history_card_says_why_history_is_degraded(self) -> None:
+        """/livez only says that History runs; what it says about its own work is in /healthz (#1914)."""
+        reason = "No recent FULL backup of history_db verified."
+        bodies = {
+            "/livez": {"status": "ok", "version": "1.2.3"},
+            "/healthz": {"status": "degraded", "detail": reason, "padding": "x" * 20_000},
+        }
+
+        def probe(url, timeout, max_body=runtime_health._MAX_BODY):
+            answers.append(url)
+            with patch("socket.create_connection") as dial:
+                body = json.dumps(bodies[url[url.rindex("/"):]]).encode()
+                dial.return_value.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\n\r\n" + body)
+                return real_probe(url, timeout, max_body)
+
+        real_probe = runtime_health._probe
+        running = [{"Names": [f"/{name}"], "State": "running", "Status": "Up 2 hours (healthy)"}
+                   for name in ("truenas-jbod-ui", "truenas-jbod-history", "truenas-jbod-admin")]
+        for docker in (False, True):
+            for degraded in (True, False):
+                answers: list[str] = []
+                bodies["/healthz"]["status"] = "degraded" if degraded else "ok"
+                service = self._runtime()
+                for container, meta in zip(running, service.managed_containers.values(), strict=True):
+                    container["Names"] = [f"/{meta['name']}"]
+                with (
+                    self.subTest(docker=docker, degraded=degraded), patch.dict(os.environ, {}, clear=True),
+                    patch("pathlib.Path.exists", return_value=docker),
+                    patch.object(service, "_request_json", return_value=running),
+                    patch.object(service, "_probe_running_version", return_value="1.2.3"),
+                    patch.object(runtime_health, "_probe", side_effect=probe),
+                    # One worker at a time: every probe patches the same socket function.
+                    patch.object(runtime_health.threading, "Thread", side_effect=self._inline_thread),
+                ):
+                    cards = project_runtime_observation(service.status_payload())["containers"]
+                    texts = {card["key"]: card["status_text"] for card in cards}
+                    lead = "Up 2 hours (healthy)" if docker else "Health check passed."
+                    self.assertEqual(
+                        texts["history"], f"{lead.rstrip('.')}. History reports a problem: {reason}" if degraded else lead,
+                    )
+                    self.assertEqual(texts["ui"], lead)
+                    self.assertEqual([url for url in answers if url.endswith("/healthz")], ["http://enclosure-history:8001/healthz"])
+
+    @staticmethod
+    def _inline_thread(target, args, daemon):
+        thread = MagicMock()
+        thread.start.side_effect = lambda: target(*args)
+        thread.is_alive.return_value = False
+        return thread
+
+    def test_a_slow_history_healthz_does_not_hide_that_history_is_up(self) -> None:
+        release = threading.Event()
+        workers = []
+
+        def finish() -> None:  # The next test needs the probe slot of this worker.
+            release.set()
+            for worker in workers:
+                worker.join(5)
+
+        self.addCleanup(finish)
+
+        def probe(url, timeout, max_body=0):
+            if url.endswith("/healthz"):
+                workers.append(threading.current_thread())
+                release.wait(3)
+            return {"status": "up", "status_text": "Health check passed."}
+
+        service = self._runtime(container_version_probe_timeout_seconds=0.3)
+        with patch.dict(os.environ, {}, clear=True), patch.object(runtime_health, "_probe", side_effect=probe):
+            card = next(card for card in service.status_payload()["containers"] if card["key"] == "history")
+            finish()
+        self.assertEqual(len(workers), 1)
+        self.assertEqual((card["status"], card["status_text"]), ("up", "Health check passed."))
+
     def test_all_slots_busy_skips_new_connections(self) -> None:
         service = self._runtime(container_version_probe_timeout_seconds=0.1)
         with patch("socket.create_connection") as dial:

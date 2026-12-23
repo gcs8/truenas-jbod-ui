@@ -27,6 +27,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from app.env_values import env_text
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_JOURNAL_PATH = "/app/backup-journal/config-changes.jsonl"
@@ -50,7 +52,7 @@ def _yaml_backups_section() -> dict | None:
 
     import yaml
 
-    path = Path(os.getenv("APP_CONFIG_PATH") or "/app/config/config.yaml")
+    path = Path(env_text("APP_CONFIG_PATH", "/app/config/config.yaml"))
     try:
         metadata = path.stat()
     except OSError:
