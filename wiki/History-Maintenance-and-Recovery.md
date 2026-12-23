@@ -71,7 +71,7 @@ service logs.
 | `Backup error` | The last snapshot attempt failed, named in plain words: a full disk, an unwritable backup directory, or a read-only database. |
 | `Cleanup error` | The last retention pass failed, named in plain words (read-only database, full disk, missing permission). Retention selects each batch with a bounded subquery, so any `HISTORY_RETENTION_BATCH_SIZE` works; a very large value only makes each cleanup transaction longer. |
 | `Cleanup waiting` | Retention is holding off because no recent backup exists. |
-| `Cleanup resumes by` | The deadline after which retention prunes anyway. |
+| `Cleanup resumes by` | The deadline after which retention prunes anyway. Segmented History shows `Health degrades at` instead: it never prunes without a backup. |
 | `Full refresh available` | When the next manual full refresh is allowed, instead of a refusal after the fact. |
 
 On ESXi, `storcli_missing` means History skipped the bay map because StorCLI
@@ -113,14 +113,31 @@ next probe at or beyond that limit returns HTTP 503 with reason
 The timer starts at the first busy probe and resets on a non-busy probe or
 process restart. It does not limit how long a backup can run.
 
+If another copy of History, a backup or a restore has the folder locked when
+History starts, it waits up to 30 seconds. After that it stops with one
+sentence in the log, and the container's restart tries again.
+
 Otherwise the probe answers HTTP 200. Its `status` is `degraded`, with a plain
 `detail`, when the last background collection failed, the history database is
 read-only, cleanup failed twice in a
-row, or earlier history was quarantined and needs recovery. A failed manual
+row, cleanup of segmented History is overdue for a FULL backup, or earlier history was quarantined and needs recovery. A failed manual
 refresh shows in `Last error` but does not make the service degraded. The
 Collector card reads `Starting` during the startup grace period, and a scheduled
 backup status file with group or world write permission is named in
 `Cleanup error` (expected mode `0640`).
+
+When History is degraded, its card on the Admin page shows the same sentence.
+
+If `Cleanup waiting` stays set on **segmented** History, look at the scheduled
+FULL backup. Cleanup needs one that succeeded, contains History and is at most
+36 hours old (`HISTORY_SEGMENTED_BACKUP_MAX_AGE_SECONDS`), and it uses each
+backup once. Check on the admin **Backups** page that FULL backups run and
+include History, and that `SCHEDULED_BACKUP_STATUS_FILE` is set to the same
+file for History and for the backup job. Nothing is pruned until then, however
+long it takes, so the History folder keeps growing. After two cleanup intervals
+(two hours by default) health becomes `degraded`; restarts do not begin that
+time again. It clears with the first slow collection after a good FULL backup.
+The rest of this section is about History in a single file.
 
 If `Cleanup waiting` stays set, fix the backup first: read `Backup error`, check
 that the backup directory is writable by the history service and has free
