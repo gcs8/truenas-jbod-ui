@@ -347,6 +347,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_compose_runtime_readiness",
             "tests.test_container_contract",
             "tests.test_esxi_host_prep",
+            "tests.test_esxi_host_prep_limits",
             "tests.test_full_backup_benchmark",
             "tests.test_ghcr_release_contract",
             "tests.test_history_config_contract",

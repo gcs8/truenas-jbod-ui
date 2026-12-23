@@ -452,8 +452,9 @@ test("failed ESXi install refreshes packages before restoring controls", async (
       currentStagedEsxiHostPrepPackages: () => state.esxiHostPrep.staged_packages,
       elements: sparseElements({
         setupEsxiHostPrepInstallButton: installButton,
-        setupEsxiHostPrepResult: { textContent: "" },
       }),
+      ESXI_TRANSFER_TIMEOUT_MS: 900000,
+      showEsxiHostPrepOutcome: () => {},
       fetchJson: async () => {
         throw new Error("synthetic install failure");
       },
@@ -466,7 +467,6 @@ test("failed ESXi install refreshes packages before restoring controls", async (
         state.esxiHostPrep.staged_packages = [];
       },
       renderEsxiHostPrepPackages: () => {},
-      setBanner: () => {},
       state,
       syncEsxiHostPrepFields: () => {
         installButton.disabled = state.esxiHostPrep.staged_packages.length === 0;

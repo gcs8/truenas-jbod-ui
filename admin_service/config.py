@@ -85,6 +85,8 @@ def get_admin_settings() -> AdminSettings:
         )
         if raw_value is None:
             continue
+        if field_name == "host_prep_temp_dir" and not raw_value.strip():
+            continue  # Blank means the default, never the folder Admin runs in.
         if field_name in EXACT_TEXT_FIELDS:
             payload[field_name] = raw_value
         elif _field_is_text(field_name):

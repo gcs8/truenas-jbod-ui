@@ -9,6 +9,7 @@ import re
 import shlex
 import stat
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,7 +19,10 @@ from typing import Any, Callable, Iterator
 
 from app.config import SSHConfig
 from app.models.domain import ESXI_PACKAGE_TOKEN_PATTERN, ESXiHostPrepInstallRequest
-from app.services.ssh_probe import SSHCommandResult, SSHProbe, ssh_exception_result, ssh_failure_public_summary, ssh_failure_reason
+from app.services.ssh_probe import (
+    SSHCommandResult, SSHLocalFailure, SSHProbe, ssh_deadline, ssh_exception_result, ssh_failure_public_summary,
+    ssh_failure_reason,
+)
 
 
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
@@ -29,6 +33,13 @@ DEFAULT_MAX_STAGED_PACKAGES = 8
 DEFAULT_MAX_STAGED_BYTES = 2 * 1024 * 1024 * 1024
 STAGING_QUOTA_ERROR = "ESXi host-prep staging capacity is unavailable."
 STAGING_UPLOAD_WORKSPACE_PREFIX = "truenas-jbod-ui-host-prep-upload-"
+# The packages' own folder inside ADMIN_HOST_PREP_TEMP_DIR. Compose points TMPDIR at that
+# directory too, so backups and unfinished uploads lie beside it and never count as packages.
+PACKAGES_FOLDER = "esxi-packages"
+# admin.js waits this long plus eight host timeouts for an install (ESXI_TRANSFER_TIMEOUT_MS).
+MAX_TRANSFER_SECONDS = 15 * 60
+# All verification commands together, or one host timeout if that is longer.
+VERIFICATION_SECONDS = 120
 ALLOWED_UPLOAD_EXTENSIONS: dict[str, str] = {
     ".zip": "component_bundle",
     ".vib": "vib",
@@ -69,6 +80,10 @@ class HostPrepStagingQuotaError(ValueError):
     pass
 
 
+class HostPrepStagingLeftoverError(HostPrepStagingQuotaError):
+    """Something in the package folder is not a complete package of this service, so it can't be counted."""
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -78,6 +93,7 @@ class ESXiHostPrepService:
         self,
         staging_root: str,
         *,
+        work_root: str | None = None,
         stale_ttl_seconds: int = 24 * 60 * 60,
         max_staged_packages: int = DEFAULT_MAX_STAGED_PACKAGES,
         max_staged_bytes: int = DEFAULT_MAX_STAGED_BYTES,
@@ -91,6 +107,8 @@ class ESXiHostPrepService:
             raise ValueError("max_staged_bytes must be at least 1.")
         self._service_uid = os.geteuid()
         self.staging_root = Path(staging_root)
+        # Where uploads are written until they are complete packages. On the same filesystem.
+        self.work_root = Path(work_root) if work_root else self.staging_root
         self.staging_root.mkdir(parents=True, exist_ok=True)
         self.stale_ttl_seconds = stale_ttl_seconds
         self.max_staged_packages = max_staged_packages
@@ -101,11 +119,56 @@ class ESXiHostPrepService:
         self._pending_stage_reservations: dict[str, int] = {}
         self._staged_package_count = 0
         self._staged_bytes = 0
+        self._adopt_earlier_packages()
         try:
             self._staged_package_count, self._staged_bytes = self._scan_staged_usage_locked()
         except HostPrepStagingQuotaError:
             # Admission rescans and remains closed until every entry is safely accountable.
             pass
+
+    def _adopt_earlier_packages(self) -> None:
+        """Until v0.24.8 packages lay directly in the work folder. Move complete ones, leave the rest."""
+        if self.work_root == self.staging_root:
+            return
+        root_fd: int | None = None
+        try:
+            root_fd = os.open(self.work_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            root_stat = os.fstat(root_fd)
+            with os.scandir(root_fd) as entries:
+                names = [entry.name for entry in entries if PACKAGE_TOKEN_PATTERN.fullmatch(entry.name)]
+            for name in names[:MAX_ACCOUNTING_ENTRIES]:
+                try:
+                    if self._load_owned_package(root_fd, root_stat, name) is not None:
+                        os.rename(name, self.staging_root / name, src_dir_fd=root_fd)
+                except OSError as exc:
+                    logger.warning("Host-prep package was not moved error_type=%s", type(exc).__name__)
+        except OSError as exc:
+            logger.warning("Host-prep packages were not moved error_type=%s", type(exc).__name__)
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
+
+    def _remove_stale_uploads(self, cutoff: datetime) -> int:
+        """Uploads that a stopped Admin left unfinished. The name proves that they are this service's own."""
+        removed = 0
+        with os.scandir(self.work_root) as entries:
+            leftovers = [entry for entry in entries if entry.name.startswith(STAGING_UPLOAD_WORKSPACE_PREFIX)]
+        for entry in leftovers[:MAX_PRUNE_ENTRIES]:
+            info = entry.stat(follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != self._service_uid
+                or info.st_mtime > cutoff.timestamp()
+                or self._entry_has_pending_stage_reservation(entry.name)
+            ):
+                continue
+            with os.scandir(entry.path) as files:
+                for item in files:
+                    if item.is_file(follow_symlinks=False):
+                        os.unlink(item.path)
+            os.rmdir(entry.path)
+            removed += 1
+        return removed
 
     def prune_stale_packages(self, *, now: datetime | None = None) -> dict[str, int | bool]:
         summary: dict[str, int | bool] = {
@@ -167,6 +230,7 @@ class ESXiHostPrepService:
                             summary["failed"] = int(summary["failed"]) + 1
                         else:
                             summary["removed"] = int(summary["removed"]) + 1
+            summary["removed"] = int(summary["removed"]) + self._remove_stale_uploads(cutoff)
         except OSError:
             summary["failed"] = int(summary["failed"]) + 1
         finally:
@@ -524,12 +588,10 @@ class ESXiHostPrepService:
             ):
                 raise HostPrepStagingQuotaError(STAGING_QUOTA_ERROR)
 
-        package_dir = self.staging_root / token
-        package_path = package_dir / safe_filename
-        metadata_path = package_dir / "meta.json"
+        package_dir = self.work_root / f"{reservation.workspace_prefix}package"
         try:
             package_dir.mkdir(parents=False, exist_ok=False)
-            package_path.write_bytes(content)
+            (package_dir / safe_filename).write_bytes(content)
             metadata = {
                 "token": token,
                 "filename": safe_filename,
@@ -538,13 +600,15 @@ class ESXiHostPrepService:
                 "size_bytes": len(content),
                 "created_at": utcnow().isoformat(),
             }
-            metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            (package_dir / "meta.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            # Only a complete package gets among the packages, also when Admin stops in between.
+            package_dir = package_dir.rename(self.staging_root / token)
             loaded_package = self._load_package(package_dir)
             if loaded_package is None:
                 raise OSError("The staged package could not be verified after writing.")
             return loaded_package
         except BaseException:
-            self._cleanup_failed_stage(package_dir, package_path, metadata_path)
+            self._cleanup_failed_stage(package_dir, package_dir / safe_filename, package_dir / "meta.json")
             raise
 
     def _entry_has_pending_stage_reservation(self, entry_name: str) -> bool:
@@ -596,7 +660,7 @@ class ESXiHostPrepService:
                     except OSError as exc:
                         raise HostPrepStagingQuotaError(STAGING_QUOTA_ERROR) from exc
                     if package is None:
-                        raise HostPrepStagingQuotaError(STAGING_QUOTA_ERROR)
+                        raise HostPrepStagingLeftoverError(STAGING_QUOTA_ERROR)
                     package_count += 1
                     staged_bytes += package.size_bytes
             self._staged_package_count = package_count
@@ -697,7 +761,7 @@ class ESXiHostPrepService:
                 remote_cleanup_required = False
                 try:
                     operation = "upload_package"
-                    with client.open_sftp() as sftp:
+                    with ssh_deadline(client, MAX_TRANSFER_SECONDS), client.open_sftp() as sftp:
                         remote_cleanup_required = True
                         sftp.put(str(local_path), remote_path)
                     operation = "install_package"
@@ -725,13 +789,13 @@ class ESXiHostPrepService:
             detail = f"ESXi host preparation failed during {operation}: {ssh_failure_public_summary(failure)}."
             if operation == "upload_package":
                 detail += " The previous temp file was cleared before upload, so this was not a simple existing-file conflict."
-            elif isinstance(exc, TimeoutError):
+            elif isinstance(exc, TimeoutError) and operation != "connect":
                 detail += (f" Timed out while installing or verifying {filename} on ESXi host {payload.host} "
                            f"after {payload.timeout_seconds} seconds. ESXi package apply plus post-install "
                            "verification can take longer on some hosts; retry with a larger host-prep timeout.")
             raise ValueError(detail) from None
 
-        detail = self._build_install_detail(package, install_result, verification)
+        detail = self._build_install_detail(package, install_result, verification, payload.host)
         return {
             "ok": install_result.ok,
             "detail": detail,
@@ -827,18 +891,9 @@ class ESXiHostPrepService:
 
     @staticmethod
     def _run_remote_command(client: Any, command: str, timeout_seconds: int) -> SSHCommandResult:
-        stdin, stdout, stderr = client.exec_command(command, timeout=timeout_seconds)
-        stdin.close()
-        output = stdout.read().decode("utf-8", errors="replace")
-        error = stderr.read().decode("utf-8", errors="replace")
-        exit_code = stdout.channel.recv_exit_status()
-        return SSHCommandResult(
-            command=command,
-            ok=exit_code == 0,
-            stdout=output,
-            stderr=error,
-            exit_code=exit_code,
-        )
+        # The names appear in the log only; the connection is the caller's.
+        config = SSHConfig(enabled=True, host="the ESXi host", user="host-prep", timeout_seconds=max(1, int(timeout_seconds)))
+        return SSHProbe(config).run_on_client(client, command, timeout_seconds)
 
     def _run_verification_commands(self, client: Any, timeout_seconds: int) -> dict[str, Any]:
         command_map = {
@@ -860,10 +915,13 @@ class ESXiHostPrepService:
             "pcipassthru_list": "esxcli hardware pci pcipassthru list",
             "megaraid_pci": "lspci",
         }
-        raw_results = {
-            name: self._run_remote_command(client, command, timeout_seconds)
-            for name, command in command_map.items()
-        }
+        until = time.monotonic() + max(timeout_seconds, VERIFICATION_SECONDS)
+        raw_results = {}
+        for name, command in command_map.items():
+            remaining = min(timeout_seconds, until - time.monotonic())
+            raw_results[name] = self._run_remote_command(client, command, remaining) if remaining > 0 else (
+                SSHCommandResult(command=command, ok=False, local_failure=SSHLocalFailure("timeout"))
+            )
 
         def successful_stdout(name: str) -> str | None:
             result = raw_results[name]
@@ -1031,8 +1089,17 @@ class ESXiHostPrepService:
         package: dict[str, Any],
         install_result: SSHCommandResult,
         verification: dict[str, Any],
+        target: str = "the host",
     ) -> str:
         filename = str(package.get("filename") or "package")
+        if install_result.local_failure is not None:
+            # The command was sent, but its result was never read: the host may still be working on it.
+            listing = "vib" if package.get("extension") == ".vib" else "component"
+            return (
+                f"It is unknown whether {filename} was installed on {target} ({ssh_failure_public_summary(install_result)}). "
+                f"The install can still be running there. Check `esxcli software {listing} list` on the host "
+                "before you install it again."
+            )
         if not install_result.ok:
             return f"Uploaded {filename}, but the ESXi install command failed: {ssh_failure_public_summary(install_result)}"
         verification_summary = verification.get("summary") if isinstance(verification, dict) else {}
