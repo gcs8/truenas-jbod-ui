@@ -39,6 +39,7 @@ from app.route_support import (
 from app.router_inclusion import include_router_preserving_route_objects
 from app.routes import build_router
 from app.settings_reload import install_config_reload
+from app.services.backup_health import backup_status_available
 from app.services.mapping_store import (
     MappingDurabilityError,
     MappingReadBusy,
@@ -144,7 +145,9 @@ def create_app() -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
     app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
-    install_metrics(app, service_name="enclosure-ui", version=__version__)
+    install_metrics(
+        app, service_name="enclosure-ui", version=__version__, backup_availability=backup_status_available,
+    )
     install_perf_timing_middleware(app, startup_settings)
 
     include_router_preserving_route_objects(app, build_router())
