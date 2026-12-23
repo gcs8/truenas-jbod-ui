@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from history_service import work_folders
+from history_service import restore_remainders, work_folders
 from history_service.segment_catalog import activation_pending_path, path_entry_exists
 from history_service.startup import recovery_command
 
@@ -275,7 +275,9 @@ def _separate(kept: Path, target: Path) -> None:
 def _remove_named(folders: Iterable[Path], attempt_id: str, parts: Collection[str]) -> None:
     """Remove what one restore left next to its targets. Its ID is in every name."""
     for folder in folders:
-        for path in folder.glob(f".*{attempt_id}*"):
+        # A finished restore first moves what it deletes into a folder of its own.
+        retired = f"{restore_remainders.PREFIX}*/"
+        for path in [found for place in ("", retired) for found in folder.glob(f"{place}.*{attempt_id}*")]:
             if not any(part in path.name for part in parts):
                 continue
             try:
@@ -283,6 +285,8 @@ def _remove_named(folders: Iterable[Path], attempt_id: str, parts: Collection[st
                     shutil.rmtree(path)
                 else:
                     path.unlink()
+                if path.parent != folder:
+                    path.parent.rmdir()
             except OSError as error:
                 logger.warning("Could not remove %s, left by an interrupted restore: %s", path, error)
 
@@ -403,7 +407,7 @@ class RestoreMarker:
     def _discard_leftovers(self, attempt: Attempt) -> None:
         # The marker lies where others can write too. Only its ID is used, and
         # only next to this restore's own targets.
-        _remove_named({target.parent for target in self.targets}, attempt.id, (".previous-", ".restore-", ".next-"))
+        _remove_named({target.parent for target in self.targets}, attempt.id, (".previous-", ".restore-", ".next-", "-import-seal-"))
         if self.history in self.targets:
             for copy in self.history.parent.glob(f".history-replacement-*/.{self.history.name}.*.restore"):
                 with suppress(OSError):

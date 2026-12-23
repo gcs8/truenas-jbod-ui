@@ -302,6 +302,8 @@ class KilledRestoreTests(unittest.TestCase):
             for path in restore_marker.earlier_files([attempt]):
                 self.assertTrue(path.exists(), (step, path))
         for path in target.root.rglob("*.previous-*"):
+            if ".segmented-restore-retired-" in str(path):
+                continue  # The restore had finished and was deleting it.
             # Of two interrupted restores only the copy from before the first one counts.
             self.assertIn(str(path).split(".previous-")[0] + ".previous-", notices["admin"], step)
         if kind == "ordinary":
@@ -372,7 +374,7 @@ class KilledRestoreTests(unittest.TestCase):
         self.assertIsNotNone(self.killed(first, "ordinary", "history-directory-"))
         shutil.rmtree(self.base / "first", ignore_errors=True)
         shutil.copytree(first.root, self.base / "first")
-        for step in range(1, 100):
+        for step in range(1, 1000):
             shutil.rmtree(first.root)
             shutil.copytree(self.base / "first", first.root)
             name = self.killed(first, "ordinary", step)
