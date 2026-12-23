@@ -81,7 +81,8 @@ function redirectTarget(location, from) {
     return "an unreadable address";
   }
 }
-const isRedirect = (status) => status >= 300 && status < 400;
+// A 304 says that nothing has changed; it points nowhere.
+const isRedirect = (status) => status >= 300 && status < 400 && status !== 304;
 
 // origins: { ui: "http://host:port", history: ..., admin: ..., offline: ... }
 // `fixture` answers every admitted request (CI). `local` may answer a request
@@ -138,7 +139,7 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
         return route.abort();
       }
       const answer = { status, headers, body: await response.body() };
-      if (key && status < 400) cache.set(key, answer);
+      if (key && status < 300) cache.set(key, answer);
       return route.fulfill(answer);
     })().catch((error) => {
       let where = "?";

@@ -112,9 +112,11 @@ test("#1120 a redirect from a real system never reaches the browser or the cache
     assert.equal(gate.exitCode, 2);
     assert.match(gate.failures.join(), /blocked request: .* a redirect to/);
   }
-  const { stats, calls, send } = await liveTransport({ status: 200 });
-  await send("GET", "/");
-  assert.deepEqual([calls, stats.blocked], [["fetch maxRedirects 0", "fulfill 200"], []]);
+  for (const [route, status] of [["/", 200], ["/api/inventory", 304]]) { // a 304 is no redirect; it has no body to cache
+    const { stats, cache, calls, send } = await liveTransport({ status });
+    await send("GET", route);
+    assert.deepEqual([calls, stats.blocked, cache.entries.size], [["fetch maxRedirects 0", `fulfill ${status}`], [], 0]);
+  }
 });
 
 test("#1120 a WebSocket is closed on a real system and fails the run", async () => {
