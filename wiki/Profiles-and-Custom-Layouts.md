@@ -97,6 +97,12 @@ setting (`LAYOUT_SLOT_NUMBER_BASE`).
 Every platform prints these numbers, on the bays and in every message about
 them. Only the printed number follows this setting. Saved assignments, notes,
 locate lights and History belong to the bay's own position and never move.
+
+History of a moved disk also names its earlier bays. They get today's number only
+if the shelf is loaded, or if `enclosure_profiles` or the shelf's own ID names its
+layout. Otherwise they keep the number that was printed then. The system's default
+layout doesn't count, because a shelf can be detected with another one.
+
 These built-in layouts count from 1, like the chassis: the three Dell MD1280
 layouts, UNVR, UNVR Pro, UNVR-G2, UNVR-G2-Pro, ENVR and ENVR-Core.
 
