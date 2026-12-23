@@ -247,10 +247,6 @@
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
           if (state.data.available && els.status) {
-            // The last copy with something in it can't be used (#2075).
-            for (const problem of Array.isArray(payload.problems) ? payload.problems : []) {
-              els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(problem) }));
-            }
             // Why older copies stay (#1965). Not a problem, so no problem colour.
             for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
               els.status.append(" ", el("span", { text: scrubText(notice) }));
@@ -1144,7 +1140,7 @@
           state.cleanupPlan = plan;
           const body = scope.body();
           const guardedNote = plan.guarded
-            ? el("p", { className: "subtle", text: `${plan.guarded} more ${plan.guarded === 1 ? "is" : "are"} over a limit but can't go, because too few newer copies contain everything in ${plan.guarded === 1 ? "it" : "them"}.` })
+            ? el("p", { className: "subtle", text: `${plan.guarded} more ${plan.guarded === 1 ? "is" : "are"} over a limit but kept, because too few newer copies contain everything in ${plan.guarded === 1 ? "it" : "them"}.` })
             : null;
           if (!plan.items.length) {
             body?.replaceChildren(el("p", { text: plan.guarded ? "Nothing to clean up." : "Nothing to clean up. Every copy is within its limits." }), guardedNote || "");
@@ -1233,18 +1229,18 @@
           const one = downgraded === 1;
           const notes = [];
           if (downgraded) {
-            // "N of the copies meant to stay", so the count cannot read as a tally of kept copies.
-            notes.push(`${downgraded} of the copies meant to stay ${one ? "was" : "were"} damaged or not found and ${one ? "is" : "are"} now marked unverified.`);
+            // "N of the copies it kept", so the count cannot read as a tally of kept copies.
+            notes.push(`${downgraded} of the copies it kept failed the size and SHA-256 check and ${one ? "was" : "were"} marked unverified.`);
           }
           if (skipped) {
-            notes.push(`${skipped} planned ${skipped === 1 ? "deletion was" : "deletions were"} not carried out, because ${skipped === 1 ? "that copy can't go now or was" : "those copies can't go now or were"} not checked this time.`);
+            notes.push(`${skipped} planned ${skipped === 1 ? "deletion was" : "deletions were"} not carried out, because ${skipped === 1 ? "that copy is still needed or was" : "those copies are still needed or were"} not checked this time.`);
           }
           if (downgraded) {
             // Verify re-reads a copy and marks it verified again when it matches;
             // a new backup adds a good copy, after which older ones fall due again.
             notes.push(skipped
-              ? `Run Verify on the ${one ? "copy" : "copies"} marked unverified: if ${one ? "it passes" : "they pass"}, clean up again; if not, make a new backup that contains everything ${one ? "it" : "they"} had.`
-              : `Run Verify on the ${one ? "copy" : "copies"} marked unverified, or make a new backup that contains everything ${one ? "it" : "they"} had.`);
+              ? `Run Verify on the ${one ? "copy" : "copies"} marked unverified: if ${one ? "it passes" : "they pass"}, clean up again; if not, back up again to replace ${one ? "it" : "them"}.`
+              : `Run Verify on the ${one ? "copy" : "copies"} marked unverified, or back up again to replace ${one ? "it" : "them"}.`);
           }
           const text = [summary, ...notes].join(" ");
           showResult(text, stopped || notes.length ? "error" : "success");

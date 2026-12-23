@@ -57,7 +57,7 @@ from history_service.backup_archive.catalog import (
 from history_service.backup_archive.cron import CronSchedule
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES, open_document, read_document
 from history_service.backup_archive.errors import describe_error as _describe_error
-from history_service.backup_archive.contents import HISTORY_GROUP, known_contents
+from history_service.backup_archive.contents import GROUP_LABELS, HISTORY_GROUP, known_contents
 from history_service.backup_archive.journal import (
     SNAPSHOT_ERROR_PREFIX,
     ChangeJournal,
@@ -92,7 +92,6 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
-from history_service.backup_scheduler.notices import Copy, describe
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
@@ -585,9 +584,7 @@ class BackupScheduler:
             verified_full = self._validated_verified_full_receipt(persisted_receipt)
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
-            # The settings can have changed since it was written.
-            unusable = [what for what, _advice in self._describe_copies(with_plan=False)[0]]
-            if ("verified_full" in payload and verified_full is None) or payload.get("unusable", []) != unusable:
+            if "verified_full" in payload and verified_full is None:
                 # The shared receipt is consumed independently by history. Keep
                 # its on-disk view synchronized with the catalog during startup
                 # instead of merely rejecting stale evidence in memory.
@@ -635,7 +632,6 @@ class BackupScheduler:
             payload = {
                 "schema_version": STATUS_SCHEMA_VERSION,
                 "updated_at": _iso(self._clock()),
-                "unusable": [what for what, _advice in self._describe_copies(with_plan=False)[0]],
                 "classes": self._status["classes"],
                 "targets": {
                     target.target_id: {
@@ -1067,7 +1063,7 @@ class BackupScheduler:
         if verified:
             for artifact in missing:
                 with contextlib.suppress(CatalogError):
-                    self.catalog.mark_unverified(artifact.artifact_id, missing=True)
+                    self.catalog.mark_unverified(artifact.artifact_id)
                     downgraded = True
         if downgraded:
             self._write_status()
@@ -1350,76 +1346,50 @@ class BackupScheduler:
             }
         return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
 
-    def _local_finding(self, record: ArtifactRecord) -> str | None:
-        """``damaged`` or ``missing`` when a look at the local file already shows it."""
-        try:
-            metadata = os.lstat(self._local_path(record))
-        except FileNotFoundError:
-            return "missing"
-        except (OSError, ValueError):
-            return "unreadable"
-        return None if stat.S_ISREG(metadata.st_mode) and metadata.st_size == record.size else "damaged"
-
-    def _describe_copies(self, *, with_plan: bool) -> tuple[list[tuple[str, str]], list[str]]:
-        """What cannot be used and why older copies stay. The problems need no plan."""
-        with self._state_lock:
-            irreplaceable: set[str] = set()
-            if with_plan:
-                plan = self._manager().plan(self._clock())
-                irreplaceable = {item.record.artifact_id for item in (*plan.items, *plan.guarded) if item.irreplaceable}
-            claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
-            records = [record for record in self.catalog.list() if record.artifact_id not in claimed]
-            found = self.catalog.findings()
-            local = {r.artifact_id: self._local_finding(r) for r in records if r.location == LOCAL_LOCATION}
-            in_sight = None in local.values()
-
-            def state(record: ArtifactRecord) -> str:
-                seen, code = local.get(record.artifact_id), found.get(record.artifact_id, 0)
-                if record.verified and seen is None:
-                    return "good"
-                if code == 1 or code == 3:
-                    return "damaged"
-                if code > 3 and (seen is not None or record.location != LOCAL_LOCATION):
-                    return "missing" if code == 4 else "gone"
-                if seen == "damaged" or (seen == "missing" and in_sight):
-                    return seen
-                return "unsure"
-
-            copies = [
-                Copy(r, known_contents(r, self._meta.get(r.artifact_id, {})), state(r), r.artifact_id in irreplaceable)
-                for r in records
-            ]
+    def _notices(self) -> list[str]:
+        """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
-        return describe(copies, labels, {**{t.target_id: t.label for t in self.policy.targets}, **labels})
-
-    def _note_findings(self) -> None:
-        """Before the result of a clean-up is written: tell a missing copy from a place that is out of sight."""
-        found = self.catalog.findings()
-        records = self.catalog.list()
-        for record in records:
-            if record.location == LOCAL_LOCATION:
-                seen = self._local_finding(record)
-                if seen in ("damaged", "missing") or (seen is None and record.verified and record.artifact_id in found):
-                    self.catalog.note_finding(record.artifact_id, seen)
-        found = self.catalog.findings()
-        for location in {r.location for r in records if found.get(r.artifact_id) in (2, 3)}:
-            others = sorted((r for r in records if r.location == location and r.verified), key=lambda r: r.size)
-            try:
-                with self._resolver() as resolver:
-                    if not any(self._still_there(record, resolver) for record in others[:3]):
+        notices: list[str] = []
+        with self._state_lock:
+            plan = self._manager().plan(self._clock())
+            irreplaceable = {item.record.artifact_id for item in (*plan.items, *plan.guarded) if item.irreplaceable}
+            claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
+            for location, label in labels.items():
+                for backup_class, name in (("full", "full backup"), ("config", "settings backup")):
+                    records = [
+                        record
+                        for record in self.catalog.list(backup_class=backup_class, location=location)
+                        if record.artifact_id not in claimed
+                    ]
+                    contents = [known_contents(r, self._meta.get(r.artifact_id, {})) for r in records]
+                    if not records or contents[-1] is None:
                         continue
-            except Exception as exc:  # noqa: BLE001 - the place cannot be reached, so nothing is known
-                logger.info("Missing backup copies could not be confirmed (%s).", type(exc).__name__)
-                continue
-            for record in records:
-                if record.location == location:
-                    self.catalog.note_finding(record.artifact_id, "confirmed")
-
-    def _still_there(self, record: ArtifactRecord, resolver: Callable[[str], Any]) -> bool:
-        try:
-            return self._keeper_digest()(record, resolver(record.location)) == (record.size, record.sha256)
-        except (FileNotFoundError, KeeperCheckUnavailable):
-            return False
+                    missing = frozenset().union(*(groups for groups in contents if groups)) - contents[-1]
+                    if missing:
+                        names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
+                        notice = f"{label}: the newest {name} does not contain {names}."
+                        good = [(r, groups) for r, groups in zip(records, contents) if groups and r.verified]
+                        unsure = missing - frozenset().union(*(groups for _, groups in good))
+                        kept_for = (groups for r, groups in good if r.artifact_id in irreplaceable)
+                        # A pinned or unverified newest copy replaces nothing, whatever it contains.
+                        counts = records[-1].verified and not records[-1].preserved
+                        if unsure:
+                            # Damaged, missing, unreadable or not checked yet: the catalogue does not say which (#2075).
+                            names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(unsure))
+                            notice += (
+                                f" No older copy known to contain {names} passed its last check. "
+                                "If one is still there, run Verify on it."
+                            )
+                        elif counts and missing <= frozenset().union(*kept_for):
+                            notice += " Older copies that do are kept for that reason."
+                        notices.append(notice)
+            stay = plan.irreplaceable
+        if stay:
+            notices.append(
+                f"{stay} older {'copy stays' if stay == 1 else 'copies stay'} listed because newer ones "
+                f"are not known to contain everything {'it' if stay == 1 else 'they'} had."
+            )
+        return notices
 
     def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
         return LifecycleManager(
@@ -1530,7 +1500,6 @@ class BackupScheduler:
         }
 
     def _record_grooming_result(self, result: Any, *, retry_fulls: bool = True) -> None:
-        self._note_findings()
         with self._state_lock:
             for item in (*result.deleted, *result.already_missing):
                 self._meta.pop(item.record.artifact_id, None)
@@ -1549,10 +1518,10 @@ class BackupScheduler:
         if count:
             # #1188: a kept copy failed its payload check; say so even when the
             # replanned run otherwise completed.
-            # "N of the copies meant to stay", so the count cannot read as a tally of kept copies.
+            # "N of the copies it kept", so the count cannot read as a tally of kept copies.
             note = (
-                f"{count} of the copies meant to stay {'was' if count == 1 else 'were'} damaged or not found "
-                f"and {'is' if count == 1 else 'are'} now marked unverified."
+                f"{count} of the copies it kept failed the size and SHA-256 "
+                f"check and {'was' if count == 1 else 'were'} marked unverified."
             )
             detail = note if detail is None else f"{detail} {note}"
         if downgraded:
@@ -1756,7 +1725,6 @@ class BackupScheduler:
                 pending = 0
         config = self.policy.config
         full = self.policy.full
-        problems, notices = self._describe_copies(with_plan=True)
         return {
             "available": True,
             "detail": (
@@ -1802,8 +1770,7 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
-            "problems": [f"{what} {advice}" for what, advice in problems],
-            "notices": notices,
+            "notices": self._notices(),
             "grooming": grooming,
         }
 
@@ -1978,7 +1945,7 @@ class BackupScheduler:
         except ArtifactNotFoundError as exc:
             if record.location != LOCAL_LOCATION:
                 raise
-            updated = self.catalog.mark_unverified(artifact_id, missing=True)
+            updated = self.catalog.mark_unverified(artifact_id)
             outcome = "mismatch"
             detail = str(exc)
         except Exception as exc:  # noqa: BLE001 - e.g. target unreachable; state unknown, keep flag

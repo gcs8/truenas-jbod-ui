@@ -369,9 +369,9 @@ class SchedulerKeeperCheckTests(SchedulerTestBase):
 
         scheduler = self.make({"full": {"enabled": True}})
         for count, expected in (
-            # "N of the copies meant to stay", so the count cannot read as a tally of kept copies.
-            (1, "1 of the copies meant to stay was damaged or not found and is now marked unverified."),
-            (3, "3 of the copies meant to stay were damaged or not found and are now marked unverified."),
+            # "N of the copies it kept", so the count cannot read as a tally of kept copies.
+            (1, "1 of the copies it kept failed the size and SHA-256 check and was marked unverified."),
+            (3, "3 of the copies it kept failed the size and SHA-256 check and were marked unverified."),
         ):
             with self.subTest(count=count):
                 result = SimpleNamespace(
@@ -1289,7 +1289,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
             self.survivors(scheduler, [mapping, config])
         self.assertEqual(len(scheduler._metadata_snapshot()), 4)
         lacks = "the newest full backup does not contain Mappings. Older copies that do are kept for that reason."
-        stays = "2 older copies stay because newer ones are not known to contain everything in them."
+        stays = "2 older copies stay listed because newer ones are not known to contain everything they had."
         self.assertEqual(scheduler.library()["notices"], [f"Local: {lacks}", f"Office NAS: {lacks}", stays])
         self.assertEqual(backup_archive_problems(self._paths.status_file), [])
         scheduler.close()
@@ -1297,7 +1297,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
         newest = self.night(local, "mapping_file")
         self.survivors(local, [mapping, newest], locations=("local",))
         self.assertEqual(local.library()["notices"], [f"Local: {lacks}", stays.replace(
-            "2 older copies stay", "1 older copy stays").replace("in them", "in it")])
+            "2 older copies stay", "1 older copy stays").replace("they had", "it had")])
         complete = self.night(local)
         self.survivors(local, [complete], locations=("local",))
         self.assertEqual(local.library()["notices"], [])
@@ -1319,13 +1319,11 @@ class CoverageSchedulerTests(SchedulerTestBase):
         for kind, names in old.items():
             self.survivors(scheduler, names, kind=kind)
         notices = scheduler.library()["notices"]
-        self.assertEqual([n.split(" does not contain Mappings. Older")[0] for n in notices[:-2]], [
+        self.assertEqual([n.split(" does not contain Mappings. Older")[0] for n in notices[:-1]], [
             f"{place}: the newest {name}" for place in ("Local", "Office NAS") for name in ("full backup", "settings backup")
         ])
-        self.assertEqual(notices.pop(), "1 damaged or missing copy is still listed because newer ones "
-                                        "are not known to contain everything it had.")
         self.assertEqual(
-            notices[-1], "7 older copies stay because newer ones are not known to contain everything in them."
+            notices[-1], "8 older copies stay listed because newer ones are not known to contain everything they had."
         )
         # Only a pinned copy still has it: that one stays because of the pin.
         for record in scheduler.catalog.list():
@@ -1386,7 +1384,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
         path.write_bytes(b"X" * path.stat().st_size)
         self.assertEqual(scheduler.apply(scheduler.plan()[0]).deleted, ())
         finding = scheduler.library()["grooming"]
-        self.assertIn("1 of the copies meant to stay", finding["detail"])
+        self.assertIn("1 of the copies it kept failed", finding["detail"])
         for hours in (1, 5, 17):
             self.now += timedelta(hours=hours)
             scheduler.run_now("config")
@@ -1405,6 +1403,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
     def test_the_notice_gives_the_reason_only_when_it_is_the_reason(self):
         lacks = "Office NAS: the newest full backup does not contain "
         reason = " Older copies that do are kept for that reason."
+        failed = " No older copy known to contain {} passed its last check. If one is still there, run Verify on it."
         # What each night lacks, oldest first; "^" pins that copy afterwards.
         m, h = "mapping_file", "history_db"
         for label, keep, nights, expected in (
@@ -1415,210 +1414,28 @@ class CoverageSchedulerTests(SchedulerTestBase):
             ("one of two parts only in a pinned copy", 1, (f"^{m}", h, f"{m} {h}"), "History, Mappings."),
             ("both parts in ordinary copies", 1, (m, h, f"{m} {h}"), "History, Mappings." + reason),
             ("the newest is pinned", 1, ("", h, f"^{m}"), "Mappings."),
+            # "!" marks a copy that did not pass its last check, for whatever reason (#2075).
+            ("the last one did not pass", 1, ("!", h), "History." + failed.format("History")),
+            ("it is pinned as well", 1, ("!^", h), "History." + failed.format("History")),
+            ("one of two did not pass", 2, ("", "!", h, h), "History." + reason),
+            ("the good one is pinned", 1, ("^", "!", h), "History."),
+            ("one part passed, one did not", 1, (f"!{m}", h, f"{m} {h}"), "History, Mappings." + failed.format("History")),
         ):
             with self.subTest(label):
                 shutil.rmtree(self._paths.state_dir, ignore_errors=True)
                 rule = {"enabled": True, "local_keep": 9} | ({"remote_keep": keep} if keep else {})
                 scheduler = self.make({"full": rule, "targets": [TARGET]})
                 for night in nights:
-                    self.night(scheduler, *night.strip("^").split())
+                    self.night(scheduler, *night.strip("^!").split())
                     if "^" in night:
                         newest = scheduler.catalog.list(backup_class="full", location="nas")[-1]
                         scheduler.preserve(newest.artifact_id, reason="hold", actor="test")
+                for night, record in zip(nights, scheduler.catalog.list(backup_class="full", location="nas")):
+                    if "!" in night:
+                        scheduler.catalog.mark_unverified(record.artifact_id)
                 notices = [n for n in scheduler.library()["notices"] if n.startswith("Office NAS")]
                 self.assertEqual(notices, [lacks + expected])
                 scheduler.close()
-
-    def test_the_last_copy_with_something_is_never_called_kept_when_it_cannot_be_used(self):
-        """#2075: what the page and /healthz say in each state of the last copies with History."""
-        from app.services.backup_health import backup_archive_problems
-
-        lacks = "{}: the newest full backup does not contain History."
-        kept = lacks + " Older copies that do are kept for that reason"
-        lost = "{}: the last full backup with History can't be used. It was {} when last checked."
-        local, nas = "Local", "Office NAS"
-        stays = "{} because newer ones are not known to contain everything in {}."
-        one, two = stays.format("1 older copy stays", "it"), stays.format("2 older copies stay", "them")
-        unsure = ", but it is not known whether all of them can be used."
-        elsewhere = " A copy that passed its last check is in: {} (full backup)."
-
-        def path(place, index=0):
-            root = self._paths.local_dir if place == "local" else self.remote_root / place
-            return root / self.scheduler.catalog.list(backup_class="full", location=place)[index].name
-
-        def record(place, index=0):
-            return self.scheduler.catalog.list(backup_class="full", location=place)[index]
-
-        def rot(place, index=0):
-            path(place, index).write_bytes(b"X" * record(place, index).size)
-            self.scheduler.catalog.mark_unverified(record(place, index).artifact_id)
-
-        def shorten(place):
-            path(place).write_bytes(b"X")
-
-        def unread(place):
-            self.scheduler.catalog._connection.execute(
-                "UPDATE artifacts SET verified = 0 WHERE artifact_id = ?", (record(place).artifact_id,))
-
-        def lose(place):
-            unread(place)
-            path(place).unlink()
-
-        def out_of_sight(place):
-            unread(place)
-            root = self.remote_root / place
-            root.rename(self.root / "offline")
-            root.mkdir()
-
-        def pin(place):
-            self.scheduler.preserve(record(place).artifact_id, reason="hold", actor="test")
-
-        def retire(_place):
-            self.scheduler.close()
-            self.targets = []
-
-        # Steps after one good FULL (twice where it says so), then two nights without History, then more steps
-        # and a clean-up. Expected: /healthz, and what else the page says.
-        for label, places, before, after, health, notices in (
-            ("both good", "local nas", [], [], [], [kept.format(local) + ".", kept.format(nas) + ".", two]),
-            ("damaged", "local", [(rot, "local")], [], [lost.format(local, "damaged")], []),
-            ("damaged remotely", "nas", [(rot, "nas"), (rot, "local")], [],
-             [lost.format(local, "damaged"), lost.format(nas, "damaged")], []),
-            ("one place damaged, one fine", "local nas", [(rot, "nas")], [], [],
-             [kept.format(local) + ".", lost.format(nas, "damaged") + elsewhere.format(local), one]),
-            ("the fine place is switched off", "local nas", [(rot, "local")], [(retire, "nas")], [],
-             [lost.format(local, "damaged") + elsewhere.format("nas")]),
-            ("wrong size, seen without a read", "local", [(shorten, "local")], [], [lost.format(local, "damaged")], []),
-            ("missing", "local", [(lose, "local")], [], [lost.format(local, "missing")], []),
-            ("missing remotely", "nas", [(lose, "nas"), (rot, "local")], [],
-             [lost.format(local, "damaged"), lost.format(nas, "missing")], []),
-            ("missing but marked as good", "local", [], [(lambda place: path(place).unlink(), "local")],
-             [lost.format(local, "missing")], []),
-            ("not checked yet", "local", [], [(unread, "local")], [], None),
-            ("place out of sight", "local nas", [(rot, "local")], [(out_of_sight, "nas")], None, None),
-            ("two, one damaged", "local local", [(rot, "local")], [], [],
-             [kept.format(local) + ".", one]),
-            ("two, both damaged", "local local", [(rot, "local"), (lambda p: rot(p, 1), "local")], [],
-             ["Local: the last 2 full backups with History can't be used. They were damaged when last checked."], []),
-            ("damaged and pinned", "local", [(rot, "local"), (pin, "local")], [], [lost.format(local, "damaged")], []),
-            ("good and pinned", "local", [(pin, "local")], [], [], [lacks.format(local)]),
-            ("damaged, then removed by a person", "local", [(rot, "local")], [(lambda p: path(p).unlink(), "local")], [], []),
-            ("damaged and pinned, then removed", "local", [(rot, "local"), (pin, "local")],
-             [(lambda p: path(p).unlink(), "local")], [], []),
-            ("removed remotely", "nas", [(rot, "nas"), (rot, "local")],
-             [(lambda p: path(p).unlink(), "nas"), (lambda p: path(p).unlink(), "local")], [], []),
-        ):
-            with self.subTest(label):
-                for folder in (self._paths.state_dir, self._paths.local_dir, self.remote_root, self.root / "offline"):
-                    shutil.rmtree(folder, ignore_errors=True)
-                self._paths.status_file.unlink(missing_ok=True)
-                self.targets = [TARGET] if "nas" in places else []
-                keep = {"enabled": True, "local_keep": 1, "remote_keep": 1}
-
-                def start(keep=keep):
-                    self.scheduler = self.make({"full": keep, "targets": self.targets})
-
-                keep["local_keep"] = 2 if places == "local local" else 1
-                start()
-                for _ in range(keep["local_keep"]):
-                    self.night(self.scheduler)
-                for step, place in before:
-                    step(place)
-                for _ in range(keep["local_keep"] + 1):
-                    self.night(self.scheduler, "history_db")
-                for step, place in after:
-                    step(place)
-                    if step is retire:
-                        start()
-                before_plan = self.scheduler.plan()[2]
-                self.scheduler._note_findings()
-                self.assertEqual(self.scheduler.plan()[2].items, before_plan.items, "only for display")
-                self.scheduler._groom_locked()
-                page = self.scheduler.library()
-                found = [text for text in backup_archive_problems(self._paths.status_file) if "grooming" not in text]
-                if health is not None:
-                    self.assertEqual(found, health)
-                    self.assertEqual([text.partition(" Find out")[0] for text in page["problems"]], health)
-                if notices is not None:
-                    self.assertEqual(page["notices"], notices)
-                if label == "not checked yet":
-                    # The clean-up reads it. Before that, only what is known is said.
-                    self.assertEqual(page["notices"], [kept.format(local) + ".", one])
-                    unread("local")
-                    self.assertEqual(self.scheduler.library()["notices"][0], kept.format(local) + unsure)
-                    self.assertEqual(self.scheduler.library()["problems"], [])
-                if label == "place out of sight":
-                    self.assertEqual(page["problems"], [])
-                    self.assertEqual(found, [])
-                    self.assertIn("It is not known whether the copy in Office NAS (full backup) can be used.", page["notices"][0])
-                    self.assertEqual(page["notices"][1], kept.format(nas) + unsure)
-                    shutil.rmtree(self.remote_root / "nas")
-                    (self.root / "offline").rename(self.remote_root / "nas")
-                    self.scheduler._groom_locked()
-                    self.assertEqual(self.scheduler.library()["notices"][1], kept.format(nas) + ".")
-                # A new backup with History ends every one of these.
-                self.night(self.scheduler)
-                self.assertEqual(backup_archive_problems(self._paths.status_file), [])
-                self.assertEqual(self.scheduler.library()["problems"], [])
-                self.scheduler.close()
-
-    def test_a_local_folder_out_of_sight_and_a_changed_target_list_make_no_false_report(self):
-        from app.services.backup_health import backup_archive_problems
-
-        keep = {"enabled": True, "local_keep": 1, "remote_keep": 1}
-        scheduler = self.make({"full": keep, "targets": [TARGET]})
-        self.night(scheduler)
-        self.night(scheduler, "history_db")
-        for path in (self.remote_root / "nas" / "full").glob("*0001*"):
-            path.unlink()
-        self._paths.local_dir.rename(self.root / "offline")
-        (self._paths.local_dir / "full").mkdir(parents=True)
-        # Not one local file is there, so the drive is probably just not mounted.
-        scheduler._groom_locked()
-        self.assertEqual(scheduler.library()["problems"], [])
-        self.assertIn("whether all of them can be used", scheduler.library()["notices"][0])
-        shutil.rmtree(self._paths.local_dir)
-        (self.root / "offline").rename(self._paths.local_dir)
-        # Now both copies with History are known to be gone or damaged.
-        for record in scheduler.catalog.list(backup_class="full"):
-            if "history_db" in record.contents:
-                scheduler.catalog.mark_unverified(record.artifact_id)
-        scheduler._groom_locked()
-        [local, nas] = backup_archive_problems(self._paths.status_file)
-        self.assertTrue(local.startswith("Local: the last") and nas.startswith("Office NAS: the last"))
-        scheduler.close()
-        # The start already drops a place that is not used any more.
-        self.make({"full": keep})
-        self.assertEqual(backup_archive_problems(self._paths.status_file), [local])
-
-    def test_an_older_catalogue_row_is_described_by_what_is_known(self):
-        from history_service.backup_scheduler.notices import Copy, describe
-        from tests.test_backup_archive_lifecycle import make_record
-
-        config, both = frozenset({"config_file"}), frozenset({"config_file", "history_db"})
-
-        def copy(index, contents, state, old=False, stays=False):
-            made = dataclasses.replace(make_record(index, backup_class="full"), contents=None if old else contents)
-            return Copy(made, contents, state, stays)
-
-        lost = "Local: the last full backup with History can't be used. It was damaged when last checked."
-        listed = ("1 damaged or missing copy is still listed because newer ones are not known to contain "
-                  "everything it had.")
-        for label, copies, problems, notices in (
-            ("newest is an old row", [copy(2, both, "damaged"), copy(1, config, "good", old=True)], [],
-             [f"{lost} It is not known whether newer backups contain it."]),
-            ("newest is unknown", [copy(2, both, "damaged"), copy(1, None, "good", old=True)], [],
-             [f"{lost.replace('with History', 'known to contain Config, History')} It is not known whether newer backups contain it."]),
-            ("newest is an old row, older one good", [copy(2, both, "good"), copy(1, config, "good", old=True)], [],
-             ["Local: the newest full backup is not known to contain History."]),
-            ("damaged one is an old row", [copy(2, both, "damaged", old=True), copy(1, config, "good")], [lost], []),
-            ("the good one is pinned", [copy(3, both, "damaged", stays=True), copy(2, both, "good"), copy(1, config, "good")], [],
-             ["Local: the newest full backup does not contain History.", listed]),
-            ("damaged one is unknown", [copy(2, None, "damaged", old=True, stays=True), copy(1, config, "good")], [], [listed]),
-        ):
-            with self.subTest(label):
-                found, said = describe(copies, {"local": "Local"}, {})
-                self.assertEqual(([what for what, _advice in found], said), (problems, notices))
 
     def test_ordinary_limits_leave_no_notice(self):
         for policy in (self.policy(2), {"full": {"enabled": True, "local_keep": 2, "remote_max_age_days": 1},

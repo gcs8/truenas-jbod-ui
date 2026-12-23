@@ -47,8 +47,6 @@ _LOCATION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_TEXT = 512
 _MAX_CHANGE_IDS = 10_000
-# ``check_failed`` when a copy is not found; see ``failed_checks``.
-_NOT_FOUND = "CASE WHEN check_failed IS NULL THEN 2 WHEN ABS(check_failed) = 1 THEN 3 ELSE ABS(check_failed) END"
 
 _SCHEMA = (
     """
@@ -349,40 +347,18 @@ class ArtifactCatalog:
             ))
 
     def failed_checks(self) -> set[str]:
-        """Unverified copies whose last read found them damaged or missing, not just unreadable.
-
-        ``check_failed`` says more, for the Backups page only (#2075): 1 damaged,
-        2 not found, 3 damaged and later not found. 4 and 5 are 2 and 3 once
-        another copy in the same place was read, so the place is not just out of
-        sight. Negative while a new read is under way.
-        """
+        """Unverified copies whose last read found them damaged or missing, not just unreadable."""
         with self._lock:
             return {row[0] for row in self._connection.execute(
-                "SELECT artifact_id FROM artifacts WHERE verified = 0 AND check_failed > 0"
+                "SELECT artifact_id FROM artifacts WHERE verified = 0 AND check_failed = 1"
             )}
-
-    def findings(self) -> dict[str, int]:
-        """``check_failed`` of every copy that has one."""
-        with self._lock:
-            return dict(self._connection.execute(
-                "SELECT artifact_id, check_failed FROM artifacts WHERE check_failed IS NOT NULL"
-            ).fetchall())
-
-    def note_finding(self, artifact_id: str, finding: str | None) -> None:
-        """Note ``damaged``, ``missing``, ``confirmed`` or None, for display. Changes nothing clean-up decides by."""
-        value = {
-            None: "NULL", "damaged": "1", "missing": _NOT_FOUND,
-            "confirmed": "CASE check_failed WHEN 2 THEN 4 WHEN 3 THEN 5 ELSE check_failed END",
-        }[finding]
-        with self._write() as connection:
-            connection.execute(f"UPDATE artifacts SET check_failed = {value} WHERE artifact_id = ?", (artifact_id,))
 
     def record_probe(self, artifact_id: str) -> None:
         """Note that a read is starting; until it ends, nothing is known about the copy."""
         # Logical time keeps retries fair across restarts and wall-clock changes.
         with self._write() as connection:
             connection.execute(
-                "UPDATE artifacts SET check_failed = -ABS(check_failed), "
+                "UPDATE artifacts SET check_failed = NULL, "
                 "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) WHERE artifact_id = ?", (artifact_id,)
             )
 
@@ -619,7 +595,7 @@ class ArtifactCatalog:
             record = self._record_for_id(connection, artifact_id)
         return record
 
-    def mark_unverified(self, artifact_id: str, *, missing: bool = False) -> ArtifactRecord:
+    def mark_unverified(self, artifact_id: str) -> ArtifactRecord:
         """Record a failed readback: clear the copy's ``verified`` catalogue flag.
 
         It stops being the protected newest copy that passed its last completed
@@ -630,7 +606,7 @@ class ArtifactCatalog:
             self._require_unclaimed(connection, artifact_id, "marked unverified")
             if (
                 connection.execute(
-                    f"UPDATE artifacts SET verified = 0, verified_at = NULL, check_failed = {_NOT_FOUND if missing else 1}, "
+                    "UPDATE artifacts SET verified = 0, verified_at = NULL, check_failed = 1, "
                     "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) "
                     "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
                     (artifact_id,),

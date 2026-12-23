@@ -475,11 +475,8 @@ class LifecycleManager:
         missing = [r for r, read in reads if read == _MISSING]
         if any(read == _MATCH for _, read in reads):
             # Something here is readable, so these are gone and not just out of sight.
-            run.downgraded.extend(self.catalog.mark_unverified(r.artifact_id, missing=True) for r in missing)
+            run.downgraded.extend(self.catalog.mark_unverified(r.artifact_id) for r in missing)
             missing = []
-            for record in self._group(rule):
-                if run.reads.get(record.artifact_id) == _MISSING:
-                    self.catalog.note_finding(record.artifact_id, "confirmed")
         unread = [read for _, read in reads if read not in (_MATCH, _MISMATCH, _MISSING)]
         if unread or missing or waiting:
             reason = unread[0] if unread else KEEPER_ALL_MISSING if missing else KEEPER_BUDGET_EXHAUSTED
@@ -535,7 +532,7 @@ class LifecycleManager:
         except FileNotFoundError:
             run.reads[artifact_id] = _MISSING
             if not record.verified:
-                self.catalog.mark_unverified(artifact_id, missing=True)
+                self.catalog.mark_unverified(artifact_id)
         except (ConnectionError, TimeoutError):
             raise
         except KeeperCheckUnavailable as exc:
