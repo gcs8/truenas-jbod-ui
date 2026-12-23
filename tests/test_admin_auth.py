@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
 import os
 import re
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -15,7 +17,8 @@ import yaml
 from pydantic import SecretStr, ValidationError
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
-from starlette.responses import Response
+from starlette.background import BackgroundTask
+from starlette.responses import Response, StreamingResponse
 
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN
@@ -217,6 +220,90 @@ class AdminManagedConfigTests(unittest.TestCase):
         # Nothing was turned on: a save whose own folder is writable must go on working.
         with patch.dict(os.environ, {"PATH_PROFILE_FILE": str(self.data / "profiles.yaml")}):
             self.assertEqual(self.send(app, "POST profiles", layout)[0], 200)
+
+    def test_other_file_errors_reach_the_log_and_the_client_as_without_this_feature(self) -> None:
+        def fail(error: OSError) -> None:
+            raise error
+
+        def broken_download(error: OSError) -> StreamingResponse:
+            def chunks():
+                yield b"first part"
+                raise error
+            return StreamingResponse(chunks())
+
+        denied = PermissionError(errno.EACCES, "denied", str(self.config / "config.yaml"))
+        dropped = ConnectionResetError("client went away")
+
+        async def broken_file(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            fail(dropped)
+
+        async def raise_before(scope, receive, send):
+            fail(denied)
+
+        async def disk_full(scope, receive, send):
+            raise OSError(errno.ENOSPC, "full", str(self.config / "config.yaml"))
+
+        cases = {
+            "file breaks off": (
+                "GET backups/example/download", lambda: broken_file, ("ConnectionResetError", 200)),
+            "stream breaks off": (
+                "GET backups/example/download", lambda: broken_download(dropped), ("ConnectionResetError", 200)),
+            "stream breaks off in a settings action": (
+                "POST profiles", lambda: broken_download(denied), ("PermissionError", 200)),
+            "cleanup after the answer": (
+                "POST profiles", lambda: Response(b"done", background=BackgroundTask(fail, denied)),
+                ("PermissionError", 200)),
+            "disk full": ("POST profiles", lambda: disk_full, ("NoneType", 500)),
+            "refused, but not a settings action": ("POST backups/run", lambda: raise_before, ("NoneType", 500)),
+        }
+
+        def outcome(action: str, answer, unchanged: bool):
+            with patch("admin_service.main.install_managed_config") if unchanged else nullcontext():
+                app = self.make_app()
+            for route in app.routes:
+                if isinstance(route, APIRoute):
+                    route.app = answer()
+            method, path = action.split()
+            sent: list[dict[str, Any]] = []
+
+            asked = False
+
+            async def receive():
+                nonlocal asked
+                if asked:  # The client says nothing more.
+                    await asyncio.Event().wait()
+                asked = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
+                "path": f"/api/admin/{path}", "raw_path": b"", "query_string": b"", "client": ("127.0.0.1", 1),
+                "server": ("admin.example.test", 8082),
+                "headers": [(b"host", b"admin.example.test"), (b"origin", ADMIN_TEST_PUBLIC_ORIGIN.encode())],
+            }
+            raised = None
+            with self.assertLogs(level="WARNING") as logs:
+                try:
+                    asyncio.run(app(scope, receive, send))
+                except Exception as exc:
+                    raised = exc
+            lines = [(line.name, line.levelname, re.sub(r"[0-9a-f]{32}", "ID", line.getMessage()),
+                      line.exc_info[0] if line.exc_info else None) for line in logs.records]
+            body = b"".join(message.get("body", b"") for message in sent)
+            return type(raised), str(raised), lines, [m.get("status") for m in sent], re.sub(rb"[0-9a-f]{32}", b"ID", body)
+
+        with patch("admin_service.managed_config._folder_refuses_writes", return_value=True):
+            for name, (action, answer, expected) in cases.items():
+                with self.subTest(name):
+                    usual = outcome(action, answer, unchanged=True)
+                    self.assertEqual((usual[0].__name__, usual[3][0]), expected)
+                    self.assertEqual(outcome(action, answer, unchanged=False), usual)
+            # The same refusal before the answer, from a settings action, is the one that is explained.
+            self.assertEqual(outcome("POST profiles", lambda: raise_before, unchanged=False)[3][0], 409)
 
     def test_the_page_says_why_and_offers_no_change(self) -> None:
         def page(app) -> str:

@@ -13,8 +13,8 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
 from starlette.routing import Match
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from admin_service.config import AdminSettings
 from admin_service.route_support import admin_error_response
@@ -71,27 +71,52 @@ def _managed_detail(request: Request) -> str | None:
     return None
 
 
-async def _explain_refused_save(request: Request, exc: OSError) -> JSONResponse:
+def _refused_save_detail(request: Request, exc: OSError) -> str | None:
     if exc.errno in _NOT_WRITABLE and exc.filename and _action(request) in SETTINGS_ACTIONS | RECORDING_ACTIONS:
         folder = Path(os.fsdecode(exc.filename)).parent
         if _folder_refuses_writes(folder):
-            return admin_error_response(
+            return (
                 f"Admin cannot write to {folder}, so this was not saved. Make that folder writable for Admin, "
-                "or make the change where the settings are managed.",
-                409,
-                code="config_managed",
+                "or make the change where the settings are managed."
             )
-    raise exc
+    return None
+
+
+class ManagedConfigMiddleware:
+    """Refuse managed changes, and explain a save that the settings folder rejects.
+
+    Not an exception handler for ``OSError``: Starlette would then replace every
+    ``OSError`` raised after an answer has begun, for example by a download that
+    breaks off. Here such an error passes through as it is.
+    """
+
+    def __init__(self, app: ASGIApp, managed: bool) -> None:
+        self.app = app
+        self.managed = managed
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        if self.managed and (detail := _managed_detail(request)):
+            await admin_error_response(detail, 409, code="config_managed")(scope, receive, send)
+            return
+        started = False
+
+        async def watch_start(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, watch_start)
+        except OSError as exc:
+            if started or not (detail := _refused_save_detail(request, exc)):
+                raise
+            await admin_error_response(detail, 409, code="config_managed")(scope, receive, send)
 
 
 def install_managed_config(app: FastAPI, settings: AdminSettings) -> None:
     """Call this before the sign-in middleware is added, so that sign-in still comes first."""
-    app.add_exception_handler(OSError, _explain_refused_save)
-    if not settings.config_managed:
-        return
-
-    @app.middleware("http")
-    async def refuse_managed_changes(request: Request, call_next):
-        if detail := _managed_detail(request):
-            return admin_error_response(detail, 409, code="config_managed")
-        return await call_next(request)
+    app.add_middleware(ManagedConfigMiddleware, managed=settings.config_managed)

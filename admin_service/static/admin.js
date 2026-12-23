@@ -7590,7 +7590,7 @@
       elements.backupExportResult.textContent = "Preparing backup bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
@@ -7669,7 +7669,7 @@
       elements.debugExportResult.textContent = "Preparing debug bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
