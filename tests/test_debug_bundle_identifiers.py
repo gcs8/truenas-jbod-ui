@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import random
 import re
 import shutil
 import sqlite3
@@ -12,6 +13,7 @@ import tempfile
 import typing
 import unittest
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import yaml
@@ -148,6 +150,11 @@ def history_schema(connection: sqlite3.Connection) -> dict[str, dict[str, str]]:
     }
 
 
+def scrubbed(scrubber: DebugScrubber, *payloads: typing.Any) -> list[typing.Any]:
+    """As in an export: every source is read before the first alias is given."""
+    return [scrubber.sweep(payload) for payload in [scrubber.scrub_payload(payload) for payload in payloads]]
+
+
 class Planter:
     """Puts its own made-up value in every disk field, and one of those values in every other text."""
 
@@ -156,9 +163,12 @@ class Planter:
         self.raw: list[str] = []
         self.mention = 0
 
-    def value(self) -> str:
+    def value(self, field: str = "") -> str:
         self.count += 1
         # Serial number, WWN and UUID shapes in turn. None is written out here, so none looks real.
+        # A serial number has no other spelling, so its fields get no value with separators.
+        while field in {"serial", "serials"} and self.count % 3:
+            self.count += 1
         text = (
             f"SYN{self.count:04d}QX{self.count:04d}",
             f"5000c5{self.count:010x}",
@@ -182,7 +192,7 @@ class Planter:
         payload = {}
         for name, field in model.model_fields.items():
             children = models_in(field.annotation)
-            text = self.value if is_identifier(model.__name__, name) else self.text
+            text = partial(self.value, name) if is_identifier(model.__name__, name) else self.text
             outer = str(field.annotation)
             if children:
                 child: typing.Any = self.model(children[0])
@@ -279,7 +289,7 @@ class DebugBundleIdentifierTests(unittest.TestCase):
         planter = Planter()
         for _ in range(12):  # Every spelling has a value before the first text needs one.
             planter.value()
-        first = {"slot_fields": {"serial": planter.raw[:12]}}
+        first = {"slot_fields": {"gptid": planter.raw[:12]}}
         self.write("config.yaml", planter.model(Settings))
         self.write("overrides.yaml", planter.model(Settings))
         self.write("profiles.yaml", {"profiles": [planter.model(EnclosureProfileConfig)]})
@@ -298,11 +308,11 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 values: dict[str, object] = {}
                 for column, declared in columns.items():
                     if column == "disk_identity_key":
-                        values[column] = build_disk_identity_key(planter.value(), "GPTID", planter.value())
+                        values[column] = build_disk_identity_key(planter.value("serial"), "GPTID", planter.value())
                     elif column in IDENTIFIER_FIELDS:
-                        values[column] = planter.value()
+                        values[column] = planter.value(column)
                     elif column.endswith("_json"):
-                        values[column] = json.dumps({"serial": {"label": "Serial", "previous": planter.value()},
+                        values[column] = json.dumps({"serial": {"label": "Serial", "previous": planter.value("serial")},
                                                      planter.text(): planter.text()})
                     elif column.endswith(("_at", "_start")):
                         values[column] = f"2025-01-0{number + 1}T00:00:00+00:00"
@@ -435,8 +445,8 @@ class DebugBundleIdentifierTests(unittest.TestCase):
     def test_search_by_value(self) -> None:
         scrubber = DebugScrubber()
         wwn, uuid = "5000c5" + "0a" * 5, "1234abcd-" + "-".join(("1a2b",) * 3) + "-" + "0c" * 6
-        fields = scrubber.scrub_payload({"lunid": f"3{wwn}", "logical_unit_id": f"0x{wwn.upper()}", "uuid": uuid,
-                                         "serial": "SYNX12", "sas_address": "123456789012", "gptid": "UNKNOWN"})
+        fields, = scrubbed(scrubber, {"lunid": f"0x{wwn}", "logical_unit_id": f"0x{wwn.upper()}", "uuid": uuid,
+                                       "serial": "SYNX12", "sas_address": "123456789012", "gptid": "UNKNOWN"})
         self.assertEqual(fields["lunid"], fields["logical_unit_id"])
         lun, serial = fields["lunid"], fields["serial"]
         for text, expected in (
@@ -453,52 +463,75 @@ class DebugBundleIdentifierTests(unittest.TestCase):
         self.assertEqual(scrubber.sweep({wwn: 1, wwn.upper(): 123456789012, "n": 7}),
                          {lun: 1, f"{lun}-2": fields["sas_address"], "n": 7})
 
-    def test_every_wrapper_has_the_alias_of_the_bare_id(self) -> None:
-        """The names that udev, multipath, QuantaStor, GEOM, ESXi and the TrueNAS API give one disk."""
-        wwn, naa, eui = "5000c5" + "0a" * 5, "6589cfc0" + "1b" * 12, "002538" + "0c" * 5
-        uuid = "1234abcd-" + "-".join(("1a2b",) * 3) + "-" + "0d" * 6
-        scsi = (
-            "0x{}", "naa.{}", "wwn-0x{}", "wwn-0x{}-part1", "scsi-3{}", "/dev/disk/by-id/scsi-3{}-part12", "3{}",
-            "/dev/disk/by-id/dm-uuid-mpath-3{}", "disk/by-id/dm-uuid-part1-mpath-3{}", "dm-name-enc-dm-uuid-mpath-3{}",
-            "/dev/disk/by-dmuuid/mpath-3{}", "disk/by-dmuuid/dm-uuid-mpath-{}", "/dev/mapper/3{}p1", "multipath/{}",
-            "/vmfs/devices/disks/naa.{}", "naa.{}:1", "vml.0200000000{}", "vml.0200000000{}483732343041",
-            "{{serial}}{}", "diskid/DISK-{}",
-        )
-        for bare, wrappers in (
-            (wwn, scsi), (naa, scsi),
-            (eui, ("0x{}", "eui.{}", "/dev/disk/by-id/nvme-eui.{}-part1", "/vmfs/devices/disks/eui.{}", "scsi-2{}")),
-            (uuid, ("uuid.{}", "/dev/disk/by-id/nvme-uuid.{}-part2", "/dev/gptid/{}", "gptid/{}p2",
-                    "/dev/disk/by-partuuid/{}", "{{uuid}}{}", "dm-name-luks-{}")),
-        ):
-            digits = bare.replace("-", "")
-            grouped = ":".join(re.findall("..", digits))
-            names = [bare, digits.upper(), grouped, f"0x{grouped}", *(wrapper.format(bare) for wrapper in wrappers)]
-            for name in names:
-                with self.subTest(name):
-                    scrubber = DebugScrubber()
-                    first, second = scrubber.scrub_payload([{"logical_unit_id": bare}, {"gptid": name}])
-                    self.assertEqual(first["logical_unit_id"], second["gptid"])
-                    scrubber = DebugScrubber()
-                    alias = scrubber.scrub_payload({"device_name": name})["device_name"]
-                    for other in names:
-                        text = scrubber.sweep(f"bay 3: {other}, checked")
-                        self.assertIn(alias, text)
-                        self.assertNotIn(digits, re.sub("[-:]", "", text.lower()))
+    def test_one_disk_has_one_alias_and_two_disks_have_two(self) -> None:
+        """For random values in the names that udev, multipath, LUKS, GEOM, ESXi and the TrueNAS API give a disk."""
+        hexes = ("{}", "0x{}", "/dev/disk/by-id/{}-part1", "/dev/mapper/{}p1", "{{uuid}}{}")
+        wrappers = {
+            "wwn": (*hexes, "naa.{}", "naa.{}:1", "wwn-0x{}-part1", "scsi-3{}", "/dev/disk/by-id/scsi-3{}-part12",
+                    "/dev/disk/by-id/dm-uuid-mpath-3{}", "disk/by-id/dm-uuid-part1-mpath-3{}", "/dev/mapper/3{}p1",
+                    "dm-name-enc-dm-uuid-mpath-3{}", "/dev/disk/by-dmuuid/mpath-3{}", "disk/by-dmuuid/dm-uuid-mpath-{}",
+                    "/vmfs/devices/disks/naa.{}", "vml.0200000000{}", "vml.0200000000{}483732343041", "multipath/{}"),
+            "eui": (*hexes, "eui.{}", "/dev/disk/by-id/nvme-eui.{}-part1", "/vmfs/devices/disks/eui.{}", "scsi-2{}"),
+            "uuid": (*hexes, "uuid.{}", "/dev/disk/by-id/nvme-uuid.{}-part2", "gptid/{}", "/dev/gptid/{}p2", "luks-{}",
+                     "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-{}-luks-data", "dm-uuid-CRYPT-LUKS1-{}-x", "dm-name-luks-{}"),
+            "serial": ("{}", "{{serial}}{}", "diskid/DISK-{}", "diskid/DISK-{}p2", "diskid/DISK-{}s1",
+                       "/dev/diskid/DISK-{}p3"),
+        }
+        rng = random.Random(2063)
+        for _ in range(60):
+            disks: list[tuple[str, str]] = []
+            letters = "SY" + "".join(rng.choices("ABCDEFGHJKLMNPRTUVWXYZ0123456789", k=rng.randint(3, 14))) + "7"
+            digits, wwn = str(rng.randrange(10**15, 10**16)), f"5000c5{rng.getrandbits(40):010x}"
+            for base in (letters, digits, wwn.upper()):  # Serial numbers that look like a wrapped other one.
+                disks += [("serial", form.format(base)) for form in (
+                    "{}", "{}S1", "{}S2", "{}P1", "{}P2", "2{}", "3{}", "DISK-{}", "ATA-{}", "ENC-{}", "{}-PART1")]
+            uuid = f"{rng.getrandbits(128):032x}"
+            disks += [("wwn", f"5{rng.getrandbits(60):015x}"), ("wwn", f"6{rng.getrandbits(124):031x}"),
+                      ("eui", f"0025{rng.getrandbits(48):012x}"),
+                      ("uuid", "-".join((uuid[:8], uuid[8:12], uuid[12:16], uuid[16:20], uuid[20:])))]
+            names = [(disk, wrapper.format(disk[1])) for disk in disks for wrapper in wrappers[disk[0]]]
+            names += [(disk, ":".join(re.findall("..", disk[1]))) for disk in disks if disk[0] in {"wwn", "eui"}]
+            rows = [(disk, {rng.choice(("gptid", "device_name", "identifiers", "logical_unit_id")): name})
+                    for disk, name in names]
+            rows += [(disk, {"serial": disk[1]}) for disk in disks if disk[0] == "serial"]
+            rng.shuffle(rows)
+            scrubber = DebugScrubber()
+            half = len(rows) // 2
+            first, second = scrubbed(scrubber, [row for _, row in rows[:half]], [row for _, row in rows[half:]])
+            aliases: dict[tuple[str, str], set[str]] = {}
+            for (disk, _), row in zip(rows, first + second, strict=True):
+                aliases.setdefault(disk, set()).update(row.values())
+            self.assertEqual({disk: found for disk, found in aliases.items() if len(found) != 1}, {})
+            alias = {disk: found.pop() for disk, found in aliases.items()}
+            self.assertEqual(len(set(alias.values())), len(disks))
+            for disk in disks:  # The whole value goes, not only the part that is also another disk.
+                for spelling in (disk[1], disk[1].lower(), disk[1].upper()):
+                    self.assertEqual(scrubber.sweep(f"bay 3: {spelling}, ok"), f"bay 3: {alias[disk]}, ok")
+            # "DISK-…p2" is a partition and "DISK-…P2" another disk. A field shows it by case, the search ignores case.
+            meant: dict[str, set[tuple[str, str]]] = {}
+            for disk, name in names:
+                meant.setdefault(name.lower(), set()).add(disk)
+            for disk, name in names:
+                if len(meant[name.lower()]) > 1:
+                    continue
+                note = scrubber.sweep(f"bay 3: {name}, ok")
+                self.assertIn(alias[disk], note, name)
+                self.assertNotIn(disk[1].lower(), note.lower())
 
     def test_a_serial_number_inside_a_longer_name(self) -> None:
         serial, wwn = "SYNZL20ABCD", "5000c5" + "0a" * 5
         for name in (f"/dev/disk/by-id/ata-SYN16000NM-2KK103_{serial}-part1", f"scsi-SSYN_MODEL9000_{serial}",
                      f"nvme-SYN_MODEL_{serial}_1", f"t10.ATA_____SYN_MODEL_____{serial}", f"{serial}_{wwn}",
-                     f"{{serial_lunid}}{serial}      _{wwn}", f"{{serial}}{serial}", f"diskid/DISK-{serial}"):
+                     f"{{serial_lunid}}{serial}      _{wwn}"):
             with self.subTest(name):
                 scrubber = DebugScrubber()
                 scrubber.scrub_payload([{"device_name": name}, {"model": "SYN16000NM-2KK103"}])
-                self.assertRegex(scrubber.sweep(f"see {serial.lower()}."), r"^see (serial-[0-9a-f]{12}|device-01)\.$")
+                self.assertRegex(scrubber.sweep(f"see {serial.lower()}."), r"^see serial-[0-9a-f]{12}\.$")
                 if wwn in name:
                     self.assertNotIn(wwn, scrubber.sweep(f"naa.{wwn}"))
         for serial in ("HD7W2VA592", "0XSYNZL4"):  # The form of a kernel name and of a hex number.
             scrubber = DebugScrubber()
-            scrubber.scrub_payload({"device_name": f"{{serial}}{serial}-part1"})
+            scrubber.scrub_payload({"device_name": f"{{serial}}{serial}"})
             self.assertNotIn(serial, scrubber.sweep(f"see {serial}."))
         for name, model, note in (("ata-SYN_SSD_870_EVO_500GB", "x", "500GB"), ("ata-SYN_MZ7LH960HAJR", "SYN MZ7LH960HAJR", "MZ7LH960HAJR"),
                                   ("scsi-0QEMU_QEMU_HARDDISK_drive-scsi0", "x", "drive-scsi0 HARDDISK")):
