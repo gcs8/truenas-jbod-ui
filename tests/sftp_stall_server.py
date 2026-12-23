@@ -75,9 +75,12 @@ class StallingSftpServer:
     ``reached`` is set once a client got past authentication to the stall.
     """
 
-    def __init__(self, *, stall: str, host_key: paramiko.PKey | None = None) -> None:
+    def __init__(
+        self, *, stall: str, host_key: paramiko.PKey | None = None, interface: type[_StallingSftp] = _StallingSftp
+    ) -> None:
         if stall not in {"subsystem", "request"}:
             raise ValueError("stall must be 'subsystem' or 'request'")
+        self.interface = interface
         self.stall = stall
         self.host_key = host_key or paramiko.ECDSAKey.generate()
         self.release = threading.Event()
@@ -104,7 +107,7 @@ class StallingSftpServer:
             self._transports.append(transport)
             transport.add_server_key(self.host_key)
             transport.set_subsystem_handler(
-                "sftp", paramiko.SFTPServer, _StallingSftp, release=self.release, reached=self.reached
+                "sftp", paramiko.SFTPServer, self.interface, release=self.release, reached=self.reached
             )
             try:
                 transport.start_server(

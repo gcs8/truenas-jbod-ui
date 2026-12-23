@@ -581,9 +581,23 @@ If an FTP download breaks after it starts (for example because the file is
 larger than recorded, the local write fails, or the data channel closes
 uncleanly), the scheduler drops that connection. The next command signs in
 again with the same security settings and folder, restoring data encryption for
-FTPS. S3 readback reports a connection, incomplete-stream, clock-skew, or
-sign-in failure for the location, not as evidence that a particular object is
+FTPS. The same happens when the server ends the session (reply 421). S3
+readback reports a connection, incomplete-stream, clock-skew, sign-in, account,
+or bucket failure for the location, not as evidence that a particular object is
 missing.
+
+If the connection to a target is lost while a clean-up deletes a copy there, the
+clean-up leaves that target alone for the rest of the run and goes on with the
+others. The next clean-up tries again.
+
+If a `filesystem` target's folder has been on a disk of its own and is later on
+the app's disk, that disk probably isn't mounted. The scheduler then stops
+copying and cleaning up there and says so on the Backups page and in `/healthz`,
+instead of filling the server's own disk with copies that look like offsite
+ones. Mount the disk and restart the backup scheduler. A new, empty disk in the
+same place works without further steps. To keep copies on the app's disk on
+purpose, change the target's folder. The scheduler can't notice a disk that it
+has never seen mounted, or a folder that falls back to a third disk.
 
 A `filesystem` target must be a different place from the local archive
 (`BACKUP_ARCHIVE_DIR`, `/app/backups/archive` by default). The scheduler refuses
@@ -822,9 +836,11 @@ so. The next remote fetch deletes such a directory when it belongs to the
 scheduler's account, no running fetch holds it, and it holds only the fetched
 file and the marker its fetch wrote. An empty directory, or anything else, is
 left in place and counted by reason in the scheduler log. While four or more
-of these directories are left, Verify and download of remote copies are
-refused before anything is downloaded, with the count in the answer
+of these directories that aren't empty are left, Verify and download of remote
+copies are refused before anything is downloaded, with the count in the answer
 (`not_read` for Verify); remove them from the state directory to continue.
+Empty ones hold no copy and never block a download. Earlier versions left them
+behind when the state directory was on NFS or an older ZFS.
 
 The state directory must be a real directory (not a link) owned by the
 scheduler's account and not writable by other accounts; otherwise Verify and

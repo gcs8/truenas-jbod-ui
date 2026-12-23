@@ -201,6 +201,15 @@ def _validate_prefix(prefix: str) -> str:
     return prefix
 
 
+# The storage behind a folder went away; this is not an answer about one file.
+_STORAGE_GONE_ERRNOS = frozenset(
+    {
+        errno.EIO, errno.ESTALE, errno.ENODEV, errno.ENXIO, errno.ENOTCONN, errno.ESHUTDOWN,
+        errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.ENETDOWN, errno.ENETUNREACH,
+    }
+)
+
+
 def _is_listable_name(name: str) -> bool:
     try:
         validate_object_name(name)
@@ -636,7 +645,7 @@ class LocalDirectoryTarget(_TargetBase):
         with _open_local_source(path) as (source, _size), _download_destination(local_path) as target:
             return _copy_stream(source, target.write, limit)
 
-    def delete(self, name: str) -> None:
+    def _delete(self, name: str) -> None:
         self.before_mutation()
         path = self._object_path(name, create_parents=False)
         try:
@@ -647,6 +656,14 @@ class LocalDirectoryTarget(_TargetBase):
             raise ArchiveTransportError("Archive delete refuses to remove a directory.")
         self.before_mutation()
         os.unlink(path)
+
+    def delete(self, name: str) -> None:
+        try:
+            self._delete(name)
+        except OSError as exc:
+            if exc.errno in _STORAGE_GONE_ERRNOS:
+                raise ConnectionError(f"{self.provider} archive location is unavailable.") from exc
+            raise
 
 
 # --------------------------------------------------------------------------
@@ -675,6 +692,15 @@ class _FtpDownload:
         _check_download_limit(self.size, self.limit)
         self.digest.update(chunk)
         self.target.write(chunk)
+
+
+def _ftp_connection_lost(exc: BaseException) -> bool:
+    """True when the session is over, not when the server answered about one file.
+
+    ``ftplib`` does no local file I/O for a command, so an ``OSError`` is the
+    socket's. Reply 421 means that the server is closing the session.
+    """
+    return isinstance(exc, (OSError, EOFError)) or (isinstance(exc, ftplib.error_temp) and str(exc).startswith("421"))
 
 
 class FtpTarget(_TargetBase):
@@ -806,11 +832,10 @@ class FtpTarget(_TargetBase):
             download = _FtpDownload(target, limit)
             try:
                 self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
-            except (ftplib.error_temp, ftplib.error_perm):
-                raise
-            except BaseException:
-                # Any other failure may leave RETR's reply pending or the socket unusable.
-                self._invalidate_connection()
+            except BaseException as exc:
+                # Any failure but a plain refusal may leave RETR's reply pending or the socket unusable.
+                if not isinstance(exc, (ftplib.error_temp, ftplib.error_perm)) or _ftp_connection_lost(exc):
+                    self._invalidate_connection()
                 raise
         return download.size, download.digest.hexdigest()
 
@@ -818,6 +843,15 @@ class FtpTarget(_TargetBase):
         self._ensure_connected()
         parts = validate_object_name(name)
         path = self._path(*parts)
+        try:
+            self._delete(path)
+        except (OSError, EOFError, ftplib.error_temp) as exc:
+            if not _ftp_connection_lost(exc):
+                raise
+            self._invalidate_connection()
+            raise ConnectionError("FTP archive connection was lost.") from exc
+
+    def _delete(self, path: str) -> None:
         try:
             self._ftp.delete(path)
         except ftplib.error_perm as exc:
@@ -827,6 +861,8 @@ class FtpTarget(_TargetBase):
             try:
                 present = any(entry == leaf for entry, _facts in self._ftp.mlsd(parent, facts=["type"]))
             except ftplib.all_errors as list_error:
+                if _ftp_connection_lost(list_error):
+                    raise
                 raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from list_error
             if present:
                 raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
@@ -1028,9 +1064,21 @@ class SftpTarget(_TargetBase):
         parts = validate_object_name(name)
         try:
             self._sftp.remove(self._path(*parts))
-        except OSError as exc:
+        except (OSError, EOFError, paramiko.SSHException) as exc:
+            if self._connection_lost(exc):
+                raise ConnectionError("SFTP archive connection was lost.") from exc
             if not _is_missing(exc):
                 raise
+
+    def _connection_lost(self, exc: BaseException) -> bool:
+        if not isinstance(exc, OSError):
+            return True
+        if exc.errno is not None:
+            return False
+        # Paramiko raises a bare OSError both for a closed channel and for a
+        # server's general "Failure" reply. Only the channel tells them apart.
+        channel = self._sftp.get_channel()
+        return channel is None or channel.closed or not channel.get_transport().is_active()
 
 
 def _open_sftp_session(client: paramiko.SSHClient, timeout: float) -> paramiko.SFTPClient:
@@ -1125,6 +1173,10 @@ def _import_smbclient() -> Any:
     return smbclient
 
 
+# STATUS_NETWORK_NAME_DELETED, STATUS_USER_SESSION_DELETED, STATUS_NETWORK_SESSION_EXPIRED
+_SMB_SESSION_GONE = frozenset({0xC00000C9, 0xC0000203, 0xC000035C})
+
+
 class SmbTarget(_TargetBase):
     provider = "smb"
 
@@ -1136,12 +1188,14 @@ class SmbTarget(_TargetBase):
         encrypted: bool,
         connection_cache: dict[str, Any] | None = None,
         port: int = 445,
+        session: Any = None,
     ) -> None:
         self._client = client
         self._base = base
         self._encrypted = encrypted
         self._connection_cache: dict[str, Any] = {} if connection_cache is None else connection_cache
         self._port = port
+        self._session = session
 
     @property
     def transport_encrypted(self) -> bool:
@@ -1222,9 +1276,22 @@ class SmbTarget(_TargetBase):
         parts = validate_object_name(name)
         try:
             self._client.remove(self._path(*parts), **self._smb_kwargs())
-        except OSError as exc:
-            if not _is_missing(exc):
+        except Exception as exc:
+            if self._connection_lost(exc):
+                raise ConnectionError("SMB archive connection was lost.") from exc
+            if not isinstance(exc, OSError) or not _is_missing(exc):
                 raise
+
+    def _connection_lost(self, exc: Exception) -> bool:
+        """True when the session this target signed in with is gone.
+
+        smbclient then connects again by itself, but without the sign-in, so its
+        error can be anything and says nothing about the file.
+        """
+        if getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
+            return True
+        transport = getattr(getattr(self._session, "connection", None), "transport", None)
+        return transport is not None and not transport.connected
 
 
 @contextmanager
@@ -1237,7 +1304,7 @@ def _open_smb(settings: ArchiveTargetSettings) -> Iterator[SmbTarget]:
     port = settings.effective_port or 445
     connection_cache: dict[str, Any] = {}
     try:
-        client.register_session(
+        session = client.register_session(
             settings.hostname,
             username=username,
             password=password,
@@ -1253,6 +1320,7 @@ def _open_smb(settings: ArchiveTargetSettings) -> Iterator[SmbTarget]:
             encrypted=settings.smb_encrypt,
             connection_cache=connection_cache,
             port=port,
+            session=session,
         )
         target._ensure_dir(base)
         yield target
@@ -1452,8 +1520,12 @@ _S3_SIGNIN_ERROR_CODES = frozenset(
         "InvalidToken",
         "InvalidClientTokenId",
         "RequestTimeTooSkewed",
+        "InvalidSecurity",
+        "NotSignedUp",
     }
 )
+# The account or the bucket is unusable, so this is no answer about one object.
+_S3_LOCATION_ERROR_CODES = frozenset({"AccountProblem", "AllAccessDisabled", "NoSuchBucket"})
 
 
 class S3Target(_TargetBase):
@@ -1594,15 +1666,8 @@ class S3Target(_TargetBase):
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         validate_object_name(name)
-        try:
+        with self._location_errors():
             body = self._client.get_object(Bucket=self._bucket, Key=self._key(name))["Body"]
-        except self._connection_errors as exc:
-            raise ConnectionError("S3 archive location is unavailable.") from exc
-        except Exception as exc:
-            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
-            if code in _S3_SIGNIN_ERROR_CODES:
-                raise ConnectionError("S3 archive sign-in failed.") from exc
-            raise
         try:
             with _download_destination(local_path) as target:
                 return _copy_stream(body, target.write, limit)
@@ -1615,10 +1680,23 @@ class S3Target(_TargetBase):
 
     def delete(self, name: str) -> None:
         validate_object_name(name)
-        try:
+        with self._location_errors():
             self._client.delete_object(Bucket=self._bucket, Key=self._key(name))
+
+    @contextmanager
+    def _location_errors(self) -> Iterator[None]:
+        """Report a failure of the whole location as a lost connection."""
+        try:
+            yield
         except self._connection_errors as exc:
             raise ConnectionError("S3 archive location is unavailable.") from exc
+        except Exception as exc:
+            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
+            if code in _S3_SIGNIN_ERROR_CODES:
+                raise ConnectionError("S3 archive sign-in failed.") from exc
+            if code in _S3_LOCATION_ERROR_CODES:
+                raise ConnectionError("S3 archive account or bucket cannot be used.") from exc
+            raise
 
 
 @contextmanager
