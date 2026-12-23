@@ -1,0 +1,101 @@
+"""The saved details of backups stay bounded and never run ahead of the disk (#2045)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from datetime import timedelta
+from unittest import mock
+
+from history_service.backup_scheduler import service
+from tests import test_backup_integration as fixtures
+
+BEFORE_REPLACEMENT = ("temp_open", "json_partial", "file_fsync", "replace")
+AFTER_REPLACEMENT = ("replace_ack_lost", "directory_open", "directory_fsync")
+
+
+class BackupDetailsTests(fixtures.SchedulerTestBase):
+    metadata_save_fault = fixtures.SchedulerPreservationTests.metadata_save_fault
+
+    def start(self):
+        return self.make({"full": {"enabled": True, "local_keep": 2, "remote_keep": 2}, "targets": [fixtures.TARGET]})
+
+    def night(self, scheduler):
+        self.now += timedelta(days=1)
+        return scheduler.run_now("full")
+
+    def saved(self, scheduler) -> dict:
+        path = scheduler._meta_path
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def test_churn_at_a_small_limit_keeps_only_live_details(self) -> None:
+        scheduler = self.start()
+        for _ in range(3):
+            self.night(scheduler)
+        limit = scheduler._meta_path.stat().st_size * 2
+        with mock.patch.object(service, "MAX_ARTIFACT_META_BYTES", limit):
+            for _ in range(12):
+                scheduler.verify(self.night(scheduler).artifact_id)
+            live = {record.artifact_id for record in scheduler.catalog.list()}
+            self.assertEqual(set(self.saved(scheduler)), live)
+            self.assertEqual(len(live), 4)
+
+    def test_details_left_by_deleted_copies_make_room_and_recovery_intents_stay(self) -> None:
+        scheduler = fixtures.SchedulerPreservationTests.real_scheduler(self).service
+        record = self.night(scheduler)
+        intent = {"publication": {
+            **{key: 1 for key in ("size", "device", "inode", "parent_device", "parent_inode")},
+            "backup_class": "full", "name": "full/interrupted.7z", "created_at": self.now.isoformat(),
+            "sha256": "0" * 64, "change_ids": [],
+        }}
+        # A crash after a deletion, or an earlier release, leaves details nobody needs.
+        left = {f"deleted-{number:04d}": {"groups": ["config_file"]} for number in range(200)}
+        scheduler._save_meta({**scheduler._meta, **left, "interrupted": intent})
+        limit = scheduler._meta_path.stat().st_size + 10
+        with mock.patch.object(service, "MAX_ARTIFACT_META_BYTES", limit):
+            newer = self.night(scheduler)
+        saved = self.saved(scheduler)
+        self.assertEqual(saved.pop("interrupted"), intent)
+        self.assertEqual(set(saved), {newer.artifact_id})
+        self.assertIsNone(scheduler.catalog.get(record.artifact_id))
+
+    def test_a_failed_save_never_shows_what_a_restart_would_lose(self) -> None:
+        for step in ("local", "remote", "verify"):
+            for seam in (*BEFORE_REPLACEMENT, *AFTER_REPLACEMENT):
+                with self.subTest(step=step, seam=seam):
+                    self.fail_one_save(step, seam)
+
+    def fail_one_save(self, step: str, seam: str) -> None:
+        scheduler = self.start()
+        before = self.saved(scheduler)
+        if step == "local":
+            with self.metadata_save_fault(scheduler, seam), self.assertRaises(OSError):
+                self.night(scheduler)
+        elif step == "remote":
+            real = scheduler._catalog_remote
+
+            def failing(*args, **kwargs):
+                with self.metadata_save_fault(scheduler, seam):
+                    real(*args, **kwargs)
+
+            with mock.patch.object(scheduler, "_catalog_remote", failing), \
+                    mock.patch.object(scheduler, "_clean_up_after_backup"):
+                self.night(scheduler)
+            self.assertFalse(scheduler.library()["targets"][0]["last_run"]["ok"])
+        else:
+            record = self.night(scheduler)
+            before = self.saved(scheduler)
+            with self.metadata_save_fault(scheduler, seam), self.assertRaises(OSError):
+                scheduler.verify(record.artifact_id)
+        shown = scheduler._metadata_snapshot()
+        self.assertEqual(shown, self.saved(scheduler))
+        if step != "remote":
+            self.assertEqual(shown != before, seam in AFTER_REPLACEMENT)
+        # The copy itself is catalogued, so clean-up goes on counting it.
+        self.assertTrue(all(record.contents for record in scheduler.catalog.list()))
+        scheduler.close()
+        self.night(self.start())  # later runs still save
+
+
+if __name__ == "__main__":
+    unittest.main()

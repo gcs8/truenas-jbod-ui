@@ -85,7 +85,7 @@ RELEASED_SIGNATURES = {
 }
 # sha256 of the JSON list of every str/bytes literal repr in the eleven methods, in this
 # order and in `ast.walk` order, updated for the capacity checks in #1673.
-RELEASED_LITERALS_SHA256 = "cd03ddd4597a6f393301a0e545af8369e5e4fdf94595c0bbae0cb2de8e2cf2d2"
+RELEASED_LITERALS_SHA256 = "74c9c5115b07c889c192fdca9a2681d49aceb601474781380004975a391661f1"
 SYNTHETIC_PASSPHRASE = "synthetic split passphrase 7"
 OK = subprocess.CompletedProcess(["7z"], 0, stdout="Everything is Ok", stderr="")
 
@@ -153,7 +153,7 @@ class Backup7zModuleShapeTests(unittest.TestCase):
             for node in ast.walk(functions[name])
             if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
         ]
-        self.assertEqual(len(literals), 161)
+        self.assertEqual(len(literals), 164)
         self.assertEqual(hashlib.sha256(json.dumps(literals).encode()).hexdigest(), RELEASED_LITERALS_SHA256)
 
 
@@ -327,6 +327,19 @@ class Backup7zLateBindingTests(unittest.TestCase):
             (self.temp_dir / "manifest.json").write_bytes(b"0123456789")
             with self.assertRaisesRegex(ValueError, "extracted members do not match its listing"):
                 SystemBackupService._validate_extracted_7z_tree(self.temp_dir, entries)
+
+    def test_only_an_empty_member_may_be_plaintext_in_an_encrypted_archive(self) -> None:
+        def mode(*members: tuple[str, str]) -> bool:
+            return SystemBackupService._seven_zip_encryption_mode(
+                [{"Path": str(index), "Size": size, "Encrypted": flag} for index, (size, flag) in enumerate(members)]
+            )
+
+        self.assertTrue(mode(("0", "-"), ("10", "+")))
+        self.assertFalse(mode(("0", "-"), ("10", "-")))
+        self.assertFalse(mode(("0", "-")))
+        for size in ("1", ""):  # not empty, or not known to be
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "mixes encrypted and plaintext"):
+                mode((size, "-"), ("0", "-"), ("10", "+"))
 
     def test_the_failure_log_keeps_its_logger_and_masks_the_passphrase(self) -> None:
         failed = subprocess.CompletedProcess(
