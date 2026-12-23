@@ -103,14 +103,14 @@ and a warning says what is missing:
 - **Disks fit no bay in this layout:** the BMC or RAID card uses other bay
   numbers than the layout. Choose another enclosure layout in Admin, or find
   the disk by its serial number at the chassis and assign the bay by hand.
-
 - **Disks listed by the BMC are not drawn:** the layout has no BMC bay numbers,
-  so the bays are filled in the order of the BMC's list, and that list is not
-  complete. Check the BMC account and its web page, or choose a layout with BMC
+  so the bays are filled in the order of the BMC's list, and a RAID controller
+  is missing from it. Check the BMC's storage page, or choose a layout with BMC
   bay numbers.
 
-A BMC without a RAID controller list of its own is not a failure. The app then
-uses the disks from its Redfish interface.
+If the BMC gives no list of RAID controllers, the app uses the disks from its
+Redfish interface. They have no serial numbers. On a layout without BMC bay
+numbers they can also be in another bay than shown, so check at the chassis.
 
 History keeps the last known disk of a bay that was not read.
 

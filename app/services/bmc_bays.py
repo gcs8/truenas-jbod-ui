@@ -125,7 +125,7 @@ def bay_list_gap(
 
 
 def undrawn_disks_text(disks: Iterable[DiskRecord]) -> str | None:
-    """Names the disks that have a number, but no bay while the order isn't known."""
+    """Names the disks that get no bay because a RAID controller between them wasn't read."""
     names = [
         f"number {disk.slot}" + (f" (serial {disk.serial})" if disk.serial else "")
         for disk in sorted(disks, key=lambda disk: disk.slot or 0) if disk.slot is not None
@@ -135,20 +135,19 @@ def undrawn_disks_text(disks: Iterable[DiskRecord]) -> str | None:
     one = len(names) == 1
     return (
         f"{len(names)} disk{'' if one else 's'} listed by the BMC {'is' if one else 'are'} not drawn, because the list is "
-        f"not complete: {_some(names)}. Check the BMC account and its web page, or choose an enclosure layout with "
+        f"not complete: {_some(names)}. Check the storage page of the BMC, or choose an enclosure layout with "
         "BMC bay numbers in Admin."
     )
 
 
 def mark_unread_view_bays(
     views: Iterable[StorageViewConfig], runtime_views: Iterable[StorageViewRuntimeView],
-    bays: Iterable[SlotView], disks: Iterable[DiskRecord], gap: str | None, raid_only_slots: Iterable[int | None],
-    *, all_views: bool,
+    bays: Iterable[SlotView], disks: Iterable[DiskRecord], gap: str | None, *, all_views: bool,
 ) -> None:
     """Saved views filled by BMC bay number: an open bay is empty only if the list behind it was complete.
 
-    ``raid_only_slots`` are the RAID card's own numbers where no BMC is set up.
-    They prove a bay taken, but the view can't show which disk it is.
+    A number that only the RAID card lists proves a bay taken, but the view
+    can't show which disk it is.
     """
     bays, disks, runtime_views = list(bays), list(disks), list(runtime_views)
     numbers = {view.id: set(bmc_slot_numbers(view.binding.device_names)) for view in views if view.enabled}
@@ -157,13 +156,16 @@ def mark_unread_view_bays(
     ))
     shown = _shown_disks([*bays, *(slot for view in runtime_views for slot in view.slots)])
     homeless = [disk for disk in disks if disk.slot not in known and not _is_shown(disk, shown)]
-    raid_only = set(raid_only_slots)
+    bmc_slots = {disk.slot for disk in disks if _lister(disk) == BMC}
+    raid_only = [disk for disk in disks if disk.slot not in bmc_slots]
     for view in runtime_views:
         named = numbers.get(view.id, set())
         if view.source != "inventory_binding" or not (named or all_views):
             continue
+        in_view = _shown_disks(view.slots)
         reason = gap or (LIST_MISFIT if _fits_nowhere(homeless, disks, named) else None) or (
-            "the RAID card lists a disk there that needs the BMC to be matched" if named & raid_only else None
+            "the RAID card lists a disk there that was not read from the BMC"
+            if any(disk.slot in named and not _is_shown(disk, in_view) for disk in raid_only) else None
         )
         open_bays = [slot for slot in view.slots if slot_occupancy(slot) == "empty"]
         if reason and open_bays:

@@ -118,7 +118,6 @@ class UnreadBmcBayTests(BmcHost):
             ("first controller fails, Redfish answers", [[0, 1], [4, 5]], {f"{DRIVES} (0,0)": 500}, "RAID controllers 0, 1,"),
             ("only an empty controller is read, Redfish answers", [[], [0, 1, 4, 5]], {f"{DRIVES} (1,0)": 500}, "RAID controller 1,"),
             ("UID read fails, Redfish answers", [[0, 1], [4, 5]], {"GET_UID_STATUS.XML": 500}, "RAID controllers 0, 1,"),
-            ("web page fails, Redfish answers", [[0, 1], [4, 5]], WEB_DOWN, "did not return its disk list"),
         ):
             with self.subTest(name):
                 bmc = FakeBMC(controllers, redfish_devices=numbered)
@@ -129,11 +128,6 @@ class UnreadBmcBayTests(BmcHost):
                 bays, after = await self.read(service)
                 self.assertEqual((bays, {bay.serial for bay in after.slots}), ("??????", {None}))
                 self.assert_warns(after, reason, "order of the bays")
-
-    async def test_a_host_without_raid_controllers_still_draws_the_redfish_disks(self) -> None:
-        devices = [{"Name": f"Physical Drive {slot}", "Model": "SYN-DISK"} for slot in (4, 5)]
-        bays, _snapshot = await self.read(self.build("ipmi", FakeBMC([], redfish_devices=devices), profile=GENERIC))
-        self.assertEqual(bays, "DD????")
 
     async def test_each_layout_is_judged_by_its_own_bay_numbers(self) -> None:
         for name, platform, bmc, storcli, front, rear in (

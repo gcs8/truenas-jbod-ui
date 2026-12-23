@@ -4054,7 +4054,6 @@ class InventoryService(
                 storage_views, runtime_views, active_snapshot.slots,
                 [*self._build_bmc_disk_records(source_bundle.bmc_inventory), *self._build_esxi_disk_records(ssh_data)],
                 self._bay_list_gap(ssh_data, source_bundle.bmc_inventory),
-                [row.get("slot") for row in ssh_data.esxi_storcli_physical_drives] if source_bundle.bmc_inventory is None else (),
                 all_views=self.system.truenas.platform == "ipmi",
             )
         view_order = (
@@ -9787,8 +9786,8 @@ class InventoryService(
         gap = bmc_list_gap(bmc_inventory)
         discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
         bays, listed = frame.actual_slot_ids(), disk_records
-        if gap and not bmc_slot_hints.keys() >= set(bays):
-            # Counting bays in reported order would move every disk after a missing one.
+        if bmc_inventory.unread_controllers and not bmc_slot_hints.keys() >= set(bays):
+            # A counted controller wasn't read: counting bays in reported order would move every disk after its own.
             discovered_slot_numbers, gap = [], f"{gap}, so the order of the bays isn't known"
             undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
             warnings.extend([undrawn] if undrawn else [])
@@ -13893,8 +13892,7 @@ class InventoryService(
             "drive_count": len(bmc_inventory.drives),
             # A redacted export masks the serials it finds here, also in the warning that names these disks.
             **({"listed_drives": [{"slot_number": drive.slot_number, "serial": drive.serial} for drive in bmc_inventory.drives]}
-               if bmc_inventory.drive_list_gap else {}),
-            **({"drive_serials_unread": True} if bmc_inventory.drive_serials_unread else {}),
+               if bmc_inventory.unread_controllers else {}),
             "controllers": [
                 {
                     "controller_id": controller.controller_id,
