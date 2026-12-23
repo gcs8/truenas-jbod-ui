@@ -11,7 +11,11 @@ from app.services.sas_diagnostics import (
     new_mpr_event_summary,
     record_mpr_event_summary,
 )
-from app.services.sas_diagnostics.decoder import MAX_DIAGNOSTIC_NUMERIC_TOKEN_LENGTH, bound_diagnostic_value
+from app.services.sas_diagnostics.decoder import (
+    MAX_DIAGNOSTIC_NUMERIC_TOKEN_LENGTH,
+    MAX_DIAGNOSTIC_TEXT_LENGTH,
+    bound_diagnostic_value,
+)
 
 
 CORE_MPRUTIL_UNIT_SUBCOMMANDS = ("adapter", "devices", "enclosures", "expanders", "iocfacts")
@@ -699,7 +703,7 @@ def parse_mpr_dmesg_events(text: str) -> dict[str, Any]:
                     "loginfo": (tail_match.group("loginfo") or "") if tail_match else None,
                     "message": message,
                     "event_type": _mpr_dmesg_event_type(message),
-                    "severity": "error",
+                    "severity": "error" if tail_match or rejected_tail is not None else _mpr_controller_severity(message),
                     "line": stripped,
                 }
                 if rejected_tail is not None:
@@ -712,8 +716,7 @@ def parse_mpr_dmesg_events(text: str) -> dict[str, Any]:
         event_id = f"mpr-dmesg-{len(recent_events) + 1:04d}"
         event["event_id"] = event_id
         decoded_record = make_decoded_event_record(event, event_id=event_id, sequence=len(recent_events))
-        if event["event_type"] == "scsi_status":
-            event["severity"] = decoded_record["severity"]
+        event["severity"] = decoded_record["severity"]
         recent_events.append(bound_diagnostic_value(event))
         record_mpr_event_summary(summaries["by_controller"][event["controller"]], event, decoded_record)
         if event.get("device"):
@@ -830,22 +833,68 @@ def _mpr_dmesg_event_type(message: str) -> str:
 
 def _mpr_dmesg_severity(message: str) -> str:
     lowered = message.lower()
-    if any(token in lowered for token in ("error", "aborted", "nak", "timeout", "connection lost", "terminated")):
+    if lowered == "cam status: ccb request completed without error":
+        return "info"
+    if any(token in lowered for token in _DISK_FAULT_WORDS):
         return "error"
-    if lowered.startswith("scsi status:") and any(
-        token in lowered
-        for token in (
-            "check condition",
-            "busy",
-            "reservation conflict",
-            "task set full",
-            "aca active",
-        )
-    ):
-        return "warning"
-    if lowered.startswith("retrying"):
-        return "warning"
-    return "info"
+    normal = len(message) <= MAX_DIAGNOSTIC_TEXT_LENGTH and _DISK_NORMAL_MESSAGE.fullmatch(message)
+    return "info" if normal else "warning"
+
+
+# Words of a failed command, and what FreeBSD prints when a disk is gone.
+_DISK_FAULT_WORDS = (
+    "error", "aborted", "nak", "timeout", "connection lost", "terminated", "hardware failure",
+    "device not present", "device not there", "nexus lost", "invalidating pack", "periph destroyed",
+)
+# The disk lines of FreeBSD's cam(4) that report nothing wrong: a command that
+# is done, sense data without a sense key, and the values printed beside a
+# status or sense line, which is rated itself. "Unconditionally Re-queue Request"
+# is not here: the kernel prints it only when it did not requeue the command.
+_DISK_NORMAL_MESSAGE = re.compile(
+    r"SCSI status: (?:OK|Good|Condition Met|Intermediate(?:-Condition Met)?)"
+    r"|SCSI sense: NO SENSE asc:[0-9a-f]{1,2},[0-9a-f]{1,2} \(.*\)"
+    r"|[^:]+\. CDB: [0-9a-f]{2}(?: [0-9a-f]{2})*"
+    r"|(?:Info|Command Specific Info): (?:0|0x[0-9a-f]+)"
+    r"|(?:Field Replaceable Unit|Actual Retry Count): \d+"
+    r"|Sense Key Specific: (?:0|0x[0-9a-f]+),(?:0|0x[0-9a-f]+)"
+    r"|Descriptor 0x[0-9a-f]+:(?: [0-9a-f]{2})*"
+    r"|Block Command Sense Data: ILI",
+    re.IGNORECASE,
+)
+# What FreeBSD's mpr(4) driver and the bus print when a controller attaches, its
+# disks are found, and it shuts down (sys/dev/mpr, releases 11.3 to 14.1). A line
+# is normal only when the whole line has this form, link rate included.
+_MPR_NORMAL_MESSAGE = re.compile(
+    r"<[^<>]*>[ \w:,.-]* at device [0-9a-f.]+(?: numa-domain \d+)? on pci\d+"
+    r"|Firmware: [\w.-]+, Driver: [\w.-]+"
+    r"|IOCCapabilities: [0-9a-f]+(?:<[\w,]*>)?"
+    r"|HBA is in Configurable Secure mode"
+    r"|Found (?:PCIe )?device <[\w<>, ]*> <[0-9.]+G(?:bps|T/s)> handle<0x[0-9a-f]+>"
+    r" enclosureHandle<0x[0-9a-f]+> slot \d+"
+    r"|At enclosure level \d+ and connector name \([^()]*\)"
+    r"|(?:SAS Address (?:for|from) (?:SATA|SAS) device|PCIe WWID from PCIe device)(?: page0)? = [0-9a-f]+"
+    r"|LUN \d+ for target ID \d+ is formatted for EEDP support\."
+    r"|Sending (?:StopUnit|read cap): path \([\w:]+\):? *handle \d+"
+    r"|Completing stop unit for \([\w:]+\):?"
+    r"|(?:Incrementing|Decrementing) SSU count\.?"
+)
+# Words of the driver's own fault, error and recovery messages.
+_MPR_FAULT_WORDS = (
+    "error", "fail", "fault", "timeout", "timed out", "expired", "abort", "terminated", "reset", "reinit", "recovery",
+    "cannot", "unable", "invalid", "null", "corrupt", "conflict", "controller reported", "loginfo", "log_info",
+    "not supported", "not fully", "does not", "no scsi io", "unknown state", "exceed", "greater than", "unaligned",
+    "warning", "celsius", "unhandled", "non secure", "0 slots", "is zero", "wiping", "cm_flags",
+    # The driver is taking a disk away.
+    "clearing target", "remove_device", "devq for target", "missing from",
+)
+
+
+def _mpr_controller_severity(message: str) -> str:
+    """Rate a controller line: normal announcement, fault, or text to check."""
+    if len(message) <= MAX_DIAGNOSTIC_TEXT_LENGTH and _MPR_NORMAL_MESSAGE.fullmatch(message):
+        return "info"
+    lowered = message.lower()
+    return "error" if any(word in lowered for word in _MPR_FAULT_WORDS) else "warning"
 
 
 _SENSE_PREFIX = re.compile(r"SCSI sense:", re.IGNORECASE)

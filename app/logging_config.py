@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from app.config import Settings
+from app.env_values import warn_once
+
+# uvicorn registers this name only in the services it starts, not in the backup jobs.
+logging.addLevelName(5, "TRACE")
 
 OBSERVABILITY_FIELDS = (
     "event",
@@ -361,12 +365,14 @@ def configure_service_logging(
     logging.getLogger("websockets").setLevel(logging.WARNING)
     logging.getLogger("paramiko").setLevel(logging.WARNING)
     configure_service_logging._configured = True
+    if (log_format or "").strip().lower() not in {"", "text", "json"}:
+        warn_once("LOG_FORMAT in .env must be text or json. It counts as text until you fix it.")
 
 
 def configure_logging(settings: Settings) -> None:
     configure_service_logging(
         log_level=settings.app.log_level,
-        log_format=_normalize_log_format(os.getenv("LOG_FORMAT")),
+        log_format=os.getenv("LOG_FORMAT", "text"),
         service_name="enclosure-ui",
         log_file=settings.paths.log_file,
     )

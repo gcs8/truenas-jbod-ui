@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import dev_check
+from scripts import check_windows_portable_tests, dev_check
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -378,6 +378,29 @@ class DevCheckPlanTests(unittest.TestCase):
 
         self.assertEqual(discovered, set(dev_check.WINDOWS_PORTABLE_TEST_MODULES) | excluded)
         self.assertEqual(set(dev_check.WINDOWS_PORTABLE_TEST_MODULES) & excluded, set())
+
+    def test_the_windows_list_check_finds_a_test_that_needs_fcntl(self) -> None:
+        # #2105: one module failed at import, another only inside a test.
+        head = "import unittest\n"
+        body = "class T(unittest.TestCase):\n    def test_a(self):\n        {}\n"
+        modules = {
+            "sample_at_import": (head + "import fcntl\n" + body.format("pass"), "fcntl"),
+            "sample_in_a_test": (head + body.format("import fcntl"), "fcntl"),
+            "sample_empty": (head, "ran no test|NO TESTS RAN"),
+            "sample_portable": (head + body.format("pass"), ""),
+        }
+        with tempfile.TemporaryDirectory() as raw_root:
+            for name, (source, problem) in modules.items():
+                (Path(raw_root) / f"{name}.py").write_text(source, encoding="utf-8")
+                with self.subTest(module=name):
+                    count, found = check_windows_portable_tests.run_module(name, Path(raw_root))
+                    if problem:
+                        self.assertRegex(found, problem)
+                    else:
+                        self.assertEqual((count, found), (1, ""))
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(check_windows_portable_tests.check(tuple(modules), jobs=2, root=Path(raw_root)), 1)
+                self.assertEqual(check_windows_portable_tests.check(("sample_portable",), jobs=1, root=Path(raw_root)), 0)
 
     def test_windows_plan_fails_closed_when_test_classification_drifts(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:

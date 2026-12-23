@@ -133,6 +133,8 @@ def read_env_keys(root: Path) -> set[str]:
     keys = set(PROCEDURAL_ENV_KEYS)
     text = (root / ".env.example").read_text(encoding="utf-8")
     keys.update(match.group("key") for match in ENV_ASSIGNMENT_PATTERN.finditer(text))
+    # Optional settings are shown as comments, so that copying the file sets nothing extra.
+    keys.update(re.findall(r"(?m)^# ([A-Z][A-Z0-9_]+)=", text))
     for relative_path in ("app/config.py", "history_service/config.py", "admin_service/config.py"):
         parsed = ast.parse((root / relative_path).read_text(encoding="utf-8"), filename=relative_path)
         for node in ast.walk(parsed):

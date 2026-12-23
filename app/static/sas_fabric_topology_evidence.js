@@ -676,6 +676,135 @@ function destinationOf(model, id, phy) {
     return `destination ${context.NOT_READ}`;
   }
 
+// What a path state says of the path itself. Only a state that says the path
+// carries or can carry I/O is good; a word outside the vocabulary, a slot
+// mapping and a disk's own health are no evidence for the path.
+function pathGrade(state) {
+    if (context.isUnreadState(state)) return "unread";
+    const tone = context.pathTone(state.state, state.basis);
+    return ["active", "standby"].includes(tone) ? "good" : ["fault", "missing"].includes(tone) ? "bad" : "ungraded";
+  }
+
+// Impact Map's order: a failed path first, then standby, then active.
+function comparePathSeverity(left, right) {
+    const rank = (state) => ({ fault: 0, missing: 0, standby: 1, active: 2 })[context.pathTone(state)] ?? 3;
+    return rank(left) - rank(right);
+  }
+
+// Bays by the number the chassis prints, in number order, with the enclosure
+// where two bays of this view print the same one, and the operator's own name
+// where one is saved. A long list has a short form for the status line.
+function bayNames(model, bays) {
+    const printed = (bay) => (bay.number ? `Bay ${bay.number}` : bay.label);
+    if (!model.printedBays) {
+      model.printedBays = new Map();
+      model.shortBays = new Map();
+      for (const bay of model.bays) model.printedBays.set(printed(bay), (model.printedBays.get(printed(bay)) || 0) + 1);
+    }
+    const names = [...new Set(bays)].map((bay) => {
+      const enclosure = model.printedBays.get(printed(bay)) > 1 ? model.physical?.memberOf.get(bay.bayId) : null;
+      return [enclosure ? `${context.enclosureName(enclosure)} ` : "", printed(bay), printed(bay) === bay.label ? "" : ` (${bay.label})`].join("");
+    }).sort(context.naturalCompare);
+    const plain = names.length > 1 && names.every((name) => /^Bay [0-9]+$/.test(name));
+    const say = (some) => (plain ? `Bays ${some.map((name) => name.slice(4)).join(", ")}` : some.join(", "));
+    if (names.length > 4) model.shortBays.set(say(names), `${say(names.slice(0, 3))} and ${names.length - 3} more`);
+    return say(names);
+  }
+
+// Items by the word each reports, in the order the words come.
+function byState(items, word = (item) => item.state.state) {
+    const groups = new Map();
+    for (const item of items) {
+      if (!groups.has(word(item))) groups.set(word(item), []);
+      groups.get(word(item)).push(item);
+    }
+    return [...groups];
+  }
+
+// Each state with how many report it; `named` states also say which bays.
+function statesWithBays(model, items, named) {
+    return byState(items).map(([state, group]) => `${group.length} ${state}${named(group[0]) ? ` (${bayNames(model, group.map((item) => item.bay))})` : ""}`).join(", ");
+  }
+
+// What each disk's own source says of its health, where that is what the
+// source reports in place of a path state. The producer grades the words and
+// the enclosure's flags (disk_health.py); a grade not in the payload is not
+// guessed here. A bay that holds a disk, or may hold one, and has no health
+// in the payload is a gap.
+function diskHealth(model) {
+    const items = [];
+    const gaps = [];
+    for (const bay of model.bays.filter((entry) => entry.occupancy !== "no")) {
+      const states = bay.pathStates.filter((state) => state.basis === context.MEMBER_HEALTH);
+      if (bay.notRead.includes("path_states")) gaps.push(`${bay.label} (past the producer's path limit)`);
+      else if (!states.length) gaps.push(`${bay.label} (${bay.occupancy === "yes" ? "holds a disk; its health is not in the payload" : "whether it holds a disk is not read"})`);
+      states.forEach((state, index) => {
+        const grade = ["good", "warning", "critical", "unknown"].includes(state.raw?.health_grade) ? state.raw.health_grade : "not_read";
+        items.push({ bay, key: `${bay.bayId}#${index}`, grade, mark: { good: "ok", warning: "bad", critical: "bad" }[grade] || "unread", word: grade === "not_read" ? "not read" : String(state.raw.health_text) });
+      });
+    }
+    const graded = (grade) => byState(items.filter((item) => item.grade === grade), (item) => item.word).map(([word, group]) => ({ word, bays: group.map((item) => item.bay) }));
+    const bad = ["critical", "warning"].flatMap((tier) => graded(tier).map((entry) => ({ ...entry, tier })));
+    return {
+      items,
+      gaps,
+      lines: bad.map(({ word, bays, tier }) => ({ tier, text: `${bayNames(model, bays)}: the source reports the disk as "${word}"` })),
+      flags: bad.flatMap(({ word, bays, tier }) => bays.map((bay) => ({ bay, tier, text: `${bay.label}: its source reports the disk as "${word}"; this is the disk's health, not a path or cable fault` }))),
+      unread: [
+        ...graded("unknown").map(({ word, bays }) => `${bayNames(model, bays)}: disk health "${word}" is not graded`),
+        ...graded("not_read").map(({ bays }) => `${bayNames(model, bays)}: the source reports no health for the disk`),
+      ],
+    };
+  }
+
+// A sick disk is named by its bay, and is never a failed path or cable.
+function checkDiskHealth(model, { coverage, check, flag, tiered }) {
+    const found = diskHealth(model);
+    const cover = coverage("disk");
+    for (const { bay, key, mark } of found.items) {
+      cover.expect(key, bay.label);
+      cover[mark](key);
+    }
+    for (const label of found.gaps) cover.gap(["disk", "disks"], label);
+    for (const { bay, text, tier } of found.flags) flag("bay", bay.bayId, text, tier);
+    check("disk-health", "Disk health as its source reports it (not a path or cable check)", found.lines.map(({ text, tier }) => tiered(text, tier)), found.unread, context.stateCounts(found.items.map((item) => item.word)), [], cover);
+  }
+
+function unmatchedTargets(model) {
+    const matched = new Set();
+    for (const port of model.portByKey.values()) {
+      if (port.phy) matched.add(`${context.chipOfNode(model, port.expanderId)?.id}|${port.phy.phy}`);
+    }
+    for (const entry of model.nodes) {
+      const record = entry.chipOf && !entry.mergedInto ? model.sas.expanders.get(entry.id) : null;
+      if (!record) continue;
+      entry.unmatched = record.phys.filter((row) => /^(SAS|SATA) Target$/.test(row.device) && row.handle && !matched.has(`${entry.id}|${row.phy}`));
+      if (!entry.unmatched.length) continue;
+      entry.unmatchedText = `${targetCount(entry.unmatched)} on PHY ${context.phyRanges(entry.unmatched.map((row) => row.phy))}`;
+      entry.facts.push(entry.unmatchedText, "not matched to a bay");
+    }
+  }
+
+function targetCount(rows) {
+    const kinds = [...new Set(rows.map((row) => row.device.replace(/ Target$/, "")))];
+    return context.plural(rows.length, `${kinds.length === 1 ? kinds[0] : "disk"} target`);
+  }
+
+// The critical checks of a payload, read once per payload: the page's status
+// line shows them whichever tab is open, with long bay lists cut short.
+let judged = null;
+function criticalNote(fabric, inventory) {
+    if (!fabric || fabric.available === false) return null;
+    if (judged?.fabric !== fabric || judged.inventory !== inventory) {
+      const model = context.buildTopologyModel(fabric, { inventory });
+      const cut = (line) => [...(model.shortBays || [])].sort(([left], [right]) => right.length - left.length).reduce((text, [full, short]) => text.replaceAll(full, short), line);
+      const lines = model.checks.filter((check) => check.status === "critical").map((check) => cut(check.lines.join("; ")));
+      const note = lines.length ? { chip: ` · ${lines.length} CRITICAL`, text: lines.map((line) => ` Critical: ${line}.`).join("") } : null;
+      judged = { fabric, inventory, note };
+    }
+    return judged.note;
+  }
+
 function ownerIndex(model) {
     if (model.phyOwners) return model.phyOwners;
     const owners = new Map();
@@ -686,7 +815,9 @@ function ownerIndex(model) {
       if (!held) owners.get(key).push(claimant);
       else {
         held.address = held.address || claimant.address;
-        held.handle = held.handle || claimant.handle;
+        // Two paths of one bay each name their own HBA's handle: a handle is
+        // only ever said with the HBA that reported it.
+        held.handles = [...new Set([...list(held.handles), ...list(claimant.handles)])].sort();
       }
     };
     const ambiguous = context.addressAmbiguity(model);
@@ -698,8 +829,8 @@ function ownerIndex(model) {
         // (an expander, another bay's disk, an enclosure processor) does not
         // say which disk it is.
         const found = !model.transport && port.controllerId ? context.handleDevices(model, port.controllerId, port.handle) : null;
-        const handle = found && (found.expanders.length + found.bays.length + found.seps.length + found.hbas.length > 1 || model.sas.controllers.get(port.controllerId)?.ambiguousHandles?.has(port.handle)) ? port.handle : "";
-        for (const phy of port.phy ? [port.phy.phy] : context.list(port.phys)) claim(port.expanderId, phy, { key: `bay:${bay.bayId}`, kind: "bay", bay, label: bay.label, address, handle, controllerId: port.controllerId });
+        const handles = found && (found.expanders.length + found.bays.length + found.seps.length + found.hbas.length > 1 || model.sas.controllers.get(port.controllerId)?.ambiguousHandles?.has(port.handle)) ? [`${port.handle} names more than one device of ${context.nodeName(model, port.controllerId)}`] : [];
+        for (const phy of port.phy ? [port.phy.phy] : context.list(port.phys)) claim(port.expanderId, phy, { key: `bay:${bay.bayId}`, kind: "bay", bay, label: bay.label, address, handles });
       }
     }
     // A cable claims the PHYs at an end only where its members there are
@@ -753,7 +884,7 @@ function phyOwner(model, id, phy) {
     // A bay claims a disk PHY only through a disk port address that
     // identifies one slot, and only where one disk is named on the PHY.
     const ambiguousBay = claimants.find((item) => item.kind === "bay" && item.address);
-    const handleBay = claimants.find((item) => item.kind === "bay" && item.handle);
+    const handleBay = claimants.find((item) => item.kind === "bay" && item.handles.length);
     // The disks named on the PHY: its census records' and each claiming
     // bay's own paths on it, one per identity.
     const bayPlaces = claimants.filter((item) => item.kind === "bay").flatMap((item) => item.bay.ports
@@ -798,7 +929,7 @@ function phyOwner(model, id, phy) {
         return `the cable's members are ${context.NOT_READ} (PHY ${first.phy} at ${context.nodeName(model, first.id)}: ${cause(first)})`;
       })()
       : role === "address" ? `${ambiguousBay ? "its disk port address" : "a record on it names disk port address"} ${sharedAddress}, which is reported for more than one slot, so which disk is on it is ${context.NOT_READ}`
-      : role === "bay-handle" ? `its device handle ${handleBay.handle} names more than one device of ${context.nodeName(model, handleBay.controllerId)}, so which disk is on it is ${context.NOT_READ}`
+      : role === "bay-handle" ? `its device handle ${handleBay.handles.join(" and its device handle ")}, so which disk is on it is ${context.NOT_READ}`
       : role === "disks" ? context.diskWords(disks)
       : role.startsWith("kind:") ? `its row or the transport census names ${context.KIND_WORDS[role.slice(5)]}, which cannot be this end of that cable`
       : role === "unread" ? `${ledger.unread.find((item) => !/census record was not read/.test(item)) || ledger.unread[0]}, so what is attached is not read`
@@ -869,8 +1000,64 @@ function portPhyOwner(model, port) {
     return { ok: true, why: "", owner };
   }
 
+// A port's PHY as the checks read it: the worst observation by severity,
+// each counter read or not, a disagreement between observations said.
+function phyErrorsRow(model, port) {
+    const phy = port.phy;
+    if (!phy || !port.expanderId) return { label: "PHY errors", value: `${context.NOT_READ}: ${port.why}`, warn: "" };
+    const reading = context.phyReading(model, port.expanderId, phy.phy);
+    const own = context.portPhyOwner(model, port);
+    if (!own.ok) return { label: "PHY errors", value: `${own.why}; PHY ${phy.phy}'s counters are said on its ${own.owner?.known ? "bay" : "expander"}`, warn: "" };
+    const worst = reading.worst || phy;
+    const counts = context.PHY_COUNTERS.map(([key, label]) => `${worst.counters?.[key] ?? context.NOT_READ} ${label}`).join(" · ");
+    const read = context.PHY_COUNTERS.some(([key]) => worst.counters?.[key] !== null && worst.counters?.[key] !== undefined);
+    const value = !read ? `${context.NOT_READ} (${worst.counterReason || worst.counterState})` : `${counts}${reading.read ? "" : `; ${context.NOT_READ} on every observation`}${context.disagreement(reading)}`;
+    return { label: "PHY errors", value, warn: reading.tier };
+  }
+
+function portRows(model, port) {
+    const chip = context.chipOfNode(model, port.expanderId);
+    const phy = port.phy;
+    const tone = context.pathTone(port.state, port.basis);
+    const role = model.roleOf?.get(port.controllerId) || model.roleOf?.get(port.controller);
+    const rows = [
+      ...(role ? [{ label: "Head end", value: `${role.head}: ${role.role === "active" ? "active (pool owner)" : role.role || `role ${context.NOT_READ}`}` }] : []),
+      { label: "State", value: `${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, warn: tone === "fault" || tone === "missing" },
+      { label: "Path", value: `${port.controller || `${model.sideWord} not reported`} → ${chip ? `${chip.label}${chip.address ? ` (${chip.address})` : ""}` : `expander ${context.NOT_READ}`}${phy ? ` PHY ${phy.phy}${port.phyBasis ? ` (${port.phyBasis})` : ""}${port.expanderId && !context.portPhyOwner(model, port).ok ? ` (not read as this path's: ${context.portPhyOwner(model, port).why})` : ""}` : port.pathPhy !== null && port.pathPhy !== undefined ? ` PHY ${port.pathPhy} (from the device path)` : ""}` },
+    ];
+    if (port.protocol) rows.push({ label: "Disk", value: port.protocol === "SATA" ? "SATA: one port" : "SAS" });
+    rows.push(
+      // A disk port's rate is the drive's own: the expander PHY's maximum is
+      // not the drive's, so the rate is shown and never judged.
+      // A PHY whose owner, or whose port of its bay, is not read gives the
+      // port no rate.
+      { label: "Rate", value: phy && port.expanderId && !context.portPhyOwner(model, port).ok ? `${context.NOT_READ} (${context.portPhyOwner(model, port).why})`
+        : phy ? `${context.rateText(phy.rate)} (drive maximum not read)` : port.rate !== null ? `${port.rate} Gb/s (drive maximum not read)` : context.NOT_READ },
+      phyErrorsRow(model, port),
+      { label: "Port SAS address", value: port.sasAddress || context.NOT_READ },
+    );
+    // What the disk itself reports (Linux SES): never an expander's own PHY.
+    if (port.attached && !port.fromPath && !phy) rows.push({ label: "Attached to", value: port.attached });
+    if (port.diskPhy) rows.push({ label: "Disk PHY", value: `${port.diskPhy} (the disk's own PHY; the expander PHY is ${phy ? `PHY ${phy.phy}` : context.NOT_READ})` });
+    if (port.hctl) rows.push({ label: "SCSI address", value: `${port.hctl}${port.sg ? ` · ${port.sg}` : ""}` });
+    return rows;
+  }
+
+function portBrief(port, model = null) {
+    const phy = port.phy;
+    const reading = phy && port.expanderId && model ? context.phyReading(model, port.expanderId, phy.phy) : null;
+    // A PHY that is not this path's own is named with why, never measured.
+    const own = reading ? context.portPhyOwner(model, port) : null;
+    const seen = phy && own && !own.ok ? `PHY ${phy.phy} · ${own.why || `owner ${context.NOT_READ}`}`
+      : phy ? `PHY ${phy.phy} · ${context.rateText(phy.rate)} · ${reading?.tier ? `${context.counterText(reading.worst)}${context.disagreement(reading)}` : !(reading ? reading.read : phy.measured) ? `errors ${context.NOT_READ}` : "no PHY errors"}`
+      : port.fromPath ? `expander ${port.attached} PHY ${port.pathPhy} (from the device path)` : port.attached ? `expander PHY ${context.NOT_READ}` : `transport ${context.NOT_READ}`;
+    return [`${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, port.sasAddress && !phy ? `port ${port.sasAddress}` : "", port.attached && !port.fromPath && !phy ? `attached to ${port.attached}` : "", seen, port.hctl ? `SCSI ${port.hctl}` : ""].filter(Boolean).join(" · ");
+  }
+
   Object.defineProperties(context, {
     phyRoles: { configurable: true, get: () => phyRoles },
+    portRows: { configurable: true, get: () => portRows },
+    portBrief: { configurable: true, get: () => portBrief },
     ROLE_WORDS: { configurable: true, get: () => ROLE_WORDS },
     KIND_WORDS: { configurable: true, get: () => KIND_WORDS },
     targetWords: { configurable: true, get: () => targetWords },
@@ -896,6 +1083,14 @@ function portPhyOwner(model, port) {
     phyOwner: { configurable: true, get: () => phyOwner },
     ambiguousAddresses: { configurable: true, get: () => ambiguousAddresses },
     portPhyOwner: { configurable: true, get: () => portPhyOwner },
+    comparePathSeverity: { configurable: true, get: () => comparePathSeverity },
+    pathGrade: { configurable: true, get: () => pathGrade },
+    criticalNote: { configurable: true, get: () => criticalNote },
+    checkDiskHealth: { configurable: true, get: () => checkDiskHealth },
+    unmatchedTargets: { configurable: true, get: () => unmatchedTargets },
+    targetCount: { configurable: true, get: () => targetCount },
+    bayNames: { configurable: true, get: () => bayNames },
+    statesWithBays: { configurable: true, get: () => statesWithBays },
   });
   };
 })();

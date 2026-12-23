@@ -358,3 +358,24 @@ for (const changed of ["banner", "setupEditorGeneration", "setupDraftRevision"])
     assert.equal(f.requests.length, 1);
   });
 }
+
+// #1863: a proxy that refuses a change must be heard, not blamed on the connection.
+test("a refusal that is not JSON gives its status, its own words and who to ask", async () => {
+  const answer = (status, type, body) => async () => new Response(body, { status, headers: { "Content-Type": type } });
+  const send = async (fetch) => captureError(loadFetchJson({ fetch }).fetchJson("/api/admin/profiles", { method: "POST" }));
+
+  const spoken = await send(answer(405, "text/plain; charset=utf-8", "Changes are made\n in Git."));
+  assert.match(spoken.message, /^HTTP 405 \(Changes are made in Git\.\)\. If a proxy .* ask the person who runs it\.$/);
+  assert.equal(spoken.adminOutcome, "error");
+  assert.equal((await send(answer(403, "text/plain", "x".repeat(5000)))).message.length < 450, true);
+
+  const page = await send(answer(405, "text/html", "<h1>secret html</h1>"));
+  assert.match(page.message, /^HTTP 405 without a readable reason\./);
+  assert.doesNotMatch(page.message, /secret|Invalid JSON|connection/);
+  assert.match((await send(answer(405, "text/plain", ""))).message, /^HTTP 405 without a readable reason\./);
+
+  // A failing gateway cannot say whether the change arrived.
+  const gateway = await send(answer(502, "text/plain", "Bad gateway"));
+  assert.equal(gateway.adminOutcome, "unknown");
+  assert.match(gateway.message, /^HTTP 502 \(Bad gateway\)\. .*may or may not have been applied/);
+});

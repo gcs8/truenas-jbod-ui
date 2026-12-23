@@ -27,7 +27,7 @@
     hasHistoryCounterScaleDiscontinuity, summarizeHistoryCounterChanges, computeHistoryCounterAverage,
     formatHistoryWindowDelta, formatHistoryAverage, formatHistoryRateValue, historyMetricCard,
     buildHistorySummary, buildHistoryChartScale, buildHistoryRateSamples, buildHistoryChartPoints,
-    buildHistoryPointHoverMarkup,
+    buildHistoryPointHoverMarkup, normalizePersistedHistoryWindowHours,
   } = window.createHistoryViewHelpers({ formatMetricBytes, nullableMetricNumber, escapeHtml, formatTimestamp });
   const bootstrap = window.APP_BOOTSTRAP || {};
   const supportedRefreshIntervals = [15, 30, 60, 300];
@@ -2912,6 +2912,10 @@
     if (state.mutationsInFlight[key]) return null;
     const context = {
       key, scope, systemId: state.selectedSystemId,
+      label: [
+        state.snapshot?.selected_system_label || state.snapshot?.selected_system_id || state.selectedSystemId,
+        state.snapshot?.selected_enclosure_label || state.snapshot?.selected_enclosure_id,
+      ].filter(Boolean).join(" / "),
       epoch: state.latestRefreshToken || 0,
       selectionEpoch: state.selectionEpoch || 0,
       slot: state.selectedSlot,
@@ -3462,6 +3466,7 @@
       nextPolicy.publicOrigin = retainedOrigin;
     }
     state.writePolicy = nextPolicy;
+    document.body?.classList?.toggle("read-only-display", nextPolicy.mode === "read_only");
     renderWritePolicyNotice();
     syncWritePolicyControls();
     if (typeof renderDiskInventorySyncControls === "function") {
@@ -3652,7 +3657,7 @@
   }
 
   function shouldQueueIdentifyVerify() {
-    if (state.snapshotMode || !state.snapshot) {
+    if (state.snapshotMode || !state.snapshot || state.writePolicy?.mode === "read_only") {
       return false;
     }
     if (currentPlatform() !== "quantastor") {
@@ -5564,9 +5569,9 @@
     }
 
     const health = String(data.smart_health_status || "").trim().toLowerCase();
-    if (health && !["passed", "pass", "ok", "healthy"].includes(health)) {
+    if (health && !["passed", "pass", "ok", "healthy", "n/a"].includes(health)) {
       score += 35;
-      reasons.push(`SMART ${data.smart_health_status}`);
+      reasons.push(`SMART ${formatSmartHealthStatusValue(entry.smartEntry)}`);
     }
 
     const temperature = heatmapSmartNumber(entry, "temperature_c", entry.slot?.temperature_c);
@@ -7616,16 +7621,6 @@
     return value === "zip" ? "zip" : value === "html" ? "html" : "auto";
   }
 
-  function normalizePersistedHistoryWindowHours(value, fallbackValue = DEFAULT_HISTORY_TIMEFRAME_HOURS) {
-    if (value === null || value === "all") {
-      return null;
-    }
-    const numericValue = Number(value);
-    return Number.isFinite(numericValue) && numericValue > 0
-      ? numericValue
-      : fallbackValue;
-  }
-
   function normalizePersistedIoChartMode(value) {
     return value === "average" ? "average" : "total";
   }
@@ -8894,6 +8889,7 @@
     const ledControlNote = (
       !slotLike?.led_supported
       && String(slotLike?.led_reason || "").trim()
+      && state.writePolicy?.mode !== "read_only"
     )
       ? String(slotLike.led_reason).trim()
       : null;
@@ -9742,8 +9738,8 @@
     let className = "status-chip";
     let stateText = "not used";
     if (used) {
-      stateText = source.ok ? "OK" : "error";
-      className = snapshotMode ? "status-chip snapshot" : `status-chip ${source.ok ? "ok" : "error"}`;
+      stateText = source.ok ? "OK" : source.required_ok === true ? "partial" : "error";
+      className = snapshotMode ? "status-chip snapshot" : `status-chip ${stateText.toLowerCase()}`;
     } else if (snapshotMode) {
       className = "status-chip snapshot";
     }
@@ -10054,6 +10050,7 @@
     return ({
       available: "Available",
       partial: "Some setup needed",
+      disabled: "Disabled",
       unavailable: "Unavailable",
       unsupported: "Not supported",
     })[String(status || "").toLowerCase()] || "Unknown";
@@ -10076,6 +10073,9 @@
       { label: "Locate light", aliases: ["identify", "identify_leds", "locate_light", "locate"], perView: true },
     ].map((definition) => {
       const capability = capabilityEntry(capabilities, definition.aliases);
+      if (capability && definition.perView && state.writePolicy?.mode === "read_only") {
+        return { ...definition, capability: { status: "disabled", summary: "Disabled on this installation" } };
+      }
       return {
         ...definition,
         capability: definition.perView ? locateCapabilityForView(capability, selectedView) : capability,
@@ -11139,7 +11139,7 @@
       if (!background) {
         setStatus(state.inventoryStale ? "" : "Up to date.");
       }
-      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
+      if (readback && (readback.light || readback.scope === currentUiScopeKey())) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11196,10 +11196,6 @@
     const mutation = captureMutationContext("sendLedAction");
     if (!mutation) return;
     const originSnapshot = cloneJsonValue(state.snapshot);
-    const originLabel = [
-      originSnapshot?.selected_system_label || originSnapshot?.selected_system_id || mutation.systemId,
-      originSnapshot?.selected_enclosure_label || originSnapshot?.selected_enclosure_id,
-    ].filter(Boolean).join(" / ");
     let notice = "";
     // Slot labels repeat across shelves. A result that lands after the
     // operator moved to another system or enclosure names where it came from.
@@ -11207,7 +11203,7 @@
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
       const text = notice ? `${message} ${notice}` : message;
       const buttonTop = detailLedControls.getBoundingClientRect().top;
-      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone);
+      setStatus(stillCurrent || !mutation.label ? text : `${mutation.label}: ${text}`, notice ? "warning" : tone);
       // A failed request says nothing new about the light, so an earlier warning stays.
       if (!isSelectedBay(mutation) || (tone === "error" && state.lightNotice?.tone === "warning")) return;
       showLightNotice(notice || tone ? { ...mutation, text: notice || message, tone: notice ? "warning" : tone } : null);
@@ -11661,6 +11657,10 @@
   function applyMappingChangeSnapshot(mutation, result) {
     const current = mutationContextIsCurrent(mutation);
     const elsewhere = !current && mutation.scope !== currentUiScopeKey();
+    // A failed readback puts its warning in the snapshot too. A light warning is only in the write result.
+    const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
+    const stale = Boolean(beforeChange);
+    const light = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
     // Until the other shelf loads, the page still holds the written one's old bays.
     if (elsewhere && mutation.scope !== JSON.stringify([state.snapshot?.selected_system_id || null, state.snapshot?.selected_enclosure_id || null])) {
       // Saved views belong to the system, so a write on another shelf outdates them too.
@@ -11670,17 +11670,13 @@
         renderAll();
         void fetchStorageViewRuntime(false, true);
       }
+      if (light) setStatus(`${mutation.label}: ${light}`, "warning");
       return false;
     }
 
     // Also retire reads started *during* the write. A newer draft, selection
     // or refresh owns the UI, not this reply. Read its shelf again instead.
     if (!elsewhere) state.latestRefreshToken += 1;
-    // readback_after_write puts its warning in the fallback snapshot too, after
-    // the notice of a failed host. A light warning is only in the write result.
-    const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
-    const stale = Boolean(beforeChange);
-    const light = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
     // This save turned the light off, so the notice goes. Not if the light was tapped again since, or still reads as on.
     if (mutation.clearsNotice && mutation.clearsNotice === state.lightNotice && !light
       && (stale || !result.snapshot?.slots?.some((item) => item.slot === result.mapping?.slot && item.identify_active))) showLightNotice(null);
@@ -11688,7 +11684,7 @@
       state.mappingReadback = {
         scope: mutation.scope,
         warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
-        light,
+        light: elsewhere && light ? `${mutation.label}: ${light}` : light,
       };
       state.storageViewsOutdated = true;
       state.storageViewsRuntimeRequestToken += 1;
@@ -12242,7 +12238,7 @@
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
-    void fetchStorageViewRuntime(true, false);
+    void fetchStorageViewRuntime(state.writePolicy?.mode !== "read_only", false);
   });
 
   bindDelegatedGridInteractions();

@@ -229,6 +229,7 @@ test("setup collection preserves saved SSH secrets and configured timeout", () =
   const state = { loadedSystemId: "saved-esxi", storageViews: [] };
   const bindings = {
     PRESERVE_SECRET_SENTINEL,
+    draftViewOrder: () => [],
     collectSshCommandUpdate: () => ({
       ssh_commands: [],
       ssh_commands_action: "preserve",
@@ -305,6 +306,7 @@ test("a clone sends its source system id whatever happens to the SSH commands", 
       ["collectSetupPayload"],
       {
         PRESERVE_SECRET_SENTINEL,
+        draftViewOrder: () => [],
         collectSshCommandUpdate: () => ({ ...sshUpdate }),
         collectTlsServerName: () => null,
         currentQuantastorHaNodes: () => [],
@@ -452,8 +454,9 @@ test("failed ESXi install refreshes packages before restoring controls", async (
       currentStagedEsxiHostPrepPackages: () => state.esxiHostPrep.staged_packages,
       elements: sparseElements({
         setupEsxiHostPrepInstallButton: installButton,
-        setupEsxiHostPrepResult: { textContent: "" },
       }),
+      ESXI_TRANSFER_TIMEOUT_MS: 900000,
+      showEsxiHostPrepOutcome: () => {},
       fetchJson: async () => {
         throw new Error("synthetic install failure");
       },
@@ -466,7 +469,6 @@ test("failed ESXi install refreshes packages before restoring controls", async (
         state.esxiHostPrep.staged_packages = [];
       },
       renderEsxiHostPrepPackages: () => {},
-      setBanner: () => {},
       state,
       syncEsxiHostPrepFields: () => {
         installButton.disabled = state.esxiHostPrep.staged_packages.length === 0;
@@ -748,6 +750,7 @@ function collectPayloadFor(state, fieldOverrides = {}) {
     ["collectSetupPayload"],
     {
       PRESERVE_SECRET_SENTINEL,
+      draftViewOrder: () => [],
       collectSshCommandUpdate: () => ({ ssh_commands: [], ssh_commands_action: "default" }),
       collectTlsServerName: () => null,
       currentQuantastorHaNodes: () => [],

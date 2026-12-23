@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -571,7 +572,7 @@ class DiscoveryInventoryTests(unittest.TestCase):
                 run_test_shard.collect_inventory_ids(synthetic.path)
 
     @unittest.skipIf(
-        sys.platform == "win32",
+        importlib.util.find_spec("fcntl") is None,
         "full discovery imports POSIX-only modules excluded from the Windows portable suite",
     )
     def test_full_discovery_of_this_checkout_is_clean(self) -> None:
@@ -701,6 +702,22 @@ class CIShardContractTests(unittest.TestCase):
         self.assertEqual(status["env"]["SHARD_JOB_RESULT"], "${{ needs.python-unittest.result }}")
         self.assertIn('test "$SHARD_JOB_RESULT" = success', status["run"])
         self.assertNotIn("if", status)
+
+    def test_the_required_gate_needs_the_windows_test_list_to_run_without_fcntl(self) -> None:
+        # #2105: a listed module that needs fcntl must fail a required check.
+        job = self.workflow["jobs"]["windows-portable-tests"]
+        self.assertNotIn("continue-on-error", job)
+        run = job["steps"][-1]
+        self.assertEqual(run["run"], "python scripts/check_windows_portable_tests.py --jobs 4")
+        self.assertNotIn("if", run)
+        self.assertNotIn("continue-on-error", run)
+        gate = self.workflow["jobs"]["python-source"]
+        self.assertIn("windows-portable-tests", gate["needs"])
+        status = next(s for s in gate["steps"] if s.get("env", {}).get("WINDOWS_LIST_RESULT"))
+        self.assertEqual(status["env"]["WINDOWS_LIST_RESULT"], "${{ needs.windows-portable-tests.result }}")
+        self.assertEqual(status["run"], 'test "$WINDOWS_LIST_RESULT" = success')
+        self.assertNotIn("if", status)
+        self.assertNotIn("continue-on-error", status)
 
     def test_report_only_coverage_runs_on_the_sysmon_capable_leg_and_is_combined_in_the_gate(self) -> None:
         shard_job = self.workflow["jobs"]["python-unittest"]

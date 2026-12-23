@@ -15,6 +15,7 @@ import tests.admin_test_env  # noqa: F401 - establish the synthetic origin befor
 from admin_service.main import app as admin_app
 from admin_service.services.account_bootstrap import CORE_SERVICE_HOME_EXAMPLE
 from admin_service.services.esxi_host_prep import ESXiHostPrepService
+from admin_service.services.linux_account import setup_notes
 from app.config import SSHConfig, Settings, SystemConfig, TrueNASConfig
 from app.main import app
 from app.models.domain import (
@@ -160,6 +161,8 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
                 expected = f"SSH account setup failed: {reason}; exit {code if code is not None else 'unknown'}"
                 if reason == "internal_error":
                     expected += f" {SSH_INTERNAL_ERROR_SENTENCE}"
+                expected += setup_notes("", "linux", "reader", refused=False)
+                self.assertIn("Setup may have stopped halfway", expected)
                 self.assertEqual(caught.exception.detail, expected)
 
     async def test_bootstrap_refusal_codes_only_select_fixed_local_guidance(self):
@@ -169,7 +172,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
         )
         missing = "TNJ_BOOTSTRAP_REFUSAL=core_account_missing"
         policy = "TNJ_BOOTSTRAP_REFUSAL=sudo_visudo_required"
-        generic = "SSH account setup failed: ssh_command_failed; exit 1"
+        generic = "SSH account setup failed: ssh_command_failed; exit 1" + setup_notes("", "core", "reader", refused=False)
         for stderr, expected in (
             (f"{STDERR}\n{missing}\n{EXCEPTION}",
              "The TrueNAS CORE service account does not exist. Nothing was changed on the host. "

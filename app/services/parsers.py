@@ -13,6 +13,7 @@ from app.config import normalize_text  # noqa: F401 - re-exported for parser cal
 from app.config import normalize_value_text  # noqa: F401 - kept importable from parsers
 from app.services.core_expander_counters import smp_output_key
 from app.services.ses_merge_index import ShelfIdentityIndex
+from app.services.ses_page_refusal import SESPageRefusal
 from app.services.placement_index import AMBIGUOUS, UNIQUE, PlacementIndex
 from app.services.ses_presence import (
     DescriptorPresence, Presence, SOURCE_STRENGTH as SES_EVIDENCE_SOURCE_STRENGTH, reduce_presence,
@@ -244,6 +245,9 @@ class ParsedSSHData:
     warnings: list[str] = field(default_factory=list)
     # SES pages a reader refused because they exceed the page budget (#1308).
     ses_page_refusals: list["SESPageRefusal"] = field(default_factory=list)
+    # Of a combined read: configured nodes that could not be read, and nodes without enclosure data (#1985).
+    ses_unread_nodes: list[str] = field(default_factory=list)
+    ses_notes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -311,34 +315,6 @@ class SESMapSlot:
     # Set when the record that supplied this slot reported no device path, so
     # an enclosure path from another merged record cannot complete it.
     ses_device_unreported: bool = field(default=False, compare=False)
-
-
-SES_PAGE_LABELS = {"aes": "AES page", "ec": "enclosure status page", "join": "joined page"}
-
-
-@dataclass(slots=True, frozen=True)
-class SESPageRefusal:
-    """An `sg_ses` page left out because it exceeds the per-page budget.
-
-    `reason` is "elements" or "characters"; `count` is what the page held and
-    `limit` the budget it exceeded. A refusal is not "no enclosure": the page
-    was read and its evidence was left out (#1308).
-    """
-
-    page: str
-    reason: str
-    count: int
-    limit: int
-    ses_device: str | None = None
-
-    def describe(self, host: str | None = None) -> str:
-        label = SES_PAGE_LABELS.get(self.page, f"{self.page} page")
-        source = self.ses_device or "an SES device"
-        where = f"{source} on {host}" if host else source
-        return (
-            f"{label} from {where} was refused: it has {self.count} {self.reason}, over the limit of "
-            f"{self.limit} per page. Its enclosure evidence is left out of this refresh."
-        )
 
 
 @dataclass(slots=True)

@@ -6350,7 +6350,7 @@ sys.stdout.flush()
             content = archive.read("config/config.yaml")
         expected_config = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
         if scrub:
-            expected_config = DebugScrubber().scrub_payload(expected_config)
+            expected_config = (scrubber := DebugScrubber()).sweep(scrubber.scrub_payload(expected_config))
         self.assertEqual(yaml.safe_load(content), expected_config)
         self.assertEqual(manifest["format"], DEBUG_BUNDLE_FORMAT)
         self.assertEqual(manifest["packaging"], "zip")

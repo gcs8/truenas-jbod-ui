@@ -20,6 +20,17 @@ A saved chassis view is an overlay. It is not another physical enclosure.
 
 A `Virtual Storage View` binds real disks to a layout that does not represent a live SES enclosure. Use virtual views for internal NVMe carriers, boot devices, SATADOM pairs, and other fixed-disk groups.
 
+**Match drives by** decides which drives belong to the view:
+
+- **Auto** and **Pool, then serial number**: every drive that matches a saved value.
+- **Serial number**: every drive that matches a saved serial number, PCIe address or device name.
+- **Pool**: every drive in the named pools. A view that names no pool uses its other values.
+
+In every mode, drives follow the saved order: serial numbers first, then PCIe
+addresses, device names and pools. If a drive with a saved serial number is missing,
+its slot stays reserved and a warning names it. Views in **Pool** mode that name a
+pool don't reserve slots: the next drives move up.
+
 On a Quantastor HA deployment, a virtual view can pin an HA node. Use this setting when an internal layout must resolve against a specific shared-SES member.
 
 ## Create saved and virtual views

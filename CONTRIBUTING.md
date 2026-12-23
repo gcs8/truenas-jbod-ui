@@ -241,7 +241,11 @@ Windows. Run the POSIX CI/Linux gate for their coverage.
 
 Windows, including running the app under Docker Desktop, is best-effort. CI has
 no Windows runner and no native Windows `dev_check.py --safe` run is recorded,
-so a Windows failure is a bug to fix, not a regression CI would have caught.
+so a Windows failure is a bug to fix. CI catches one kind: it runs the portable
+list on Linux with `fcntl` blocked (`python scripts/check_windows_portable_tests.py`),
+and both required Python checks fail when a listed module or test needs it.
+Import such a module inside the test and skip there without `fcntl`, or put the
+test in a module that is not on the list.
 
 Raw command reference (the wrapper remains authoritative):
 
@@ -399,7 +403,7 @@ npx playwright test qa/admin-draft-target-ownership.spec.js qa/chassis-row-overf
 
 In CI they run as four parallel `Fixture browser specs (leg N)` jobs. Each leg
 runs the explicit spec list in its matrix entry in `.github/workflows/ci.yml`,
-in the `Run fixture-only browser specs` step, with one Playwright worker; leg 1
+in the `Run fixture-only browser specs` step, with two Playwright workers; leg 4
 also runs the public demo checks and the current-source demo smoke once. The
 legs need only the route job, so they start beside the unit shards. The
 required `Checked-in public demo artifact` check waits for all four legs and
@@ -703,7 +707,11 @@ Review such an edit with the same attention as a test removal. Every
 `tests/test_*.py` module must sit in exactly one shard; `run` refuses to start
 otherwise and `tests.test_unittest_shards` asserts the same partition. Report-only
 coverage runs on the 3.14 shards with coverage's `sys.monitoring` core and is
-combined in the 3.14 gate. Coverage is report-only. CodeQL is report-only until
+combined in the 3.14 gate. The gate fails when line and branch coverage of
+`app`, `admin_service`, `history_service` or `scripts` drops below the floor in
+its `Keep coverage above the floor of each package` step. The floors sit one to
+two points under the measured value and are raised by hand. The per-shard
+collection itself is report-only. CodeQL is report-only until
 repository branch protection explicitly makes it required. `Image-only upgrade smoke` (the previous public release upgraded by
 `JBOD_UI_IMAGE` only, then rolled back, by `scripts/run_image_upgrade_smoke.py`)
 is required on `main`. `Hardened, interrupted and segmented upgrade smoke` runs
@@ -737,6 +745,11 @@ misses), and pushes to `main` run in their own uncancelled concurrency group so
 back-to-back pushes cannot cancel an in-progress or queued run and drop the
 mutation check. On manual dispatch it always runs; otherwise it reports that it
 does not apply.
+The frontend runner first tries the one test file that
+`tests/mutation/topology_frontend_killers.json` names for a mutant and runs all
+stages when that file does not catch it, so a missing or outdated entry only
+costs time. The log names the file that caught each mutant; refresh the list
+with `--write-killers` when many mutants or tests change.
 On Linux, pass `--trace-opens` to the frontend runner to use the same `strace`
 child-process coverage as CI, including children that clear their environment.
 A selected backend module with only skipped tests is not an exercised baseline.
@@ -770,7 +783,10 @@ label unless an ID disappears. The Python 3.12 reader requires regular source
 blobs no larger than 2,000,000 bytes. Unreadable or ambiguous declarations
 fail the check; a label does not waive that error. Test generation and application code
 run during imports can change what unittest discovers without changing a
-static ID. The dynamic comparison and the reviewer guidance above still apply.
+static ID: `del Class.test_x`, a test reassigned to `None`, `setattr` on a test
+class, a `load_tests` hook or a skip decorator inside `tests/` all pass this
+check. Reviewers look for those. The dynamic comparison catches the ones that
+remove an identity, and it stays required.
 
 For a deliberate removal, apply `tests-removed-ok` after the latest push. A
 label left on from an earlier head does not count: remove it and reapply it.
@@ -783,7 +799,10 @@ the label as before.
 After the base workflow lands, verify a fresh `pull_request_target` run from
 `test-removal.yml` for the current head before adding `Test removal admission`
 to branch protection. A matching check name alone does not establish its
-source. The dynamic comparison remains required before and after activation.
+source: branch protection can bind a required check to the GitHub Actions app,
+not to a workflow file, and a pull request can add a job with any name.
+Workflow runs of outside contributors wait for a maintainer's approval; before
+approving one, read its changes under `.github/`. The dynamic comparison remains required before and after activation.
 
 ## High-Risk File Rules
 
@@ -1117,8 +1136,12 @@ fragments. A pull request does not edit `CHANGELOG.md`. The rules:
   `docs` to `documentation`, `test` to `tests`, `ci` to `ci`,
   `refactor`/`chore`/`build` to `internal`, `security` (type or scope) to
   `security`, and a `!` after the type or scope (`feat!:`, `fix(api)!:`) adds
-  `breaking`. Changing the title swaps the type label; `security` and
-  `breaking` are only ever added automatically, so a hand-applied one stays.
+  `breaking`. It runs from `main` on every merge and once an hour, never in the
+  pull request, so a label can take up to an hour. Changing the title swaps the
+  type label. A type label somebody added or removed by hand after the last
+  title change stays as it is; `security` and `breaking` are only ever added
+  automatically, so a hand-applied one stays too. Run the workflow by hand from
+  `main` when a label is needed at once.
   `.github/release.yml` maps those labels to the categories Breaking changes,
   Security, Features, Fixes, Performance, Documentation, Dependencies, and
   Internal. Dependencies precedes Internal so a Dependabot pull request that

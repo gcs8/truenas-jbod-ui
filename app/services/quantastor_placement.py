@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from app.services.placement_index import PlacementIndex
 
@@ -86,3 +86,56 @@ def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: b
             for scope in (selected, None):
                 claims.add("bay", (scope, disk.slot), id(claimant), claimant)
     return claims
+
+
+def merge_ses_candidate(target: dict[str, Any], ses_candidate: Any) -> None:
+    if not isinstance(ses_candidate, dict):
+        return
+    if ses_candidate.get("descriptor"):
+        target["descriptor"] = ses_candidate.get("descriptor")
+    if ses_candidate.get("status"):
+        target["status"] = ses_candidate.get("status")
+    if ses_candidate.get("ses_device"):
+        target["ses_device"] = ses_candidate.get("ses_device")
+    if isinstance(ses_candidate.get("ses_element_id"), int):
+        target["ses_element_id"] = ses_candidate.get("ses_element_id")
+    if isinstance(ses_candidate.get("ses_targets"), list) and ses_candidate.get("ses_targets"):
+        target["ses_targets"] = ses_candidate.get("ses_targets")
+    for field_name in ("ses_slot_number", "slot_number_source", "slot_number_warning"):
+        if field_name in ses_candidate:
+            target[field_name] = ses_candidate[field_name]
+    if ses_candidate.get("sas_address_hint"):
+        target["sas_address_hint"] = ses_candidate.get("sas_address_hint")
+        target["sas_address_source"] = ses_candidate.get("sas_address_source")
+    if ses_candidate.get("sas_address_conflict") is True:
+        target["sas_address_conflict"] = True
+    if ses_candidate.get("sas_device_type"):
+        target["sas_device_type"] = ses_candidate.get("sas_device_type")
+    if ses_candidate.get("attached_sas_address"):
+        target["attached_sas_address"] = ses_candidate.get("attached_sas_address")
+    if ses_candidate.get("transport_protocol"):
+        target["transport_protocol"] = ses_candidate.get("transport_protocol")
+    if ses_candidate.get("phy_identifier"):
+        target["phy_identifier"] = ses_candidate.get("phy_identifier")
+    if ses_candidate.get("target_port_protocol"):
+        target["target_port_protocol"] = ses_candidate.get("target_port_protocol")
+    for field_name in (
+        "ses_predicted_failure",
+        "ses_disabled",
+        "ses_hot_spare",
+        "ses_swapped",
+        "ses_do_not_remove",
+        "ses_fault_sensed",
+        "ses_fault_requested",
+    ):
+        if field_name in ses_candidate:
+            target[field_name] = ses_candidate.get(field_name)
+    if isinstance(ses_candidate.get("identify_active"), bool):
+        target["identify_active"] = bool(target.get("identify_active")) or ses_candidate.get("identify_active")
+    if isinstance(ses_candidate.get("present"), bool):
+        # Occupancy moves as one decision: the value, its source and any
+        # equal-strength conflict. Without the source and conflict a weaker
+        # zero SAS hint is re-read as live empty evidence (#1214).
+        target["present"] = ses_candidate.get("present")
+        target["presence_source"] = ses_candidate.get("presence_source")
+        target["presence_conflict"] = ses_candidate.get("presence_conflict") is True

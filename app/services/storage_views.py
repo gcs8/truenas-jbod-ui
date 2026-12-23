@@ -226,8 +226,10 @@ def printed_bay_of_shelf(
 ) -> str | None:
     """The printed number of a bay of a shelf that isn't the one being drawn.
 
-    ``options`` are the shelves the system has reported, if any. For another
-    shelf the config decides. Without ``guess``, None when it names no layout.
+    ``options`` are the shelves the system has reported, if any. Without
+    ``guess``, None for another shelf unless its own setting or its id names a
+    layout. The system's default layout proves nothing for it: the shelf may be
+    detected with a layout of its own (#2073).
     """
     key = enclosure_id or ""
     option = options.get(key)
@@ -238,7 +240,7 @@ def printed_bay_of_shelf(
         # The id of one drawer of a shelf, or of a chassis known only by its layout, ends in the layout's id.
         named = profile_registry.get(key.rpartition("::")[2])
         option = EnclosureOption(id=key, label=key, profile_id=named.id if named else None)
-        configured = (system.enclosure_profiles or {}).get(key) or option.profile_id or system.default_profile_id
+        configured = (system.enclosure_profiles or {}).get(key) or option.profile_id
         if not guess and profile_registry.get(configured) is None:
             return None
     profile = profile_registry.resolve_for_enclosure(system, option)

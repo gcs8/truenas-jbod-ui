@@ -1808,6 +1808,17 @@ test("library restore names the damaged history file it set aside", async () => 
   assert.equal(fixture.banners.at(-1)[1], "info");
 });
 
+test("library restore says what is left to do when History stays paused", async () => {
+  const left = "History stays paused, because Admin could not delete /synthetic/history.db.collection-paused (Permission denied).";
+  const fixture = restoreFixture({ imported: () => jsonResponse(200, restoreResult({
+    restored_history_database: true, history_follow_up: left,
+  })) });
+  await fixture.prepare();
+  await fixture.library.actions.restoreImport();
+  assert.ok(fixture.elements.dialog.querySelector(".backup-dialog-result").textContent.includes(left));
+  assert.deepEqual(fixture.banners.at(-1), [`Backup restored. ${left}`, "warning"]);
+});
+
 test("library restore deliberate retry requires a fresh inspection and confirmation", async () => {
   const fixture = restoreFixture({ imported: () => { throw new TypeError("Failed to fetch"); } });
   await fixture.prepare();
