@@ -1483,6 +1483,27 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             get_history_settings.cache_clear()
             self._both_jobs(success=False)
 
+    @unittest.skipUnless(shutil.which("7z"), "real 7z executable unavailable")
+    def test_an_empty_file_survives_a_7z_backup_of_both_jobs_and_a_restore(self) -> None:
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        self.config.write_text(self.config.read_text() + "    archive_format: 7z\n", encoding="utf-8")
+        overrides = self.config.with_name("runtime-overrides.yaml")
+        overrides.touch()
+        with patch.dict(os.environ, BACKUP_FULL_ARCHIVE_FORMAT="7z"):
+            self.assertNotIn("runtime_overrides_file", self._both_jobs(success=True)["last_absent_groups"])
+        service = SystemBackupService(get_history_settings(), HistoryStore(str(self.db), initialize=False))
+        archives = [*self.dest.glob("*.7z"), *(self.db.parents[1] / "local" / "full").glob("*.7z")]
+        self.assertEqual(len(archives), 2)
+        for archive in archives:
+            for content in (None, b"{}\n"):
+                with self.subTest(archive=archive.parent.name, before_restore=content):
+                    overrides.unlink(missing_ok=True) if content is None else overrides.write_bytes(content)
+                    service.import_bundle_from_file(archive, passphrase="synthetic-passphrase")
+                    self.assertEqual(overrides.read_bytes(), b"")
+
     def test_healthy_history_backup_preserves_wal_rows(self) -> None:
         from history_service.config import get_history_settings
         from history_service.store import HistoryStore
