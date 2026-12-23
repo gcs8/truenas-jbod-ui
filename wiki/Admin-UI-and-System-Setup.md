@@ -73,6 +73,9 @@ path, and restrict port reachability with firewall rules or segmentation.
 Segmentation limits reachability but does not authenticate a client. See
 [[Advanced Configuration|Advanced-Configuration]] for the full explanation.
 
+**System Setup** in the main UI then opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
+
 With the shipped Compose file, the Admin service:
 
 - listens on port `8082`
@@ -121,6 +124,13 @@ Click a saved system's button to load it into the editor, and check the
 
 Use **New system** when you want to create a new system entry instead of
 editing an existing one.
+
+Changing the **System ID** saves a copy, not a rename. Saved API keys and
+passwords stay with the old ID, so enter them again for the copy. Admin marks
+the boxes and asks before it saves a copy without them. The copy keeps the
+other settings and the storage views with their saved values, but not the old
+system's shelves and unassigned drives. Check that the copy works before you
+delete the old system.
 
 Use **Delete** when you want to remove the saved config entry. Pair it
 with the **Also delete its history** checkbox when you really want a clean break
@@ -355,7 +365,27 @@ Restore any temporary SSH settings after setup.
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
+| `linux_admin` | On Linux or QuantaStor, the account has admin rights, or a new account would get them from a group or an existing sudo rule. Change that rule or group, or use a limited account. |
+| `user_management_unavailable` | The account doesn't exist and the host has no `useradd`. Install it or create the account yourself. |
+| `sudo_no_devices` | Sudo is older than 1.9.10 and the host shows no supported disks or shelves. Check device access. |
+| `key_merge_failed` | TrueNAS did not return the account's SSH keys in a readable form. Check the account in TrueNAS. |
 | `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |
+
+### If setup stops halfway
+
+**Check setup** finds most problems before anything is changed. A few show up
+only once the account exists, such as a sudo rule that names it through an
+alias. The SSH key is installed last.
+
+On Linux and QuantaStor, setup then removes what this run created: the account,
+its home folder, the key, new folders and the sudo rules. It never removes an
+account, home folder, key file or sudo file that was there before. If setup
+can't be sure that something is its own, it leaves it. The message lists what is
+left and how to remove it. If the connection drops, the message says where to
+look on the host.
+
+On TrueNAS nothing is undone. The message names the account that was created or
+the key and sudo commands that were already saved.
 
 ### ESXi host prep / vendor tool upload
 
@@ -371,12 +401,20 @@ The current workflow is intentionally conservative:
 - choose a `.zip` offline bundle or `.vib` from your machine
 - keep the incoming upload spool under `/app/host-prep`, then stage the package
   there on the dedicated disk-backed `host-prep-staging` Compose volume; no
-  other shipped service mounts this volume
+  other shipped service mounts this volume. Complete packages have their own
+  folder there, `esxi-packages`, so a backup or an unfinished upload beside it
+  doesn't count as a package
 - reuse the current saved ESXi SSH host, user, and password-or-key settings
   from the form
 - upload it to the host and run the matching `esxcli software component apply`
   or `esxcli software vib install` command
 - get back a short verification summary instead of only a blind success/fail
+
+Each command on the host has the SSH timeout from the form, at least 120 seconds,
+and the copy to the host has 15 minutes. If the install command gives no result in
+that time, Admin says that the outcome is unknown: the host can still be working
+on it. Check `esxcli software component list` (`.zip`) or `esxcli software vib list`
+(`.vib`) on the host before you install the package again.
 
 Important guardrails:
 
@@ -388,7 +426,9 @@ Important guardrails:
 - aggregate admission defaults to at most 8 retained packages and 2 GiB across
   restarts; tune `ADMIN_HOST_PREP_MAX_PACKAGES` and `ADMIN_HOST_PREP_MAX_BYTES`
   for the Docker host, and remove unsafe/unaccountable entries manually rather
-  than expecting the service to delete them to make room
+  than expecting the service to delete them to make room. If something in
+  `esxi-packages` isn't a complete package, an upload is refused and the message
+  names the folder
 - this path is for one-time host prep / remediation, not ongoing RAID control
 - if a host only needs BMC-backed inventory, you can still use the `ipmi`
   platform and skip ESXi SSH entirely

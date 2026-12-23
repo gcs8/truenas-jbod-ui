@@ -4,7 +4,7 @@ import json
 import unittest
 from collections import deque
 from contextlib import AsyncExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 from starlette.middleware.exceptions import ExceptionMiddleware
 
@@ -95,6 +95,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             {
                 "ok": False,
                 "detail": "History request is too large.",
+                "request_id": ANY,
             },
         )
         self.assertEqual(receive_calls, 0)
@@ -112,6 +113,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             {
                 "ok": False,
                 "detail": "History request is too large.",
+                "request_id": ANY,
             },
         )
         self.assertEqual(receive_calls, 2)
@@ -127,6 +129,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             {
                 "ok": False,
                 "detail": "History request must be valid JSON.",
+                "request_id": ANY,
             },
         )
         self.assertEqual(receive_calls, 1)
@@ -142,6 +145,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             {
                 "ok": False,
                 "detail": "History request body is invalid.",
+                "request_id": ANY,
             },
         )
         self.assertEqual(receive_calls, 1)
@@ -219,6 +223,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "ok": False,
                     "detail": "Send this request with Content-Type: application/json.",
+                    "request_id": ANY,
                 },
             )
             self.assertEqual(receive_calls, 0)

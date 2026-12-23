@@ -184,8 +184,8 @@
   "to": "const chipPhys = (view) => view.phys.map((row) => row.phy);"
  },
  "A1": {
-  "from": "TIER_RANK[item.tier] > TIER_RANK[best.tier] || (TIER_RANK[item.tier] === TIER_RANK[best.tier] && item.row.errors > best.row.errors)",
-  "to": "item.row.errors > best.row.errors"
+  "from": "TIER_RANK[item.tier] - TIER_RANK[best.tier] || item.row.errors - best.row.errors",
+  "to": "item.row.errors - best.row.errors"
  },
  "B1": {
   "from": "(measured || (named !== null && !named.includes(key)))",
@@ -1034,8 +1034,8 @@
   "to": "const sources = group.map((item) => [item.mpr_lists || listed[text(item.name)]].filter(isRecord));"
  },
  "HV2": {
-  "from": "\"critical\" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? \"\" : context.phyTier(port.phy),",
-  "to": "\"critical\" : context.phyTier(port.phy),"
+  "from": "\"critical\" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? \"\" : port.phy && port.expanderId",
+  "to": "\"critical\" : port.phy && port.expanderId"
  },
  "PATH1": {
   "from": "${port.expanderId && !context.portPhyOwner(model, port).ok ? ` (not read as this path's: ${context.portPhyOwner(model, port).why})` : \"\"}",

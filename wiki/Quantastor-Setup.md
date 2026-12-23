@@ -156,6 +156,27 @@ storage_views:
 The shared face remains a live enclosure. Node-bound internal disks appear as
 virtual storage views.
 
+## When something can't be read
+
+| What happened | What the page shows |
+| --- | --- |
+| Every request and node answers | Both source chips say `OK`. |
+| One node has no enclosure (SES) device | `SSH: OK`. The chip's tooltip names the node. Lights work through the other node. |
+| One node is down, for example for maintenance | `SSH: partial` and a warning that names the node. The bays come from the other node. Turning a light off isn't confirmed, so check it at the bay. |
+| `hwDiskEnum` fails, but the enclosure names every disk over SSH | `QuantaStor API: partial` and a warning. The bays are complete and History goes on. |
+| `hwDiskEnum` fails, and a disk is left without its bay | `QuantaStor API: partial` and two warnings. Bays that may hold a disk are `Unknown`, not `Empty`. History waits for a complete read. |
+| `storagePoolDeviceEnum` fails | The same, or the last complete page stays with its date. Pool details are missing, so History always waits. |
+| `haGroupEnum` fails, or `hwEnclosureEnum` on nodes with one shelf | `QuantaStor API: partial` and a warning. The bays are complete and History goes on. |
+
+A damaged answer counts as a failed request. An empty list is a valid answer.
+
+If a request keeps failing, check what the API user may read. With SSH on, the
+app also reads the disk and enclosure lists with `qs`, and uses those instead.
+
+A saved chassis view reads SMART data from the node that owns its bays, whichever
+node the page is on. While that node is down, the page doesn't ask the other node
+about a disk that only the first one reported.
+
 ## Limits
 
 - REST and `qs` identify methods do not work on every LSI path. The app uses

@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from admin_service.config import get_admin_settings
+from admin_service.managed_config import install_managed_config
 from admin_service.route_support import (
     BASE_DIR,
     _basic_auth_matches,
@@ -39,7 +40,7 @@ async def validation_error_handler(_: Request, exc: RequestValidationError) -> J
         {key: error[key] for key in ("type", "loc", "msg")}
         for error in exc.errors()
     ]
-    return JSONResponse(status_code=422, content={"detail": detail})
+    return admin_error_response(detail, 422)
 
 
 def create_app() -> FastAPI:
@@ -106,6 +107,7 @@ def create_app() -> FastAPI:
         redoc_url=None,
         lifespan=lifespan,
     )
+    install_managed_config(app, admin_settings)
 
     @app.middleware("http")
     async def enforce_admin_authentication(request: Request, call_next):

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 
-from admin_service.route_support import serialize_systems
 from app.config import Settings
 from app.models.domain import ESXiHostPrepInstallRequest
 from app.models.domain import QuantastorNodeDiscoveryRequest
@@ -116,41 +116,46 @@ class AdminSecretFlowModelTests(unittest.TestCase):
                     )
                     self.assertEqual(saved.ssh.host, "")
 
-            serialized = serialize_systems(Settings(config_file=str(config_path), systems=[
-                service.save_system(
-                    SystemSetupRequest(
-                        system_id="legacy-bmc-ssh",
-                        label="Legacy BMC SSH",
-                        platform="core",
-                        truenas_host="https://nas.example.test",
-                        bmc_enabled=True,
-                        bmc_host="bmc.example.test",
-                        bmc_username="ADMIN",
-                        bmc_password="synthetic",
-                        ssh_enabled=True,
-                        ssh_host="bmc.example.test",
-                        ssh_user="jbodmap",
-                    )
-                )[0],
-                service.save_system(
-                    SystemSetupRequest(
-                        system_id="distinct-core",
-                        label="Distinct CORE",
-                        platform="core",
-                        truenas_host="https://nas.example.test",
-                        bmc_enabled=True,
-                        bmc_host="bmc.example.test",
-                        bmc_username="ADMIN",
-                        bmc_password="synthetic",
-                        ssh_enabled=True,
-                        ssh_host=None,
-                        ssh_user="jbodmap",
-                    )
-                )[0],
-            ]))
-            by_id = {entry["id"]: entry for entry in serialized}
-            self.assertEqual(by_id["legacy-bmc-ssh"]["ssh_host"], "bmc.example.test")
-            self.assertEqual(by_id["distinct-core"]["ssh_host"], "nas.example.test")
+            with self.subTest(serialized="admin state"):
+                if importlib.util.find_spec("fcntl") is None:
+                    self.skipTest("the Admin routes require POSIX flock")
+                from admin_service.route_support import serialize_systems
+
+                serialized = serialize_systems(Settings(config_file=str(config_path), systems=[
+                    service.save_system(
+                        SystemSetupRequest(
+                            system_id="legacy-bmc-ssh",
+                            label="Legacy BMC SSH",
+                            platform="core",
+                            truenas_host="https://nas.example.test",
+                            bmc_enabled=True,
+                            bmc_host="bmc.example.test",
+                            bmc_username="ADMIN",
+                            bmc_password="synthetic",
+                            ssh_enabled=True,
+                            ssh_host="bmc.example.test",
+                            ssh_user="jbodmap",
+                        )
+                    )[0],
+                    service.save_system(
+                        SystemSetupRequest(
+                            system_id="distinct-core",
+                            label="Distinct CORE",
+                            platform="core",
+                            truenas_host="https://nas.example.test",
+                            bmc_enabled=True,
+                            bmc_host="bmc.example.test",
+                            bmc_username="ADMIN",
+                            bmc_password="synthetic",
+                            ssh_enabled=True,
+                            ssh_host=None,
+                            ssh_user="jbodmap",
+                        )
+                    )[0],
+                ]))
+                by_id = {entry["id"]: entry for entry in serialized}
+                self.assertEqual(by_id["legacy-bmc-ssh"]["ssh_host"], "bmc.example.test")
+                self.assertEqual(by_id["distinct-core"]["ssh_host"], "nas.example.test")
 
             with self.subTest(platform="quantastor", ha_nodes="with-hosts"):
                 ha_saved, _ = service.save_system(

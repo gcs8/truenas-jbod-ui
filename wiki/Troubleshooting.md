@@ -91,6 +91,36 @@ Good next steps:
 - confirm the SSH user can run the exact inventory commands shown in the admin
   setup page
 
+### BMC bays are unknown
+
+On `ipmi` systems, and on ESXi layouts that use the BMC's bay numbers, a bay
+is `Empty` only when a complete disk list was read. Otherwise it is `Unknown`,
+and a warning says what is missing:
+
+- **The BMC could not be read, or did not return the disks of a RAID
+  controller:** open the BMC's own storage page to see if it lists them, then
+  refresh.
+- **Disks fit no bay in this layout:** the BMC or RAID card uses other bay
+  numbers than the layout. Choose another enclosure layout in Admin, or find
+  the disk by its serial number at the chassis and assign the bay by hand.
+- **Disks listed by the BMC are not drawn:** the layout has no BMC bay numbers,
+  so the bays are filled in the order of the BMC's list, and a RAID controller
+  could not be read. Check the BMC's storage page, or choose a layout with BMC
+  bay numbers.
+
+If the BMC gives no list of RAID controllers, the app uses the disks from its
+Redfish interface. They have no serial numbers. On a layout without BMC bay
+numbers they can also be in another bay than shown, so check at the chassis.
+
+History keeps the last known disk of a bay that was not read.
+
+The app signs in to the BMC web page once per inventory refresh, light status
+check or light change, and signs out again. It waits at most three seconds for the
+sign-out. If the BMC doesn't answer it, that session stays open until the
+BMC's own session timeout. How many sessions a BMC allows depends on its
+firmware and is not documented here. If you can't sign in to a BMC page while
+the app is running, check its session list or session timeout.
+
 ### Legacy unscoped mappings after an upgrade
 
 Legacy `default:{slot}` mappings are used only when one system is configured and
@@ -210,8 +240,8 @@ not print `OK`.** Do not run an unverified download as root.
 ```bash
 unset helper
 if download="$(mktemp)" &&
-   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/c4a0661d53e867a9e970c7e9f25c09abdc531c0d/scripts/prepare_nonroot_bind_mounts.py &&
-   printf '%s  %s\n' 99e692048b7ae35557efe6718152da8576ef09d632fa8841adc915cfee952872 "$download" | sha256sum --check -; then
+   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/051eafd4540d743df013295523f4703255143054/scripts/prepare_nonroot_bind_mounts.py &&
+   printf '%s  %s\n' 8cccfc78659ad91581d49866742beed45b251ed6e57609c33c8f364ccdaffa4d "$download" | sha256sum --check -; then
     helper="$download"
 else
     rm -f -- "$download"
@@ -241,7 +271,7 @@ sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid"
 ```
 
 Only after `preflight=ok`, apply the app ownership and modes (`0770` for
-directories, `0660` for files):
+directories, `0640` for files under `config/ssh`, `0660` for other files):
 
 ```bash
 sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid" --gid "$app_gid" --apply
@@ -275,15 +305,13 @@ PY
 
 Before restarting, check the two kinds of SSH files separately:
 
-- **Private keys:** `--apply` sets files under `config/ssh/` to `0660`.
-  Group write on a configured private key makes `/healthz` report degraded.
-  With writers still stopped, tighten each private key, not its `.pub` file.
-  Open each directory component with `O_DIRECTORY | O_NOFOLLOW` relative to
-  its parent descriptor, then open the key relative to the last directory with
-  `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. Use `os.fstat(fd)` to confirm it is a
-  regular file with one link and check its ownership. Use `os.fchmod` on that
-  same descriptor: set mode `0600` for an `APP_UID`-owned key or `0640` for a
-  `root:APP_GID` key. Stop on any other ownership. See [Docker host key setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SSH_READ_ONLY_SETUP.md#docker-host-key-setup).
+- **Private keys:** `--apply` sets files under `config/ssh/` to `0640` owned
+  by `APP_UID:APP_GID`, so `/healthz` stays healthy and the backup group keeps
+  read access. If a configured private key sits outside `config/ssh/` or is
+  intentionally owned by `root:APP_GID`, tighten that key (not its `.pub` file)
+  via `O_DIRECTORY | O_NOFOLLOW` and `os.fchmod` to `0600` for `APP_UID`-owned
+  keys or `0640` for `root:APP_GID` keys, and stop on any other ownership. See
+  [Docker host key setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SSH_READ_ONLY_SETUP.md#docker-host-key-setup).
 - **Known hosts:** If SSH cannot load `data/known_hosts` (or the file named by
   `ssh.known_hosts_path` / `SSH_KNOWN_HOSTS_PATH`), verify that the UI can read
   a regular file, not a directory. With strict checking on every enabled SSH
@@ -457,6 +485,24 @@ Check whether:
 - SSH enrichment is enabled
 - `smartctl` sudo is allowed
 - `nvme-cli` sudo is allowed for Linux NVMe enhancement
+
+## SMART Status says "no clear result"
+
+The disk's health text is neither a pass nor a failure the app knows. The text
+in brackets is what the disk or the platform reported, for example
+`UNKNOWN!`, `STANDBY` or a temperature warning. Such a disk isn't shown as
+healthy and isn't counted as failed. To see more, run `smartctl -x` on the
+host for that disk.
+
+`FAILED` with a text in brackets is a failed disk, and the text is what the
+source that reported the failure said.
+
+If a disk is read from two sources, for example QuantaStor and `smartctl` over
+SSH, a failure from either one counts. Otherwise the page shows what the first
+source said.
+
+On Proxmox VE, `UNKNOWN` and `SMART Disabled` appear this way too. Any other such
+text appears only in the Health row, and there is no SMART Status row.
 
 ## The history button is missing
 

@@ -19,7 +19,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
-from app.env_values import annotation_is_text, env_is_set
+from app.env_values import LOG_LEVELS, annotation_is_text, env_is_set, env_text, parse_env_scalar
 from app.secret_files import load_secret_environment_value
 from app.services.external_ssh_keys import platform_key_binding
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
@@ -174,8 +174,8 @@ class AppConfig(BaseModel):
     @classmethod
     def _validate_log_level(cls, value: str) -> str:
         # Logging consumers uppercase names, including Python's standard aliases.
-        if value.upper() not in {"NOTSET", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL"}:
-            raise ValueError("must be one of NOTSET, DEBUG, INFO, WARN, WARNING, ERROR, FATAL, CRITICAL")
+        if value.upper() not in LOG_LEVELS:
+            raise ValueError(f"must be one of {', '.join(LOG_LEVELS)}")
         return value
 
 
@@ -925,24 +925,6 @@ RUNTIME_BEHAVIOR_APP_FIELDS: dict[str, dict[str, Any]] = {
     },
 }
 RUNTIME_BEHAVIOR_LEGACY_APP_FIELDS: set[str] = {"cache_ttl_seconds"}
-
-
-def _parse_scalar(value: str) -> Any:
-    lowered = value.strip().lower()
-    if lowered in {"true", "false"}:
-        return lowered == "true"
-    if lowered in {"none", "null"}:
-        return None
-
-    try:
-        return int(value)
-    except ValueError:
-        pass
-
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return value
 
 
 def _override_target_annotation(path: tuple[str, ...]) -> Any:
@@ -1848,7 +1830,7 @@ def apply_env_overrides(
         elif _override_is_text(target_path):
             parsed_value = raw_value.strip()
         else:
-            parsed_value = _parse_scalar(raw_value)
+            parsed_value = parse_env_scalar(raw_value)
         _set_path_value(merged, target_path, parsed_value)
         if applied is not None:
             applied.add(target_path)
@@ -1880,7 +1862,7 @@ def load_settings(
     # Let SSHConfig supply its runtime fallback on legacy single-system installs.
     # Admin needs model_fields_set to distinguish it from an explicit choice.
     defaults["ssh"].pop("key_path")
-    config_path = Path(os.getenv("APP_CONFIG_PATH", defaults["config_file"]))
+    config_path = Path(env_text("APP_CONFIG_PATH", defaults["config_file"]))
     yaml_config = _load_yaml_config(config_path, read_yaml_file, captured_files)
     merged = _deep_merge(defaults, yaml_config)
     raw_paths = merged.get("paths")

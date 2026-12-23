@@ -831,7 +831,9 @@ function phyReading(model, id, phy) {
     const observations = tables.flatMap(([owner, rows]) => list(rows).map((row) => ({ owner, row, tier: phyTier(row) })));
     const missing = tables.filter(([, rows, known]) => known && !list(rows).length).map(([owner]) => owner);
     const conflict = tables.some(([, rows]) => list(rows).length > 1);
-    const worst = observations.reduce((best, item) => (!best || TIER_RANK[item.tier] > TIER_RANK[best.tier] || (TIER_RANK[item.tier] === TIER_RANK[best.tier] && item.row.errors > best.row.errors) ? item : best), null);
+    // Between equals the one read in part stands, whichever came first.
+    const worse = (item, best) => TIER_RANK[item.tier] - TIER_RANK[best.tier] || item.row.errors - best.row.errors || Number(best.row.measured) - Number(item.row.measured);
+    const worst = observations.reduce((best, item) => (!best || worse(item, best) > 0 ? item : best), null);
     const disagree = PHY_COUNTERS.some(([name]) => new Set(observations.map((item) => item.row.counters?.[name]).filter((value) => value !== null && value !== undefined)).size > 1);
     const devices = [...new Set(observations.map((item) => item.row.device).filter(Boolean))];
     const reading = {

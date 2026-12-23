@@ -301,6 +301,7 @@ test("Sol: the crawler opens the load window around navigation and reloads only 
     },
     waitForTimeout: async () => {},
     waitForFunction: async () => {},
+    evaluate: async () => true,
     locator: () => ({ count: async () => 0 }),
   };
   const crawler = Object.create(Crawler.prototype);

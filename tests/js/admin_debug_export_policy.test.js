@@ -272,3 +272,22 @@ test("changing the full backup format re-syncs the controls", () => {
     /backupPackaging\?\.addEventListener\("change", \(\) => \{[\s\S]*?state\.backupForced7z = false;[\s\S]*?syncBackupControls\(\);/
   );
 });
+
+test("a ticked pause box that managed settings hide is not sent with an export (#1863)", async () => {
+  for (const [name, toggle] of [["runExportBackup", "backupExportStopToggle"], ["runExportDebugBundle", "debugExportStopToggle"]]) {
+    for (const managed of [false, true]) {
+      const urls = [];
+      const run = loadFunctions([name], {
+        state: { runtime: { available: true, mode: "docker" }, admin: { config_managed: managed } },
+        elements: { [toggle]: { checked: true } },
+        getBackupExportPolicy: () => ({ allowed: true }), getDebugExportPolicy: () => ({ allowed: true }),
+        readOptionalSecretValue: () => null, BACKUP_TRANSFER_TIMEOUT_MS: 1, readDownloadOrError() {},
+        fetchWithTimeout: async (url) => { urls.push(url); throw new Error("stop here"); },
+        setBanner() {}, syncBackupControls() {}, describeRequestError: String, describeApiError: String,
+      })[name];
+      await run();
+      assert.equal(urls.length, 1);
+      assert.match(urls[0], new RegExp(`stop_services=${!managed}&restart_services=false$`));
+    }
+  }
+});

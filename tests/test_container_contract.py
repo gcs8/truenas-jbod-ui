@@ -274,6 +274,11 @@ class ContainerResourceContractTests(unittest.TestCase):
                     services["enclosure-admin"]["environment"]["ADMIN_AUTH_MODE"],
                     "${ADMIN_AUTH_MODE:-network}",
                 )
+                # Blank means the default. env_file passes both on, so test_read_ui_auth covers who reads which.
+                ui, admin = (services[name]["environment"] for name in ("enclosure-ui", "enclosure-admin"))
+                self.assertEqual(ui["UI_READ_ONLY"], "${UI_READ_ONLY:-false}")
+                self.assertEqual(admin["ADMIN_CONFIG_SOURCE"], "${ADMIN_CONFIG_SOURCE:-admin}")
+                self.assertNotIn("UI_READ_ONLY", admin)
 
     def test_fresh_setup_forms_keep_tls_verification_opt_in(self) -> None:
         setup = SystemSetupRequest(label="NAS", truenas_host="https://nas.example.test")
