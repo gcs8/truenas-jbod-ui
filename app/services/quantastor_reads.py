@@ -56,7 +56,7 @@ def _page_incomplete(
 ) -> bool:
     if _shelves_merged(raw_data):
         # Only the enclosure itself can say which shelf's bay this is.
-        return any(_bay_unread(slot) or (slot.present and not slot.ssh_ses_targets) for slot in slots)
+        return any(_bay_unread(slot) or (slot_occupancy(slot) == "present" and not slot.ssh_ses_targets) for slot in slots)
     shown = {disk.get("id") for slot in slots if isinstance(disk := slot.raw_status.get("disk_raw"), dict)}
     serials = {slot.serial for slot in slots if slot.serial}
     missing = [disk for disk in disks if disk.raw.get("id") not in shown and disk.serial not in serials]
