@@ -796,6 +796,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             raise HTTPException(status_code=507, detail=STAGING_QUOTA_ERROR) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=507, detail=(
+                f"Admin can't store the package in {service.staging_root}: {exc.strerror or exc}. Check that Admin "
+                f"can write there and in {service.work_root}, and that there is free space, then upload again."
+            )) from exc
 
     @router.post("/api/admin/esxi-host-prep/install")
     async def install_esxi_host_prep_package(payload: ESXiHostPrepInstallRequest) -> JSONResponse:

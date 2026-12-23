@@ -14,6 +14,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -45,6 +46,9 @@ ALLOWED_UPLOAD_EXTENSIONS: dict[str, str] = {
     ".vib": "vib",
 }
 PACKAGE_TOKEN_PATTERN = ESXI_PACKAGE_TOKEN_PATTERN
+UPLOAD_FOLDER_PATTERN = re.compile(re.escape(STAGING_UPLOAD_WORKSPACE_PREFIX) + r"[0-9a-f]{32}-")
+# Beside the package itself: the request body (route_support.py) and the package's metadata.
+UPLOAD_FILENAMES = {"bundle.archive", "meta.json"}
 logger = logging.getLogger(__name__)
 
 
@@ -109,7 +113,11 @@ class ESXiHostPrepService:
         self.staging_root = Path(staging_root)
         # Where uploads are written until they are complete packages. On the same filesystem.
         self.work_root = Path(work_root) if work_root else self.staging_root
-        self.staging_root.mkdir(parents=True, exist_ok=True)
+        try:
+            self.staging_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            # Admin still loads. An upload tries again and gives the reason.
+            logger.warning("Host-prep package folder was not created error_type=%s", type(exc).__name__)
         self.stale_ttl_seconds = stale_ttl_seconds
         self.max_staged_packages = max_staged_packages
         self.max_staged_bytes = max_staged_bytes
@@ -126,49 +134,88 @@ class ESXiHostPrepService:
             # Admission rescans and remains closed until every entry is safely accountable.
             pass
 
+    @staticmethod
+    @contextmanager
+    def _open_folder(path: str | Path, dir_fd: int | None = None) -> Iterator[tuple[int, os.stat_result]]:
+        """A folder by descriptor. OSError for a link or anything else that is not a folder."""
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            yield descriptor, os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _is_own_file(self, info: os.stat_result, root_stat: os.stat_result) -> bool:
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_dev == root_stat.st_dev
+            and info.st_uid == self._service_uid
+            and info.st_nlink == 1
+        )
+
     def _adopt_earlier_packages(self) -> None:
         """Until v0.24.8 packages lay directly in the work folder. Move complete ones, leave the rest."""
         if self.work_root == self.staging_root:
             return
-        root_fd: int | None = None
         try:
-            root_fd = os.open(self.work_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-            root_stat = os.fstat(root_fd)
-            with os.scandir(root_fd) as entries:
-                names = [entry.name for entry in entries if PACKAGE_TOKEN_PATTERN.fullmatch(entry.name)]
-            for name in names[:MAX_ACCOUNTING_ENTRIES]:
-                try:
-                    if self._load_owned_package(root_fd, root_stat, name) is not None:
-                        os.rename(name, self.staging_root / name, src_dir_fd=root_fd)
-                except OSError as exc:
-                    logger.warning("Host-prep package was not moved error_type=%s", type(exc).__name__)
+            with (self._open_folder(self.work_root) as (work_fd, work_stat),
+                  self._open_folder(self.staging_root) as (packages_fd, _)):
+                with os.scandir(work_fd) as entries:
+                    names = [entry.name for entry in entries if PACKAGE_TOKEN_PATTERN.fullmatch(entry.name)]
+                present = set(os.listdir(packages_fd))
+                for name in names[:MAX_ACCOUNTING_ENTRIES]:
+                    try:
+                        if self._load_owned_package(work_fd, work_stat, name) is None:
+                            continue
+                        if name in present:
+                            raise FileExistsError
+                        os.rename(name, name, src_dir_fd=work_fd, dst_dir_fd=packages_fd)
+                    except OSError as exc:
+                        logger.warning("Host-prep package was not moved error_type=%s", type(exc).__name__)
         except OSError as exc:
             logger.warning("Host-prep packages were not moved error_type=%s", type(exc).__name__)
-        finally:
-            if root_fd is not None:
-                os.close(root_fd)
 
-    def _remove_stale_uploads(self, cutoff: datetime) -> int:
+    def _remove_stale_uploads(self, cutoff: datetime, summary: dict[str, int | bool]) -> None:
         """Uploads that a stopped Admin left unfinished. The name proves that they are this service's own."""
-        removed = 0
-        with os.scandir(self.work_root) as entries:
-            leftovers = [entry for entry in entries if entry.name.startswith(STAGING_UPLOAD_WORKSPACE_PREFIX)]
-        for entry in leftovers[:MAX_PRUNE_ENTRIES]:
-            info = entry.stat(follow_symlinks=False)
+        with self._open_folder(self.work_root) as (work_fd, work_stat):
+            with os.scandir(work_fd) as entries:
+                names = [entry.name for entry in entries if UPLOAD_FOLDER_PATTERN.match(entry.name)]
+            if len(names) > MAX_PRUNE_ENTRIES:
+                summary["limited"] = True
+            for name in names[:MAX_PRUNE_ENTRIES]:
+                with self._activity_lock:
+                    try:
+                        outcome = "skipped" if self._entry_has_pending_stage_reservation(name) else (
+                            self._remove_stale_upload(work_fd, work_stat, name, cutoff)
+                        )
+                    except OSError:
+                        outcome = "failed"
+                summary[outcome] = int(summary[outcome]) + 1
+
+    def _remove_stale_upload(self, work_fd: int, work_stat: os.stat_result, name: str, cutoff: datetime) -> str:
+        with self._open_folder(name, dir_fd=work_fd) as (folder_fd, folder_stat):
+            with os.scandir(folder_fd) as entries:
+                # An upload has one file, a package that is being written has two.
+                filenames = [entry.name for entry in islice(entries, 3)]
+            files = {
+                filename: os.stat(filename, dir_fd=folder_fd, follow_symlinks=False) for filename in filenames
+            }
+            if max(info.st_mtime for info in (folder_stat, *files.values())) > cutoff.timestamp():
+                return "skipped"
             if (
-                not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != self._service_uid
-                or info.st_mtime > cutoff.timestamp()
-                or self._entry_has_pending_stage_reservation(entry.name)
+                folder_stat.st_dev != work_stat.st_dev
+                or folder_stat.st_uid != self._service_uid
+                or len(files) > 2
+                or not all(
+                    (filename in UPLOAD_FILENAMES or Path(filename).suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS)
+                    and self._is_own_file(info, work_stat)
+                    for filename, info in files.items()
+                )
             ):
-                continue
-            with os.scandir(entry.path) as files:
-                for item in files:
-                    if item.is_file(follow_symlinks=False):
-                        os.unlink(item.path)
-            os.rmdir(entry.path)
-            removed += 1
-        return removed
+                return "failed"
+            for filename in files:
+                os.unlink(filename, dir_fd=folder_fd)
+        os.rmdir(name, dir_fd=work_fd)
+        return "removed"
 
     def prune_stale_packages(self, *, now: datetime | None = None) -> dict[str, int | bool]:
         summary: dict[str, int | bool] = {
@@ -183,26 +230,8 @@ class ESXiHostPrepService:
         if current_time.tzinfo is None or current_time.utcoffset() is None:
             raise ValueError("Host-prep cleanup requires an aware current time.")
         cutoff = current_time - timedelta(seconds=self.stale_ttl_seconds)
-        root_fd: int | None = None
         try:
-            root_lstat = self.staging_root.lstat()
-            if not stat.S_ISDIR(root_lstat.st_mode):
-                summary["failed"] = 1
-                return summary
-            root_fd = os.open(
-                self.staging_root,
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-            )
-            root_fstat = os.fstat(root_fd)
-            root_identity = (root_lstat.st_dev, root_lstat.st_ino)
-            if (root_fstat.st_dev, root_fstat.st_ino) != root_identity:
-                summary["failed"] = 1
-                return summary
-
-            with os.scandir(root_fd) as entries:
+            with self._open_folder(self.staging_root) as (root_fd, root_fstat), os.scandir(root_fd) as entries:
                 for index, entry in enumerate(entries):
                     if index >= MAX_PRUNE_ENTRIES:
                         summary["limited"] = True
@@ -230,12 +259,13 @@ class ESXiHostPrepService:
                             summary["failed"] = int(summary["failed"]) + 1
                         else:
                             summary["removed"] = int(summary["removed"]) + 1
-            summary["removed"] = int(summary["removed"]) + self._remove_stale_uploads(cutoff)
         except OSError:
             summary["failed"] = int(summary["failed"]) + 1
-        finally:
-            if root_fd is not None:
-                os.close(root_fd)
+        if self.work_root != self.staging_root:
+            try:
+                self._remove_stale_uploads(cutoff, summary)
+            except OSError:
+                summary["failed"] = int(summary["failed"]) + 1
         return summary
 
     def _load_owned_package(
@@ -283,10 +313,7 @@ class ESXiHostPrepService:
                 follow_symlinks=False,
             )
             if (
-                not stat.S_ISREG(metadata_lstat.st_mode)
-                or metadata_lstat.st_dev != root_stat.st_dev
-                or metadata_lstat.st_uid != self._service_uid
-                or metadata_lstat.st_nlink != 1
+                not self._is_own_file(metadata_lstat, root_stat)
                 or metadata_lstat.st_size > MAX_METADATA_BYTES
             ):
                 return None
@@ -351,10 +378,7 @@ class ESXiHostPrepService:
                 follow_symlinks=False,
             )
             if (
-                not stat.S_ISREG(package_lstat.st_mode)
-                or package_lstat.st_dev != root_stat.st_dev
-                or package_lstat.st_uid != self._service_uid
-                or package_lstat.st_nlink != 1
+                not self._is_own_file(package_lstat, root_stat)
                 or package_lstat.st_size != metadata["size_bytes"]
             ):
                 return None
@@ -529,6 +553,7 @@ class ESXiHostPrepService:
         else:
             reserved_bytes = declared_bytes
 
+        self.staging_root.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
         with self._activity_lock:
             staged_count, staged_bytes = self._scan_staged_usage_locked()

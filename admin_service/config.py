@@ -14,7 +14,7 @@ from app.secret_files import load_secret_environment_value
 
 
 def _default_host_prep_temp_dir() -> str:
-    temp_root = os.getenv("TMPDIR") or "/tmp"
+    temp_root = os.getenv("TMPDIR", "").strip() or "/tmp"
     return str(Path(temp_root) / "truenas-jbod-ui-host-prep")
 
 
