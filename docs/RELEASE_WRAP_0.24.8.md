@@ -1,6 +1,6 @@
 # Release wrap: v0.24.8
 
-Not released. This is the pre-tag draft. **Do not tag from it.** Three faults have to be fixed on `main` first ([#2073](https://github.com/gcs8/truenas-jbod-ui/issues/2073), [#2074](https://github.com/gcs8/truenas-jbod-ui/issues/2074), [#2075](https://github.com/gcs8/truenas-jbod-ui/issues/2075)), and every gate that binds to the release source runs once on the commit that contains them.
+Not released. This is the pre-tag draft. **Do not tag from it.** The fixes for [#2073](https://github.com/gcs8/truenas-jbod-ui/issues/2073) and [#2074](https://github.com/gcs8/truenas-jbod-ui/issues/2074) are on `main` (#2082) but not in this branch yet. The fix for [#2075](https://github.com/gcs8/truenas-jbod-ui/issues/2075) (#2092) is in review. Every gate that binds to the release source runs once on the final commit.
 
 Release mode: full
 Previous release tag: `v0.24.7`
@@ -21,7 +21,7 @@ v0.24.8 is a patch release. The repository has no written rule for minor and pat
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | Branch `release/v0.24.8-prep` from `4ddb546c`. The version is 0.24.8 in the application and the three npm fields. [Release notes](RELEASE_NOTES_0.24.8.md) written. Waiting for the fixes for #2073, #2074 and #2075, then for the collected changelog and its coverage line. | Blocked | |
+| Scope and branch | yes | Branch `release/v0.24.8-prep` from `4ddb546c`. The version is 0.24.8 in the application and the three npm fields. [Release notes](RELEASE_NOTES_0.24.8.md) written. Waiting for the final `main`, then for the collected changelog and its coverage line. | Blocked | |
 | Python unit and syntax gates | yes | [CI on `4ddb546c`](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51133879756) passed. `dev_check.py --full` and the Windows portable suite run on the final commit. | Blocked | |
 | JavaScript syntax gates | yes | Passed in the same CI run. Repeats on the final commit. | Blocked | |
 | Docker build and health gates | yes | Not run on a final commit. | Blocked | |

@@ -18,6 +18,9 @@ For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   now follows the bay and no longer the disk assigned to it. If you used
   assignments to correct wrong bay numbers, it can come on at another bay than
   before. Compare the serial number before you pull a disk.
+- **Saved views:** a saved serial number now also matches if only upper and lower
+  case differ. Such a view can show its drives in another order than before,
+  although no disk moved. Check the serial number before you pull a drive.
 - **TrueNAS SCALE:** **Check setup** and **Set up the user** refuse an account
   with `FULL_ADMIN` rights or sudo commands from one of its groups. Use a separate
   local account. An account that is already set up keeps working.

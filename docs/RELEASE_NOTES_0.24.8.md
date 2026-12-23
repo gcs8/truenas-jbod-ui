@@ -1,6 +1,6 @@
 # Release Notes - v0.24.8
 
-This release fixes wrong bay numbers, locate lights at the wrong bay, and backups that were deleted too early. Read the first section before you update. Two of the changes affect how you find a disk before you pull it.
+This release fixes wrong bay numbers, locate lights at the wrong bay, and backups that were deleted too early. Read the first section before you update. Three of the changes affect how you find a disk before you pull it.
 
 **Not tested on real hardware.** Every check so far used made-up data and simulated systems. Nobody has tried these changes on a real TrueNAS, QuantaStor, ESXi or UniFi system or on a real BMC. Always compare the serial number on the disk with the page before you pull it.
 
@@ -18,6 +18,10 @@ The page now prints the numbers that are on the chassis. Refs #2067, #2061.
 - **Scripts:** use `slot` to find a bay. `slot_label` is the printed number and can change.
 
 An earlier bay in the History of a moved disk keeps the number stored at the time if the app doesn't know the layout of that shelf. Refs #2073.
+
+### Drives in a saved view can change places
+
+If a serial number saved in a view differs from the drive's only in upper and lower case, v0.24.7 ignored it. It now counts, so that view can show its drives in another order or show one that was missing. No disk moved. Check the serial number before you pull a drive. Refs #1978.
 
 ### The locate light belongs to the bay
 
