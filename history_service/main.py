@@ -38,6 +38,7 @@ from history_service.collector import (
 )
 from history_service.config import HistorySettings, get_history_settings
 from history_service.domain import isoformat_utc, utcnow
+from history_service.failed_disks import old_failures_notice
 from history_service.operation_bounds import (
     HISTORY_READ_BUSY_DETAIL,
     HISTORY_READ_RETRY_AFTER_SECONDS,
@@ -211,6 +212,12 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "collector_starting",
     "retention_consecutive_failures",
     "collector_standby_notice",
+    # Failed disks and the age of that result (#2063). Without them a disk
+    # that cannot be read any more looks like no failed disk.
+    "last_smart_failure_evidence_disks",
+    "last_smart_failure_evidence_at",
+    "last_smart_failure_unread_disks",
+    "last_smart_failure_unread_at",
 )
 SLOT_HISTORY_METRIC_LIMITS: dict[str, int] = {
     "temperature_c": 96,
@@ -454,6 +461,23 @@ def skipped_scopes_label(value: object) -> str:
     return " ".join(parts)
 
 
+def failed_disks_label(status: Mapping[str, object]) -> str:
+    """How many disks SMART last reported as failed, and whether that result is old (#2063)."""
+
+    count = status.get("last_smart_failure_evidence_disks", "")
+    if count is None:
+        return "not read"
+    if not isinstance(count, int) or isinstance(count, bool):
+        return "not recorded"
+    if count == 0:
+        return "none" if status.get("last_smart_failure_evidence_at") else "not read"
+    old = status.get("last_smart_failure_unread_disks")
+    notice = old_failures_notice(old, status.get("last_smart_failure_unread_at"))
+    if notice is None:
+        return str(count)
+    return notice if old == count else f"{count} in total. {notice}"
+
+
 def refresh_cooldown_status() -> dict[str, object]:
     """Publish the full-refresh cooldown deadline the dashboard renders.
 
@@ -687,6 +711,12 @@ async def healthz() -> JSONResponse:
         if recovery_required
         else await asyncio.to_thread(collector.degraded_reason)
     )
+    old_failures = old_failures_notice(
+        collector_status.get("last_smart_failure_unread_disks"), collector_status.get("last_smart_failure_unread_at")
+    )
+    if old_failures and old_failures not in (degraded_reason or ""):
+        # Another reason must not hide that the failed-disk result is old (#2063).
+        degraded_reason = f"{degraded_reason} {old_failures}" if degraded_reason else old_failures
     if not degraded_reason and busy:
         degraded_reason = "History storage is busy; recovery status is temporarily unknown."
     # Segmented history reads its catalog to size the database. A fresh
@@ -1237,6 +1267,7 @@ def build_dashboard_context(
         "latest_url": safe_http_url(release_payload.get("latest_url")),
         "backoff_label": f"{backoff_seconds}s remaining" if backoff_seconds > 0 else "inactive",
         "collector_state_label": collector_state_label(status),
+        "failed_disks_label": failed_disks_label(status),
         "skipped_scopes_label": skipped_scopes_label(status.get("last_skipped_scopes")),
         "current_collection_label": current_collection_label,
         "collector_banner_text": collector_banner_text,

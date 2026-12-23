@@ -257,6 +257,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_history_refresh_bounds",
             "tests.test_history_backup_coupling",
             "tests.test_history_runtime_damage_pause",
+            "tests.test_history_failed_disks",
             "tests.test_history_health_states",
             "tests.test_history_newest_reads",
             "tests.test_history_slow_reads",

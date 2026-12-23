@@ -18,6 +18,7 @@ HEALTHY_WORDS = frozenset({"PASSED", "PASS", "OK", "HEALTHY"})
 # The words that history counts as a failed disk.
 FAILED_WORDS = frozenset({"BAD", "CRITICAL", "FAIL", "FAILED", "FAILING", "FAULT", "OFFLINE"})
 
+_USABLE_WORDS = frozenset({"UGOOD", "GHS", "DHS"})
 WORDS_LIMIT = 256
 
 # smartctl ends each SAS problem with its sense code. 5d is "failure
@@ -49,6 +50,15 @@ def smart_health_result(words: str | None) -> SmartHealthResult | None:
     if code:
         return "failed" if int(code[1], 16) == 0x5D and int(code[2], 16) != 0xFF else None
     return "failed" if _PREDICTED_FAILURE.fullmatch(text) else None
+
+
+def ends_smart_failure(words: str | None) -> bool:
+    """Whether these words end an earlier failure of the same disk (#2063). A word without a clear result doesn't.
+
+    StorCLI's words for a disk that its controller calls good but doesn't use do:
+    they are no SMART result, but a repaired disk would count as failed forever.
+    """
+    return smart_health_result(words) == "healthy" or (words or "").strip().upper() in _USABLE_WORDS
 
 
 def gives_reason(words: str | None) -> bool:

@@ -25,6 +25,7 @@ from app.services.slot_detail_store import SlotDetailCacheEntry
 from history_service import debug_scrubber
 from history_service.config import HistorySettings
 from history_service.domain import build_disk_identity_key
+from history_service.failed_disks import FailedDisk, FailedDiskMemory
 from history_service.metric_observations import prepare_observation_write
 from history_service.segment_migration import migrate_segmented_history
 from history_service.store import HistoryStore
@@ -45,6 +46,7 @@ FIELDS_WITHOUT_AN_IDENTIFIER = {
     "EnclosureProfileConfig": (
         "id label eyebrow summary panel_title edge_label face_style latch_edge bay_size slot_hints face_variant"
     ),
+    "FailedDisk": "places read_at model persistent_id_label",  # JSON in the name of its row.
     "HANodeConfig": "system_id label host",
     "HistoryConfig": "service_url",
     "ManualMapping": "system_id enclosure_id notes source",
@@ -103,11 +105,12 @@ COLUMNS_WITHOUT_AN_IDENTIFIER = {
         "last_observed_at model state persistent_id_label"
     ),
     "history_table_counts": "table_name",
-    "history_maintenance_state": "name backup_at state",
+    "history_maintenance_state": "backup_at state",
 }
 # Read by row, because their content depends on the event or is JSON.
 COLUMNS_READ_BY_ROW = {
     "slot_events": "previous_value current_value details_json", "slot_state_current": "metric_observations_json",
+    "history_maintenance_state": "name",
 }
 
 
@@ -332,6 +335,11 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 if table == "history_maintenance_state":
                     values["state"] = "ready"
                 self.insert(table, **values)
+        failed = FailedDisk(
+            ((planter.text(), planter.text(), 1),), "2025-01-01T00:00:00+00:00", planter.value("serial"),
+            planter.text(), planter.text(), planter.value(), planter.value(), planter.value())
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            FailedDiskMemory._save(connection, [failed])
         return planter
 
     def test_no_identifier_is_left_in_any_format(self) -> None:
@@ -423,10 +431,13 @@ class DebugBundleIdentifierTests(unittest.TestCase):
 
     def test_somebody_decided_about_every_text_field(self) -> None:
         undecided, gone = [], []
-        for name, model in all_models().items():
+        types = {name: {field: info.annotation for field, info in model.model_fields.items()}
+                 for name, model in all_models().items()}
+        types["FailedDisk"] = typing.get_type_hints(FailedDisk)
+        for name, fields_of in types.items():
             fine = set(FIELDS_WITHOUT_AN_IDENTIFIER.get(name, "").split())
-            fields = {field for field, info in model.model_fields.items()
-                      if holds_text(info.annotation) and not models_in(info.annotation)}
+            fields = {field for field, annotation in fields_of.items()
+                      if holds_text(annotation) and not models_in(annotation)}
             undecided += [f"{name}.{field}" for field in fields - fine if not is_identifier(name, field)]
             gone += [f"{name}.{field}" for field in fine if field not in fields or is_identifier(name, field)]
         with closing(sqlite3.connect(self.database)) as connection:
