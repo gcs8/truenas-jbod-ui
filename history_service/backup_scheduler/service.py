@@ -322,7 +322,24 @@ class BackupScheduler:
         # Serialize snapshots through rename and directory durability, so a
         # concurrent verification cannot replace a newer ownership intent.
         with self._state_lock:
-            payload = self._meta if metadata is None else metadata
+            try:
+                self._write_meta(self._meta if metadata is None else metadata)
+            except BaseException:
+                if metadata is None:
+                    # The caller changed the live details first. Go back to what
+                    # a restart would read; keep them if that can't be read (#2045).
+                    with contextlib.suppress(OSError, ValueError):
+                        self._meta = self._load_meta()
+                raise
+
+    def _current_meta(self) -> dict[str, dict[str, Any]]:
+        """The details without those of copies that are gone. Recovery intents always stay (#2045)."""
+        with self._state_lock:
+            catalogued = {record.artifact_id for record in self.catalog.list()}
+            return {key: meta for key, meta in self._meta.items() if key in catalogued or "publication" in meta}
+
+    def _write_meta(self, payload: dict[str, dict[str, Any]]) -> None:
+        with self._state_lock:
             temporary = self._meta_path.with_name(f".{self._meta_path.name}.{uuid.uuid4().hex}.tmp")
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             try:
@@ -386,7 +403,8 @@ class BackupScheduler:
             # Stage the new intent without exposing it to later unrelated saves
             # when serialization, file durability or replacement fails. Once
             # replaced, _save_meta keeps it even if directory durability fails.
-            self._save_meta({**self._meta, artifact_id: artifact_meta})
+            # Details of deleted copies must not use up the size limit.
+            self._save_meta({**self._current_meta(), artifact_id: artifact_meta})
 
     def _pending_publications(self, metadata: Mapping[str, Any] | None = None) -> list[ArtifactRecord]:
         if metadata is None:
@@ -563,14 +581,10 @@ class BackupScheduler:
                     if state == "match":
                         self.catalog.add(record)
                 with self._state_lock:
-                    self._meta[record.artifact_id].pop("publication")
-                    try:
-                        self._save_meta()
-                    except (OSError, ValueError, sqlite3.Error):
-                        # Restore under the same lock if clearing did not persist.
-                        # A catalog record or tombstone still wins on startup.
-                        self._meta[record.artifact_id]["publication"] = intent
-                        raise
+                    # The intent stays if clearing did not persist. A catalog
+                    # record or tombstone still wins on startup.
+                    cleared = {key: value for key, value in self._meta[record.artifact_id].items() if key != "publication"}
+                    self._save_meta({**self._meta, record.artifact_id: cleared})
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
 
@@ -1509,10 +1523,10 @@ class BackupScheduler:
 
     def _record_grooming_result(self, result: Any, *, retry_fulls: bool = True) -> None:
         with self._state_lock:
-            for item in (*result.deleted, *result.already_missing):
-                self._meta.pop(item.record.artifact_id, None)
-            if result.deleted or result.already_missing:
-                self._save_meta()
+            gone = {item.record.artifact_id for item in (*result.deleted, *result.already_missing)}
+            kept = {key: meta for key, meta in self._current_meta().items() if key not in gone}
+            if len(kept) != len(self._meta):
+                self._save_meta(kept)
         failed_locations = dict(result.failed_locations)
         if result.failed is not None and result.error and result.failed.record.location not in failed_locations:
             # A location that opened but then failed a deletion or claim stopped the run.
