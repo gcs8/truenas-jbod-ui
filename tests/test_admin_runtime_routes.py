@@ -275,17 +275,26 @@ class RuntimeHealthTests(unittest.TestCase):
 
     def test_a_slow_history_healthz_does_not_hide_that_history_is_up(self) -> None:
         release = threading.Event()
-        self.addCleanup(release.set)
+        workers = []
+
+        def finish() -> None:  # The next test needs the probe slot of this worker.
+            release.set()
+            for worker in workers:
+                worker.join(5)
+
+        self.addCleanup(finish)
 
         def probe(url, timeout, max_body=0):
             if url.endswith("/healthz"):
+                workers.append(threading.current_thread())
                 release.wait(3)
             return {"status": "up", "status_text": "Health check passed."}
 
         service = self._runtime(container_version_probe_timeout_seconds=0.3)
         with patch.dict(os.environ, {}, clear=True), patch.object(runtime_health, "_probe", side_effect=probe):
             card = next(card for card in service.status_payload()["containers"] if card["key"] == "history")
-            release.set()
+            finish()
+        self.assertEqual(len(workers), 1)
         self.assertEqual((card["status"], card["status_text"]), ("up", "Health check passed."))
 
     def test_all_slots_busy_skips_new_connections(self) -> None:
