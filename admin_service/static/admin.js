@@ -5606,7 +5606,9 @@
     if (elements.setupEsxiHostPrepResult) {
       elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
     }
-    showEsxiHostPrepOutcome("");
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
+    }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
@@ -5784,7 +5786,9 @@
     if (elements.setupEsxiHostPrepFileLabel) {
       elements.setupEsxiHostPrepFileLabel.textContent = "No file selected";
     }
-    showEsxiHostPrepOutcome("");
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
+    }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
