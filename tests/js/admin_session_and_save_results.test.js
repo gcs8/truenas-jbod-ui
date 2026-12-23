@@ -589,6 +589,12 @@ test("runtime refresh replaces Docker controls with read-only health, then unkno
   state.runtime = { available: true, mode: "docker", containers: [{ ...ui, lifecycle_label: "Down", running: false }] };
   renderRuntimeCards();
   assert.match(text(runtimeCards), /Down.*Stopped.*Start/);
+  assert.match(runtimeDetail.textContent, /controls are available/);
+  // #1863: with managed settings the page must not advertise what the server refuses.
+  state.admin = { config_managed: true };
+  renderRuntimeCards();
+  assert.match(runtimeDetail.textContent, /managed outside Admin.*where it is managed/);
+  state.admin = {};
   state.runtime.containers = [{ key: "history", running: null, lifecycle_label: "Unknown" }];
   renderRuntimeCards();
   assert.doesNotMatch(text(runtimeCards), /Stopped|Down/);

@@ -7,7 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', path='logo.svg') }}">
   <link rel="stylesheet" href="{{ url_for('static', path='admin.css') }}">
 </head>
-<body>
+<body{% if config_managed %} class="settings-managed"{% endif %}>
   {% block body %}{% endblock %}
   <script src="{{ url_for('static', path='admin_backup_model.js') }}" defer></script>
   <script src="{{ url_for('static', path='admin_backups.js') }}" defer></script>

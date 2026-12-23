@@ -3,6 +3,31 @@
 This page adds optional security, enrichment, and tuning after the default
 API-only startup works.
 
+## Read-only displays and managed settings
+
+Both settings are off by default. Recreate the container after a change and
+reload open pages.
+
+| Setting | Service | Effect |
+| --- | --- | --- |
+| `UI_READ_ONLY=true` | Main UI | Refuses every change, also after sign-in, and hides the buttons for them and **Refresh Now**. |
+| `ADMIN_CONFIG_SOURCE=managed` | Admin | Refuses to change settings, to restore a backup, and to start, stop, restart or pause containers. |
+
+**Read-only display.** Reading, auto-refresh and History go on as usual. Reads
+with `force=true` can still ask the appliance for new data, because History
+needs them. Keep the rules of your proxy if it limits those reads.
+
+**Managed settings.** Use this when something else supplies `config.yaml`, for
+example a Kubernetes deployment. Make changes there. Checks, **Trust this host
+key**, exports that do not pause services, backup jobs and history maintenance
+still work, so this is not a read-only Admin: keep its port private. Setting up
+the user on the appliance also works, but only if Admin can write to its
+settings folder, where it records the result.
+
+Admin does not guess that settings are managed. If it cannot write to its
+settings folder, it says so at the top of the page and in the answer to a save
+that fails. Check the mount, owner and permissions of that folder.
+
 ## Optional authentication
 
 The default setup has no login. Anyone who can reach the published main or
