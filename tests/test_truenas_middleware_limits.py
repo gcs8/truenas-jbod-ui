@@ -18,7 +18,15 @@ from unittest.mock import AsyncMock, patch
 from pydantic import ValidationError
 
 from app.config import PathConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig, load_settings
-from app.services.truenas_ws import TrueNASAPIBusyError, TrueNASAPIError, TrueNASWebsocketClient
+from app.services.truenas_ws import (
+    JSONRPC_TOO_MANY_CONCURRENT_CALLS,
+    MiddlewareCallLimiter,
+    TrueNASAPIBusyError,
+    TrueNASAPIError,
+    TrueNASWebsocketClient,
+    _JsonRpcCallDispatcher,
+    _MiddlewareCallDispatcher,
+)
 from tests.fake_truenas_middleware import API_KEY, FakeMiddleware
 
 
@@ -122,6 +130,102 @@ class TimedOutCallPermitTests(unittest.IsolatedAsyncioTestCase):
             await wait_for_closes(fake)
         self.assertEqual(client.call_limiter.active, 0)
         self.assertEqual(fake.closes, fake.connections)
+
+
+class AnsweringSocket:
+    """An in-memory peer that answers each call with ``reply``, or never."""
+
+    def __init__(self, reply: dict | None) -> None:
+        self.reply = reply
+        self.sent: list[dict] = []
+        self.inbound: asyncio.Queue[str] = asyncio.Queue()
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+        if self.reply is not None:
+            self.answer(self.reply)
+
+    def answer(self, reply: dict) -> None:
+        self.inbound.put_nowait(json.dumps({"id": self.sent[-1]["id"], **reply}))
+
+    async def recv(self) -> str:
+        return await self.inbound.get()
+
+
+class AnsweredCallSlotTests(unittest.IsolatedAsyncioTestCase):
+    """Every answered call gives its slot back once, whatever else fails (#2041)."""
+
+    DIALECTS = (
+        (_MiddlewareCallDispatcher, {"msg": "result", "result": []}, {"msg": "result", "error": {"error": 59}}),
+        (_JsonRpcCallDispatcher, {"result": []}, {"error": {"code": JSONRPC_TOO_MANY_CONCURRENT_CALLS}}),
+    )
+
+    async def test_a_long_busy_spell_keeps_every_slot(self) -> None:
+        for dispatcher_class, good, busy in self.DIALECTS:
+            with self.subTest(dispatcher=dispatcher_class.__name__):
+                limiter, socket = MiddlewareCallLimiter(2), AnsweringSocket(busy)
+                limiter.clock = FakeClock()
+                limiter.random = lambda: 1.0
+                dispatcher = dispatcher_class(socket, limiter=limiter)
+                self.addAsyncCleanup(dispatcher.close)
+                for failure in range(1, 1101):
+                    with self.assertRaises(TrueNASAPIBusyError):
+                        await dispatcher.call("disk.query", [])
+                    self.assertEqual(limiter.active, 0, failure)
+                    self.assertEqual(limiter.cooldown_remaining(), min(60.0, 2.0 ** min(failure, 10)))
+                    limiter.clock.now += 61
+                socket.reply = good
+                self.assertEqual(await asyncio.wait_for(dispatcher.call("disk.query", []), 5), [])
+                # The good answer ended the streak: the next delay is short again.
+                socket.reply = busy
+                with self.assertRaises(TrueNASAPIBusyError):
+                    await dispatcher.call("disk.query", [])
+                self.assertEqual((limiter.active, limiter.cooldown_remaining()), (0, 2.0))
+
+    async def test_a_slot_comes_back_when_recording_the_outcome_fails(self) -> None:
+        for dispatcher_class, good, busy in self.DIALECTS:
+            for reply in (good, busy):
+                with self.subTest(dispatcher=dispatcher_class.__name__, reply=reply):
+                    limiter = MiddlewareCallLimiter(2)
+                    dispatcher = dispatcher_class(AnsweringSocket(reply), limiter=limiter)
+                    self.addAsyncCleanup(dispatcher.close)
+                    with patch.object(limiter, "note_outcome", side_effect=ArithmeticError("synthetic")):
+                        with self.assertRaises(ArithmeticError):
+                            await dispatcher.call("disk.query", [])
+                    self.assertEqual(limiter.active, 0)
+
+    async def test_an_answer_that_meets_the_timeout_gives_the_slot_back(self) -> None:
+        # The reply is read and the caller gives up in the same loop turn (#2006).
+        for dispatcher_class, good, busy in self.DIALECTS:
+            for reply in (good, busy):
+                with self.subTest(dispatcher=dispatcher_class.__name__, reply=reply):
+                    limiter = MiddlewareCallLimiter(1)
+                    dispatcher = dispatcher_class(AnsweringSocket(None), limiter=limiter)
+                    self.addAsyncCleanup(dispatcher.close)
+                    call = asyncio.create_task(dispatcher.call("disk.query", []))
+                    while not dispatcher.ws.sent:
+                        await asyncio.sleep(0)
+                    await dispatcher._handle_message({"id": dispatcher.ws.sent[0]["id"], **reply})
+                    call.cancel()
+                    await asyncio.wait({call})
+                    self.assertTrue(call.cancelled())
+                    self.assertEqual(limiter.active, 0)
+
+    async def test_an_unanswered_call_keeps_its_slot_until_one_late_reply(self) -> None:
+        for dispatcher_class, good, _busy in self.DIALECTS:
+            # DDP: an unusable kind of message is an answer too (#1313).
+            for reply in (good, {**good, "msg": "error"}):
+                with self.subTest(dispatcher=dispatcher_class.__name__, reply=reply):
+                    limiter, socket = MiddlewareCallLimiter(2), AnsweringSocket(None)
+                    dispatcher = dispatcher_class(socket, limiter=limiter)
+                    with self.assertRaises(TimeoutError):
+                        await dispatcher.call("disk.query", [], timeout=lambda: 0.01)
+                    self.assertEqual(limiter.active, 1)
+                    for _ in range(2):
+                        await dispatcher._handle_message({"id": socket.sent[0]["id"], **reply})
+                    self.assertEqual(limiter.active, 0)
+                    await dispatcher.close()
+                    self.assertEqual(limiter.active, 0)
 
 
 class BusyBackoffTests(unittest.IsolatedAsyncioTestCase):

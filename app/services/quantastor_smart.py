@@ -1,8 +1,10 @@
 """Select physical SMART paths on the QuantaStor node running the SSH plan."""
+import json
 import re
 import shlex
 from collections.abc import Callable, Mapping
 
+from app.config import normalize_text
 from app.models.domain import SlotView
 from app.services.smart_read_failure import SmartSshFailure
 from app.services.ssh_probe import SSHCommandResult
@@ -103,6 +105,36 @@ def canonical_lun(value: object) -> str | None:
 def reported_lun(value: object) -> str | None:
     """Retain opaque inventory identities without admitting them for map lookup."""
     return value.strip() if isinstance(value, str) and not is_placeholder_lun(value) else None
+
+
+def smartctl_serial(payload: str, *, text: bool = False) -> str | None:
+    """The serial number in a smartctl reply, or None."""
+    if text:
+        match = re.search(r"^\s*Serial [Nn]umber:\s*(.+)$", payload, re.MULTILINE)
+        return normalize_text(match.group(1)) if match else None
+    try:
+        raw = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None  # The parser reports the same payload as unavailable.
+    serial = raw.get("serial_number") if isinstance(raw, dict) else None
+    return normalize_text(serial) if isinstance(serial, str) else None
+
+
+def reply_names_disk(slot: SlotView | None, lun: str | None, serials: list[str | None]) -> bool:
+    """Whether a reply proves that it is this disk's. A reply that names another disk was refused before."""
+    if slot is None:
+        return False
+    expected = normalize_text(slot.serial)
+    if expected and not is_placeholder_lun(expected) and expected.lower() in {(serial or "").lower() for serial in serials}:
+        return True
+    return all(value and not is_placeholder_lun(value) for value in (slot.logical_unit_id, lun))
+
+
+_UNPROVEN = (
+    "SMART data not used: this SSH address may reach another node, and the reply has no matching serial number "
+    "or LUN ID. Check that each node's own SSH address is in the system setup and answers."
+)
+UNPROVEN_DISK = SmartSshFailure(_UNPROVEN, kind="unproven_disk", public_message=_UNPROVEN)
 
 
 def quantastor_lun(row: Mapping[str, object]) -> str | None:

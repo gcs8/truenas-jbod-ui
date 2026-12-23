@@ -331,6 +331,7 @@ async def _execute_history_plan(plan: HistoryReadPlan) -> tuple[list[dict[str, o
             slots=list(scope.slots),
             event_limit=plan.event_limit,
             since=plan.since,
+            now=plan.accepted_at,
             metric_limits=dict(plan.metric_limits),
         )
         returned_rows += count_history_rows(histories.values())
@@ -1018,11 +1019,13 @@ async def scopes_history_bundle(request: Request) -> Response:
         budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
         return bounded_history_json_response({"scopes": scope_payloads, "budget": budget})
 
-    # Execution failures are storage/server failures, never document admission.
+    # Other execution failures are storage/server failures, never document admission.
     try:
         return await _execute_admitted_history_plan(plan, render)
     except HistoryReadBusy:
         return _history_read_busy_response()
+    except (HistoryRequestShapeError, HistoryBudgetExceeded) as exc:
+        return _history_error_response(exc)
 
 
 def collector_state_label(status: dict[str, object]) -> str:

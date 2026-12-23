@@ -139,6 +139,8 @@ For an unhandled exception, the service writes an `http_request_error` record at
 
 Pressing Refresh while a background refresh is running uses its result, even if the appliance read started before the press. Refresh allows the longer of five seconds and the worker's remaining time, but never more than 300 seconds from the first join. This does not extend the worker's publication deadline.
 
+Refreshes of the same enclosure that arrive while a refresh is reading the appliance share that read, also from other tabs and from History. If the read fails, each of them shows the failure. A refresh asked for after a bay assignment, a Locate light press or a disk inventory sync waits for a read that started after the change.
+
 When a refresh fails, the main page keeps the last known bays. The status line says when they were read, in the browser's time zone:
 
 - Red: a source could not be read, for example `TrueNAS API and SSH couldn't be read.`

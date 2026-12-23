@@ -4,7 +4,9 @@
     firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
     countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
-    normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
+    normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
+    splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
+    slugify, splitDelimitedLines,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   } = globalThis.AdminProfileModel;
@@ -23,6 +25,8 @@
     defaultSystemId: bootstrap.default_system_id || null,
     profiles: Array.isArray(bootstrap.profiles) ? bootstrap.profiles : [],
     siteFirstBay: Number(bootstrap.layout_slot_number_base) || 0,
+    // The layout Load put in the editor; empty while the selected card's applies.
+    profileBuilderSourceId: "",
     // First bay number of the numbers in the layout editor. Only Load and the
     // person change it; null until then, while the selected card's one applies.
     profileBuilderFirstBay: null,
@@ -1361,7 +1365,31 @@
       return;
     }
     field.value = "";
-    field.placeholder = configured ? "Saved value retained unless replaced"
+    field.placeholder = savedSecretPlaceholder(configured);
+  }
+
+  // Each saved secret: box, saved flag, plain key, name, and whether the form uses it now.
+  function secretFields() {
+    const platform = currentSetupPlatform();
+    const ssh = platform !== "proxmox" && Boolean(elements.setupSshEnabled?.checked);
+    const bmc = platform === "ipmi" || (platform !== "proxmox" && Boolean(elements.setupBmcEnabled?.checked));
+    return [
+      [elements.setupApiKey, "api_key_configured", "api_key", "API key", ["core", "scale"].includes(platform)],
+      [elements.setupApiPassword, "api_password_configured", "api_password", "API password", platform === "quantastor"],
+      [elements.setupSshPassword, "ssh_password_configured", "ssh_password", "SSH password", ssh],
+      [elements.setupSshSudoPassword, "ssh_sudo_password_configured", "ssh_sudo_password", "sudo password", ssh && platformSupportsSavedSudo()],
+      [elements.setupBmcPassword, "bmc_password_configured", "bmc_password", "BMC password", bmc],
+    ];
+  }
+
+  function redactSecretFields(system) {
+    secretFields().forEach(([field, configuredKey, legacyKey]) => {
+      setRedactedSecretField(field, savedSecretConfigured(system, configuredKey, legacyKey));
+    });
+  }
+
+  function savedSecretPlaceholder(configured) {
+    return configured ? "Saved value retained unless replaced"
       : state.loadedSystemId ? "Not visible to Admin" : "";
   }
 
@@ -1415,38 +1443,41 @@
   }
 
   // The server refuses to reuse a saved API key or password once the host, user,
-  // or TLS settings change; mark the empty secret field before Save, not after.
+  // or TLS settings change, and any saved secret under a new system ID (#1971).
+  // Mark the empty secret fields before Save, not after, and return their names.
   function syncApiSecretReentry() {
-    const system = isEditingLoadedSystem() ? getSystemById(state.loadedSystemId) : null;
-    const changed = apiCredentialSettingsChanged(system);
+    const system = getSystemById(state.loadedSystemId);
+    const copying = Boolean(system) && !isEditingLoadedSystem();
+    const changed = !copying && apiCredentialSettingsChanged(system);
     const pending = [];
-    [
-      [elements.setupApiKey, "api_key_configured", "api_key", "API key"],
-      [elements.setupApiPassword, "api_password_configured", "api_password", "API password"],
-    ].forEach(([field, configuredKey, legacyKey, label]) => {
+    secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
         return;
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
-      const needsReentry = Boolean(changed && saved && !String(field.value || "").trim());
+      const unusable = copying ? used : changed && configuredKey.startsWith("api_");
+      const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
       if (needsReentry) {
         field.setAttribute("aria-invalid", "true");
         field.placeholder = `Enter the ${label} again before saving`;
         pending.push(label);
-      } else if (wasMarked) {
+      } else if (system || wasMarked) {
         field.removeAttribute("aria-invalid");
-        field.placeholder = saved ? "Saved value retained unless replaced" : "";
+        field.placeholder = copying && saved ? "" : savedSecretPlaceholder(saved);
       }
     });
+    const names = pending.join(", ").replace(/, ([^,]*)$/, " and $1");
     const note = elements.setupApiSecretReentryNote;
     if (note) {
+      const reason = copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings";
       note.textContent = pending.length
-        ? `You changed the host, user, or TLS settings, so the saved ${pending.join(" and ")} can't be reused. Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
+        ? `${reason}, so the saved ${names} can't be reused. Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
         : "";
       note.classList.toggle("hidden", pending.length === 0);
     }
+    return copying ? names : "";
   }
 
   function collectSecretField(field, system, configuredKey, legacyKey, { preserve = false, trim = false } = {}) {
@@ -1766,6 +1797,13 @@
       return `This certificate is not valid until ${formatTlsValidityDate(leaf.not_valid_before)}. Pinning it won't work yet. Check the server's clock or certificate dates, then trust it again.`;
     }
     return "";
+  }
+
+  function clearTlsInspection() {
+    state.tlsInspection = null;
+    if (elements.setupTlsInspectionResult) {
+      elements.setupTlsInspectionResult.textContent = "Shows the certificate the server sends so you can compare its fingerprint before trusting it.";
+    }
   }
 
   function renderTlsInspection() {
@@ -2183,52 +2221,6 @@
     return BUILDER_ORDERING_LABELS[ordering] || BUILDER_ORDERING_LABELS["row-major-bottom"];
   }
 
-  function inferProfilePreviewLayoutMode(profile, rows, slotCount, driveScale) {
-    const rowCount = normalizeProfilePreviewRows(rows).length;
-    const faceStyle = profile?.face_style || "generic";
-    if (faceStyle === "nvme-carrier") {
-      return "nvme-carrier";
-    }
-    if (faceStyle === "boot-devices") {
-      return "boot-devices";
-    }
-    if (faceStyle === "unifi-drive") {
-      return rowCount > 1 ? "unifi-2row" : "unifi-1row";
-    }
-    if (slotCount <= 2) {
-      return "compact";
-    }
-    if (faceStyle === "top-loader") {
-      return driveScale === "2.5" ? "top-loader-2.5" : "top-loader-3.5";
-    }
-    if (faceStyle === "front-drive" || faceStyle === "rear-drive") {
-      if (slotCount >= 20) {
-        return driveScale === "2.5" ? "dense-2.5" : "dense-3.5";
-      }
-      if (slotCount >= 8) {
-        return driveScale === "2.5" ? "standard-2.5" : "standard-3.5";
-      }
-    }
-    return driveScale === "2.5" ? "compact" : "standard-3.5";
-  }
-
-  function buildProfilePreviewGeometry(profile, previewRows, columnCount) {
-    const rows = normalizeProfilePreviewRows(previewRows);
-    const slotCount = Number(profile?.slot_count) || countSlots(rows);
-    const driveScale = inferProfilePreviewDriveScale(profile, slotCount);
-    return {
-      faceStyle: profile?.face_style || "generic",
-      latchEdge: profile?.latch_edge || "bottom",
-      baySize: profile?.bay_size || null,
-      rowGroups: normalizeProfilePreviewRowGroups(profile),
-      rows,
-      columnCount: Math.max(1, Number(columnCount) || 1),
-      slotCount,
-      driveScale,
-      layoutMode: inferProfilePreviewLayoutMode(profile, rows, slotCount, driveScale),
-    };
-  }
-
   function applyProfilePreviewGeometry(grid, geometry) {
     if (!grid) {
       return;
@@ -2251,50 +2243,6 @@
     delete grid.dataset.driveScale;
     delete grid.dataset.layoutMode;
     delete grid.dataset.layoutRows;
-  }
-
-  function splitProfilePreviewRowIntoGroups(row, geometry) {
-    const groups = Array.isArray(geometry?.rowGroups) ? geometry.rowGroups : [];
-    if (!groups.length) {
-      return [row];
-    }
-    const totalColumns = groups.reduce((sum, value) => sum + value, 0);
-    if (totalColumns !== row.length) {
-      return [row];
-    }
-    const groupedRows = [];
-    let offset = 0;
-    groups.forEach((groupSize) => {
-      groupedRows.push(row.slice(offset, offset + groupSize));
-      offset += groupSize;
-    });
-    return groupedRows.filter((group) => group.length > 0);
-  }
-
-  function profilePreviewBreakpoints(rowGroups) {
-    if (!Array.isArray(rowGroups) || rowGroups.length <= 1) {
-      return [];
-    }
-    const breakpoints = [];
-    let offset = 0;
-    rowGroups.forEach((group, index) => {
-      offset += group.length;
-      if (index < rowGroups.length - 1) {
-        breakpoints.push(offset);
-      }
-    });
-    return breakpoints;
-  }
-
-  function profilePreviewFlatGroupedTemplate(slotCount, breakpoints) {
-    const columns = [];
-    for (let index = 0; index < slotCount; index += 1) {
-      columns.push("minmax(0, 1fr)");
-      if (breakpoints.includes(index + 1)) {
-        columns.push("8px");
-      }
-    }
-    return columns.join(" ");
   }
 
   function firstBayOf(profile) {
@@ -2452,9 +2400,15 @@
     return candidate;
   }
 
+  // A loaded draft keeps its own source; clicking another card only selects it (#2002).
   function currentBuilderSourceProfile() {
-    const current = previewProfile();
-    return current || state.profiles[0] || null;
+    return state.profileBuilderSourceId ? getProfileById(state.profileBuilderSourceId) : previewProfile();
+  }
+
+  function missingBuilderSourceText() {
+    return state.profileBuilderSourceId
+      ? "The layout this draft was loaded from is gone. Pick another one and press Load selected."
+      : "Pick a layout to preview it.";
   }
 
   function builderFirstBay() {
@@ -2549,6 +2503,7 @@
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
+    state.profileBuilderSourceId = "";
     state.profileBuilderFirstBay = null;
     state.profileBuilderFirstBayTyped = false;
     if (elements.profileBuilderId) {
@@ -2602,12 +2557,13 @@
     renderProfileBuilder();
   }
 
-  function loadProfileIntoBuilder(profile = currentBuilderSourceProfile()) {
+  function loadProfileIntoBuilder(profile = previewProfile()) {
     if (!profile) {
       setBanner("Choose a profile first so the builder has a source to clone.", "error");
       return;
     }
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
+    state.profileBuilderSourceId = profile.id;
     state.profileBuilderFirstBay = firstBayOf(profile);
     state.profileBuilderFirstBayTyped = false;
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
@@ -2688,7 +2644,7 @@
     if (!draft || !sourceProfile) {
       elements.profileBuilderBadge.textContent = "Layout";
       elements.profileBuilderPreviewBadge.textContent = "Draft";
-      elements.profileBuilderPreviewSummary.textContent = "Pick a layout to preview it.";
+      elements.profileBuilderPreviewSummary.textContent = missingBuilderSourceText();
       elements.profileBuilderPreviewGrid.innerHTML = "";
       elements.profileBuilderPreviewMeta.innerHTML = "";
       clearProfilePreviewGeometry(elements.profileBuilderPreviewGrid);
@@ -3433,27 +3389,34 @@
     return merged;
   }
 
+  // A copy can't show the old system's shelves, so it doesn't save them either.
+  function draftViewOrder() {
+    const saved = Array.isArray(state.viewOrder) ? state.viewOrder : [];
+    return saved.filter((key) => !state.loadedSystemId || isEditingLoadedSystem() || !key.startsWith("enclosure:"));
+  }
+
   function renderViewOrderEditor() {
     if (!elements.setupViewOrderList) return;
+    const savedOrder = draftViewOrder();
     const automaticOrder = currentAutomaticViewOrder();
     const entries = orderedAdminViewEntries(
       currentLiveEnclosures(),
       state.storageViews,
-      state.viewOrder,
+      savedOrder,
       automaticOrder || [],
     );
     // Without a saved order the list is only meaningful once the automatic
     // order has loaded; discovery order is not what the main page opens.
-    const movable = state.viewOrder.length > 0 || Array.isArray(automaticOrder);
+    const movable = savedOrder.length > 0 || Array.isArray(automaticOrder);
     if (elements.setupViewOrderStatus) {
-      elements.setupViewOrderStatus.textContent = state.viewOrder.length
+      elements.setupViewOrderStatus.textContent = savedOrder.length
         ? "Custom order. The first available entry opens by default."
         : movable
           ? "Automatic order: most occupied disks first; enclosures win ties."
           : "Automatic order: most occupied disks first. You can reorder once live enclosures load.";
     }
     if (elements.setupViewOrderResetButton) {
-      elements.setupViewOrderResetButton.disabled = state.viewOrder.length === 0;
+      elements.setupViewOrderResetButton.disabled = savedOrder.length === 0;
     }
     elements.setupViewOrderList.innerHTML = entries.length
       ? entries.map((entry, index) => `
@@ -3878,9 +3841,10 @@
     state.storageViewEditorValues = storageViewEditorValues();
   }
 
+  // Only the loaded system, and only under its own ID: a changed ID is a new
+  // system (#2002). The picker can name one that is not in this form (#2037).
   function currentStorageViewSystemId() {
-    const explicitId = state.loadedSystemId || elements.setupSystemId?.value?.trim() || state.selectedExistingSystemId || "";
-    return getSystemById(explicitId)?.id || "";
+    return isEditingLoadedSystem() ? getSystemById(state.loadedSystemId)?.id || "" : "";
   }
 
   function currentStorageViewTargetSystemId(storageView = getSelectedStorageView()) {
@@ -3930,6 +3894,8 @@
       renderStorageViews();
       return;
     }
+    // A refresh keeps this system's enclosures; another system's never stay (#2002).
+    if (state.liveEnclosuresSystemId !== systemId) resetLiveEnclosureState();
     const requestSeq = (state.liveEnclosuresRequestSeq || 0) + 1;
     state.liveEnclosuresRequestSeq = requestSeq;
     state.liveEnclosuresLoading = true;
@@ -3946,10 +3912,12 @@
         // A newer request (fast system switch) owns the state now; drop this response.
         return;
       }
+      if (payload.system_id && payload.system_id !== systemId) {
+        throw new Error("Enclosure response does not match the selected system.");
+      }
       state.liveEnclosures = Array.isArray(payload.enclosures) ? payload.enclosures : [];
       state.automaticViewOrder = Array.isArray(payload.automatic_view_order) ? payload.automatic_view_order : null;
-      state.liveEnclosuresSystemId = payload.system_id || systemId;
-      state.automaticViewOrderSystemId = state.liveEnclosuresSystemId;
+      state.automaticViewOrderSystemId = systemId;
       if (!quiet) {
         setBanner(`Loaded ${state.liveEnclosures.length} discovered live enclosure${state.liveEnclosures.length === 1 ? "" : "s"} for ${state.liveEnclosuresSystemId}.`, "success");
       }
@@ -4075,7 +4043,7 @@
       return;
     }
     if (!systemId) {
-      elements.setupStorageViewCandidatesHelp.textContent = "Save or select a system first so its drives can be listed.";
+      elements.setupStorageViewCandidatesHelp.textContent = "Save this system or open a saved one first, so its drives can be listed.";
       elements.setupStorageViewCandidatesList.innerHTML = "";
       return;
     }
@@ -4828,6 +4796,15 @@
     return "id_truenas";
   }
 
+  // The name offered for a new key follows this form until someone types one.
+  function offerKeyName() {
+    const field = elements.setupGenerateKeyName;
+    if (field && elements.setupSshKeyMode?.value === "generate"
+      && (!normalizeKeyName(field.value) || field.value === state.offeredKeyName)) {
+      field.value = state.offeredKeyName = suggestedKeyName();
+    }
+  }
+
   function sshKeyOption(key) {
     return key.source === "external" ? `external:${key.name}` : key.name;
   }
@@ -4845,6 +4822,7 @@
     state.missingSshKeyId = id && !matching ? id : "";
     if (elements.setupSshExistingKey) elements.setupSshExistingKey.value = "";
     if (elements.setupSshKeyPath) elements.setupSshKeyPath.value = path;
+    if (elements.setupGenerateKeyName) elements.setupGenerateKeyName.value = "";
     if (!elements.setupSshKeyMode) return;
     if (!system) {
       elements.setupSshKeyMode.value = defaultKeyMode();
@@ -4977,13 +4955,15 @@
     }
     if (elements.setupSshKeyPath) {
       elements.setupSshKeyPath.readOnly = mode !== "manual";
-      if (mode === "none") {
+      // The list filled the box in; a typed path stays for "Type a path".
+      const listedKey = mode === "generate" && state.shownSshKeyMode === "reuse"
+        && elements.setupSshKeyPath.value !== (isEditingLoadedSystem() && getSystemById(state.loadedSystemId)?.ssh_key_path);
+      if (mode === "none" || listedKey) {
         elements.setupSshKeyPath.value = "";
       }
     }
-    if (elements.setupGenerateKeyName && mode === "generate" && !elements.setupGenerateKeyName.value.trim()) {
-      elements.setupGenerateKeyName.value = suggestedKeyName();
-    }
+    state.shownSshKeyMode = mode;
+    offerKeyName();
     renderSshKeyOptions(selected);
     if (mode === "reuse") {
       applySelectedKey();
@@ -5458,7 +5438,7 @@
     state.loadedSystemId = null;
     state.trustedLeafPath = null;
     state.selectedProfileId = "";
-    state.tlsInspection = null;
+    clearTlsInspection();
     state.lastTlsValidation = null;
     state.haNodes = [];
     state.haNodesLoading = false;
@@ -5502,11 +5482,10 @@
     }
     if (elements.setupProxmoxToken) elements.setupProxmoxToken.value = "";
     if (elements.setupProxmoxPin) elements.setupProxmoxPin.value = "";
-    setRedactedSecretField(elements.setupApiKey, false);
+    redactSecretFields(null);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = "";
     }
-    setRedactedSecretField(elements.setupApiPassword, false);
     if (elements.setupBmcEnabled) {
       elements.setupBmcEnabled.checked = false;
     }
@@ -5516,7 +5495,6 @@
     if (elements.setupBmcUsername) {
       elements.setupBmcUsername.value = "";
     }
-    setRedactedSecretField(elements.setupBmcPassword, false);
     if (elements.setupBmcVerifySsl) {
       elements.setupBmcVerifySsl.checked = false;
     }
@@ -5539,8 +5517,6 @@
       elements.setupSshPort.value = "22";
     }
     loadSetupSshKey(null);
-    setRedactedSecretField(elements.setupSshPassword, false);
-    setRedactedSecretField(elements.setupSshSudoPassword, false);
     if (elements.setupSshStrictHostKey) {
       elements.setupSshStrictHostKey.checked = true;
     }
@@ -5678,17 +5654,10 @@
     if (elements.setupEnclosureFilter) {
       elements.setupEnclosureFilter.value = system.enclosure_filter || "";
     }
-    setRedactedSecretField(
-      elements.setupApiKey,
-      savedSecretConfigured(system, "api_key_configured", "api_key")
-    );
+    redactSecretFields(system);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = system.api_user || "";
     }
-    setRedactedSecretField(
-      elements.setupApiPassword,
-      savedSecretConfigured(system, "api_password_configured", "api_password")
-    );
     if (elements.setupBmcEnabled) {
       elements.setupBmcEnabled.checked = Boolean(system.bmc_enabled);
     }
@@ -5698,10 +5667,6 @@
     if (elements.setupBmcUsername) {
       elements.setupBmcUsername.value = system.bmc_username || "";
     }
-    setRedactedSecretField(
-      elements.setupBmcPassword,
-      savedSecretConfigured(system, "bmc_password_configured", "bmc_password")
-    );
     if (elements.setupBmcVerifySsl) {
       elements.setupBmcVerifySsl.checked = Boolean(system.bmc_verify_ssl);
     }
@@ -5728,14 +5693,6 @@
     if (elements.setupSshPort) {
       elements.setupSshPort.value = String(system.ssh_port || 22);
     }
-    setRedactedSecretField(
-      elements.setupSshPassword,
-      savedSecretConfigured(system, "ssh_password_configured", "ssh_password")
-    );
-    setRedactedSecretField(
-      elements.setupSshSudoPassword,
-      savedSecretConfigured(system, "ssh_sudo_password_configured", "ssh_sudo_password")
-    );
     if (elements.setupSshStrictHostKey) {
       elements.setupSshStrictHostKey.checked = system.ssh_strict_host_key_checking !== false;
     }
@@ -5750,6 +5707,9 @@
     }
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.checked = false;
+    }
+    if (elements.setupBootstrapUser) {
+      elements.setupBootstrapUser.value = "root";
     }
     if (elements.setupBootstrapInstallSudo) {
       elements.setupBootstrapInstallSudo.checked = true;
@@ -5778,7 +5738,7 @@
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
-    state.tlsInspection = null;
+    clearTlsInspection();
     state.lastTlsValidation = null;
     if (elements.setupTlsCaFile) {
       elements.setupTlsCaFile.value = "";
@@ -5820,9 +5780,10 @@
     const sshEnabled = Boolean(elements.setupSshEnabled?.checked);
     const sshHost = normalizeConnectionHost(elements.setupSshHost?.value) || null;
     const sshKeyMode = normalizeKeyMode(elements.setupSshKeyMode?.value);
+    // A key that is still to be created has no path; the box can hold another key's (#1971).
     const sshKeyPath = sshKeyMode === "none"
       ? ""
-      : (elements.setupSshKeyPath?.value?.trim() || null);
+      : (sshKeyMode !== "generate" && elements.setupSshKeyPath?.value?.trim() || null);
     const bmcHost = normalizeConnectionHost(elements.setupBmcHost?.value) || null;
     const bmcEnabled = setupPlatformUsesBmcOnlyHost(platform) || Boolean(elements.setupBmcEnabled?.checked);
     const sshUser = elements.setupSshUser?.value?.trim() || null;
@@ -5860,7 +5821,7 @@
       ssh_user: sshUser,
       // Omission preserves an unbound or unavailable selection on unrelated
       // edits. Password only still sends an explicit empty string.
-      ssh_key_path: loadedSystem && sshKeyMode === "reuse" && !sshKeyPath ? undefined : sshKeyPath,
+      ssh_key_path: loadedSystem && ["reuse", "generate"].includes(sshKeyMode) && !sshKeyPath ? undefined : sshKeyPath,
       ssh_password: collectSecretField(elements.setupSshPassword, loadedSystem, "ssh_password_configured", "ssh_password", {
         preserve: preserveRedactedSecrets,
       }),
@@ -5917,7 +5878,7 @@
                 }
               : null,
         })),
-      view_order: Array.isArray(state.viewOrder) ? state.viewOrder.slice() : [],
+      view_order: draftViewOrder(),
       ...(platform === "proxmox" ? {
         token_id: elements.setupProxmoxToken?.value.trim(),
         tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
@@ -8533,6 +8494,10 @@
       setBanner("System label and host are required before saving.", "error");
       return;
     }
+    if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
+      setBanner("Press Create key first, or choose another SSH key source.", "error");
+      return;
+    }
     if (
       payload.ssh_enabled
       && !(payload.replace_existing && payload.ssh_key_path === undefined)
@@ -8540,6 +8505,12 @@
       && !getSshKeyByName(elements.setupSshExistingKey?.value)
     ) {
       setBanner("Choose or create an SSH key first.", "error");
+      return;
+    }
+    const leftBehind = syncApiSecretReentry();
+    if (leftBehind && !window.confirm(
+      `Save ${payload.system_id || payload.label} without its ${leftBehind}?\n\nSaved keys and passwords stay with ${state.loadedSystemId} and are lost if you delete it. Press Cancel to enter them for the new system first.`
+    )) {
       return;
     }
     // Acknowledgement belongs to this visit and revision, not whichever form is
@@ -8565,9 +8536,16 @@
         body: JSON.stringify(payload),
       });
       requireMutationResult(validSystemSaveResult(result), "system save");
-      if (ownsDraft()) {
+      const savedThisDraft = ownsDraft();
+      // The next Save reads from this list which secrets are kept, also if the refresh below fails.
+      state.systems = result.systems;
+      if (savedThisDraft) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
+        // The server fills in or tidies the ID; the next Save must name this system.
+        if (elements.setupSystemId) elements.setupSystemId.value = state.loadedSystemId;
+        state.viewOrder = payload.view_order;
+        redactSecretFields(getSystemById(state.loadedSystemId));
         state.trustedLeafPath = null;
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
@@ -8584,6 +8562,7 @@
       updateCreateButton();
       setBanner(`${result.updated_existing ? "Updated" : "Created"} system ${result.system?.label || payload.label}.`, "success");
       await refreshState({ quiet: true });
+      syncApiSecretReentry();
       void fetchStorageViewCandidates({ quiet: true });
     } catch (error) {
       // The form draft is left untouched so a rejected save can be fixed and retried.
@@ -8728,7 +8707,7 @@
     const sourceProfile = currentBuilderSourceProfile();
     const draft = readProfileBuilderDraft();
     if (!sourceProfile) {
-      setBanner("Choose a source profile first so the builder has something to clone.", "error");
+      setBanner(missingBuilderSourceText(), "error");
       return;
     }
     if (!draft?.label || !draft?.id) {
@@ -9120,7 +9099,9 @@
       syncTlsTrustStatus();
       syncApiSecretReentry();
     });
-    [elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser].forEach((field) => {
+    [elements.setupSystemId, elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser,
+      elements.setupSshEnabled, elements.setupSshPassword, elements.setupSshSudoPassword,
+      elements.setupBmcEnabled, elements.setupBmcPassword].forEach((field) => {
       field?.addEventListener("input", () => {
         syncApiSecretReentry();
       });
@@ -9497,15 +9478,12 @@
     elements.setupGenerateKeyName?.addEventListener("input", syncKeyHelp);
     elements.setupSshKeyPath?.addEventListener("input", syncKeyHelp);
     elements.setupTruenasHost?.addEventListener("change", () => {
-      state.tlsInspection = null;
+      clearTlsInspection();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       syncTlsTrustStatus();
       syncApiSecretReentry();
       renderTlsInspection();
-      if (elements.setupTlsInspectionResult) {
-        elements.setupTlsInspectionResult.textContent = "Shows the certificate the server sends so you can compare its fingerprint before trusting it.";
-      }
       const suggestedHost = suggestedConnectionHost();
       if (elements.setupSshEnabled?.checked && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
         elements.setupSshHost.value = suggestedHost;
@@ -9516,9 +9494,7 @@
       if (elements.setupSshHostBmcWarning) {
         syncSshHostBmcWarning();
       }
-      if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
-        elements.setupGenerateKeyName.value = suggestedKeyName();
-      }
+      offerKeyName();
       syncKeyHelp();
     });
     const handleSshHostEdit = () => {
@@ -9536,13 +9512,19 @@
     });
     [elements.setupSystemLabel, elements.setupSystemId].forEach((field) => {
       field?.addEventListener("input", () => {
-        if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
-          elements.setupGenerateKeyName.value = suggestedKeyName();
-        }
+        offerKeyName();
         syncKeyHelp();
         updateCreateButton();
         renderExistingSystems();
       });
+    });
+    elements.setupSystemId?.addEventListener("input", () => {
+      if (!state.loadedSystemId) return;
+      // Its shelves and drives leave with the loaded ID and come back with it (#2002).
+      if (isEditingLoadedSystem() && state.liveEnclosuresSystemId !== state.loadedSystemId) {
+        void fetchLiveEnclosures({ quiet: true });
+      }
+      renderStorageViews();
     });
     elements.setupLoadRecommendedButton?.addEventListener("click", () => {
       const draftBefore = setupDraftSnapshot();
@@ -9603,7 +9585,7 @@
     elements.setupSshKeyPath.value = "";
   }
   if (elements.setupGenerateKeyName) {
-    elements.setupGenerateKeyName.value = suggestedKeyName();
+    elements.setupGenerateKeyName.value = state.offeredKeyName = suggestedKeyName();
   }
   if (elements.setupBootstrapUser && !elements.setupBootstrapUser.value.trim()) {
     elements.setupBootstrapUser.value = "root";

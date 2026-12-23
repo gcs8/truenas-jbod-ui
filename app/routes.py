@@ -1372,11 +1372,16 @@ def build_router() -> APIRouter:
                     selected_enclosure_id=enclosure_id,
                     invalidate_snapshot=False,
                 )
-                if led_result.get("partial"):
-                    led_warning = (
-                        "Saved mapping, but the identify LED clear was only partially confirmed; "
-                        "another path failed and may still be lit."
-                    )
+                if led_lease_generations._clear_result_unconfirmed(led_result):
+                    if led_result.get("warning"):
+                        led_warning = f"Saved mapping. {led_result['warning']}"
+                    elif led_result.get("partial"):
+                        led_warning = (
+                            "Saved mapping, but the identify LED clear was only partially confirmed; "
+                            "another path failed and may still be lit."
+                        )
+                    else:
+                        led_warning = "Saved mapping, but the locate light may still be on. Check the light at the bay."
             except Exception as exc:  # noqa: BLE001 - surface as non-fatal warning.
                 led_may_have_changed = getattr(exc, "not_dispatched", False) is not True
                 printed = service.printed_bay(slot, enclosure_id, guess=True)
