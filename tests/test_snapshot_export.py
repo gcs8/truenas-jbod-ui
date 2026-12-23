@@ -37,7 +37,6 @@ from app.models.domain import (
 from app.services.history_backend import (
     HISTORY_BACKEND_FAILURE_DETAIL,
     HistoryBackendClient,
-    HistoryBackendResponseError,
     HistoryBackendUnavailableError,
 )
 from app.services.snapshot_export import (
@@ -3362,8 +3361,11 @@ class HistoryResponseContractTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=response),
             ):
                 self.clear_caches()
-                with self.assertRaisesRegex(HistoryBackendResponseError, "malformed slot history"):
-                    await self.export(snapshot)
+                rendered = await self.export(snapshot)
+                self.assertFalse(rendered.history_available)
+                self.assertTrue(rendered.history_cache)
+                for history in rendered.history_cache.values():
+                    self.assertEqual((history["metrics"], history["events"]), ({}, []))
 
     async def test_partial_response_matches_scope_identity_and_marks_missing_slots_unavailable(self) -> None:
         scopes = [

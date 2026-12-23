@@ -1788,7 +1788,10 @@ class InventorySourceCollectionMixin:
                         "provided a drive list."
                     ))
                 else:
-                    sources["bmc"] = SourceStatus(enabled=True, ok=True, message="BMC / IPMI inventory reachable.")
+                    sources["bmc"] = SourceStatus(enabled=True, ok=True, message=(
+                        "The BMC answered, but its disk list is not complete." if bmc_inventory.drive_list_gap
+                        else "BMC / IPMI inventory reachable."
+                    ))
                 warnings.extend(bmc_inventory.warnings)
 
         if self.system.truenas.platform == "scale" and ssh_collected:

@@ -918,6 +918,7 @@ test("a cross-origin rejection keeps the form draft and says so", async () => {
       setupSshKeyMode: new FakeElement({ value: "none" }),
     }),
     collectSetupPayload: () => ({ label: label.value, truenas_host: "https://nas.example.test", ssh_enabled: false }),
+    syncApiSecretReentry: () => "",
     normalizeKeyMode: (value) => value,
     getSshKeyByName: () => null,
     setBanner: (message, tone) => banners.push([message, tone]),
