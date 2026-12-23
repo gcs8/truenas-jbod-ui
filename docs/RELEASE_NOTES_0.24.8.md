@@ -87,7 +87,7 @@ These are still open. All of them except #2077 are also in v0.24.7.
 - **Restore:** a full backup can be restored over a damaged History database, unless History is segmented (#2010). Admin makes sure that the main UI and History are stopped first. Where it can't, it asks you (#1944).
 - **Backups:** FTP reconnects after a broken download, and S3 sign-in failures are named (#2049). A backup waits for History instead of failing at once (#1934).
 - **QuantaStor and ESXi:** more disks keep their identity on QuantaStor (#1930). A missing StorCLI on ESXi is named and doesn't make healthy systems look bad (#1941).
-- **Layout editor:** Admin uses the printed bay numbers and has a **First bay number** field (#2029).
+- **Layout editor:** Admin uses the printed bay numbers, also in **Bay names** and **M.2 sizes**, and has a **First bay number** field. Saved names stay on their bay (#2029).
 - **Several copies:** two copies of the main UI or History can use one folder without losing changes (#2056).
 - **Screens:** 15-column shelves fit at 1600 px, and the remaining-life colours are the right way round (#2028). NVMe cards no longer overlap in narrow windows (#1945).
 - **Image:** newer Python base image and libraries (#1920, #1886, #1790).
