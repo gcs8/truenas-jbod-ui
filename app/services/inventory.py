@@ -151,7 +151,7 @@ from app.services.profile_registry import (
     UNIFI_UNVR_FRONT_4_PROFILE_ID,
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
-from app.services.storage_view_placement import missing_drive_text, place_candidates, placement_warnings, saved_values
+from app.services.storage_view_placement import missing_drive_text, place_candidates, placement_warnings, saved_values, used_values
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
     build_storage_view_rows,
@@ -4784,7 +4784,7 @@ class InventoryService(
         # A saved drive that another view or a chassis bay shows is not missing.
         reported = [*candidate_payloads, *({"serial": bay.serial} for bay in snapshot.slots)]
         placed, missing, unplaced = place_candidates(
-            ordered_candidates, saved_values(storage_view.binding), len(visible_slots),
+            ordered_candidates, used_values(storage_view.binding), len(visible_slots),
             lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in reported),
         )
         warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced)
@@ -5003,48 +5003,18 @@ class InventoryService(
         storage_view: StorageViewConfig,
         candidate: dict[str, Any],
     ) -> bool:
-        reasons = self._candidate_match_reasons(storage_view, candidate)
-        if storage_view.binding.mode == "auto":
-            return bool(reasons)
-        # "Pool" is pool-only once the view names a pool. One that names none
-        # can match only on its saved drive hints, so use them rather than
-        # leave every slot empty.
-        if storage_view.binding.mode == "pool" and any(normalize_text(name) for name in storage_view.binding.pool_names):
-            return "pool" in reasons
-        if storage_view.binding.mode == "serial":
-            return bool([reason for reason in reasons if reason in {"serial", "device", "pcie"}])
-        return bool(reasons)
+        return any(self._candidate_matches_binding_token(candidate, *item) for item in used_values(storage_view.binding))
 
     def _candidate_match_reasons(
         self,
         storage_view: StorageViewConfig,
         candidate: dict[str, Any],
     ) -> list[str]:
-        binding = storage_view.binding
-        candidate_serial = normalize_text(candidate.get("serial"))
-        candidate_pool = normalize_text(candidate.get("pool_name"))
-        candidate_pcie = normalize_text(candidate.get("transport_address"))
-        candidate_device_names = {
-            normalize_device_name(device) or normalize_text(device)
-            for device in (candidate.get("device_names") or [])
-            if (normalize_device_name(device) or normalize_text(device))
-        }
-
-        reasons: list[str] = []
-        if candidate_serial and candidate_serial.casefold() in {value.casefold() for value in binding.serials}:
-            reasons.append("serial")
-        if candidate_pcie and candidate_pcie in {normalize_text(value) for value in binding.pcie_addresses if normalize_text(value)}:
-            reasons.append("pcie")
-        normalized_device_bindings = {
-            normalize_device_name(value) or normalize_text(value)
-            for value in binding.device_names
-            if (normalize_device_name(value) or normalize_text(value))
-        }
-        if candidate_device_names & normalized_device_bindings:
-            reasons.append("device")
-        if candidate_pool and candidate_pool in {normalize_text(value) for value in binding.pool_names if normalize_text(value)}:
-            reasons.append("pool")
-        return reasons
+        """Every saved value the drive has, also one that the view's mode doesn't use. For display only."""
+        return list(dict.fromkeys(
+            field for field, token in saved_values(storage_view.binding)
+            if self._candidate_matches_binding_token(candidate, field, token)
+        ))
 
     def _candidate_matches_binding_token(
         self,

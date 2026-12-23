@@ -1290,7 +1290,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
             self.survivors(scheduler, [mapping, config])
         self.assertEqual(len(scheduler._metadata_snapshot()), 4)
         lacks = "the newest full backup does not contain Mappings. Older copies that do are kept for that reason."
-        stays = "2 older copies stay because newer ones are not known to contain everything in them."
+        stays = "2 older copies stay listed because newer ones are not known to contain everything they had."
         self.assertEqual(scheduler.library()["notices"], [f"Local: {lacks}", f"Office NAS: {lacks}", stays])
         self.assertEqual(backup_archive_problems(self._paths.status_file), [])
         scheduler.close()
@@ -1298,7 +1298,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
         newest = self.night(local, "mapping_file")
         self.survivors(local, [mapping, newest], locations=("local",))
         self.assertEqual(local.library()["notices"], [f"Local: {lacks}", stays.replace(
-            "2 older copies stay", "1 older copy stays").replace("in them", "in it")])
+            "2 older copies stay", "1 older copy stays").replace("they had", "it had")])
         complete = self.night(local)
         self.survivors(local, [complete], locations=("local",))
         self.assertEqual(local.library()["notices"], [])
@@ -1324,7 +1324,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
             f"{place}: the newest {name}" for place in ("Local", "Office NAS") for name in ("full backup", "settings backup")
         ])
         self.assertEqual(
-            notices[-1], "8 older copies stay because newer ones are not known to contain everything in them."
+            notices[-1], "8 older copies stay listed because newer ones are not known to contain everything they had."
         )
         # Only a pinned copy still has it: that one stays because of the pin.
         for record in scheduler.catalog.list():
@@ -1404,6 +1404,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
     def test_the_notice_gives_the_reason_only_when_it_is_the_reason(self):
         lacks = "Office NAS: the newest full backup does not contain "
         reason = " Older copies that do are kept for that reason."
+        failed = " No older copy known to contain {} passed its last check. If one is still there, run Verify on it."
         # What each night lacks, oldest first; "^" pins that copy afterwards.
         m, h = "mapping_file", "history_db"
         for label, keep, nights, expected in (
@@ -1414,16 +1415,25 @@ class CoverageSchedulerTests(SchedulerTestBase):
             ("one of two parts only in a pinned copy", 1, (f"^{m}", h, f"{m} {h}"), "History, Mappings."),
             ("both parts in ordinary copies", 1, (m, h, f"{m} {h}"), "History, Mappings." + reason),
             ("the newest is pinned", 1, ("", h, f"^{m}"), "Mappings."),
+            # "!" marks a copy that did not pass its last check, for whatever reason (#2075).
+            ("the last one did not pass", 1, ("!", h), "History." + failed.format("History")),
+            ("it is pinned as well", 1, ("!^", h), "History." + failed.format("History")),
+            ("one of two did not pass", 2, ("", "!", h, h), "History." + reason),
+            ("the good one is pinned", 1, ("^", "!", h), "History."),
+            ("one part passed, one did not", 1, (f"!{m}", h, f"{m} {h}"), "History, Mappings." + failed.format("History")),
         ):
             with self.subTest(label):
                 shutil.rmtree(self._paths.state_dir, ignore_errors=True)
                 rule = {"enabled": True, "local_keep": 9} | ({"remote_keep": keep} if keep else {})
                 scheduler = self.make({"full": rule, "targets": [TARGET]})
                 for night in nights:
-                    self.night(scheduler, *night.strip("^").split())
+                    self.night(scheduler, *night.strip("^!").split())
                     if "^" in night:
                         newest = scheduler.catalog.list(backup_class="full", location="nas")[-1]
                         scheduler.preserve(newest.artifact_id, reason="hold", actor="test")
+                for night, record in zip(nights, scheduler.catalog.list(backup_class="full", location="nas")):
+                    if "!" in night:
+                        scheduler.catalog.mark_unverified(record.artifact_id)
                 notices = [n for n in scheduler.library()["notices"] if n.startswith("Office NAS")]
                 self.assertEqual(notices, [lacks + expected])
                 scheduler.close()
