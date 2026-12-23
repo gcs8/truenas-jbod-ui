@@ -69,6 +69,9 @@ ATA = {**WEAK, "gptid": "ata-SYN-1_SANITIZED-B", "persistent_id_label": "Disk ID
 WWN = {**WEAK, "gptid": "0x" + "0b" * 8}  # Linux, without a label.
 SERIAL_LUN = {**WEAK, "gptid": "SANITIZED-B_syn", "persistent_id_label": "Serial/LUN ID"}
 LUN_SERIAL = {**WEAK, "logical_unit_id": "syn-SANITIZED-B"}  # The LUN ID contains the serial number.
+ATA_ONLY = {**ATA, "serial": None}
+EUI = {**WEAK, "gptid": "nvme-eui.synthetic-1", "persistent_id_label": "Disk ID"}
+EUI_ONLY, OTHER_EUI = {**EUI, "serial": None}, {**EUI, "serial": None, "gptid": "nvme-eui.synthetic-2"}
 P1, P2 = {"serial": "SYNTH-BAD-01"}, {"serial": "SYNTH-GOOD-02"}
 PORT_1, PORT_2 = {"serial": "SYN-P", "sas_address": "syn-port-1"}, {"serial": "SYN-P", "sas_address": "syn-port-2"}
 DUP = {"serial": "DUP-0000", "model": "SYN-1"}
@@ -77,6 +80,8 @@ DUP_1 = {**DUP, "logical_unit_id": "syn-lun-1", "gptid": "syn-1", "persistent_id
 DUP_2 = {**DUP, "logical_unit_id": "syn-lun-2", "gptid": "syn-2", "persistent_id_label": "GPTID"}
 DUP_BARE = {**DUP, "gptid": "DUP-0000"}
 DUP_HEX = {"serial": "0A" * 8, "gptid": "0A" * 8}  # A placeholder of USB adapters.
+DUP_LOWER = {**DUP, "serial": "dup-0000 "}
+DUP_0X = {**DUP_HEX, "gptid": "0x" + "0A" * 8}
 NONAME: Disk = {}
 OFF = None
 gA, bB, gC, gD = good(A), bad(B), good(C), good(D)
@@ -400,6 +405,127 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("view, no name, moved and failed beside a silent disk", [
         (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)), (s1(gC, view=[mute(A), bad(NONAME)]), (1, 0)),
     ]),
+    # A disk that moved while its old bay was unread is not a second disk.
+    ("moved while its old bay was unread, serial+model, unclear", [
+        (s1(good(WEAK), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(WEAK), EMPTY), (1, 0)),
+        (s1(EMPTY, EMPTY, says(WEAK, "STANDBY")), (1, 1)),
+    ]),
+    ("moved while its old bay was unread, serial+model, healthy", [
+        (s1(good(WEAK), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(WEAK), EMPTY), (1, 0)),
+        (s1(EMPTY, UNREAD, good(WEAK)), (0, 0)),
+    ]),
+    ("moved while its old bay was unread, serial only, unclear", [
+        (s1(good(SERIAL_B), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(SERIAL_B), EMPTY), (1, 0)),
+        (s1(EMPTY, EMPTY, says(SERIAL_B, "STANDBY")), (1, 1)),
+    ]),
+    ("moved while its old bay was unread, serial only, healthy", [
+        (s1(good(SERIAL_B), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(SERIAL_B), EMPTY), (1, 0)),
+        (s1(EMPTY, UNREAD, good(SERIAL_B)), (0, 0)),
+    ]),
+    ("moved while its old bay was unread, ata link, unclear", [
+        (s1(good(ATA), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(ATA), EMPTY), (1, 0)),
+        (s1(EMPTY, EMPTY, says(ATA, "STANDBY")), (1, 1)),
+    ]),
+    ("moved while its old bay was unread, ata link, healthy", [
+        (s1(good(ATA), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(ATA), EMPTY), (1, 0)),
+        (s1(EMPTY, UNREAD, good(ATA)), (0, 0)),
+    ]),
+    ("moved back to the bay that was unread, then on", [
+        (s1(good(WEAK), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(WEAK), EMPTY), (1, 0)),
+        (s1(mute(WEAK), EMPTY, EMPTY), (1, 1)), (s1(UNREAD, EMPTY, good(WEAK)), (0, 0)),
+    ]),
+    ("moved while its old bay was unread, unclear in its new one, then on", [
+        (s1(good(WEAK), EMPTY, EMPTY), (0, 0)), (s1(UNREAD, bad(WEAK), EMPTY), (1, 0)),
+        (s1(UNREAD, mute(WEAK), EMPTY), (1, 1)), (s1(EMPTY, UNREAD, good(WEAK)), (0, 0)),
+    ]),
+    ("moved twice, both old bays unread", [
+        (s1(good(WEAK), EMPTY, EMPTY, EMPTY), (0, 0)), (s1(UNREAD, good(WEAK), EMPTY, EMPTY), (0, 0)),
+        (s1(UNREAD, UNREAD, EMPTY, EMPTY), (0, 0)), (s1(UNREAD, UNREAD, bad(WEAK), EMPTY), (1, 0)),
+        (s1(EMPTY, EMPTY, UNREAD, good(WEAK)), (0, 0)),
+    ]),
+    ("moved while its old bay was unread, also listed in a view", [
+        (s1(good(WEAK), EMPTY, view=[good(WEAK)]), (0, 0)), (s1(UNREAD, bad(WEAK), view=[bad(WEAK)]), (1, 0)),
+    ]),
+    ("new shelf ID before the failure, serial+model", [
+        (s1(good(WEAK), EMPTY), (0, 0)), ({"s": {"s2": [good(WEAK), EMPTY]}}, (0, 0)),
+        ({"s": {"s2": [bad(WEAK), EMPTY]}}, (1, 0)), ({"s": {"s2": [UNREAD, good(WEAK)]}}, (0, 0)),
+    ]),
+    ("shared shelf, LUN not read any more, healthy", [
+        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)),
+        ({**s1(good(WEAK)), "t": OFF}, (0, 0)),
+    ]),
+    ("one serial number in two systems, one of them only in a view", [
+        ({**s1(bad(WEAK)), "t": {"t1": [gC], "view": [bad(WEAK)]}}, (2, 0)),
+    ]),
+    ("shared serial number, failed one pulled, the other unclear", [
+        (s1(bad(DUP), good(DUP)), (1, 0)), (s1(EMPTY, mute(DUP)), (0, 0)),
+    ]),
+    ("shared serial number, failed one pulled, a view lists the other", [
+        (s1(bad(DUP), good(DUP), view=[bad(DUP), good(DUP)]), (1, 0)),
+        (s1(EMPTY, good(DUP), view={2: mute(DUP)}), (0, 0)),
+    ]),
+    ("shared serial number, both new in their bays, one unclear: can't be told", [
+        (s1(bad(DUP), EMPTY, EMPTY), (1, 0)), (s1(EMPTY, good(DUP), mute(DUP)), (1, 1)),
+    ]),
+    ("view, shared serial number, own LUNs", [
+        (s1(gC, view=[bad(DUP_1), good(DUP_2)]), (1, 0)), (s1(gC, view=[UNREAD, good(DUP_2)]), (1, 1)),
+    ]),
+    ("view lists a failed disk without its name, then with it", [
+        (s1(bB, view=[bad(NONAME)]), (2, 0)), (s1(bB, view=[bB]), (1, 0)),
+    ], (1, 0)),
+    ("view, two failed, one name lost, the other one gone", [
+        (s1(gC, view=[bB, bad(D)]), (2, 0)), (s1(gC, view=[bad(NONAME), gA]), (2, 1)),
+    ]),
+    ("ata link twins, never a serial number", [
+        (s1(bad(ATA_ONLY), good(ATA_ONLY)), (1, 0)), (s1(UNREAD, good(ATA_ONLY)), (1, 1)),
+    ]),
+    ("link, never a serial number, moved to another system", [
+        ({**s1(bad(EUI_ONLY)), "t": {"t1": [EMPTY]}}, (1, 0)), ({**s1(UNREAD), "t": {"t1": [good(EUI_ONLY)]}}, (0, 0)),
+    ]),
+    ("moved from a silent shelf, then healthy in a third bay", [
+        (s1(EMPTY, EMPTY, s2=[good(WEAK)]), (0, 0)), (s1(bad(WEAK), EMPTY, s2=OFF), (1, 0)),
+        (s1(UNREAD, good(WEAK), s2=[EMPTY]), (0, 0)),
+    ]),
+    ("shared serial number, both unread for a while", [
+        (s1(good(DUP), good(DUP)), (0, 0)), (s1(bad(DUP), UNREAD), (1, 0)), (s1(UNREAD, UNREAD), (1, 1)),
+        (s1(UNREAD, good(DUP)), (1, 1)), (s1(UNREAD, UNREAD), (1, 1)), (s1(UNREAD, good(DUP)), (1, 1)),
+        (s1(EMPTY, good(DUP)), (0, 0)),
+    ]),
+    ("shared serial number, the second one unread and unnamed", [
+        (s1(bad(DUP), good(DUP)), (1, 0)), (s1(bad(DUP), good(NONAME)), (1, 0)), (s1(UNREAD, UNREAD), (1, 1)),
+        (s1(UNREAD, good(DUP)), (1, 1)),
+    ]),
+    ("shared serial number, the second one moves while the failed one is unread", [
+        (s1(bad(DUP), good(DUP), EMPTY), (1, 0)), (s1(UNREAD, EMPTY, good(DUP)), (1, 1)),
+        (s1(UNREAD, EMPTY, good(DUP)), (1, 1)), (s1(EMPTY, EMPTY, good(DUP)), (0, 0)),
+    ]),
+    ("shared serial number, second one unread before the failure: can't be told", [
+        (s1(EMPTY, good(DUP)), (0, 0)), (s1(bad(DUP), UNREAD), (1, 0)), (s1(UNREAD, good(DUP)), (1, 1)),
+        (s1(EMPTY, good(DUP)), (0, 0)),
+    ]),
+    ("link, serial number missing after a move", [(s1(bad(EUI), EMPTY), (1, 0)), (s1(EMPTY, mute(EUI_ONLY)), (1, 1))]),
+    ("link, serial number missing, healthy", [(s1(bad(EUI), EMPTY), (1, 0)), (s1(UNREAD, good(EUI_ONLY)), (0, 0))]),
+    ("link, never a serial number, replaced", [
+        (s1(bad(EUI_ONLY)), (1, 0)), (s1(says(OTHER_EUI, "STANDBY")), (0, 0)),
+    ]),
+    ("ata link, serial number missing after a move", [
+        (s1(bad(ATA), EMPTY), (1, 0)), (s1(EMPTY, mute(ATA_ONLY)), (1, 1)),
+        (s1(UNREAD, good(ATA_ONLY)), (0, 0)),
+    ]),
+    ("view, no name, FAILED, then unclear with 0 predictive errors", [
+        (s1(gC, view=[bad(NONAME)]), (1, 0)), (s1(gC, view=[says(NONAME, "STANDBY", 0)]), (1, 1)),
+    ], (0, 0)),
+    ("view, shared serial, FAILED, then only 0 predictive errors", [
+        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)),
+        (s1(gC, view=[says(DUP_ATA, None, 0), good(DUP_ATA)]), (1, 1)),
+    ], (0, 0)),
+    ("view, two without a name, one unread", [
+        (s1(gC, view=[bad(NONAME), bad(NONAME)]), (2, 0)), (s1(gC, view=[UNREAD, bad(NONAME)]), (2, 1)),
+    ], (1, 0)),
+    ("shared serial number, written differently in a view", [
+        (s1(bad(DUP), good(DUP), view=[bad(DUP_LOWER), good(DUP_LOWER)]), (1, 0)),
+    ]),
+    ("shared serial number behind 0x", [(s1(bad(DUP_0X), good(DUP_0X)), (1, 0)), (s1(UNREAD, good(DUP_0X)), (1, 1))]),
     ("healthy while another bay is unread, then unclear", [
         (s1(bad(P1), gC), (1, 0)), (s1(good(P1), UNREAD), (0, 0)), (s1(says(P1, "STANDBY"), gC), (0, 0)),
     ]),

@@ -120,8 +120,9 @@ collection from every system has read the disk again.
 
 It is the same disk if its LUN ID, WWN or other persistent ID matches, or its
 SAS address together with its serial number. Within one system, the same serial
-number and model are enough, unless two disks there have that serial number. A
-different serial number is always another disk.
+number and model are enough, unless two disks there have that serial number:
+one collection must have read both. A different serial number is always another
+disk.
 
 In these cases the data cannot tell what happened, and the failure stays, with
 its date:
@@ -132,6 +133,9 @@ its date:
 - A disk is in the bay, but it has no name and gives no result.
 - A disk with only a serial number and model was moved to another system. It
   counts as failed until its old bay is read.
+- A disk with only a serial number and model failed while an earlier bay with
+  the same number could not be read. Until that bay is read, it can hold a
+  second disk.
 - Two disks have the same serial number and no other identifier. Each one then
   belongs to its bay. If only a storage view shows them, the failure is
   forgotten when History restarts. The same holds for a disk without any
