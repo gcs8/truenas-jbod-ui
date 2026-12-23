@@ -1,6 +1,6 @@
 # Release wrap: v0.24.8
 
-Not released. This is the pre-tag draft. **Do not tag from it.** The fixes for [#2073](https://github.com/gcs8/truenas-jbod-ui/issues/2073) and [#2074](https://github.com/gcs8/truenas-jbod-ui/issues/2074) are on `main` (#2082) but not in this branch yet. The fix for [#2075](https://github.com/gcs8/truenas-jbod-ui/issues/2075) (#2092) is in review. Every gate that binds to the release source runs once on the final commit.
+Not released. This is the pre-tag draft. **Do not tag from it.** The fixes for [#2073](https://github.com/gcs8/truenas-jbod-ui/issues/2073) and [#2074](https://github.com/gcs8/truenas-jbod-ui/issues/2074) (#2082) and for [#2075](https://github.com/gcs8/truenas-jbod-ui/issues/2075) (#2092) are on `main` but not in this branch yet. [#2096](https://github.com/gcs8/truenas-jbod-ui/issues/2096) is still to be fixed. Every gate that binds to the release source runs once on the final commit.
 
 Release mode: full
 Previous release tag: `v0.24.7`
