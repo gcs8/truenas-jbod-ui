@@ -328,7 +328,7 @@ class RequiredAggregateTests(unittest.TestCase):
             with self.subTest(gate=gate):
                 dependents = sorted(name for name, job in jobs.items() if gate in job_needs(job))
                 self.assertEqual(dependents, [AGGREGATE_JOB])
-        self.assertEqual(job_needs(jobs["python-source"]), ["route", "python-unittest"])
+        self.assertEqual(job_needs(jobs["python-source"]), ["route", "python-unittest", "windows-portable-tests"])
         self.assertEqual(job_needs(jobs["javascript-source"]), ["route"])
 
     @unittest.skipIf(os.name == "nt", "runs the step's shell command with bash")

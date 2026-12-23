@@ -305,11 +305,47 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  # CI has no Windows runner. This runs the test modules `dev_check.py` runs on
+  # Windows with the POSIX-only `fcntl` blocked (#2105). The required checks
+  # are the `python-source` gate jobs below, which fail unless it succeeded.
+  windows-portable-tests:
+    name: Windows test list without fcntl
+    needs: route
+    if: needs.route.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run the Windows test list with fcntl blocked
+        run: python scripts/check_windows_portable_tests.py --jobs 4
+
   python-source:
     name: Python compile and unittest (${{ matrix.python-version }})
     needs:
       - route
       - python-unittest
+      - windows-portable-tests
     # Runs after the shards whether they passed or failed (not when the run
     # was cancelled), so the required check turns red on any shard failure
     # and on a shard that never uploaded a result.
@@ -392,6 +428,11 @@ jobs:
         env:
           SHARD_JOB_RESULT: ${{ needs.python-unittest.result }}
         run: test "$SHARD_JOB_RESULT" = success
+
+      - name: Require the Windows test list to run without fcntl
+        env:
+          WINDOWS_LIST_RESULT: ${{ needs.windows-portable-tests.result }}
+        run: test "$WINDOWS_LIST_RESULT" = success
 
       # A test deleted and another added keeps every candidate-only check
       # green, so compare with the base. Pull requests fail on a removed or

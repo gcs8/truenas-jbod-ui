@@ -521,7 +521,8 @@ class CIWorkflowContractTests(unittest.TestCase):
         # Release fixture QA uses checkout plus the Python and Node setup actions.
         # Successful setup-builder browser QA also uploads its synthetic PNGs.
         # Test removal uses its own pinned Python setup.
-        self.assertEqual(action_count, 63)
+        # The Windows test list check adds a checkout and a Python setup (#2105).
+        self.assertEqual(action_count, 65)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
@@ -1453,6 +1454,7 @@ class CIRunsOncePerPullRequestTests(unittest.TestCase):
             "image-upgrade-smoke",
             "image-upgrade-scenarios",
             "topology-mutants",
+            "windows-portable-tests",
         ):
             job = workflow["jobs"][name]
             needs = job["needs"]

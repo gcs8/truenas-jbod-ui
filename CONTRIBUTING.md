@@ -241,7 +241,11 @@ Windows. Run the POSIX CI/Linux gate for their coverage.
 
 Windows, including running the app under Docker Desktop, is best-effort. CI has
 no Windows runner and no native Windows `dev_check.py --safe` run is recorded,
-so a Windows failure is a bug to fix, not a regression CI would have caught.
+so a Windows failure is a bug to fix. CI catches one kind: it runs the portable
+list on Linux with `fcntl` blocked (`python scripts/check_windows_portable_tests.py`),
+and both required Python checks fail when a listed module or test needs it.
+Import such a module inside the test and skip there without `fcntl`, or put the
+test in a module that is not on the list.
 
 Raw command reference (the wrapper remains authoritative):
 
