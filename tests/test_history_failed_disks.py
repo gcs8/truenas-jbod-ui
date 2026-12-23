@@ -66,7 +66,7 @@ def s1(*bays: Disk, **more: Any) -> dict[str, Any]:
 SERIAL_B = {"serial": "SANITIZED-B"}
 WEAK = {"serial": "SANITIZED-B", "model": "SYN-1"}
 ATA = {**WEAK, "gptid": "ata-SYN-1_SANITIZED-B", "persistent_id_label": "Disk ID"}
-WWN = {**WEAK, "gptid": "0x50000000000000b1"}  # Linux, without a label.
+WWN = {**WEAK, "gptid": "0x" + "0b" * 8}  # Linux, without a label.
 SERIAL_LUN = {**WEAK, "gptid": "SANITIZED-B_syn", "persistent_id_label": "Serial/LUN ID"}
 LUN_SERIAL = {**WEAK, "logical_unit_id": "syn-SANITIZED-B"}  # The LUN ID contains the serial number.
 P1, P2 = {"serial": "SYNTH-BAD-01"}, {"serial": "SYNTH-GOOD-02"}
@@ -76,7 +76,7 @@ DUP_ATA = {**DUP, "gptid": "ata-SYN-1_DUP-0000", "persistent_id_label": "Disk ID
 DUP_1 = {**DUP, "logical_unit_id": "syn-lun-1", "gptid": "syn-1", "persistent_id_label": "GPTID"}
 DUP_2 = {**DUP, "logical_unit_id": "syn-lun-2", "gptid": "syn-2", "persistent_id_label": "GPTID"}
 DUP_BARE = {**DUP, "gptid": "DUP-0000"}
-DUP_HEX = {"serial": "0123456789ABCDEF", "gptid": "0123456789ABCDEF"}  # A placeholder of USB adapters.
+DUP_HEX = {"serial": "0A" * 8, "gptid": "0A" * 8}  # A placeholder of USB adapters.
 NONAME: Disk = {}
 OFF = None
 gA, bB, gC, gD = good(A), bad(B), good(C), good(D)
@@ -337,6 +337,13 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("disk before the failed one removed", [
         (s1(gA, bad(P1), says(P2, "STANDBY")), (1, 0)), (s1(says(P1, "STANDBY"), says(P2, "STANDBY")), (1, 1)),
         (s1(good(P1), says(P2, "STANDBY")), (0, 0)),
+    ]),
+    ("disks before the failed one removed one by one", [
+        (s1(gA, gC, bad(P1)), (1, 0)), (s1(gC, bad(P1)), (1, 0)), (s1(says(P1, "STANDBY")), (1, 1)), (s1(), (0, 0)),
+    ]),
+    ("another disk replaced, so the failed one moves down and up", [
+        (s1(gA, bad(P1)), (1, 0)), (s1(bad(P1)), (1, 0)), (s1(gC, says(P1, "STANDBY")), (1, 1)),
+        (s1(gC, good(P1)), (0, 0)),
     ]),
     ("replaced, serial number only, unclear", [(s1(bad(P1)), (1, 0)), (s1(says(P2, "N/A")), (0, 0))]),
     ("replaced, serial number starts the same", [

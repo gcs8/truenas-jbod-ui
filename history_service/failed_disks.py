@@ -109,7 +109,8 @@ class FailedDisk:
     system_id = property(lambda self: self.places[0][0])
     enclosure_key = property(lambda self: self.places[0][1])
     slot = property(lambda self: self.places[0][2])
-    disk_identity_key = property(lambda self: build_disk_identity_key(self.serial, self.persistent_id_label, self.gptid))
+    disk_identity_key = property(
+        lambda self: build_disk_identity_key(self.serial, self.persistent_id_label, self.gptid))
 
     @property
     def has_a_name(self) -> bool:
@@ -163,9 +164,9 @@ def _sources_answered(scope: ScopeSnapshot) -> bool:
     )
 
 
-def _two_places(one: Bay, two: Bay) -> bool:
-    """Whether they can't be one disk. A bay and a view's entry can, and so can the entries of two views."""
-    return not _in_view(one) and not _in_view(two) or one[:2] == two[:2]
+def _are_two_disks(bays: Iterable[Bay]) -> bool:
+    """Whether places with one serial number need two disks. A bay and a view, or two views, can show the same one."""
+    return any(not _in_view(one) and not _in_view(two) or one[:2] == two[:2] for one, two in combinations(bays, 2))
 
 
 @dataclass(slots=True)
@@ -208,7 +209,7 @@ class PassReading:
             if bay not in self.claimed:
                 disk = FailedDisk((bay,), self.observed_at, *(getattr(self.bays[bay], name) for name in _ID_FIELDS),
                                   by_word=self.failed[bay])
-                usable = _ids(disk) or disk.serial and not self._has_a_twin(disk, bay[0])
+                usable = _ids(disk) or disk.serial and not _are_two_disks(self.by_serial[bay[0], _text(disk.serial)])
                 if usable or not _in_view(bay):
                     left.append(self._reread(disk))
                 else:
@@ -219,8 +220,11 @@ class PassReading:
             bay[0] for bay, record in self.bays.items()
             if slot_occupancy(record) != "empty" and bay not in self.failed and bay not in self.healthy
         }
-        unnamed_now = [disk for disk in unnamed_now if not any(  # The view can list a disk that already counts.
-            disk.system_id == other.system_id and _compare(disk, other) in ("same", "serial") for other in left)]
+        # A view can list a disk that already counts in its bay.
+        in_bays = [disk for disk in left if not _in_view(disk.places[0])]
+        left, unnamed_now = ([disk for disk in disks if not _in_view(disk.places[0]) or not any(
+            disk.serial == other.serial and disk.system_id == other.system_id
+            and _compare(disk, other) in ("same", "serial") for other in in_bays)] for disks in (left, unnamed_now))
         return left, unnamed_now + [disk for disk in unnamed if disk.system_id not in settled]
 
     def _reread(self, disk: FailedDisk) -> FailedDisk | None:
@@ -252,12 +256,11 @@ class PassReading:
 
     def _has_a_twin(self, disk: FailedDisk, system: str) -> bool:
         """Whether two disks with this serial number are known in the system. Then it proves nothing (#987)."""
-        before = self.recorded.get((system, _text(disk.serial)), set())
+        key = (system, _text(disk.serial))
         # A bay that lost its disk's serial number still held it.
-        before = before | (self.recorded.get((system, ""), set()) & set(disk.places))
-        return any(_two_places(one, two) for bays in (
-            self.by_serial.get((system, _text(disk.serial)), ()), [bay for bay in before if bay[:2] in self.listed],
-        ) for one, two in combinations(bays, 2))
+        before = self.recorded.get(key, set()) | self.recorded.get((system, ""), set()) & set(disk.places)
+        return _are_two_disks(self.by_serial.get(key, ())) or _are_two_disks(
+            bay for bay in before if not _in_view(bay) and bay[:2] in self.listed)
 
     def _gone(self, disk: FailedDisk, bay: Bay) -> bool:
         """Whether this pass proves that the failed disk is not in this place. A view stands for its whole system."""
@@ -265,7 +268,7 @@ class PassReading:
             return bay[0] in self.whole_systems and all(
                 self._answers(disk, other) for other in self.bays if other[0] == bay[0])
         if bay not in self.bays:
-            return bay[0] in self.whole_systems and any(bay[:2] == other[:2] for other in self.bays)
+            return bay[0] in self.whole_systems and bay[:2] in self.listed
         return self._answers(disk, bay) or bay in self.claimed
 
     def _answers(self, disk: FailedDisk, bay: Bay) -> bool:
@@ -307,7 +310,7 @@ class FailedDiskMemory:
         for name, read_at in rows if isinstance(rows, list) else ():
             try:
                 fields = json.loads(name[len(_STATE_PREFIX):])
-                places = tuple((str(system), str(enclosure), int(slot)) for system, enclosure, slot in fields.pop("places"))
+                places = tuple((str(system), str(key), int(slot)) for system, key, slot in fields.pop("places"))
                 if places:
                     known.append(FailedDisk(places, str(read_at), **fields))
             except (AttributeError, KeyError, TypeError, ValueError):
@@ -330,9 +333,11 @@ class FailedDiskMemory:
             self._current = set()
         recorded: dict[tuple[str, str], set[Bay]] = {}
         with self._store._read_connection() as connection:
-            for system_id, enclosure_key, slot, serial in connection.execute(
-                "SELECT system_id, enclosure_key, slot, serial FROM slot_state_current WHERE present",
-            ).fetchall():
+            # A bay that left its enclosure's list, as when Proxmox closes a gap, keeps its row and an older time.
+            for system_id, enclosure_key, slot, serial in connection.execute("""
+                SELECT system_id, enclosure_key, slot, serial FROM slot_state_current JOIN (
+                    SELECT system_id, enclosure_key, MAX(last_seen_at) AS newest FROM slot_state_current GROUP BY 1, 2
+                ) USING (system_id, enclosure_key) WHERE present AND last_seen_at = newest""").fetchall():
                 recorded.setdefault((system_id, _text(serial)), set()).add((system_id, enclosure_key, slot))
         return PassReading(observed_at, recorded)
 
