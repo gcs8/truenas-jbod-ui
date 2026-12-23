@@ -209,7 +209,7 @@ Keep `.env` pinned to the full `name@sha256` value. Record the helper's source r
 
 ### Rollback To The Previous Digest
 
-Any failure after receipt publication triggers automatic rollback. The helper preserves Compose in image-only mode, or restores prior Compose, including kept overlays, in replacement mode, pins `.env` to the recorded previous digest, recreates the exact recorded profiles and services, and verifies image IDs, health, restart counts, and health URLs before reporting rollback complete.
+Any failure after receipt publication triggers automatic rollback. The helper preserves Compose in image-only mode, or restores prior Compose, including kept overlays, in replacement mode, pins `.env` to the recorded previous digest, recreates the exact recorded profiles and services, and verifies image IDs, health, restart counts, and health URLs before reporting rollback complete. If rollback leaves an untouched, healthy pre-update container in place with its recorded nonzero restart count, the helper runs one bounded `docker compose up -d --force-recreate --no-deps` for only that service to obtain a fresh instance; it keeps the zero-restart gate, refuses any new restart, and never restarts unrelated or zero-restart services.
 
 You can request the same receipt-validated rollback later:
 
