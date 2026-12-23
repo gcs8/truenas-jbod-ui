@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import shlex
+import stat
 import tempfile
 import uuid
 from collections.abc import Collection, Iterable, Sequence
@@ -220,6 +221,57 @@ def remove_abandoned_work_folders(*folders: Path) -> int:
     return work_folders.remove_abandoned(None if () in found else keep)
 
 
+def _write(folder: Path, attempts: Sequence[Attempt]) -> int:
+    """Put the marker in place. Whoever keeps the returned descriptor open is still restoring."""
+    path = folder / NAME
+    temporary = folder / f"{NAME}.new"
+    temporary.unlink(missing_ok=True)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o644)
+    try:
+        os.chmod(temporary, 0o644)  # The main UI and History can run as another user.
+        if fcntl is not None:
+            with suppress(OSError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        content = memoryview(json.dumps({"attempts": [attempt.payload() for attempt in attempts]}).encode())
+        while content:
+            content = content[os.write(descriptor, content):]
+        os.fsync(descriptor)
+        os.replace(temporary, path)
+    except BaseException:
+        os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+        raise
+    _fsync_directory(folder)
+    return descriptor
+
+
+def _separate(kept: Path, target: Path) -> None:
+    """Give the kept earlier copy its own file while it is still a second name of ``target``.
+
+    A segmented restore refuses a file with two names.
+    """
+    try:
+        metadata = kept.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(metadata, target.lstat()):
+            return
+    except FileNotFoundError:
+        return
+    copy = kept.with_name(f"{kept.name}.next-{uuid.uuid4().hex}")
+    try:
+        with (kept.open("rb") as source,
+              open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output):
+            shutil.copyfileobj(source, output)
+            with suppress(PermissionError):
+                os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+            shutil.copystat(kept, copy)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(copy, kept)
+    finally:
+        copy.unlink(missing_ok=True)
+    _fsync_directory(kept.parent)
+
+
 def _remove_named(folders: Iterable[Path], attempt_id: str, parts: Collection[str]) -> None:
     """Remove what one restore left next to its targets. Its ID is in every name."""
     for folder in folders:
@@ -235,11 +287,20 @@ def _remove_named(folders: Iterable[Path], attempt_id: str, parts: Collection[st
                 logger.warning("Could not remove %s, left by an interrupted restore: %s", path, error)
 
 
-def recovered(history: Path) -> None:
-    """The recovery command settled what its records name. Remove the copies they did not name yet."""
+def recovered(history: Path, *, undone: bool) -> None:
+    """The recovery command settled what its records name. Remove the copies they did not name yet.
+
+    If it undid the last restore, a mix that an earlier one left is still there.
+    """
     folders = (config_folder(), history.parent)
-    for attempt in read(folders[0]) or ():
+    attempts = max((read(folder) or () for folder in folders), key=len)
+    for attempt in attempts:
         _remove_named({target.parent for target in attempt.targets}, attempt.id, (".restore-", ".next-"))
+    if undone and len(attempts) > 1:
+        for folder in folders:
+            if path_entry_exists(folder / NAME):
+                os.close(_write(folder, attempts[:-1]))
+        return
     clear(*folders)
 
 
@@ -309,6 +370,9 @@ class RestoreMarker:
                     break
         else:
             if self.written or failed is None:
+                for earlier in self.earlier:
+                    for target in self.targets:
+                        _separate(sibling(target, "previous", earlier.id), target)
                 return
         folder, error = failed
         raise ValueError(
@@ -317,28 +381,10 @@ class RestoreMarker:
         ) from error
 
     def _put(self, folder: Path, attempts: Sequence[Attempt]) -> None:
-        path = folder / NAME
-        temporary = folder / f"{NAME}.new"
-        temporary.unlink(missing_ok=True)
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o644)
-        try:
-            os.chmod(temporary, 0o644)  # The main UI and History can run as another user.
-            if fcntl is not None:
-                with suppress(OSError):
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            content = memoryview(json.dumps({"attempts": [attempt.payload() for attempt in attempts]}).encode())
-            while content:
-                content = content[os.write(descriptor, content):]
-            os.fsync(descriptor)
-            os.replace(temporary, path)
-        except BaseException:
-            os.close(descriptor)
-            temporary.unlink(missing_ok=True)
-            raise
-        earlier, _held[path] = _held.get(path), descriptor
+        earlier = _held.get(folder / NAME)
+        _held[folder / NAME] = _write(folder, attempts)
         if earlier is not None:
             os.close(earlier)
-        _fsync_directory(folder)
 
     def undone(self) -> None:
         """The files are as they were before this restore, so an earlier interruption is too."""

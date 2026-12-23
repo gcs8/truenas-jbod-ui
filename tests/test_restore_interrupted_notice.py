@@ -174,6 +174,12 @@ class KilledRestoreTests(unittest.TestCase):
                 )
                 cls.archives[kind] = Path(shutil.copy(artifact.path, cls.base / f"{kind}.archive"))
                 artifact.cleanup()
+                artifact = source.service().export_bundle_to_file(
+                    packaging="tar.zst", encrypt=True, passphrase=PASSPHRASE,
+                    included_paths=["config_file", "runtime_overrides_file", SSH_KEYS_KEY],
+                )
+                cls.archives[f"{kind} settings"] = Path(shutil.copy(artifact.path, cls.base / f"{kind}-settings.archive"))
+                artifact.cleanup()
             shutil.rmtree(source.root)
 
     def install(self, kind: str) -> Deployment:
@@ -396,6 +402,37 @@ class KilledRestoreTests(unittest.TestCase):
             target.service().import_bundle_from_file(smaller.path, passphrase=PASSPHRASE)
         smaller.cleanup()
         self.assertEqual(self.notices(target), said)
+
+    def test_undoing_the_second_restore_does_not_hide_the_first(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+        self.assertEqual(target.settings_label(), "mixed")
+        self.assertIsNotNone(self.killed(target, "segmented", ".config.yaml.restore-"))
+        self.assertEqual(self.follow(target, "segmented", self.notices(target)["admin"] or ""), "command")
+        self.assertEqual((target.settings_label(), target.history_label()), ("mixed", "old"))
+        for notice in self.notices(target).values():
+            self.assertIn("A restore was interrupted", notice or "")
+        self.check_next_start(target, "segmented", "first restore")
+        self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+    def test_a_writer_that_has_history_open_during_the_kill(self) -> None:
+        # Its side files belong to the old database, and the new one is already in place.
+        target = self.install("ordinary")
+        with closing(sqlite3.connect(target.database)) as writer, closing(sqlite3.connect(target.database)) as reader:
+            writer.execute("PRAGMA journal_mode=WAL")
+            reader.execute("SELECT count(*) FROM slot_events").fetchone()
+            writer.execute("CREATE TABLE made_up (value TEXT)")
+            for _ in range(50):
+                writer.execute("INSERT INTO made_up VALUES (hex(randomblob(2000)))")
+            writer.commit()
+            self.assertIsNotNone(self.killed(target, "ordinary", "history.db-shm", calls=("unlink",)))
+            self.assertGreater(Path(f"{target.database}-wal").stat().st_size, 0)
+        self.assertIn("A restore was interrupted", self.notices(target)["history"] or "")
+        self.assertEqual(self.follow(target, "ordinary", self.notices(target)["admin"] or ""), "restored again")
+        self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+        with closing(sqlite3.connect(target.database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+        self.assertEqual(set(self.notices(target).values()), {None})
 
     def test_a_running_restore_is_not_an_interrupted_one(self) -> None:
         target = self.install("ordinary")
