@@ -24,10 +24,10 @@ from admin_service.services.esxi_host_prep import (
 from admin_service.services.maintenance import AdminMaintenanceService
 from admin_service.services.runtime_control import DOCKER_FAILURES, DockerRuntimeService
 from app import __version__
+from app.compose_profiles import kubernetes_runtime
 from app.config import (
     SSHConfig,
     Settings,
-    _default_config_file,
     build_unknown_config_key_warnings,
     get_settings,
     runtime_behavior_settings_payload,
@@ -141,20 +141,6 @@ def admin_request_id() -> str:
     return current_request_id() or generate_request_id()
 
 
-def config_managed(settings: AdminSettings) -> bool:
-    # Match the config loader's path without parsing credentials or probing with a write.
-    if settings.config_management_declared:
-        return True
-    directory = Path(os.getenv("APP_CONFIG_PATH", _default_config_file())).parent
-    try:
-        directory.stat()
-    except FileNotFoundError:
-        return False  # First setup can create the folder.
-    except OSError:
-        return True
-    return not os.access(directory, os.W_OK | os.X_OK)
-
-
 def admin_error_response(
     detail: str,
     status_code: int,
@@ -163,8 +149,6 @@ def admin_error_response(
     log_level: int = logging.WARNING,
     exc_info: Any = None,
     state: str | None = None,
-    code: str | None = None,
-    how_to_apply: str | None = None,
 ) -> JSONResponse:
     """One admin error surface: the correlation id in the body, header and log.
 
@@ -186,10 +170,6 @@ def admin_error_response(
     body = {"ok": False, "detail": detail, "request_id": request_id}
     if state:
         body["state"] = state
-    if code:
-        body["code"] = code
-    if how_to_apply:
-        body["how_to_apply"] = how_to_apply
     return JSONResponse(
         body,
         status_code=status_code,
@@ -312,6 +292,11 @@ def cross_origin_rejection_detail(request: Request, settings: AdminSettings) -> 
         )
     opened_at = _describe_request_origin(request)
     accepted = _accepted_origin(request, settings)
+    if kubernetes_runtime():
+        return (
+            f"This page was opened at {opened_at}. Open the admin UI at {accepted}, or set ADMIN_PUBLIC_ORIGIN "
+            f"to {opened_at} in the Admin workload environment and roll out the change."
+        )
     return (
         f"This page was opened at {opened_at}, but the admin service only accepts changes "
         f"from {accepted}. Open the admin UI at {accepted}, or set ADMIN_PUBLIC_ORIGIN in "
@@ -691,8 +676,6 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "release_status": release_status,
         "admin": {
             "title": admin_settings.app_name,
-            "config_managed": config_managed(admin_settings),
-            "config_management_declared": admin_settings.config_management_declared,
             "started_at": SERVICE_STARTED_AT.isoformat(),
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,
@@ -706,6 +689,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "systems": serialize_systems(settings),
         "default_system_id": settings.default_system_id,
         "profiles": serialize_profiles(settings),
+        "layout_slot_number_base": settings.layout.slot_number_base,
         "configuration_warnings": [
             *build_unknown_config_key_warnings(settings),
             *build_profile_reference_warnings(settings),
@@ -907,6 +891,7 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "api_password_configured": bool(system.truenas.api_password),
             "verify_ssl": bool(system.truenas.verify_ssl),
             "tls_ca_bundle_path": system.truenas.tls_ca_bundle_path,
+            "tls_pin_leaf": system.truenas.tls_pin_leaf,
             "tls_server_name": system.truenas.tls_server_name,
             "enclosure_filter": system.truenas.enclosure_filter,
             "timeout_seconds": system.truenas.timeout_seconds,

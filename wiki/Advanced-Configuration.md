@@ -3,32 +3,6 @@
 This page adds optional security, enrichment, and tuning after the default
 API-only startup works.
 
-## Read-only displays and managed settings
-
-Set `UI_READ_ONLY=true` on the main UI to hide **Refresh Now** and write
-controls and to refuse writes even after sign-in. Automatic polling and
-History collection continue. API reads with `force=true` or `fresh=true`
-can still poll the appliance. Keep any proxy rules that limit those reads.
-
-Admin checks the settings folder by default (`ADMIN_CONFIG_SOURCE=auto`).
-If the folder exists but Admin cannot write to it, Admin disables saves,
-restores, bootstrap and exports that pause services. It returns HTTP 409
-with `code: config_managed` and instructions. If this was unintentional,
-check the config mount, ownership and permissions, then reload Admin.
-Container start, stop and restart still work where Docker control is available.
-
-Set `ADMIN_CONFIG_SOURCE=managed` on Admin if another system supplies the
-configuration, even if the local copy is writable. Apply changes at that
-source. This setting also disables container start, stop and restart.
-`UI_READ_ONLY=true` on Admin has the same effect. Neither setting makes
-Admin a read-only service. **Trust this host key** still uses its own store
-when writable. Checks, online exports, backup jobs and history maintenance
-remain available. Keep the Admin port private.
-
-In Compose, the services share the environment file, so `UI_READ_ONLY=true`
-applies to both. Recreate affected containers after changing the settings
-and reload open pages.
-
 ## Optional authentication
 
 The default setup has no login. Anyone who can reach the published main or
@@ -99,6 +73,13 @@ TRUENAS_TLS_SERVER_NAME=truenas.example.test
 ```
 
 Use the DNS name on the certificate for `TRUENAS_TLS_SERVER_NAME`.
+
+For CORE, SCALE and QuantaStor, `truenas.tls_pin_leaf: true` requires every
+verified HTTPS connection to match an exact certificate in
+`tls_ca_bundle_path` (one to four PEM certificates, 128 KiB total). Manage
+pins and HA pairs from Admin (**Show certificate**, then **Pin this
+certificate**, **Replace saved certificate**, or **Add for other controller**).
+Existing CA-bundle configurations without `tls_pin_leaf` stay unpinned.
 
 ## Apply config changes
 
@@ -225,6 +206,10 @@ for the mount settings. `key_id` wins over `key_path`, including `SSH_KEY_PATH`.
 If the named key is missing, correct that system's name or mount. There is no
 fallback to another key.
 
+Mount each platform key volume only once in Admin. A second mount can expose
+those files outside the directories Admin checks for manual key paths.
+Manual SSH key files must be regular files no larger than 64 KiB.
+
 Use regular files for platform keys. The UI rejects symlinks in the key
 path, including the mount directory. Copy projected secrets to a private
 directory before starting the UI if the secret store uses symlinks.
@@ -234,6 +219,8 @@ memory. A legacy `/run/ssh/NAME` maps only when the platform supplies that
 name and no managed key has it. Loading does not rewrite the file. Choosing
 a platform key and saving a new binding stores `key_id`. For an advanced
 path override outside those directories, omit `key_id` and use `key_path`.
+
+Selecting the managed key at the inherited default path leaves that system on the default without writing an override.
 
 ## Moving a single system into systems
 

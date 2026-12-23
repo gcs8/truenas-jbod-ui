@@ -35,6 +35,9 @@ At the start of a work session:
    - what was intentionally deferred, with a tracked follow-up issue rather
      than only a closure comment
 
+Read `docs/DESIGN_RULES.md` for how the app is meant to behave before you write
+code, a review or an issue.
+
 For release or release-adjacent work, review `docs/RELEASE_CHECKLIST.md` before
 changes. Older cycle plans and release records under `docs/archive/` are
 historical records, not active scope.
@@ -708,11 +711,32 @@ the same script's longer `hardened`, `interrupted-migration` and
 `segmented-catalog` scenarios on every pull request and is report-only until
 branch protection adds it.
 `Topology mutation tests (<part>)` runs the Storage Fabric Topology mutation
-harness under `tests/mutation/` (four frontend shards and the backend) when any
-file the runners mutate, import or read changes (a contract test holds the
-scope to that set, a rename counts as both of its paths, and each runner's
-unmutated run fails when its tests read a tracked file the job's path filter
-misses), and on manual dispatch; otherwise it reports that it does not apply.
+harness under `tests/mutation/` (four frontend shards and the backend). On pull
+requests it runs when any of these change: Storage Fabric Topology files
+(`app/services/sas_fabric*.py`, `app/static/sas_fabric*.js`,
+`app/static/sas_fabric_topology.css`, `app/templates/sas_fabric.html`), the
+listed topology tests plus `tests/js/fabric_aggregate_provenance.test.js` and
+`tests/test_topology_mutation_runners.py`, the fixtures and helpers those tests
+read (`tests/fixtures/sas_fabric/**`,
+`tests/js/helpers/fabric_topology*.js`,
+`tests/js/helpers/topology_node_names.js`, `qa/ui-states.json`,
+`qa/ui-crawl/**`, `scripts/build_ui_crawl_fixture.py`,
+`scripts/build_current_source_browser_fixture.py`,
+`scripts/preview_system_sas_fabric.py`, `tests/inventory_fixtures.py`,
+`tests/topology_generality_fixtures.py`, `tests/test_snapshot_export.py`,
+`tests/test_history_bulk_bounds.py`, `tests/wait_bounds.py`),
+`tests/mutation/**`, package or requirements locks, or
+`.github/workflows/ci.yml`. Other `app/**` and `history_service/**` production
+imports and `tests/test_inventory.py` (only `build_inventory_service`,
+re-exported from `tests/inventory_fixtures.py`, is imported by
+`tests/test_sas_fabric.py`) wait for pushes to `main`. On pushes it keeps the
+full read-closure scope (any file the runners mutate, import or read; a contract
+test holds the scope to that set, a rename counts as both of its paths, and each
+runner's unmutated run fails when its tests read a tracked file the wide filter
+misses), and pushes to `main` run in their own uncancelled concurrency group so
+back-to-back pushes cannot cancel an in-progress or queued run and drop the
+mutation check. On manual dispatch it always runs; otherwise it reports that it
+does not apply.
 On Linux, pass `--trace-opens` to the frontend runner to use the same `strace`
 child-process coverage as CI, including children that clear their environment.
 A selected backend module with only skipped tests is not an exercised baseline.
@@ -958,6 +982,43 @@ Live data is evidence, not universal truth.
 - Do not use live-only data to make tests pass in a clean checkout.
 - If a live behavior matters, convert it into a sanitized fixture or document it
   as a live/integration validation step.
+
+## House rules
+
+These rules apply across the main UI, Admin, and History. API fields, setting
+names, and metrics keep their existing names. See "Operator-Facing Wording
+Guidance" below for source-labeling and platform-specific wording.
+
+1. **Colour.** Red means a fault or failed action. Yellow means partial, stale,
+   or needs attention. Blue means unknown, selected, or standby, always paired
+   with the word. Green means checked and good. Grey means empty, not used or
+   not supported. A lit Locate light keeps its own colour and symbol; it is not
+   a warning.
+2. **Words.** In operator-facing text, use `bay` (not `slot`), `disk` (not
+   `drive`), `enclosure`, `system`, `Locate light`, `bay assignment`, `Admin`,
+   `offline copy`, `Full backup`, and `Settings backup`.
+   - Good: "Turn on the Locate light for Bay 04 to find the failed disk."
+   - Bad: "Activate the locator LED on Slot 04 to find the failed drive."
+3. **Not known.** Say `not read` when the app could not look, `not reported`
+   when the device did not return a value, and `none` only when the app looked
+   and found zero.
+   - Good: "SMART errors: not read (SSH timed out)."
+   - Bad: "SMART errors: none" (when the SSH check timed out).
+4. **Risky actions.** Use the danger style, require a confirmation that names
+   what is affected, and focus `Cancel` by default.
+5. **Messages.** Say what happened, what it affects, and what to do next. After
+   a timeout on a change, say `result unknown`, not `failed`.
+   - Good: "Locate light request timed out for Bay 04. Result unknown; the bay
+     light may have changed. Refresh the enclosure or check the chassis before
+     pulling a disk."
+   - Bad: "Identify failed (request timed out)."
+6. **Times and units.** Show the reader's local time with the time zone named,
+   one relative-time style, and one byte format.
+7. **Look.** Match the main UI's visual style from one shared stylesheet used
+   by all three UIs.
+8. **Code.** Use one error shape, one meaning per HTTP status code, one default
+   per setting, and one shared helper per job across all three services, unless
+   a comment, a test, or a closed issue says why they differ.
 
 ## Operator-Facing Wording Guidance
 

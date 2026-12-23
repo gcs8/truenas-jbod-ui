@@ -29,7 +29,7 @@ from app.config import (
     proxmox_token_secret_path,
     validate_settings_document,
 )
-from app.models.domain import SystemSetupRequest, trim_optional_text
+from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
 from app.secret_files import write_text_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
@@ -151,7 +151,7 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
             "An API key from TrueNAS (top-right user menu > API Keys).",
         ),
         "optional": (
-            "An SSH login on the host for bay positions, bay lights and SMART details. This app can create one for you in step 3.",
+            "An SSH login on the host for bay positions, bay lights and SMART details. Create the user in TrueNAS first, with a home under /mnt or /home. Step 3 then adds its key and permissions.",
             "nvme-cli on the host if you want NVMe details.",
         ),
         "guidance": "",
@@ -435,6 +435,11 @@ def _resolve_saved_ssh_host(
     ):
         return saved_ssh_host
 
+    if not payload.ssh_host and (
+        payload.platform == "ipmi" or same_host(payload.truenas_host, payload.bmc_host)
+    ):
+        return ""
+
     raw_host = payload.ssh_host or payload.truenas_host
     defaulted_from_api_host = (
         not payload.ssh_host
@@ -683,17 +688,32 @@ class SystemSetupService:
                     source_system_id=normalize_text(payload.clone_source_system_id),
                 )
 
-            saved_tls_ca_bundle_path = existing_system.truenas.tls_ca_bundle_path if existing_system is not None else None
+            # Only an explicit copy of this endpoint may inherit its pin. The
+            # dialect fallback can pick an unrelated system at the same URL.
+            source = existing_system
+            if (source is None and dialect_source is not None and payload.clone_source_system_id
+                    and dialect_source.id == payload.clone_source_system_id and dialect_source.truenas.tls_pin_leaf):
+                source = dialect_source
+            saved_tls_ca_bundle_path = source.truenas.tls_ca_bundle_path if source else None
             tls_ca_bundle_path = (
                 kept_text(payload.tls_ca_bundle_path, saved_tls_ca_bundle_path)
                 if payload.tls_ca_bundle_path is not None
                 else saved_tls_ca_bundle_path
             )
-            saved_tls_server_name = existing_system.truenas.tls_server_name if existing_system is not None else None
+            saved_tls_server_name = source.truenas.tls_server_name if source else None
             tls_server_name = (
                 kept_text(payload.tls_server_name, saved_tls_server_name)
                 if payload.tls_server_name is not None
                 else saved_tls_server_name
+            )
+            # A new bundle means CA trust unless Admin explicitly accepted
+            # a server certificate. Keep the pin on ordinary saves and copies.
+            same_pin = source and source.truenas.tls_pin_leaf and tls_ca_bundle_path == saved_tls_ca_bundle_path
+            tls_pin_leaf = bool(
+                (same_pin or payload.tls_pin_leaf) and tls_ca_bundle_path and payload.verify_ssl
+                and payload.platform in {"core", "scale", "quantastor"}
+                and (source is None or source.truenas.platform == payload.platform)
+                and not (truenas_host or "").lower().startswith("http://")
             )
             preserving_ssh_secret = any(
                 incoming == PRESERVE_SECRET_SENTINEL
@@ -736,7 +756,8 @@ class SystemSetupService:
                     tls_ca_bundle_path=tls_ca_bundle_path,
                     tls_server_name=tls_server_name,
                 )
-                if not same_credential_authority(requested_authority, saved_authority):
+                if (not same_credential_authority(requested_authority, saved_authority)
+                        or existing_system is None or existing_system.truenas.tls_pin_leaf != tls_pin_leaf):
                     raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
 
             if preserving_ssh_secret:
@@ -907,6 +928,7 @@ class SystemSetupService:
                 "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
                 "verify_ssl": payload.verify_ssl,
                 "tls_ca_bundle_path": tls_ca_bundle_path,
+                "tls_pin_leaf": tls_pin_leaf,
                 "tls_server_name": tls_server_name,
                 "enclosure_filter": kept_text(
                     payload.enclosure_filter,

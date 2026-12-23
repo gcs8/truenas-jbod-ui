@@ -19,7 +19,6 @@ def _default_host_prep_temp_dir() -> str:
 
 
 class AdminSettings(ReadUiAuthSettings):
-    config_source: Literal["auto", "managed"] = "auto"
     app_name: str = "TrueNAS JBOD Admin Service"
     host: str = "0.0.0.0"
     port: int = 8002
@@ -42,13 +41,8 @@ class AdminSettings(ReadUiAuthSettings):
     host_prep_max_packages: StrictInt = Field(default=8, ge=1, le=1000)
     host_prep_max_bytes: StrictInt = Field(default=2 * 1024 * 1024 * 1024, ge=1)
 
-    @property
-    def config_management_declared(self) -> bool:
-        return self.ui_read_only or self.config_source == "managed"
-
 
 ENV_OVERRIDES: dict[str, str] = {
-    "ADMIN_CONFIG_SOURCE": "config_source",
     "ADMIN_APP_NAME": "app_name",
     "ADMIN_HOST": "host",
     "ADMIN_PORT": "port",

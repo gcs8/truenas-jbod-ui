@@ -594,6 +594,10 @@ function reentryHarness(system, { apiKey = "", apiPassword = "" } = {}) {
       "apiEndpointIdentity",
       "apiCredentialSettingsChanged",
       "syncApiSecretReentry",
+      "savedSecretPlaceholder",
+      "secretFields",
+      "currentSetupPlatform",
+      "platformSupportsSavedSudo",
     ],
     { elements, state, collectTlsServerName: () => elements.setupTlsServerName.value.trim() }
   );
@@ -683,10 +687,102 @@ test("TLS, host, platform, and API credential edits refresh the re-entry marker"
   );
   assert.match(
     bind,
-    /\[elements\.setupApiKey, elements\.setupApiPassword, elements\.setupApiUser\]\.forEach\(\(field\) => \{\s*field\?\.addEventListener\("input", \(\) => \{\s*syncApiSecretReentry\(\);/,
+    /\[elements\.setupSystemId, elements\.setupApiKey, elements\.setupApiPassword, elements\.setupApiUser,[^\]]*\]\.forEach\(\(field\) => \{\s*field\?\.addEventListener\("input", \(\) => \{\s*syncApiSecretReentry\(\);/,
     "typing a replacement API key, password, or user must refresh the re-entry marker"
   );
   assert.match(functionSource("loadSystemIntoForm"), /syncApiSecretReentry\(\);/);
   assert.match(TEMPLATE, /id="setup-api-secret-reentry-note"[^>]*class="[^"]*hidden/);
   assert.match(SOURCE, /setupApiSecretReentryNote: document\.getElementById\("setup-api-secret-reentry-note"\)/);
+});
+
+test("pin buttons switch between Pin, Replace, and Add for other controller", () => {
+  const elements = {
+    setupPinStatus: new FakeElement(),
+    setupTrustRemoteTlsButton: new FakeElement(),
+    setupAddPinnedTlsButton: new FakeElement(),
+    setupVerifySslHelp: new FakeElement(),
+    setupVerifySsl: new FakeElement({ checked: true }),
+    setupTlsCaBundlePath: new FakeElement({ value: "/synthetic/tls/pin.pem" }),
+  };
+  const saved = { id: "ha", tls_pin_leaf: true, tls_ca_bundle_path: "/synthetic/tls/pin.pem" };
+  const state = { loadedSystemId: "ha", tlsInspection: null };
+  let pinned = false;
+  const { syncVerifySslHelp } = load(["syncVerifySslHelp"], {
+    elements,
+    state,
+    getSystemById: () => (pinned ? saved : null),
+    draftPinsLeaf: () => pinned,
+    currentSetupPlatform: () => "quantastor",
+    collectTlsServerName: () => "",
+  });
+
+  syncVerifySslHelp();
+  assert.equal(elements.setupTrustRemoteTlsButton.textContent, "Pin this certificate");
+  assert.equal(elements.setupTrustRemoteTlsButton.classes.has("hidden"), false);
+  assert.equal(elements.setupAddPinnedTlsButton.classes.has("hidden"), true);
+
+  pinned = true;
+  syncVerifySslHelp();
+  assert.equal(elements.setupTrustRemoteTlsButton.textContent, "Replace saved certificate");
+  assert.equal(elements.setupTrustRemoteTlsButton.classes.has("hidden"), true);
+  assert.equal(elements.setupAddPinnedTlsButton.classes.has("hidden"), true);
+
+  state.tlsInspection = { leaf: { sha256_fingerprint: "AA:BB" } };
+  syncVerifySslHelp();
+  assert.equal(elements.setupTrustRemoteTlsButton.textContent, "Replace saved certificate");
+  assert.equal(elements.setupTrustRemoteTlsButton.classes.has("hidden"), false);
+  assert.equal(elements.setupAddPinnedTlsButton.classes.has("hidden"), false);
+});
+
+test("Add for other controller sends mode=add with existing bundle and fingerprint", async () => {
+  const elements = {
+    setupVerifySsl: new FakeElement({ checked: true }),
+    setupTlsCaBundlePath: new FakeElement({ value: "/synthetic/tls/pin-a.pem" }),
+    setupTlsImportResult: new FakeElement(),
+    setupTrustRemoteTlsButton: new FakeElement(),
+    setupAddPinnedTlsButton: new FakeElement(),
+    setupSystemId: new FakeElement({ value: "ha-pair" }),
+  };
+  const state = { sessionStopped: false, trustedLeafPath: null, tlsInspection: { leaf: { sha256_fingerprint: "BB:CC" } } };
+  let sentBody = null;
+  const { trustRemoteTlsCertificate } = load(["trustRemoteTlsCertificate"], {
+    elements,
+    state,
+    collectTlsTargetHost: () => SYNTHETIC_HOST,
+    collectTlsServerName: () => "",
+    captureTlsEditorOperation: () => ({ owns: () => true, latest: () => true, serverName: "", advance: () => {} }),
+    suggestedTlsBundleName: () => "ha-pair",
+    getSystemById: () => ({ id: "ha-pair", tls_ca_bundle_path: "/synthetic/tls/pin-a.pem", tls_pin_leaf: true }),
+    fetchJson: async (_url, options) => {
+      sentBody = JSON.parse(options.body);
+      return {
+        ok: true,
+        tls_pin_leaf: true,
+        added: true,
+        bundle_path: "/synthetic/tls/pin-ab.pem",
+        certificate_count: 2,
+        inspection: state.tlsInspection,
+        validation: { validated: true, host: SYNTHETIC_HOST, detail: "Verified." },
+      };
+    },
+    setupDraftSnapshot: () => elements.setupTlsCaBundlePath.value,
+    recordSetupDraftChange: () => {},
+    renderTlsInspection: () => {},
+    syncVerifySslHelp: () => {},
+    syncTlsServerNameHelp: () => {},
+    renderTlsServerNameSuggestions: () => {},
+    syncApiSecretReentry: () => {},
+    syncTlsTrustStatus: (value) => Boolean(value && value.validated),
+    buildTlsValidationSuggestion: (value) => String(value?.detail || ""),
+    setBanner: () => {},
+  });
+
+  await trustRemoteTlsCertificate("add");
+  assert.equal(sentBody.mode, "add");
+  assert.equal(sentBody.existing_bundle_path, "/synthetic/tls/pin-a.pem");
+  assert.equal(sentBody.expected_fingerprint, "BB:CC");
+  assert.equal(elements.setupTlsCaBundlePath.value, "/synthetic/tls/pin-ab.pem");
+  assert.equal(state.trustedLeafPath, "/synthetic/tls/pin-ab.pem");
+  assert.match(elements.setupTlsImportResult.textContent, /2 of 4 pinned/);
+  assert.equal(elements.setupAddPinnedTlsButton.disabled, false);
 });

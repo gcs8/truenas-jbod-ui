@@ -2608,7 +2608,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             status_file=status_file,
             passphrase_file=passphrase_file,
             included_groups=selected_groups,
-            retention_count=3,
+            retention_count=3, apply_retention=False,
             app_gid=status_dir.stat().st_gid,
         )
 

@@ -1,6 +1,8 @@
 """Offline sudo review matrix. Execute the shipped shell and awk, not host sudo."""
 import shlex
 
+from admin_service.services.linux_account import UNDO
+
 
 MANAGED = "truenas-jbod-ui-jbodmap"
 RULE = "jbodmap ALL=(root) NOPASSWD: "
@@ -37,6 +39,8 @@ visudo() {{
     fi
 }}
 timeout() {{ shift; "$@"; }}
+{UNDO}
+install_key() {{ :; }}
 """
 
 
@@ -62,7 +66,7 @@ def check_effective_arguments(case):
                     result = SSHCommandResult("synthetic", True, done.stdout, exit_code=0)
                     payload = case.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
                     case.assertEqual(service._preflight_report(payload, result, True)["results"][0]["status"], status)
-    for args in ("^a.*$", "^a.+$", "a*", "a?", "[ab]", ""):
+    for args in ("^a.*$", "^a.+$", "^[[:print:]]*$", r"^.{0\,}$", "a*", "a?", "[ab]", ""):
         with case.subTest(args=args):
             done, _, _ = case.run_policy("@includedir /etc/sudoers.d\n", preflight=True, listing="(root) /bin/id " + args)
             case.assertIn("TNJ_EFFECTIVE=unsafe:id", done.stdout)
@@ -98,6 +102,11 @@ def review_matrix(case):
         "J": (RULE + "ALL\r\n", "(root) NOPASSWD: ALL\r"),
         "K": ("jbodmap\t,\tother ALL=(ALL) ALL", "(ALL) ALL"),
         "L": (RULE + "ALL", "(ALL) ALL"),
+        "M": (r"jbodmap ALL=(root) CWD=/a\ b NOPASSWD: ALL", "(root) CWD=/a b NOPASSWD: ALL"),
+        "N": (r"jbodmap ALL=(root) CHROOT=/a\,b ALL", "(root) CHROOT=/a,b ALL"),
+        "O": (r"jbodmap ALL=(root) ROLE=a\ /b ALL", "(root) ROLE=a /b ALL"),
+        "P": ('jbodmap ALL=("%Linux Admins (Tier 1)") ALL', '("%Linux Admins (Tier 1)") ALL'),
+        "Q": (RULE + "/usr/bin/id x\\\\, ALL", "(root) NOPASSWD: /usr/bin/id x\\, ALL"),
     }
     for label, (source, listing) in all_commands.items():
         with case.subTest(label=label):
@@ -107,11 +116,31 @@ def review_matrix(case):
             case.assertIn("linux_admin", done.stderr)
             case.assertIn("ALL", done.stdout)
             case.assertIn("first", files)
+    for command in ("/usr/bin/", "/usr/bin/*", "/usr/bin/i?"):
+        with case.subTest(command=command):
+            files = {"old": ID}
+            done, _, _ = case.run_policy(policy, fragments=files, remove=True,
+                                         listing="(root) /bin/id -u, (root) NOPASSWD: " + command)
+            case.assertIn("linux_admin", done.stderr)
+            case.assertEqual(files, {"old": ID})
+    done, _, _ = case.run_policy(policy, listing="(root) !/usr/bin/*, !ALL, /usr/bin/id -u 0", preflight=True)
+    case.assertEqual(done.returncode, 0, done.stderr)
+    case.assertIn("TNJ_EFFECTIVE=review:id:deny=other,ALL", done.stdout)
+    for tag in ("SETENV", "NOSETENV"):
+        with case.subTest(tag=tag):
+            files = {"early": RULE + tag + ": /usr/bin/id", "late": ID}
+            listing = f"(root) NOPASSWD: {tag}: /usr/bin/id\n    (root) NOPASSWD: /usr/bin/id"
+            done, _, _ = case.run_policy(policy, fragments=files, remove=True, listing=listing)
+            case.assertEqual(done.returncode, 0, done.stderr)
+            case.assertEqual("late" in files, tag == "SETENV")
+            if tag == "SETENV":
+                case.assertIn("complex_setenv:", done.stdout)
     for label, groups in (("c26", "sudo other"), ("c35", "other sudo"), ("wheel", "wheel"), ("admin", "admin")):
         with case.subTest(label=label):
             done, _, _ = case.run_policy(policy, groups=groups, preflight=True)
             case.assertIn("linux_admin", done.stderr)
     keep = {
+        "signed": "#-2 ALL=(root) /bin/ls\n" + ID,
         "c02": ID + "alice ALL=(ALL) ALL\n", "c03b": RULE + "!/bin/id\n",
         "c04": ID.rstrip() + "\ralice ALL=(ALL) ALL\n", "c12.bak": ID, "c12~": ID,
         "c14": ID + "#include /etc/other\n", "c14-at": ID + "@include /etc/other\n",

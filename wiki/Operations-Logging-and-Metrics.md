@@ -82,6 +82,13 @@ for `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900). Shorter lock waits,
 collection failures and cleanup failures are `degraded` with HTTP 200.
 Admin `/healthz` is `ok` while the process runs.
 
+When several copies of History use one database, one of them collects. The
+others stay `ok`, name that in `detail` and `collector.collector_standby_notice`,
+and repeat the collecting copy's last times and readings in their status and
+metrics, so the starter alerts follow the readings and not a copy that waits. If
+no copy can collect, each one keeps reporting its own failure. See
+[Running more than one copy](Troubleshooting.md#running-more-than-one-copy-on-the-same-folder).
+
 ## Read local logs
 
 Follow all services:
@@ -130,9 +137,19 @@ For an unhandled exception, the service writes an `http_request_error` record at
 
 Pressing Refresh while a background refresh is running uses its result, even if the appliance read started before the press. Refresh allows the longer of five seconds and the worker's remaining time, but never more than 300 seconds from the first join. This does not extend the worker's publication deadline.
 
+Refreshes of the same enclosure that arrive while a refresh is reading the appliance share that read, also from other tabs and from History. If the read fails, each of them shows the failure. A refresh asked for after a bay assignment, a Locate light press or a disk inventory sync waits for a read that started after the change.
+
+When a refresh fails, the main page keeps the last known bays. The status line says when they were read, in the browser's time zone:
+
+- Red: a source could not be read, for example `TrueNAS API and SSH couldn't be read.`
+- Yellow: the last refresh was incomplete, or no newer inventory has reached the page for three refresh intervals (at least 5 minutes; at the standard settings at most 15).
+
+The same failure makes `/healthz` report `degraded` with HTTP 200, with times in UTC. A refresh that only takes longer than usual adds a warning to the page's warnings list and does not change health.
+
 Check `truenas_jbod_ui_inventory_background_snapshot_refreshes_total` alongside the main UI log:
 
 - `outcome="busy", reason="wait-timeout"`: the snapshot worker stopped waiting for a shared source read. The log says `Background snapshot refresh failed (reason=wait-timeout)`. This is not proof of an appliance outage.
+- `outcome="failed", reason="trusted-fallback"`: the read was incomplete, so the last known bays were kept. Check the failing source in `/healthz`.
 - `outcome="source-unavailable", reason="source-refresh-failed"`: the source worker finished without a bundle. Check the source refresh log for the failure.
 
 History classifies the HTTP response, not these worker labels. An inventory 503 with an integer `Retry-After` remains `source_busy`, including when the joined refresh failed or produced no snapshot. History retries once when the delay is at most five seconds. A timeout waiting for the main UI itself is `source_timeout`.
@@ -304,6 +321,7 @@ These gauges use only the `service` label:
 | Metric | Meaning |
 | --- | --- |
 | `truenas_jbod_ui_history_collection_interval_seconds` | Configured background collection interval |
+| `truenas_jbod_ui_history_collector_standby` | 1 while another copy of History collects for the same database, otherwise 0 |
 | `truenas_jbod_ui_history_collection_consecutive_failures` | Current consecutive background failure count |
 | `truenas_jbod_ui_history_collection_failure_backoff_seconds` | Retry delay after the latest failure |
 | `truenas_jbod_ui_history_collection_failure_backoff_max_seconds` | Configured retry-delay limit |

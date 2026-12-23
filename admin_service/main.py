@@ -9,16 +9,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.routing import Match
 
-from admin_service.config import AdminSettings, get_admin_settings
+from admin_service.config import get_admin_settings
 from admin_service.route_support import (
     BASE_DIR,
     _basic_auth_matches,
     _request_origin_allowed,
     _shutdown_after_ttl,
     admin_error_response,
-    config_managed,
     cross_origin_rejection_detail,
     get_esxi_host_prep_service,
     get_release_status_service,
@@ -33,45 +31,6 @@ from app.http_compression import SmartGZipMiddleware
 from app.metrics import install_metrics, metrics_path
 from app.router_inclusion import include_router_preserving_route_objects
 from app.services.inventory_registry import SystemNotConfiguredError
-
-
-# Bootstrap also writes a grant receipt under the config directory. Match the
-# registered routes, including dynamic IDs, before consuming any upload or body.
-MANAGED_ACTIONS = {
-    "create_system", "delete_system", "create_demo_system", "save_profile", "delete_profile",
-    "update_runtime_behavior", "save_backup_policy", "generate_ssh_key",
-    "import_tls_bundle", "trust_remote_tls_certificate", "bootstrap_service_account",
-    "import_backup", "import_catalog_backup",
-}
-CONTAINER_ACTIONS = {"start_container", "stop_container", "restart_container"}
-EXPORT_ACTIONS = {"export_backup", "export_debug_bundle"}
-
-
-def requires_local_control(request: Request, settings: AdminSettings) -> bool:
-    for route in request.app.routes:
-        if route.matches(request.scope)[0] == Match.FULL:
-            if route.name in CONTAINER_ACTIONS:
-                return settings.config_management_declared
-            if route.name in EXPORT_ACTIONS:
-                return request.query_params.get("stop_services", "false").lower() not in {"false", "0", "no", "off", "n", "f"}
-            return route.name in MANAGED_ACTIONS
-    return False
-
-
-def managed_config_refusal(request: Request, settings: AdminSettings) -> JSONResponse | None:
-    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
-        return None
-    if not requires_local_control(request, settings) or not config_managed(settings):
-        return None
-    if not settings.config_management_declared:
-        return admin_error_response(
-            "The settings folder is not writable.", 409, code="config_managed",
-            how_to_apply="Check the config mount, ownership and permissions, then reload Admin.",
-        )
-    return admin_error_response(
-        "Configuration is managed outside Admin.", 409, code="config_managed",
-        how_to_apply="Ask the deployment operator to apply the change at the configuration source.",
-    )
 
 
 async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -150,7 +109,11 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def enforce_admin_authentication(request: Request, call_next):
-        public_paths = {"/livez", "/healthz", admin_metrics_path}
+        public_paths = {
+            "/livez",
+            "/healthz",
+            admin_metrics_path,
+        }
         if (
             request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
             and not _request_origin_allowed(request, admin_settings)
@@ -161,8 +124,6 @@ def create_app() -> FastAPI:
             or request.url.path in public_paths
             or _basic_auth_matches(request.headers.get("authorization"), admin_settings)
         ):
-            if refusal := managed_config_refusal(request, admin_settings):
-                return refusal
             return await call_next(request)
         return admin_error_response(
             "Admin authentication required.",

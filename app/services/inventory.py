@@ -16,12 +16,13 @@ import sys
 import time
 import threading
 import weakref
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain
 from typing import Any, Generic, Iterable, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
@@ -95,6 +96,16 @@ from app.services.inventory_ssh_failures import (
     SSH_CONNECTION_STARTUP_FAILURE_REASONS as SSH_CONNECTION_STARTUP_FAILURE_REASONS,
     InventorySSHFailureMixin,
 )
+from app.services.bay_lights import (
+    LED_READING_SOURCES,
+    BayLights,
+    bay_readings,
+    note_bay_readings,
+    note_empty_bay,
+    note_other_disk,
+    point_light_at,
+    slot_has_live_empty_evidence,
+)
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
 from app.services.inventory_sources import (
@@ -140,10 +151,13 @@ from app.services.profile_registry import (
     UNIFI_UNVR_FRONT_4_PROFILE_ID,
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
+from app.services.storage_view_placement import missing_drive_text, place_candidates, placement_warnings, saved_values, used_values
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
     build_storage_view_rows,
     ordered_storage_view_slot_indices,
+    printed_bay_number,
+    printed_bay_of_shelf,
     resolve_storage_view_profile,
     resolve_system_storage_views,
     storage_view_profile_is_pinned,
@@ -189,7 +203,7 @@ from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
-from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
+from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
 from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
@@ -220,7 +234,6 @@ from app.services.parsers import (
     normalize_lookup_keys,
     normalize_text,
     parse_enclosure_sysfs_map,
-    parse_esxcli_smart_get,
     parse_pool_query_topology,
     parse_nvme_id_ctrl_summary,
     parse_nvme_id_ns_summary,
@@ -258,15 +271,17 @@ from app.services.inventory_refresh_waits import (
     SnapshotRefreshOutcome, SnapshotRefreshResultUnavailable, SnapshotRefreshWaitTimeout, SnapshotStateBusyError, _await_retained,
     _BackgroundRefreshTicket, _SnapshotWaitBudget, await_background_refresh, bounded_refresh_deadline,
 )
+from app.services.inventory_shared_refresh import SharedRefreshMixin, appliance_command
 from app.services.inventory_snapshot_reads import (
-    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+    SNAPSHOT_NO_ENCLOSURE_KEY, FailedDiscovery, InventoryDiscoveryUnavailable, InventoryReadOutcome,
+    InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
 from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_host
-from app.services.tls_context import certificate_verification_failure_reason  # noqa: F401
+from app.services.tls_context import TlsLeafChanged, certificate_verification_failure_reason  # noqa: F401
 from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
     LocalServiceError,
@@ -566,7 +581,6 @@ SNAPSHOT_REFRESH_WAIT_SECONDS = 5.0
 # stop, it may never publish, and the next refresh can be scheduled (#1125).
 # Far above a healthy refresh, so a slow appliance is not abandoned routinely.
 BACKGROUND_REFRESH_DEADLINE_SECONDS = 300.0
-SNAPSHOT_NO_ENCLOSURE_KEY = "__service_no_enclosure__"
 # Storage-view bays are numbered from here so they never collide with a real
 # enclosure slot number in the same snapshot.
 STORAGE_VIEW_SLOT_NUMBER_BASE = 10_000
@@ -1151,11 +1165,11 @@ def _warn_unmatched_mapping(
     warnings: list[str],
     mapping: ManualMapping | None,
     disk: DiskRecord | None,
-    slot: int,
+    slot_label: str,
     target: str,
 ) -> None:
     if mapping and not disk:
-        warnings.append(f"Manual mapping for slot {slot:02d} did not match any current {target}.")
+        warnings.append(f"Manual mapping for slot {slot_label} did not match any current {target}.")
 
 
 def _index_disk_records(
@@ -1573,6 +1587,8 @@ def _certificate_verify_code_label(exc: BaseException) -> str | None:
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if isinstance(current, TlsLeafChanged):
+            return current.verify_message.rstrip(".")
         if isinstance(current, ssl.SSLCertVerificationError):
             code = getattr(current, "verify_code", None)
             if isinstance(code, int) and not isinstance(code, bool):
@@ -1870,7 +1886,7 @@ def slot_detail_collection_binding(system: SystemConfig) -> str:
 
 class InventoryService(
     InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin, InventoryLedDispatchMixin,
-    InventorySSHFailureMixin,
+    InventorySSHFailureMixin, SharedRefreshMixin,
 ):
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
@@ -1898,7 +1914,7 @@ class InventoryService(
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
         self._cache: dict[str, InventorySnapshot] = {}
-        self._retained_inventory_notes: dict[str, str] = {}
+        self._retained_reads: dict[str, InventoryReadOutcome] = {}
         self._cache_until: dict[str, datetime] = {}
         # LED writes must not wait for snapshot-state admission. Keep the last
         # published, identity-checked target for each enclosure view while a
@@ -2097,6 +2113,7 @@ class InventoryService(
             self._optional_ssh_backoff_until.update(previous._optional_ssh_backoff_until)
         if not keep_snapshots:
             return
+        self._host_read = previous._host_read
         systems = [
             SystemOption(id=system.id, label=system.label or system.id, platform=system.truenas.platform)
             for system in self.settings.systems
@@ -2111,8 +2128,11 @@ class InventoryService(
                 }
             )
             self._cache[cache_key] = adopted_snapshot
-            if cache_key in previous._retained_inventory_notes:
-                self._retained_inventory_notes[cache_key] = previous._retained_inventory_notes[cache_key]
+            # Keep saved bays tied to this read, not the latest (possibly failed) sources.
+            if inputs := previous._opening_order_inputs_for(snapshot):
+                self._view_order_read_inputs[id(adopted_snapshot)] = (weakref.ref(adopted_snapshot), *inputs)
+            if cache_key in previous._retained_reads:
+                self._retained_reads[cache_key] = previous._retained_reads[cache_key]
             self._remember_led_snapshot(cache_key, adopted_snapshot)
             self._cache_until[cache_key] = min(
                 previous._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc)),
@@ -2234,7 +2254,6 @@ class InventoryService(
             None if outer_budget is not None and outer_budget.shared
             else _snapshot_wait_budget.set(_SnapshotWaitBudget())
         )
-        waited_fallback = False
         try:
             key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
             # Join before acquiring the shelf lock: the worker may still be reading
@@ -2273,18 +2292,9 @@ class InventoryService(
             add_perf_metadata(snapshot_cache="stale-hit", snapshot_cache_key=cache_key)
             self._observe_inventory_snapshot_request("stale-hit")
             result = CacheResult(cached, "stale-hit")
-            waited_fallback = True
         finally:
             if budget_token is not None:
                 _snapshot_wait_budget.reset(budget_token)
-        if result.cache_state == "stale-hit":
-            warning = self._refresh_delay_warning(result.value, waited=waited_fallback)
-            if warning is not None:
-                stale = result.value
-                result = CacheResult(
-                    stale.model_copy(update={"warnings": [warning, *stale.warnings]}),
-                    result.cache_state,
-                )
         return result
 
     async def _join_snapshot_refresh(self, key: str) -> SnapshotRefreshOutcome | None:
@@ -2409,19 +2419,13 @@ class InventoryService(
         refresh_sources = force_refresh if force_source_refresh is None else force_source_refresh
         if force_refresh and refresh_sources:
             self.retry_expander_counter_capability()
-        observed_source_publication = SourcePublication(
-            sequence=self._source_bundle_published_sequence,
-            sg_cache_generation=self._sg_ses_device_cache_generation,
-        )
+        admitted_source_sequence = self._source_bundle_published_sequence
         required_source_publication = minimum_source_publication
         if required_source_publication is None and force_refresh and refresh_sources:
             if self._proxmox_read_cooling_down():
                 required_source_publication = SourcePublication(sequence=self._proxmox_read_window[1])
             else:
-                required_source_publication = SourcePublication(
-                    sequence=observed_source_publication.sequence + 1,
-                    sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
-                )
+                required_source_publication = self._refresh_source_requirement()
         elif (
             required_source_publication is None
             and force_refresh
@@ -2541,7 +2545,8 @@ class InventoryService(
 
         self._begin_snapshot_activity(cache_key)
         try:
-            async with self._wait_for_snapshot_state(self._get_snapshot_lock(cache_key)):
+            async with AsyncExitStack() as held_lock:
+                await held_lock.enter_async_context(self._wait_for_snapshot_state(self._get_snapshot_lock(cache_key)))
                 cached = self._cache.get(cache_key)
                 cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
                 now = utcnow()
@@ -2579,7 +2584,12 @@ class InventoryService(
                 )
                 build_started = time.perf_counter()
                 detail_commits: list[Callable[[Callable[[], bool]], Awaitable[None]]] = []
-                retry_bundle: InventorySourceBundle | None = None
+                # The read this refresh waited for, when it could not be published
+                # as a snapshot (it failed, for example). Do not repeat it (#1987).
+                retry_bundle = (
+                    self._source_read_since(admitted_source_sequence, required_source_publication)
+                    if refresh_sources else None
+                )
                 retry_generation = self._source_bundle_generation
                 for attempt in range(2):
                     source_publications.clear()
@@ -2642,19 +2652,18 @@ class InventoryService(
                 )
                 if not self._snapshot_has_trusted_topology(snapshot):
                     add_perf_metadata(snapshot_topology="untrusted", snapshot_cache_key=cache_key)
+                    failure = self._record_inventory_read(
+                        snapshot, self._built_source_publication(source_publications).sequence, retained=cached,
+                    )
                     if cached and self._snapshot_has_trusted_topology(cached):
                         self._observe_inventory_snapshot_request("trusted-fallback")
                         logger.warning(
                             "Preserving previously trusted snapshot for %s because the refreshed topology is incomplete.",
                             log_identifier(cache_key),
                         )
-                        # Keep the trusted facts, but answer with a copy that
-                        # says this refresh failed (#1208); the cache keeps
-                        # the last-good snapshot unchanged.
-                        retained = self._retained_snapshot_response(cached, snapshot)
                         if self._cache.get(cache_key) is cached:
-                            self._retained_inventory_notes[cache_key] = retained.warnings[0]
-                        return CacheResult(retained, "trusted-fallback")
+                            self._retained_reads[cache_key] = failure
+                        return CacheResult(cached, "trusted-fallback")
                     self._observe_inventory_snapshot_request(refresh_trigger)
                     self._remember_led_snapshot(
                         cache_key,
@@ -2678,35 +2687,41 @@ class InventoryService(
                     self._mark_snapshot_invalidated(cache_key, fence=True)
                     raise UnknownEnclosureError()
                 publication_key = snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-            # A default refresh can discover a different publication key. Release
-            # the old key before taking the destination lock so opposite redirects
-            # cannot deadlock. Request ordering prevents an older redirected build
-            # from overwriting a newer explicit refresh that won the destination.
-            if not self._publication_not_superseded(
-                request_sequence,
-                snapshot,
-                source_publications,
-                required_source_publication,
-                explicit_selection=selected_enclosure_id is not None,
-            ):
-                current = self._current_snapshot_for_superseded_refresh(
-                    publication_key,
-                    request_sequence=request_sequence,
-                    minimum_source_publication=required_source_publication,
-                )
-                if current is not None:
-                    add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=publication_key)
-                    self._observe_inventory_snapshot_request("hit-after-wait")
-                    return CacheResult(current, "hit-after-wait")
-                # Reject before admission so a stale redirect cannot evict an
-                # unrelated valid key merely to fail the sequence fence below.
-                raise SupersededSnapshotRefreshError()
-            self._admit_snapshot_key(publication_key)
-            redirected_publication = publication_key != cache_key
-            if redirected_publication:
-                self._begin_snapshot_activity(publication_key)
-            try:
-                async with self._wait_for_snapshot_state(self._get_snapshot_lock(publication_key)):
+                # Publish before the next waiter runs, so that it can share this
+                # read (#1987). A default refresh can discover a different
+                # publication key. Release the old key before taking the
+                # destination lock so opposite redirects cannot deadlock. Request
+                # ordering prevents an older redirected build from overwriting a
+                # newer explicit refresh that won the destination.
+                if not self._publication_not_superseded(
+                    request_sequence,
+                    snapshot,
+                    source_publications,
+                    required_source_publication,
+                    explicit_selection=selected_enclosure_id is not None,
+                ):
+                    current = self._current_snapshot_for_superseded_refresh(
+                        publication_key,
+                        request_sequence=request_sequence,
+                        minimum_source_publication=required_source_publication,
+                    )
+                    if current is not None:
+                        add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=publication_key)
+                        self._observe_inventory_snapshot_request("hit-after-wait")
+                        return CacheResult(current, "hit-after-wait")
+                    # Reject before admission so a stale redirect cannot evict an
+                    # unrelated valid key merely to fail the sequence fence below.
+                    raise SupersededSnapshotRefreshError()
+                self._admit_snapshot_key(publication_key)
+                redirected_publication = publication_key != cache_key
+                if redirected_publication:
+                    self._begin_snapshot_activity(publication_key)
+                try:
+                    if redirected_publication:
+                        await held_lock.aclose()
+                        await held_lock.enter_async_context(
+                            self._wait_for_snapshot_state(self._get_snapshot_lock(publication_key))
+                        )
                     publication_topology_changed = topology_generation != self._snapshot_topology_generation
                     if (
                         publication_topology_changed
@@ -2762,9 +2777,9 @@ class InventoryService(
                             source_publications=source_publications,
                         )
 
-            finally:
-                if redirected_publication:
-                    self._finish_snapshot_activity(publication_key)
+                finally:
+                    if redirected_publication:
+                        self._finish_snapshot_activity(publication_key)
             cache_state = refresh_trigger if published else "hit-after-wait"
             self._observe_inventory_cache_metrics()
             self._observe_inventory_snapshot_request(cache_state)
@@ -2854,26 +2869,6 @@ class InventoryService(
         if self._source_bundle is not None:
             return self._source_bundle.publication
         return SourcePublication()
-
-    @staticmethod
-    def _source_publication_meets(
-        publication: SourcePublication,
-        minimum: SourcePublication | None,
-    ) -> bool:
-        return minimum is None or (
-            publication.sequence >= minimum.sequence
-            and publication.sg_cache_generation >= minimum.sg_cache_generation
-        )
-
-    def _snapshot_meets_source_requirement(
-        self,
-        cache_key: str,
-        minimum: SourcePublication | None,
-    ) -> bool:
-        return self._source_publication_meets(
-            self._snapshot_source_publications.get(cache_key, SourcePublication()),
-            minimum,
-        )
 
     def _publication_not_superseded(
         self,
@@ -2989,7 +2984,8 @@ class InventoryService(
                 return current, False
             raise SupersededSnapshotRefreshError()
         self._cache[cache_key] = snapshot
-        self._retained_inventory_notes.pop(cache_key, None)
+        self._record_inventory_read(snapshot, source_publication.sequence)
+        self._retained_reads.pop(cache_key, None)
         self._cache_until[cache_key] = utcnow() + timedelta(
             seconds=max(0, int(self.settings.app.snapshot_cache_ttl_seconds))
         )
@@ -3040,6 +3036,7 @@ class InventoryService(
         # builds; the others are cleanup of a change already recorded (#1113).
         if self._snapshot_activity.get(cache_key):
             self._cache.pop(cache_key, None)
+            self._retained_reads.pop(cache_key, None)
             self._cache_until.pop(cache_key, None)
             self._mark_snapshot_invalidated(cache_key, fence=cancel_task)
             return False
@@ -3048,6 +3045,7 @@ class InventoryService(
             if not cancel_task:
                 return False
             self._cache.pop(cache_key, None)
+            self._retained_reads.pop(cache_key, None)
             self._cache_until.pop(cache_key, None)
             task.cancel()
             self._mark_snapshot_invalidated(cache_key, fence=True)
@@ -3063,7 +3061,7 @@ class InventoryService(
             task.add_done_callback(_finish_invalidation)
             return False
         self._cache.pop(cache_key, None)
-        self._retained_inventory_notes.pop(cache_key, None)
+        self._retained_reads.pop(cache_key, None)
         self._cache_until.pop(cache_key, None)
         self._snapshot_locks.pop(cache_key, None)
         self._snapshot_refresh_tasks.pop(cache_key, None)
@@ -3954,8 +3952,8 @@ class InventoryService(
             try:
                 self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id, view_inputs=True)
             except ExportInventoryUnavailable:
-                # A settings reload can carry the exact snapshot and its source publication
-                # without the optional view-order inputs. Never substitute a different read.
+                # The view-order inputs are optional and bounded, so the exact snapshot can
+                # outlive them. Never substitute a different read.
                 source_bundle = self._source_bundle
                 if (source_bundle is None or self._cache.get(key) is not active_snapshot
                         or self._snapshot_source_publications.get(key) != source_bundle.publication):
@@ -4323,7 +4321,7 @@ class InventoryService(
             raise LocalServiceError(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise LocalServiceError(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise LocalServiceError(f"This bay is not part of {runtime_view.label}.")
 
         smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
         if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, smart_enclosure_id}:
@@ -4457,7 +4455,9 @@ class InventoryService(
             raise StorageViewHistoryTargetNotFound(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise StorageViewHistoryTargetNotFound(f"This bay is not part of {runtime_view.label}.")
+        if runtime_slot.held_for_missing_drive:
+            raise StorageViewHistoryTargetNotFound(runtime_slot.description)
 
         history_enclosure_id = (
             runtime_view.backing_enclosure_id
@@ -4639,12 +4639,14 @@ class InventoryService(
         slots_by_number = {slot.slot: slot for slot in snapshot.slots}
         runtime_slots: list[StorageViewRuntimeSlot] = []
         manual_only_slots = self._manual_only_storage_view_slots(storage_view_profile, snapshot)
+        # A bay without a reading counts like the live ones, so no number repeats or is left out (#2061).
+        numbering = snapshot.selected_profile if slots_by_number else None
         for slot_value in [value for row in layout_rows for value in row if isinstance(value, int)]:
             if manual_only_slots is not None:
                 runtime_slots.append(
                     manual_only_slots.runtime_slot(
                         slot_value,
-                        storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile),
+                        storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base),
                         storage_view_slot_size(storage_view, slot_value),
                     )
                 )
@@ -4653,7 +4655,7 @@ class InventoryService(
             label = (
                 slot.slot_label
                 if slot
-                else storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile)
+                else storage_view_slot_label(storage_view, slot_value, selected_profile=numbering or storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base)
             )
             # A layout bay the backing snapshot has no row for was not read: the
             # snapshot lists the live layout's bays, so this one is unknown, not
@@ -4766,17 +4768,23 @@ class InventoryService(
         layout_rows = build_storage_view_rows(storage_view, selected_profile=storage_view_profile)
         ordered_candidates = self._ordered_storage_view_candidates(storage_view, candidate_payloads, claimed_candidate_ids)
         visible_slots = ordered_storage_view_slot_indices(storage_view, selected_profile=storage_view_profile)
+        # A saved drive that another view or a chassis bay shows is not missing.
+        reported = [*candidate_payloads, *({"serial": bay.serial} for bay in snapshot.slots)]
+        placed, missing, unplaced = place_candidates(
+            ordered_candidates, used_values(storage_view.binding), len(visible_slots),
+            lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in reported),
+        )
+        warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced)
         runtime_slots: list[StorageViewRuntimeSlot] = []
-        for assignment_rank, slot_value in enumerate(visible_slots, start=1):
-            candidate = ordered_candidates[assignment_rank - 1] if assignment_rank - 1 < len(ordered_candidates) else None
-            if candidate is not None:
+        for assignment_rank, (slot_value, candidate) in enumerate(zip(visible_slots, placed), start=1):
+            if isinstance(candidate, dict):
                 # Record the claim under the key later views check (#1210): the
                 # source candidate's node-qualified identity, not a key rebuilt
                 # from the displayed serial or device name.
                 candidate_key = self._candidate_identity_key(candidate)
                 if candidate_key:
                     claimed_candidate_ids.add(candidate_key)
-            label = storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile)
+            label = storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base)
             runtime_slots.append(
                 self._build_candidate_runtime_slot(
                     storage_view,
@@ -4822,6 +4830,8 @@ class InventoryService(
             template_label=template.label if template else storage_view.template_id,
             slot_layout=layout_rows,
             source="inventory_binding",
+            warnings=warnings,
+            unplaced_drives=unplaced_drives,
             backing_enclosure_id=snapshot.selected_enclosure_id,
             backing_enclosure_label=snapshot.selected_enclosure_label,
             notes=notes,
@@ -4836,19 +4846,21 @@ class InventoryService(
         slot_value: int,
         slot_label: str,
         assignment_rank: int,
-        candidate: dict[str, Any] | None,
+        candidate: dict[str, Any] | str | None,
         *,
         target_system_id: str | None = None,
         target_system_label: str | None = None,
     ) -> StorageViewRuntimeSlot:
-        if not candidate:
+        if not isinstance(candidate, dict):  # empty, or the missing serial this slot is held for
             return StorageViewRuntimeSlot(
                 slot_index=slot_value,
                 slot_label=slot_label,
                 target_system_id=target_system_id,
                 target_system_label=target_system_label,
                 occupied=False,
-                state="empty",
+                presence_known=candidate is None,
+                state="unknown" if candidate else "empty",
+                description=missing_drive_text(candidate) if candidate else None,
                 source="placeholder",
                 assignment_rank=assignment_rank,
                 placement_key=f"layout slot {assignment_rank}",
@@ -4925,7 +4937,7 @@ class InventoryService(
 
         remaining_candidates = list(enumerate(available_candidates))
         ordered_candidates: list[dict[str, Any]] = []
-        for field_name, token in self._storage_view_binding_sequence(storage_view):
+        for field_name, token in saved_values(storage_view.binding):
             matched_for_token = [
                 (index, candidate)
                 for index, candidate in remaining_candidates
@@ -4949,22 +4961,6 @@ class InventoryService(
             for _index, candidate in remaining_candidates
         )
         return ordered_candidates
-
-    def _storage_view_binding_sequence(
-        self,
-        storage_view: StorageViewConfig,
-    ) -> list[tuple[str, str]]:
-        binding = storage_view.binding
-        sequence: list[tuple[str, str]] = []
-        sequence.extend(("serial", normalize_text(value)) for value in binding.serials if normalize_text(value))
-        sequence.extend(("pcie", normalize_text(value)) for value in binding.pcie_addresses if normalize_text(value))
-        sequence.extend(
-            ("device", normalize_device_name(value) or normalize_text(value))
-            for value in binding.device_names
-            if (normalize_device_name(value) or normalize_text(value))
-        )
-        sequence.extend(("pool", normalize_text(value)) for value in binding.pool_names if normalize_text(value))
-        return sequence
 
     def _candidate_identity_key(self, candidate: dict[str, Any]) -> str | None:
         base_key = (
@@ -4994,48 +4990,18 @@ class InventoryService(
         storage_view: StorageViewConfig,
         candidate: dict[str, Any],
     ) -> bool:
-        reasons = self._candidate_match_reasons(storage_view, candidate)
-        if storage_view.binding.mode == "auto":
-            return bool(reasons)
-        # "Pool" is pool-only once the view names a pool. One that names none
-        # can match only on its saved drive hints, so use them rather than
-        # leave every slot empty.
-        if storage_view.binding.mode == "pool" and any(normalize_text(name) for name in storage_view.binding.pool_names):
-            return "pool" in reasons
-        if storage_view.binding.mode == "serial":
-            return bool([reason for reason in reasons if reason in {"serial", "device", "pcie"}])
-        return bool(reasons)
+        return any(self._candidate_matches_binding_token(candidate, *item) for item in used_values(storage_view.binding))
 
     def _candidate_match_reasons(
         self,
         storage_view: StorageViewConfig,
         candidate: dict[str, Any],
     ) -> list[str]:
-        binding = storage_view.binding
-        candidate_serial = normalize_text(candidate.get("serial"))
-        candidate_pool = normalize_text(candidate.get("pool_name"))
-        candidate_pcie = normalize_text(candidate.get("transport_address"))
-        candidate_device_names = {
-            normalize_device_name(device) or normalize_text(device)
-            for device in (candidate.get("device_names") or [])
-            if (normalize_device_name(device) or normalize_text(device))
-        }
-
-        reasons: list[str] = []
-        if candidate_serial and candidate_serial in {normalize_text(value) for value in binding.serials if normalize_text(value)}:
-            reasons.append("serial")
-        if candidate_pcie and candidate_pcie in {normalize_text(value) for value in binding.pcie_addresses if normalize_text(value)}:
-            reasons.append("pcie")
-        normalized_device_bindings = {
-            normalize_device_name(value) or normalize_text(value)
-            for value in binding.device_names
-            if (normalize_device_name(value) or normalize_text(value))
-        }
-        if candidate_device_names & normalized_device_bindings:
-            reasons.append("device")
-        if candidate_pool and candidate_pool in {normalize_text(value) for value in binding.pool_names if normalize_text(value)}:
-            reasons.append("pool")
-        return reasons
+        """Every saved value the drive has, also one that the view's mode doesn't use. For display only."""
+        return list(dict.fromkeys(
+            field for field, token in saved_values(storage_view.binding)
+            if self._candidate_matches_binding_token(candidate, field, token)
+        ))
 
     def _candidate_matches_binding_token(
         self,
@@ -5044,7 +5010,7 @@ class InventoryService(
         token: str,
     ) -> bool:
         if field_name == "serial":
-            return normalize_text(candidate.get("serial")) == token
+            return (normalize_text(candidate.get("serial")) or "").casefold() == token.casefold()
         if field_name == "pcie":
             return normalize_text(candidate.get("transport_address")) == token
         if field_name == "device":
@@ -5168,17 +5134,10 @@ class InventoryService(
         exact: bool = False,
     ) -> InventorySnapshot | None:
         """Return a cached snapshot without waiting; ``exact`` never substitutes another view."""
-        preferred_keys: list[str] = []
-        if selected_enclosure_id:
-            preferred_keys.append(selected_enclosure_id)
-        else:
-            preferred_keys.append(self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY)
-        for key in preferred_keys:
-            snapshot = self._cache.get(key)
-            if snapshot is not None:
-                return snapshot
-        if exact or not self._cache:
-            return None
+        key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        snapshot = self._cache.get(key)
+        if snapshot is not None or exact or not self._cache:
+            return snapshot
         return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
 
     def _schedule_missing_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> None:
@@ -5204,11 +5163,7 @@ class InventoryService(
             return recent.inventory if recent is not None else None
         # Download can render this exact layout with its persisted mappings even
         # when discovery failed. Using it for a preview does not publish topology.
-        until = self._cache_until.get(key)
-        note = self._retained_inventory_notes.get(key)
-        if not note and until is not None and utcnow() >= until:
-            note = self._refresh_delay_warning(snapshot)
-        return snapshot, note
+        return snapshot, self._inventory_note(snapshot)
 
     async def cached_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> ExportInventory:
         inventory = self._peek_export_inventory(enclosure_id)
@@ -5437,6 +5392,7 @@ class InventoryService(
             if force_refresh and invalidate_sg_ses_device_cache:
                 self._sg_ses_device_cache.clear()
                 self._sg_ses_device_cache_generation += 1
+                self._forced_read_began_after = self._changes_so_far()
             add_perf_metadata(
                 inventory_source_cache=refresh_trigger,
                 system_id=self.system.id,
@@ -5445,7 +5401,14 @@ class InventoryService(
             build_started = time.perf_counter()
             previous_bundle = self._source_bundle
             generation = self._source_bundle_generation
-            bundle = await self._collect_inventory_source_bundle()
+            try:
+                bundle = await self._collect_inventory_source_bundle()
+            except Exception:
+                if generation == self._source_bundle_generation and not _background_refresh_abandoned():
+                    self._record_interrupted_read("The inventory source read failed.")
+                raise
+            finally:
+                self._forced_read_began_after = None
             if generation != self._source_bundle_generation or _background_refresh_abandoned():
                 # Never label a pre-mutation observation fresh. Reject this
                 # attempt; the next caller recollects under the same single flight.
@@ -5511,6 +5474,7 @@ class InventoryService(
         work: Awaitable[RetainedResultT],
         *,
         unregister: Callable[[asyncio.Task[Any]], None],
+        cache_key: str | None = None,
     ) -> asyncio.Task[RetainedResultT]:
         """Start one background refresh with an overall deadline (#1125).
 
@@ -5542,6 +5506,7 @@ class InventoryService(
                 ticket.abandoned = True
             task.cancel()
             self._background_refresh_abandoned_at = utcnow()
+            self._record_interrupted_read("The inventory refresh did not finish before its deadline.", cache_key)
             logger.warning(
                 "Background inventory %s refresh for system %s did not finish within %g seconds; "
                 "abandoned it so the next refresh can start. Its late result will not be used.",
@@ -5605,7 +5570,7 @@ class InventoryService(
         task = self._start_background_refresh(
             # The label reaches the abandonment warning: the key only through the strict formatter.
             f"snapshot {log_identifier(cache_key)}", work,
-            unregister=_unregister,
+            unregister=_unregister, cache_key=cache_key,
         )
         self._snapshot_refresh_tasks[cache_key] = task
 
@@ -5662,7 +5627,11 @@ class InventoryService(
                 force_source_refresh=False,
                 minimum_source_publication=minimum_source_publication,
             )
-            self._observe_background_snapshot_refresh("completed", str(getattr(result, "cache_state", "unknown")))
+            cache_state = str(getattr(result, "cache_state", "unknown"))
+            if cache_state == "trusted-fallback":
+                self._observe_background_snapshot_refresh("failed", cache_state)
+                return SnapshotRefreshOutcome.FAILED
+            self._observe_background_snapshot_refresh("completed", cache_state)
             return SnapshotRefreshOutcome.COMPLETED
         except SupersededSnapshotRefreshError as exc:
             # Another enclosure published newer topology first, possibly while
@@ -5684,6 +5653,8 @@ class InventoryService(
                 self._observe_background_snapshot_refresh("abandoned", exc.reason)
             return SnapshotRefreshOutcome.FAILED
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
+            if not _background_refresh_abandoned():
+                self._record_interrupted_read("The inventory refresh failed.", cache_key)
             log_failure(logger, "Background snapshot refresh", exc, level=logging.ERROR)
             self._observe_background_snapshot_refresh("failed", "unexpected")
             return SnapshotRefreshOutcome.FAILED
@@ -6110,7 +6081,10 @@ class InventoryService(
         shared_identity = False
         for field_name in SLOT_IDENTITY_FIELDS:
             current = normalize_text(getattr(slot_view, field_name))
-            previous = normalize_text(entry.slot_fields.get(field_name)) or normalize_text(entry.smart_fields.get(field_name))
+            normalize = normalize_text
+            if self.system.truenas.platform == "quantastor" and field_name in ("logical_unit_id", "gptid"):
+                normalize = reported_lun  # A saved placeholder neither confirms nor contradicts identity.
+            previous = normalize(entry.slot_fields.get(field_name)) or normalize(entry.smart_fields.get(field_name))
             if current and previous:
                 # A disagreement on any identity field, sas_address included,
                 # still rejects the entry: contradiction is cheap to trust.
@@ -6173,6 +6147,12 @@ class InventoryService(
             return len(value) == 0
         return False
 
+    def printed_bay(self, slot: int, enclosure_id: str | None, *, guess: bool = False) -> str | None:
+        """The number printed on a bay of any shelf of this system (#2061)."""
+        shelf_id = enclosure_id or self._canonical_default_enclosure_id
+        options = self._canonical_enclosure_options or {}
+        return printed_bay_of_shelf(self.profile_registry, self.system, slot, shelf_id, options, guess=guess)
+
     SUDO_LED_BACKENDS = frozenset({"ssh", "scale_sg_ses", "quantastor_sg_ses"})
 
     def require_bootstrap_writes(self) -> None:
@@ -6180,6 +6160,7 @@ class InventoryService(
         if capability.status != "available":
             raise BootstrapWritesUnavailable(capability.summary)
 
+    @appliance_command
     async def set_slot_led(
         self,
         slot: int,
@@ -6196,11 +6177,11 @@ class InventoryService(
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
         if not slot_view:
-            raise self._led_pre_dispatch_error(f"Slot {slot:02d} is not present in the current snapshot.")
+            raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
-                or f"LED control is not available for slot {slot:02d} on this system."
+                or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
 
         async def dispatch_sudo_led() -> dict[str, Any]:
@@ -6216,6 +6197,7 @@ class InventoryService(
             "readback_supported": False,
             "paths": [],
         }
+        reading = LED_READING_SOURCES.get(slot_view.led_backend)
         if slot_view.led_backend == "api":
             api_slot_number = slot + self.settings.layout.api_slot_number_base
             started = time.perf_counter()
@@ -6227,6 +6209,7 @@ class InventoryService(
                     action=action, exit_status="error", started=started,
                 )
                 if slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
+                    reading = "ses"
                     try:
                         confirmation = await dispatch_sudo_led()
                     except BootstrapWritesUnavailable as exc:
@@ -6264,7 +6247,7 @@ class InventoryService(
             if not isinstance(controller_id, int) or not isinstance(physical_index, int):
                 raise self._led_pre_dispatch_error(
                     slot_view.led_reason
-                    or f"Slot {slot:02d} is missing the BMC controller metadata required for identify LED control."
+                    or f"Slot {slot_view.slot_label} is missing the BMC controller metadata required for identify LED control."
                 )
             if requested_active is None:
                 raise self._led_pre_dispatch_error(
@@ -6283,7 +6266,7 @@ class InventoryService(
         else:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
-                or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot:02d}."
+                or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot_view.slot_label}."
             )
         if invalidate_snapshot:
             self.invalidate_physical_enclosure_snapshot_cache(
@@ -6291,11 +6274,13 @@ class InventoryService(
                 enclosure_id=slot_view.enclosure_id,
                 invalidate_source_bundle=True,
             )
+        notice = slot_view.led_notices.get(reading or "") if requested_active else None
         return {
             "slot": slot_view.slot,
             "slot_label": slot_view.slot_label,
             "requested_active": requested_active,
             **confirmation,
+            **({"warning": notice} if notice else {}),
         }
 
     def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
@@ -6416,6 +6401,7 @@ class InventoryService(
             )
         return None
 
+    @appliance_command
     async def sync_disk_inventory(self, mode: DiskInventorySyncMode) -> DiskInventorySyncResult:
         """Ask the TrueNAS middleware to re-read its disk inventory (issue #357).
 
@@ -6634,6 +6620,7 @@ class InventoryService(
             reason=None,
         )
 
+    @appliance_command
     async def set_system_locator(self, active: bool) -> SystemLocatorStatusView:
         if not self.system.bmc.enabled or self.bmc_service is None:
             raise LocalServiceError("System locator control requires configured BMC / IPMI access.")
@@ -7004,7 +6991,7 @@ class InventoryService(
             )
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
             if not slot_view:
-                raise LocalServiceError(f"Slot {slot:02d} is not present in the current snapshot.")
+                raise LocalServiceError(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
             return await self._get_slot_smart_summary_for_slot_view(
                 slot_view,
                 allow_stale_cache=allow_stale_cache,
@@ -7227,6 +7214,8 @@ class InventoryService(
             return self._replaced_disk_smart_summary()
         if self.system.truenas.platform == "proxmox":
             return proxmox_inventory.smart_summary(slot_view)
+        if self.system.truenas.platform == "esxi" and slot_view.raw_status.get("storcli_missing"):
+            return SmartSummaryView(available=False, message="SMART unavailable: StorCLI is not installed on ESXi.")
         candidates = list(cache_key[4])
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
@@ -7888,7 +7877,7 @@ class InventoryService(
         hosts: list[str] | None = None,
         device_type: str | None = None,
         slot_view: SlotView | None = None,
-    ) -> tuple[SmartSummaryView | None, str | None]:
+    ) -> tuple[SmartSummaryView | None, SmartSshFailure | None]:
         if not self.system.ssh.enabled:
             ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
             return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
@@ -7941,8 +7930,7 @@ class InventoryService(
             paths, error = lookup.resolve(by_command, self._smartctl_ssh_failure)
             return self._smart_ssh_attempts(paths, device_type), error
 
-        last_error: str | None = None
-        map_error: SmartSshFailure | None = None
+        last_error: SmartSshFailure | None = None
         with perf_stage(
             "smart.ssh.fetch",
             candidate_count=len(candidates),
@@ -7979,12 +7967,9 @@ class InventoryService(
                 )
                 result_by_command = {result.command: result for result in planned_results}
                 attempts, error = host_attempts(result_by_command)
-                # Backoff and connection refusals can return without invoking the
-                # planner. A standby without active maps must not hide an owner error.
-                if error and error.kind in {"unsupported_dm", "unverified_dm", "invalid_map_reply"}:
-                    map_error = map_error or error
-                elif error:
-                    last_error = last_error or error
+                # Hosts are tried owner first. A standby lookup failure must
+                # not hide the owner's diagnosis, even on transport failure.
+                last_error = last_error or error
                 skipped_candidate: str | None = None
                 for attempt in attempts:
                     candidate, device_path, json_command, text_command, nvme_parsers = attempt
@@ -8047,7 +8032,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error or map_error
+        return None, last_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
@@ -8581,7 +8566,8 @@ class InventoryService(
                 self._annotate_quantastor_slot_context(slots, raw_data, selected_system_id, platform_context)
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
-                platform_context = self._build_esxi_platform_context(ssh_data)
+                platform_context = self._build_esxi_platform_context(ssh_data, slots)
+                self._annotate_esxi_smart_availability(slots, sources.get("ssh"))
         elif self.system.truenas.platform == "scale" and selected_meta.get("unmapped_ses_elements"):
             platform_context = {
                 "unmapped_ses_elements": selected_meta["unmapped_ses_elements"],
@@ -8887,6 +8873,10 @@ class InventoryService(
             }) == 1,
         )
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
+        bay_lights = self._find_bay_lights(
+            bmc_disks_by_serial, frame.actual_slot_ids(), slot_candidates, selected_meta.get("id"),
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
+        )
         loaded_mappings = frame.loaded_mappings
 
         slot_views: list[SlotView] = []
@@ -8920,9 +8910,7 @@ class InventoryService(
             disk = resolution.disk
             candidate["mapping_resolution_source"] = resolution.source
             candidate["stale_manual_mapping"] = resolution.stale_manual_mapping
-            bmc_disk = self._match_bmc_disk_by_serial(disk, bmc_disks_by_serial)
-            if bmc_disk is not None:
-                self._apply_bmc_serial_match_to_raw_slot_status(candidate, bmc_disk, disk)
+            self._apply_bay_bmc(candidate, slot, disk, bmc_disks_by_serial, bay_lights, frame.selected_profile)
             slot_view = self._build_slot_view(
                 slot=slot,
                 row_index=row_index,
@@ -8937,13 +8925,14 @@ class InventoryService(
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
                 bay_peer_devices=_bay_peer_devices(candidate, disk, disks_by_key),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk")
             if slot_view.raw_status.get("pool_membership_conflict") is True:
                 conflict_warning = _CORE_POOL_MEMBERSHIP_CONFLICT_WARNING.format(slot_label=slot_view.slot_label)
                 if conflict_warning not in warnings:
                     warnings.append(conflict_warning)
             slot_views.append(slot_view)
 
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(slot_views)
 
     def _build_system_disk_virtual_enclosure(
@@ -9348,11 +9337,6 @@ class InventoryService(
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
         selected_meta = frame.selected_meta
-        if selected_profile.slot_number_base is not None:
-            # Same rule as the SES path: a chassis that prints its bays from 1
-            # (the UniFi NVRs, #1068) carries the label base on its profile.
-            # Only the label changes; slot indices and mapping keys do not.
-            selected_meta = {**selected_meta, "slot_number_base": selected_profile.slot_number_base}
         vendor_slot_candidates = (
             {} if layout_only else self._build_linux_vendor_slot_candidates(ssh_data, selected_option)
         )
@@ -9438,10 +9422,15 @@ class InventoryService(
                 api_topology_members=linux_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Linux device")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Linux device")
+            note_bay_readings(slot_view, bay_readings(
+                slot, selected_option.id, raw_slot_status, disks_by_key, disks_by_slot, {}, ssh_data, "linux",
+            ), disk)
+            if raw_slot_status.get("present") is False:
+                note_empty_bay(slot_view, "api", disk)
             slot_views.append(slot_view)
 
-        return frame.result(slot_views, selected_meta=selected_meta)
+        return frame.result(slot_views)
 
     def _correlate_esxi_host(
         self,
@@ -9629,6 +9618,7 @@ class InventoryService(
                 disk=disk,
                 source="storcli-slot" if disk is not None else "unknown",
             )
+            bay_disk = disk
             if mapping and disk is None:
                 resolution = self._resolve_disk_for_slot(
                     slot,
@@ -9654,9 +9644,9 @@ class InventoryService(
                     and normalize_text(bmc_disk.raw.get("bmc_enclosure_id")) in {
                         None, normalize_text(disk.raw.get("storcli_enclosure_id"))}
                 )
-                bmc_only = disk is None and not host_bay_rows and all(
+                bmc_bay_known = bay_disk is None and not host_bay_rows and all(
                     bmc_serial_counts[key] == 1 for key in bmc_keys)
-                if coherent_match or bmc_only:
+                if coherent_match or (bmc_bay_known and disk is None):
                     if disk is None:
                         self._apply_bmc_drive_to_raw_slot_status(raw_slot_status, bmc_disk)
                     else:
@@ -9669,6 +9659,9 @@ class InventoryService(
                         "enclosure_id": bmc_disk.raw.get("bmc_enclosure_id"),
                         "slot": bmc_disk.slot, "admission": "identity-conflict-or-ambiguous",
                     }
+                    if bmc_bay_known:
+                        # Only an assignment disagrees. The BMC slot is still this bay's own (#2048).
+                        point_light_at(raw_slot_status, bmc_disk, identify_active=None)
             raw_slot_status["mapping_resolution_source"] = resolution.source
             raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
             if storcli_census_complete and disk is None and slot not in listed_slots and raw_slot_status["present"] is None:
@@ -9685,7 +9678,9 @@ class InventoryService(
                 api_topology_members=esxi_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "ESXi StorCLI member")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member")
+            if bmc_disk is not None:
+                note_other_disk(slot_view, "bmc", [bmc_disk], disk)
             slot_views.append(slot_view)
 
         return frame.result(slot_views)
@@ -9801,7 +9796,7 @@ class InventoryService(
                 api_topology_members={},
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "BMC disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
             slot_views.append(slot_view)
 
         return frame.result(slot_views)
@@ -9826,7 +9821,6 @@ class InventoryService(
         selected_option = frame.selected_option
         if selected_option is None:
             return frame.result([])
-        selected_profile = frame.selected_profile
         allow_legacy_mapping_fallback = frame.allow_legacy_mapping_fallback
         slot_count = frame.layout_slot_count
         # The candidate builders drop every slot index at or above the bound
@@ -9852,14 +9846,9 @@ class InventoryService(
             self.settings.layout.api_slot_number_base,
             resolve_physical_mapping_scope(selected_option.id),
         )
-        selected_meta = merge_enclosure_meta(self._enclosure_option_meta(selected_option), api_selected_meta)
+        selected_meta = merge_enclosure_meta(frame.selected_meta, api_selected_meta)
         selected_meta = merge_enclosure_meta(selected_meta, ssh_meta)
         selected_meta.update(self._enclosure_option_meta(selected_option))
-        if selected_profile is not None and selected_profile.slot_number_base is not None:
-            # Chassis such as the Dell MD1280 silk-screen their bays 1-based
-            # while SES device slot numbers stay 0-based; the profile carries
-            # the label base so the rendered bay numbers match the metal.
-            selected_meta["slot_number_base"] = selected_profile.slot_number_base
         slot_candidates = merge_slot_candidate_maps(ssh_candidates, api_candidates)
         api_topology_members = parse_pool_query_topology(raw_data.pools)
         api_enclosure_ids: set[str] = set()
@@ -9882,6 +9871,10 @@ class InventoryService(
         mapping_enclosure_id = resolve_physical_mapping_scope(selected_option.id)
         is_sub_view = mapping_enclosure_id != selected_option.id
         slots_to_render = frame.actual_slot_ids()
+        bay_lights = self._find_bay_lights(
+            bmc_disks_by_serial, slots_to_render, slot_candidates, mapping_enclosure_id,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
+        )
         if is_sub_view:
             slot_count = len(slots_to_render)
         loaded_mappings = frame.loaded_mappings
@@ -9915,9 +9908,7 @@ class InventoryService(
             disk = resolution.disk
             candidate["mapping_resolution_source"] = resolution.source
             candidate["stale_manual_mapping"] = resolution.stale_manual_mapping
-            bmc_disk = self._match_bmc_disk_by_serial(disk, bmc_disks_by_serial)
-            if bmc_disk is not None:
-                self._apply_bmc_serial_match_to_raw_slot_status(candidate, bmc_disk, disk)
+            self._apply_bay_bmc(candidate, slot, disk, bmc_disks_by_serial, bay_lights, frame.selected_profile)
             mapping_meta = {**selected_meta, "id": mapping_enclosure_id}
             slot_view = self._build_slot_view(
                 slot=slot,
@@ -9932,9 +9923,10 @@ class InventoryService(
                 api_enclosure_ids=api_enclosure_ids,
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk")
             slot_views.append(slot_view)
 
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(
             slot_views,
             selected_meta=selected_meta,
@@ -10013,6 +10005,21 @@ class InventoryService(
             selected_profile.id,
             selected_hw_enclosure_id,
         )
+        bay_hints: dict[int, dict[str, Any]] = {}
+        for slot in frame.actual_slot_ids():
+            # Occupancy is unknown until the SES candidate decides it; a
+            # default False here was read as live empty evidence (#1214).
+            bay_hints[slot] = {
+                "present": None,
+                "enclosure_id": selected_option.id,
+                "enclosure_label": selected_option.label,
+                "enclosure_name": selected_option.name,
+            }
+            self._merge_quantastor_ses_candidate(bay_hints[slot], quantastor_ses_candidates.get(slot, {}))
+        bay_lights = self._find_bay_lights(
+            bmc_disks_by_serial, bay_hints, bay_hints, selected_option.id,
+            disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures,
+        )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
 
@@ -10030,15 +10037,7 @@ class InventoryService(
                 loaded_entries=loaded_mappings,
             )
             ses_candidate = quantastor_ses_candidates.get(slot, {})
-            # Occupancy is unknown until the SES candidate decides it; a
-            # default False here was read as live empty evidence (#1214).
-            slot_hints = {
-                "present": None,
-                "enclosure_id": selected_option.id,
-                "enclosure_label": selected_option.label,
-                "enclosure_name": selected_option.name,
-            }
-            self._merge_quantastor_ses_candidate(slot_hints, ses_candidate)
+            slot_hints = bay_hints[slot]
             resolution = self._resolve_disk_for_slot(
                 slot,
                 selected_option.id,
@@ -10061,6 +10060,7 @@ class InventoryService(
                 disk is None and (bool(ses_candidate) or disputed_bay)
                 and not self._slot_has_live_empty_evidence(slot_hints)
             )
+            light_disk = disk if _profile_is_manual_only(selected_profile) else bay_lights.placed.get(slot)
             raw_slot_status = {
                 "present": None if occupancy_undecided else disk is not None,
                 "status": disk.health if disk else (None if occupancy_undecided else "Empty"),
@@ -10073,16 +10073,14 @@ class InventoryService(
                 "enclosure_id": selected_option.id,
                 "enclosure_label": selected_option.label,
                 "enclosure_name": selected_option.name,
-                "identify_active": self._quantastor_bool(disk.raw.get("isBlinking")) if disk else False,
+                "identify_active": self._quantastor_bool(light_disk.raw.get("isBlinking")) if light_disk else False,
                 "sas_address_hint": normalize_hex_identifier(disk.raw.get("sasAddress")) if disk else None,
                 "disk_raw": disk.raw if disk else None,
             }
             self._merge_quantastor_ses_candidate(raw_slot_status, ses_candidate)
             raw_slot_status["mapping_resolution_source"] = resolution.source
             raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
-            bmc_disk = self._match_bmc_disk_by_serial(disk, bmc_disks_by_serial)
-            if bmc_disk is not None:
-                self._apply_bmc_serial_match_to_raw_slot_status(raw_slot_status, bmc_disk, disk)
+            self._apply_bay_bmc(raw_slot_status, slot, disk, bmc_disks_by_serial, bay_lights, frame.selected_profile)
 
             slot_view = self._build_slot_view(
                 slot=slot,
@@ -10096,9 +10094,10 @@ class InventoryService(
                 api_topology_members=api_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Quantastor disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Quantastor disk")
             slot_views.append(slot_view)
 
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(slot_views)
 
     def _build_quantastor_enclosure_options(
@@ -10428,11 +10427,12 @@ class InventoryService(
             wwn, eui = disk.get("wwn"), disk.get("eui64")
             lunid = quantastor_lun(disk) or reported_lun(wwn) or reported_lun(disk.get("scsiId"))
             path = normalize_text(disk.get("devicePath"))
-            identifier, label = resolve_persistent_id(reported_lun(wwn), reported_lun(eui), path, disk_id)
-            # Empty fields never supplied an ID. Only replace a discarded
-            # placeholder, not an existing path-based identity, on upgrade.
-            if not label and identifier == path and any(
-                isinstance(value, str) and value.strip() and is_placeholder_lun(value) for value in (wwn, eui)
+            reported = reported_lun(wwn), reported_lun(eui)
+            identifier, _ = resolve_persistent_id(*reported, path, disk_id)
+            # Keep stable by-id names. Only replace a placeholder when the
+            # remaining path is a plain device path or is missing.
+            if (not path or identifier == path) and not any(reported) and any(
+                isinstance(v, str) and v.strip() for v in (wwn, eui)
             ):
                 identifier = lunid or disk_id
             if identifier and is_placeholder_lun(identifier):
@@ -11876,7 +11876,7 @@ class InventoryService(
             normalize_text(path.get("id")) or "",
         ))
 
-    def _build_esxi_platform_context(self, ssh_data: ParsedSSHData) -> dict[str, Any]:
+    def _build_esxi_platform_context(self, ssh_data: ParsedSSHData, slots: Iterable[SlotView] = ()) -> dict[str, Any]:
         sections: list[dict[str, Any]] = []
         controller = ssh_data.esxi_storcli_controller if isinstance(ssh_data.esxi_storcli_controller, dict) else {}
         basics = controller.get("Basics") if isinstance(controller.get("Basics"), dict) else {}
@@ -12034,6 +12034,7 @@ class InventoryService(
             sections.append(datastores)
 
         member_groups: list[dict[str, Any]] = []
+        printed_bays = storcli_printed_bays(slots)
         sed_capable_count = 0
         opal_like_count = 0
         for drive in sorted(
@@ -12047,7 +12048,7 @@ class InventoryService(
             slot = drive.get("slot") if isinstance(drive.get("slot"), int) else None
             slot_key = normalize_text(drive.get("slot_key"))
             title = (
-                f"Slot {slot:02d} ({slot_key})"
+                f"Slot {printed_bays.get(slot_key) or f'{slot:02d}'} ({slot_key})"
                 if slot is not None and slot_key
                 else f"Slot {slot:02d}" if slot is not None else slot_key or "Physical Member"
             )
@@ -12227,72 +12228,6 @@ class InventoryService(
         else:
             summary.message = "SMART data comes from ESXi and the RAID controller (StorCLI)."
         return summary
-
-    async def _fetch_esxi_host_smart_summary(self, slot_view: SlotView) -> SmartSummaryView | None:
-        if self.system.truenas.platform != "esxi" or not self.system.ssh.enabled:
-            return None
-
-        raw_drive = slot_view.raw_status.get("storcli_physical_drive") if isinstance(slot_view.raw_status, dict) else None
-        if not isinstance(raw_drive, dict):
-            return None
-
-        drive_type = normalize_text(raw_drive.get("esxi_drive_type"))
-        raid_level = normalize_text(raw_drive.get("esxi_raid_level"))
-        if drive_type and drive_type.lower() != "physical":
-            return None
-        if raid_level and raid_level.upper() not in {"NA", "NONE"}:
-            return None
-
-        logical_block_size = slot_view.logical_block_size or self._int_like(raw_drive.get("logical_block_size"))
-        device_commands = [
-            (
-                device_name,
-                shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name]),
-            )
-            for device_name in self._esxi_host_smart_device_candidates(slot_view, raw_drive)
-        ]
-        results = {
-            result.command: result
-            for result in await self._run_ssh_commands(
-                [command for _device_name, command in device_commands]
-            )
-        }
-        for _device_name, command in device_commands:
-            result = results.get(command)
-            if result is None:
-                continue
-            if not result.stdout.strip():
-                continue
-            summary = SmartSummaryView.model_validate(
-                parse_esxcli_smart_get(result.stdout, logical_block_size)
-            )
-            if summary.available:
-                return summary
-        return None
-
-    @staticmethod
-    def _esxi_host_smart_device_candidates(slot_view: SlotView, raw_drive: dict[str, Any]) -> list[str]:
-        candidates: list[str] = []
-        seen: set[str] = set()
-
-        def append(value: str | None) -> None:
-            normalized = normalize_device_name(value)
-            if not normalized:
-                return
-            lowered = normalized.lower()
-            if lowered in seen:
-                return
-            seen.add(lowered)
-            candidates.append(normalized)
-
-        append(normalize_text(raw_drive.get("esxi_device_id")))
-        other_uids = normalize_text(raw_drive.get("esxi_other_uids"))
-        if other_uids:
-            for token in re.split(r"[\s,]+", other_uids):
-                append(token)
-        for device_name in slot_view.smart_device_names or []:
-            append(device_name)
-        return candidates
 
     def _build_quantastor_smart_summary(self, slot_view: SlotView) -> SmartSummaryView:
         raw_disk = slot_view.raw_status.get("disk_raw") if isinstance(slot_view.raw_status, dict) else None
@@ -13975,6 +13910,32 @@ class InventoryService(
             }
         )
 
+    def _find_bay_lights(self, bmc_disks_by_serial: dict[str, DiskRecord], *evidence: Any, **api: Any) -> BayLights:
+        index = dict(bmc_disks_by_serial)  # Matching the disks on screen empties the original.
+
+        def bmc_drive_of(disk: DiskRecord | None) -> DiskRecord | None:
+            keys = self._disk_record_serial_identity_keys(disk)
+            return index.get(next(iter(keys))) if len(keys) == 1 else None
+
+        return BayLights(*evidence, self.system.truenas.platform, bmc_drive_of=bmc_drive_of, **api)
+
+    def _apply_bay_bmc(
+        self, raw_slot_status: dict[str, Any], slot: int, shown_disk: DiskRecord | None,
+        bmc_disks_by_serial: dict[str, DiskRecord], bay_lights: BayLights, profile: EnclosureProfileView | None,
+    ) -> None:
+        """BMC details describe the disk shown; the BMC position and its light belong to the bay."""
+        bay_identify_active = raw_slot_status.get("identify_active")
+        shown_drive = self._match_bmc_disk_by_serial(shown_disk, bmc_disks_by_serial)
+        if shown_drive is not None:
+            self._apply_bmc_serial_match_to_raw_slot_status(raw_slot_status, shown_drive, shown_disk)
+        # A manual-only layout (#1068) has no bay light, only its disk's own.
+        if _profile_is_manual_only(profile):
+            return
+        bay_lights.shown[slot] = shown_disk
+        bay_drive = bay_lights.drives.get(slot)
+        if shown_drive or bay_drive:
+            point_light_at(raw_slot_status, bay_drive, identify_active=bay_identify_active)
+
     @staticmethod
     def _apply_bmc_serial_match_to_raw_slot_status(
         raw_slot_status: dict[str, Any],
@@ -14319,6 +14280,7 @@ class InventoryService(
             bay_counts={enclosure_id: option.slot_count for enclosure_id, option in offered.items()},
             has_assignment=assigned,
             reopenable_ids=reopenable,
+            printed_bay=partial(printed_bay_of_shelf, self.profile_registry, self.system, options=offered, guess=True),
         )
         if offered:
             # With no shelf reported there is nothing to compare against.
@@ -15841,95 +15803,15 @@ class InventoryService(
         if not allow_slot_fallback:
             return DiskResolution(disk=None, source="unknown")
 
-        sas_address_hint = normalize_hex_identifier(raw_slot_status.get("sas_address_hint"))
-        if self.system.truenas.platform == "quantastor" and sas_address_hint and sas_address_hint != "0":
-            hinted = disks_by_sas.get(sas_address_hint)
-            if hinted:
-                return DiskResolution(disk=hinted, source="sas-address")
-
-        direct = disks_by_slot.get((enclosure_id, slot)) if enclosure_id is not None else None
-        if direct:
-            return DiskResolution(disk=direct, source="api-slot")
-
-        for candidate in raw_slot_status.get("device_names", []) or []:
-            normalized = normalize_device_name(candidate)
-            if normalized:
-                hinted = disks_by_key.get(normalized.lower())
-                if hinted:
-                    device_source = normalize_text(raw_slot_status.get("device_names_source"))
-                    source = "enclosure-sysfs" if device_source == "enclosure_sysfs" else "device-name"
-                    return DiskResolution(disk=hinted, source=source)
-
-        # Bare slots are admitted only when unambiguous. A known foreign
-        # owner can never be weakened into evidence for this physical bay.
-        direct = disks_by_slot.get((None, slot))
-        if direct and (
-            direct.enclosure_id is None
-            or resolve_physical_mapping_scope(direct.enclosure_id) == resolve_physical_mapping_scope(enclosure_id)
+        for reading in bay_readings(
+            slot, enclosure_id, raw_slot_status, disks_by_key, disks_by_slot, disks_by_sas, ssh_data,
+            self.system.truenas.platform,
         ):
-            return DiskResolution(disk=direct, source="api-slot-fallback")
-
-        for source, candidate in (
-            ("device-hint", raw_slot_status.get("device_hint")),
-            ("serial-hint", raw_slot_status.get("serial_hint")),
-            ("gptid-hint", raw_slot_status.get("gptid_hint")),
-        ):
-            for key in normalize_lookup_keys(str(candidate) if candidate is not None else None):
-                hinted = disks_by_key.get(key)
-                if hinted:
-                    return DiskResolution(disk=hinted, source=source)
-
-        if sas_address_hint:
-            hinted = disks_by_sas.get(sas_address_hint)
-            if hinted:
-                return DiskResolution(disk=hinted, source="sas-address")
-
-        ssh_device_hint = ssh_data.ses_slot_to_device.get(slot)
-        if ssh_device_hint:
-            hinted = disks_by_key.get(ssh_device_hint.lower())
-            if hinted:
-                return DiskResolution(disk=hinted, source="ses-slot-map")
+            return DiskResolution(disk=reading.disk, source=reading.mapping_source)
 
         return DiskResolution(disk=None, source="unknown")
 
-    @staticmethod
-    def _slot_has_live_empty_evidence(raw_slot_status: dict[str, Any]) -> bool:
-        if bool(raw_slot_status.get("presence_conflict")):
-            return False
-        presence_source = normalize_text(raw_slot_status.get("presence_source"))
-        has_ses_evidence = bool(
-            presence_source in {
-                "sesutil_show",
-                "sg_ses_ec",
-                "sesutil_map",
-                "sg_ses_aes",
-                "sg_ses_join",
-            }
-            or normalize_text(raw_slot_status.get("ses_device"))
-            or (
-                isinstance(raw_slot_status.get("ses_targets"), list)
-                and raw_slot_status.get("ses_targets")
-            )
-        )
-        if not has_ses_evidence:
-            return False
-        raw_present = (
-            raw_slot_status.get("present")
-            if isinstance(raw_slot_status.get("present"), bool)
-            else None
-        )
-        if presence_source and raw_present is not None:
-            return raw_present is False
-        sas_address_hint = normalize_hex_identifier(raw_slot_status.get("sas_address_hint"))
-        sas_device_type = normalize_text(raw_slot_status.get("sas_device_type"))
-        return bool(
-            raw_present is False
-            or sas_address_hint == "0"
-            or (
-                sas_device_type
-                and "no sas device attached" in sas_device_type.lower()
-            )
-        )
+    _slot_has_live_empty_evidence = staticmethod(slot_has_live_empty_evidence)
 
     def _build_slot_view(
         self,
@@ -15948,6 +15830,7 @@ class InventoryService(
         stale_manual_mapping: bool = False,
         bay_peer_devices: Iterable[str] = (),
     ) -> SlotView:
+        slot_label = printed_bay_number(slot, enclosure_meta.get("slot_number_base"), self.settings.layout.slot_number_base)
         resolution_source = resolution_source or normalize_text(raw_slot_status.get("mapping_resolution_source"))
         stale_manual_mapping = stale_manual_mapping or raw_slot_status.get("stale_manual_mapping") is True
         device_names = raw_slot_status.get("device_names", []) if isinstance(raw_slot_status.get("device_names"), list) else []
@@ -16257,7 +16140,7 @@ class InventoryService(
             led_supported = False
             led_backend = None
             led_reason = (
-                f"Bay {slot:02d} is not tied to exactly one enclosure element, so its light cannot be switched safely."
+                f"Bay {slot_label} is not tied to exactly one enclosure element, so its light cannot be switched safely."
             )
         elif not enclosure_id and not ses_device:
             led_supported = False
@@ -16310,13 +16193,9 @@ class InventoryService(
             )
             enriched_raw_status["transport_address"] = linux_scsi_summary.get("transport_address")
 
-        label_base = enclosure_meta.get("slot_number_base")
-        if not isinstance(label_base, int):
-            label_base = self.settings.layout.slot_number_base
-
         return SlotView(
             slot=slot,
-            slot_label=f"{slot + label_base:02d}",
+            slot_label=slot_label,
             row_index=row_index,
             column_index=column_index,
             enclosure_id=enclosure_id,
@@ -16392,7 +16271,7 @@ class InventoryService(
                 filter(
                     None,
                     [
-                        f"{slot + label_base:02d}",
+                        slot_label,
                         device_name or "",
                         multipath.device_name if multipath else "",
                         " ".join(member.device_name for member in multipath.members) if multipath else "",
@@ -16891,7 +16770,7 @@ class InventoryService(
             raise self._led_pre_dispatch_error("SSH is off, so bay lights cannot be switched through the UniFi service.")
 
         vendor_slot_number = slot_view.raw_status.get("vendor_slot_number")
-        if not isinstance(vendor_slot_number, int):
+        if type(vendor_slot_number) is not int or vendor_slot_number < 1:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"Slot {slot_view.slot_label} is missing the UniFi vendor bay number required for LED control."
@@ -16923,7 +16802,8 @@ class InventoryService(
             raise self._led_command_failure("SSH LED action failed.", action_result)
         readback_result = results[1][0]
         states = parse_unifi_gpio_debug(readback_result.stdout) if readback_result.ok else {}
-        observed = states.get(vendor_slot_number)
+        # sata_led_sm.set_fault uses 1-based bays; /sys/kernel/debug/gpio uses 0-based hdd@N.
+        observed = states.get(vendor_slot_number - 1)
         return self._led_readback_result(
             requested_active,
             [
@@ -17735,10 +17615,11 @@ class InventoryService(
         InventoryService._prune_unread_smart_fields(summary)
         return summary
 
-    @staticmethod
-    def _stored_smart_summary(smart_fields: Mapping[str, Any]) -> SmartSummaryView:
+    def _stored_smart_summary(self, smart_fields: Mapping[str, Any]) -> SmartSummaryView:
         """Rebuild a stored SMART half; a stored "not read" name counts for a stable field only."""
         summary = SmartSummaryView.model_validate(smart_fields)
+        if self.system.truenas.platform == "quantastor":
+            summary.logical_unit_id = reported_lun(summary.logical_unit_id)
         summary.unread_fields = [name for name in summary.unread_fields if name in STABLE_SMART_DETAIL_FIELDS]
         InventoryService._prune_unread_smart_fields(summary)
         # An earlier writer saved negative sizes as readings (#1299).

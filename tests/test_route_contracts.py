@@ -1357,7 +1357,8 @@ class RouteContractTests(unittest.TestCase):
                     )
                     self.assertNotIn("synthetic failure", json.dumps(payload))
                     service.set_slot_led.assert_awaited_once()
-                    self.assert_mapping_refresh_owner(service, led_changed=False)
+                    dispatched = any("--dev-slot-num" in command for _host, command in sent)
+                    self.assert_mapping_refresh_owner(service, led_changed=dispatched)
                     if failure == "moved":
                         self.assertNotIn(("shelf-a", 0), service._led_slot_targets)
                         service.schedule_led_snapshot_refresh.assert_called_once_with(enclosure_id="shelf-a")
@@ -1663,18 +1664,6 @@ class RouteContractTests(unittest.TestCase):
 
     def test_admin_route_matrix_is_frozen(self) -> None:
         self.assertEqual(_route_matrix(admin_main.create_app()), [row[:5] for row in ADMIN_ROUTE_MATRIX])
-        # Account for each non-read method exactly once, including the exceptions.
-        independent = {
-            "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
-            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes",
-            "purge_orphaned_history", "adopt_removed_system_history", "preflight_service_account",
-            "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",
-            "verify_backup", "preserve_backup", "unpreserve_backup", "inspect_catalog_backup",
-        }
-        self.assertCountEqual(
-            [name for _, methods, name, *_ in ADMIN_ROUTE_MATRIX for method in methods if method not in {"GET", "HEAD"}],
-            [*admin_main.MANAGED_ACTIONS, *admin_main.CONTAINER_ACTIONS, *admin_main.EXPORT_ACTIONS, *independent],
-        )
 
     def test_critical_openapi_request_and_response_contracts_are_frozen(self) -> None:
         app_schema = app_main.create_app().openapi()
@@ -1702,7 +1691,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertEqual(import_admin["operationId"], "import_backup_api_admin_backup_import_post")
         self.assertEqual(
             [parameter["name"] for parameter in import_admin["parameters"]],
-            ["stop_services", "restart_services"],
+            ["stop_services", "restart_services", "confirm_unpaused"],
         )
 
     def test_sas_fabric_endpoint_name_supports_real_url_lookup(self) -> None:

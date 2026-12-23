@@ -65,6 +65,7 @@ def _saved_settings(*, verify_ssl: bool = True, bundle_path: str = "/synthetic/t
         host="https://truenas.example.test",
         verify_ssl=verify_ssl,
         tls_ca_bundle_path=bundle_path,
+        tls_pin_leaf=False,
         tls_server_name=None,
         timeout_seconds=10,
     )

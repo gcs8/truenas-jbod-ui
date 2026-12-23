@@ -40,7 +40,7 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
         from admin_service.config import get_admin_settings
 
         self.assertEqual(set(ReadUiAuthSettings.model_fields), {
-            "auth_mode", "auth_username", "auth_password", "public_origin", "allowed_hosts", "ui_read_only",
+            "auth_mode", "auth_username", "auth_password", "public_origin", "allowed_hosts",
         })
         with tempfile.TemporaryDirectory() as temporary:
             password_file = Path(temporary) / "password"
@@ -49,7 +49,6 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
             environment = {
                 "ADMIN_AUTH_MODE": "basic",
                 "ADMIN_AUTH_USERNAME": "  1234  ",
-                "UI_READ_ONLY": "true",
                 "ADMIN_AUTH_PASSWORD": "synthetic-direct-password",
                 "ADMIN_AUTH_PASSWORD_FILE": str(password_file),
                 "ADMIN_PUBLIC_ORIGIN": "https://admin.example.test",
@@ -63,7 +62,6 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
                 admin = get_admin_settings()
                 for field in ReadUiAuthSettings.model_fields:
                     self.assertEqual(getattr(shared, field), getattr(admin, field))
-                self.assertTrue(shared.ui_read_only)
                 self.assertEqual(shared.auth_username, "1234")
                 assert shared.auth_password is not None
                 self.assertEqual(shared.auth_password.get_secret_value(), "  synthetic-file-password  ")
@@ -290,71 +288,6 @@ class ReadUIAuthorizationTests(unittest.TestCase):
         allowed_hosts: str = "ui.example.test",
     ):
         return build_app(auth_mode=auth_mode, public_origin=public_origin, allowed_hosts=allowed_hosts)
-
-    def test_read_only_refuses_mutations_even_with_valid_credentials_but_keeps_reads(self) -> None:
-        from unittest.mock import AsyncMock
-
-        backend = patch.object(app_routes, "get_history_backend")
-        backend.start().return_value.refresh = AsyncMock(return_value={})
-        self.addCleanup(backend.stop)
-        for mode in ("network", "basic"):
-            app = self.make_app(auth_mode=mode, public_origin="http://ui.example.test")
-            app.state.operator_auth_settings = app.state.operator_auth_settings.model_copy(update={"ui_read_only": True})
-            for method, path in (*MUTATION_ROUTES, ("POST", "/api/history/refresh")):
-                with self.subTest(mode=mode, path=path, method=method):
-                    status, _, body = asyncio.run(invoke_asgi(
-                        app, path, method=method, origin="http://ui.example.test",
-                        authorization=basic_header("operator", "synthetic-passphrase"),
-                    ))
-                    self.assertEqual(status, 403)
-                    self.assertIn("read-only", json.loads(body)["detail"])
-            self.assertEqual(asyncio.run(invoke_asgi(app, "/api/mappings/import/preview", method="POST"))[0], 200)
-
-    def test_read_only_history_keeps_recording_after_startup(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-        from app.config import SystemConfig
-        from app.models.domain import SlotView
-        from history_service.collector import HistoryCollector
-        from history_service.config import HistorySettings
-        from history_service.store import HistoryStore
-
-        app = self.make_app(auth_mode="network")
-        app.state.operator_auth_settings.ui_read_only = True
-        service = MagicMock(system=SystemConfig(id="example", label="Example"))
-        service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
-            selected_system_id="example", selected_enclosure_id="shelf", refresh_interval_seconds=30,
-            slots=[SlotView(slot=0, slot_label="01", row_index=0, column_index=0, state="empty")],
-        ))
-        service.get_storage_view_runtime = AsyncMock(return_value=StorageViewRuntimePayload(system_id="example"))
-
-        async def read_ui(path, *, params, **kwargs):
-            from urllib.parse import urlencode
-            query = urlencode({k: v for k, v in params.items() if v is not None})
-            status, _, body = await invoke_asgi(app, f"{path}?{query}")
-            self.assertEqual(status, 200, (path, query))
-            return json.loads(body)
-
-        with (
-            tempfile.TemporaryDirectory() as root,
-            patch.object(app_routes, "get_inventory_registry") as registry,
-            patch.object(app_routes, "runtime_warnings_for", return_value=[]),
-        ):
-            registry.return_value.get_service.return_value = service
-            settings = HistorySettings(
-                sqlite_path=str(Path(root) / "history.db"), backup_dir=root,
-                long_term_backup_dir=None, backup_interval_seconds=0,
-            )
-            collector = HistoryCollector(settings, HistoryStore(settings.sqlite_path))
-            with patch.object(collector, "_fetch_json", read_ui):
-                asyncio.run(collector.run_once(
-                    collection_kind="background", force_fast=True, include_due_intervals=False, cached_root_only=True,
-                ))
-                self.assertIsNone(collector.last_slow_metrics_at)
-                asyncio.run(collector.run_once(collection_kind="background"))
-                self.assertTrue(collector.last_collection_inventory_forced)
-                self.assertIsNotNone(collector.last_slow_metrics_at)
-                asyncio.run(collector.run_once(collection_kind="background"))
-                self.assertFalse(collector.last_collection_inventory_forced)
 
     def test_network_mode_keeps_reads_and_mutations_available_without_auth(self) -> None:
         app = self.make_app(auth_mode="network")

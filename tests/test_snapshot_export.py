@@ -37,7 +37,6 @@ from app.models.domain import (
 from app.services.history_backend import (
     HISTORY_BACKEND_FAILURE_DETAIL,
     HistoryBackendClient,
-    HistoryBackendResponseError,
     HistoryBackendUnavailableError,
 )
 from app.services.snapshot_export import (
@@ -918,11 +917,16 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
         formatter_block = f'<script data-inline-source="app_smart_formatters.js">\n{formatters}\n</script>'
         tiles = (snapshot_export.STATIC_DIR / "app_storage_view_tiles.js").read_text(encoding="utf-8")
         tile_block = f'<script data-inline-source="app_storage_view_tiles.js">\n{tiles}\n</script>'
+        history_helpers = (snapshot_export.STATIC_DIR / "app_history_view_helpers.js").read_text(encoding="utf-8")
+        history_helpers_block = f'<script data-inline-source="app_history_view_helpers.js">\n{history_helpers}\n</script>'
         page_start = f"<script>\n{page_script[:400]}"
 
         self.assertEqual(rendered.html.count(tile_block), 1)
         self.assertLess(rendered.html.index(tile_block), rendered.html.index(page_start))
         self.assertNotIn('src="/static/app_storage_view_tiles.js', rendered.html)
+        self.assertEqual(rendered.html.count(history_helpers_block), 1)
+        self.assertLess(rendered.html.index(history_helpers_block), rendered.html.index(page_start))
+        self.assertNotIn('src="/static/app_history_view_helpers.js', rendered.html)
         self.assertEqual(rendered.html.count(formatter_block), 1)
         self.assertEqual(rendered.html.count(page_start), 1)
         self.assertLess(rendered.html.index(formatter_block), rendered.html.index(page_start))
@@ -961,7 +965,8 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(reads, {"style.css": 1, "app.js": 1, "app_smart_formatters.js": 1,
-                                 "app_storage_view_tiles.js": 1, "hyper-m2-gen3-card.png": 1})
+                                 "app_storage_view_tiles.js": 1, "app_history_view_helpers.js": 1,
+                                 "hyper-m2-gen3-card.png": 1})
 
     async def test_oversize_export_redacts_the_snapshot_once_across_passes(self) -> None:
         exporter = SnapshotExportService(
@@ -3356,8 +3361,11 @@ class HistoryResponseContractTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=response),
             ):
                 self.clear_caches()
-                with self.assertRaisesRegex(HistoryBackendResponseError, "malformed slot history"):
-                    await self.export(snapshot)
+                rendered = await self.export(snapshot)
+                self.assertFalse(rendered.history_available)
+                self.assertTrue(rendered.history_cache)
+                for history in rendered.history_cache.values():
+                    self.assertEqual((history["metrics"], history["events"]), ({}, []))
 
     async def test_partial_response_matches_scope_identity_and_marks_missing_slots_unavailable(self) -> None:
         scopes = [

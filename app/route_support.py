@@ -47,7 +47,7 @@ from app.models.domain import (
 )
 from app.perf import add_perf_metadata, perf_stage
 from app.script_json import register_script_json_filters
-from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, profile_selected
+from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, kubernetes_runtime, profile_selected
 from app.services.history_backend import HistoryBackendClient
 from app.services.inventory import (
     SYSTEM_RETENTION_MAX_ENCLOSURES,
@@ -440,6 +440,7 @@ async def _load_snapshot_export_source(
     stage_prefix: str,
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
+    notes: dict[int, str] | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
     if preview is not None:
         snapshot, note = await service.cached_export_inventory(enclosure_id, view_inputs=payload.include_storage_views)
@@ -485,6 +486,8 @@ async def _load_snapshot_export_source(
         for item in smart_summaries
     }
     if inventory_note is not None:
+        if notes is not None:
+            notes[id(snapshot)] = inventory_note
         # Not kept for reuse: the next export reads the refreshed view.
         return snapshot, smart_summary_cache
     _store_snapshot_export_source_cache_entry(
@@ -637,6 +640,7 @@ async def _load_live_enclosure_export_sources(
     stage_prefix: str,
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
+    notes: dict[int, str] | None = None,
 ) -> tuple[dict[str, InventorySnapshot] | None, dict[str, dict[str, dict[str, Any]]] | None]:
     selected_enclosure_ids = _selected_snapshot_export_enclosure_ids(
         payload=payload,
@@ -674,7 +678,7 @@ async def _load_live_enclosure_export_sources(
                     enclosure_id=selected_enclosure_id,
                     stage_prefix=stage_prefix,
                     settings=settings,
-                    preview=preview,
+                    preview=preview, notes=notes,
                 )
                 return selected_enclosure_id, next_snapshot, next_smart_summary_cache
 
@@ -695,7 +699,6 @@ async def _load_live_enclosure_export_sources(
     return snapshots_by_enclosure, smart_summaries_by_enclosure
 
 
-READ_ONLY_REASON = "This installation is read-only. The operator has disabled changes."
 READ_UI_SIGN_IN_REQUIRED_REASON = "Sign in to make changes."
 READ_UI_WRITE_POLICY_UNAVAILABLE_REASON = "Changes are disabled because the sign-in settings could not be read."
 
@@ -707,8 +710,6 @@ def build_read_ui_write_policy(auth_settings: Any | None) -> dict[str, object]:
     the operator signs in. Missing or unknown settings fail closed.
     """
 
-    if getattr(auth_settings, "ui_read_only", False) is True:
-        return {"enabled": False, "mode": "read_only", "reason": READ_ONLY_REASON}
     auth_mode = getattr(auth_settings, "auth_mode", None)
     if auth_mode == "basic":
         return {
@@ -757,8 +758,6 @@ def require_read_ui_basic_credentials(request: Request) -> None:
 
 
 def require_read_ui_mutation_authorization(request: Request) -> None:
-    if resolve_read_ui_write_policy(request)["mode"] == "read_only":
-        raise HTTPException(status_code=403, detail=READ_ONLY_REASON)
     auth_settings = request.app.state.operator_auth_settings
     if auth_settings.auth_mode == "network":
         # #779, #737: the Host-derived origin is only trusted for IPs, localhost and listed names.
@@ -876,15 +875,21 @@ def build_index_context(
         "admin_launch_url": admin_launch_url,
         "system_notice": system_notice,
         "admin_launch_stopped": admin_launch_stopped,
+        "admin_kubernetes": admin_launch_stopped and kubernetes_runtime(),
         "admin_profile_omitted": admin_launch_stopped and profile_selected("admin", settings.admin.service_url or "") is False,
         "write_policy": write_policy,
         "write_policy_json": json.dumps(write_policy),
     }
 
 
-def check_slot_bounds(slot: int, layout_slots: Collection[int]) -> None:
-    if slot < 0 or slot not in layout_slots:
-        raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
+def check_slot_bounds(
+    slot: int, layout_slots: Collection[int], service: Any, selected_enclosure_id: str | None,
+) -> None:
+    if slot >= 0 and slot in layout_slots:
+        return
+    # A bay the layout doesn't have is named by the number it would print (#2061).
+    number = slot if slot < 0 else int(service.printed_bay(slot, selected_enclosure_id, guess=True))
+    raise HTTPException(status_code=404, detail=f"Slot {number} is not part of this enclosure.")
 
 
 def snapshot_layout_slots(snapshot: Any) -> frozenset[int]:
@@ -953,6 +958,7 @@ async def readback_after_write(
     *,
     enclosure_id: str | None,
     force_refresh: bool | None,
+    reuse_sources: bool = False,
     fallback: Any | None,
     change: str,
 ) -> tuple[Any, str | None]:
@@ -964,6 +970,8 @@ async def readback_after_write(
     failed. Without such a view, answer a retryable 503 that says it was stored.
     """
     options: dict[str, Any] = {} if force_refresh is None else {"force_refresh": force_refresh}
+    if reuse_sources:
+        options["force_source_refresh"] = False
     try:
         snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
     except (SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable) as exc:
@@ -990,7 +998,8 @@ async def ensure_slot_bounds(
 ) -> None:
     if slot < 0:
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
-    check_slot_bounds(slot, await resolve_layout_slots(service, selected_enclosure_id))
+    layout_slots = await resolve_layout_slots(service, selected_enclosure_id)
+    check_slot_bounds(slot, layout_slots, service, selected_enclosure_id)
 
 
 async def resolve_read_layout_slots(
@@ -1017,7 +1026,7 @@ async def ensure_read_slot_bounds(
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
     layout_slots, layout_bounds = await resolve_read_layout_slots(service, selected_enclosure_id)
     if layout_slots is not None:
-        check_slot_bounds(slot, layout_slots)
+        check_slot_bounds(slot, layout_slots, service, selected_enclosure_id)
     return layout_bounds
 
 
@@ -1415,6 +1424,7 @@ def build_health_payload(
 
     unwritable = [str(problem) for problem in startup_problems]
     remote: list[str] = []
+    capability_note = None
     if snapshot is None:
         dependency_status = "unknown"
         last_updated = None
@@ -1436,8 +1446,17 @@ def build_health_payload(
         for name in ("ssh", "bmc"):
             status = snapshot.sources.get(name)
             if status is not None and status.enabled and not status.ok:
+                if (name == "ssh" and snapshot.selected_system_platform == "esxi"
+                        and status.required_ok is False and status.unavailable_reason == "storcli_missing"):
+                    capability_note = "ESXi bay map unavailable because StorCLI is not installed."
+                    continue
                 message = status.message or "no details recorded"
                 remote.append(f"{HEALTH_SOURCE_LABELS[name]} degraded: {message}")
+        # An incomplete refresh that no source above explains still degrades
+        # health, unless the host only lacks a tool such as StorCLI (#1941).
+        lacks_tool = any(getattr(status, "unavailable_reason", None) for status in snapshot.sources.values())
+        if snapshot.stale_notice and not remote and not lacks_tool:
+            remote.append(snapshot.stale_notice)
     remote.extend(str(problem) for problem in remote_problems if problem)
 
     problems = [*unwritable, *remote]
@@ -1449,7 +1468,7 @@ def build_health_payload(
         summary = remote[0] if len(remote) == 1 else f"{remote[0]} (and {len(remote) - 1} more)"
     else:
         status_text = "ok"
-        summary = HEALTH_SUMMARY_WAITING if snapshot is None else HEALTH_SUMMARY_ALL_OK
+        summary = HEALTH_SUMMARY_WAITING if snapshot is None else capability_note or HEALTH_SUMMARY_ALL_OK
     return {
         "status": status_text,
         "summary": summary,

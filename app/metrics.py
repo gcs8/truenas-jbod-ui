@@ -89,6 +89,12 @@ HISTORY_COLLECTOR_RUNNING = Gauge(
     labelnames=("service",),
     namespace=METRICS_NAMESPACE,
 )
+HISTORY_COLLECTOR_STANDBY = Gauge(
+    "history_collector_standby",
+    "Whether this copy leaves collecting to another copy on the same database.",
+    labelnames=("service",),
+    namespace=METRICS_NAMESPACE,
+)
 HISTORY_COLLECTION_SCHEDULE_OVERRUN_SECONDS = Gauge(
     "history_collection_schedule_overrun_seconds",
     "Seconds by which the latest background collection exceeded its configured interval.",
@@ -522,6 +528,17 @@ def observe_history_collection_run(
     HISTORY_COLLECTION_DURATION_SECONDS.labels(service=service_name, result=normalized_result).observe(
         max(0.0, duration_seconds)
     )
+    set_history_collection_status(service_name, status)
+    if counts is not None:
+        HISTORY_TRACKED_SLOTS.labels(service=service_name).set(int(counts.get("tracked_slots") or 0))
+        HISTORY_EVENT_COUNT.labels(service=service_name).set(int(counts.get("event_count") or 0))
+        HISTORY_METRIC_SAMPLE_COUNT.labels(service=service_name).set(int(counts.get("metric_sample_count") or 0))
+
+
+def set_history_collection_status(service_name: str, status: dict[str, object]) -> None:
+    if not metrics_enabled():
+        return
+    HISTORY_COLLECTOR_STANDBY.labels(service=service_name).set(1 if status.get("collector_standby_notice") else 0)
     HISTORY_LAST_SCOPE_COUNT.labels(service=service_name).set(int(status.get("last_scope_count") or 0))
     HISTORY_LAST_ERROR.labels(service=service_name).set(1 if status.get("last_error") else 0)
     HISTORY_COLLECTION_INTERVAL_SECONDS.labels(service=service_name).set(
@@ -574,10 +591,6 @@ def observe_history_collection_run(
         service_name,
         status.get("last_backup_at"),
     )
-    if counts is not None:
-        HISTORY_TRACKED_SLOTS.labels(service=service_name).set(int(counts.get("tracked_slots") or 0))
-        HISTORY_EVENT_COUNT.labels(service=service_name).set(int(counts.get("event_count") or 0))
-        HISTORY_METRIC_SAMPLE_COUNT.labels(service=service_name).set(int(counts.get("metric_sample_count") or 0))
 
 
 def observe_history_retention_run(

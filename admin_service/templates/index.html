@@ -40,15 +40,9 @@
     </div>
   </header>
 
-  <div id="managed-config-notice" class="status-banner is-warning hidden" role="note">
-    Configuration is managed outside Admin. Ask the deployment operator to apply changes at the source.
-    Reload this page if management changes.
-  </div>
   <div id="admin-session-banner" class="status-banner hidden" role="alert" aria-live="assertive"></div>
 
-  <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">
-    Ready.
-  </div>
+  <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">Ready.</div>
 
   <section id="admin-configuration-warnings" class="status-banner is-error hidden" role="alert" aria-live="polite">
     <strong>Configuration warnings</strong>
@@ -94,7 +88,7 @@
       <p id="runtime-behavior-detail" class="subtle"></p>
       <div id="runtime-behavior-fields" class="runtime-behavior-grid"></div>
       <div class="button-row runtime-behavior-actions">
-        <button id="runtime-behavior-save-button" data-config-write class="button" type="button">Save timing</button>
+        <button id="runtime-behavior-save-button" class="button" type="button">Save timing</button>
         <button id="runtime-behavior-discard-button" class="button ghost" type="button">Discard changes</button>
         <p id="runtime-behavior-result" class="subtle action-note"></p>
       </div>
@@ -142,7 +136,7 @@
             <p class="subtle action-note field-span">Passphrases preserve all spaces. Encrypted exports with history use <code>.tar.zst.enc</code> (restores on this app version and later) or <code>.7z</code>; other encrypted exports use <code>.7z</code>.</p>
           </div>
 
-          <div class="toggle-group">
+          <div class="toggle-group hidden">
             <label class="toggle">
               <input id="backup-export-stop-toggle" type="checkbox">
               <span>Pause the main UI and history while exporting (usually not needed)</span>
@@ -202,7 +196,7 @@
               </p>
             </div>
 
-            <div class="toggle-group">
+            <div class="toggle-group hidden">
               <label class="toggle">
                 <input id="debug-export-stop-toggle" type="checkbox">
                 <span>Pause the main UI and history while exporting (usually not needed)</span>
@@ -224,6 +218,7 @@
 
         <div class="backup-column">
           <h3>Restore</h3>
+          <p id="backup-import-note" class="subtle action-note" hidden></p>
           <div class="import-picker">
             <input id="backup-import-file" type="file" accept=".7z,.zip,.tar.gz,.tgz,.tar.zst,.zst,.gz,.enc" class="hidden">
             <button id="backup-import-pick-button" class="button secondary" type="button">Choose backup file</button>
@@ -238,19 +233,19 @@
             <p class="subtle action-note field-span">Import inspects the archive and shows the observed encryption mode and counts. Confirm the archive before replacing local data. Passphrases preserve all spaces.</p>
           </div>
 
-          <div class="toggle-group">
+          <div id="backup-import-pause-controls" class="toggle-group">
             <label class="toggle">
-              <input id="backup-import-stop-toggle" data-config-write type="checkbox" checked>
-              <span>Pause the main UI and history while importing (recommended)</span>
+              <input id="backup-import-stop-toggle" type="checkbox" checked>
+              <span>Pause the main UI and History unless already stopped</span>
             </label>
             <label class="toggle">
-              <input id="backup-import-restart-toggle" data-config-write type="checkbox" checked>
+              <input id="backup-import-restart-toggle" type="checkbox" checked>
               <span>Start them again afterwards</span>
             </label>
           </div>
 
           <div class="button-row">
-            <button id="backup-import-button" data-config-write class="button danger" type="button">Restore from backup</button>
+            <button id="backup-import-button" class="button danger" type="button">Restore from backup</button>
           </div>
           <p id="backup-import-result" class="subtle action-note">
             Restoring replaces all current settings, mappings and history with the backup.
@@ -294,7 +289,7 @@
           <p class="eyebrow">Systems</p>
           <h2>Add or edit a system</h2>
           <p class="panel-copy">
-            <span data-local-config-help>Fill in the steps below and press Save.</span>
+            Fill in the steps below and press Save.
           </p>
         </div>
       </div>
@@ -342,6 +337,7 @@
               <span>Show this system first</span>
             </label>
             <p id="setup-platform-help" class="subtle"></p>
+            <p id="setup-pin-status" class="subtle action-note" role="status"></p>
             <div id="setup-platform-requirements" class="setup-requirements" aria-live="polite"></div>
           </section>
 
@@ -363,7 +359,7 @@
                 <span>Check the HTTPS certificate</span>
               </label>
               <p id="setup-verify-ssl-help" class="subtle action-note field-span proxmox-hide">
-                Recommended. If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.
+                Recommended. If your NAS uses a self-signed certificate, use 'Pin this certificate' below.
               </p>
               <label class="field field-span">
                 <span>Extra certificate file (PEM)</span>
@@ -452,13 +448,14 @@
                 <div>
                   <h3>Self-signed certificate?</h3>
                   <p class="subtle">
-                    Look at the certificate the server sends, then trust it.
+                    Compare the SHA-256 fingerprint on the box itself before trusting the certificate.
                   </p>
                 </div>
               </div>
               <div class="button-row">
                 <button id="setup-inspect-tls-button" class="button secondary small" type="button">Show certificate</button>
-                <button id="setup-trust-remote-tls-button" data-config-write class="button secondary small" type="button">Trust this server's certificate</button>
+                <button id="setup-trust-remote-tls-button" class="button secondary small" type="button">Pin this certificate</button>
+                <button id="setup-add-pinned-tls-button" class="button secondary small hidden" type="button">Add for other controller</button>
               </div>
               <div class="tls-trust-summary">
                 <span class="subtle">Trusted certificate</span>
@@ -486,7 +483,7 @@
                     <span id="setup-tls-ca-file-label" class="file-label">No file selected</span>
                   </div>
                   <div class="button-row">
-                    <button id="setup-tls-import-ca-button" data-config-write class="button secondary small" type="button">Import</button>
+                    <button id="setup-tls-import-ca-button" class="button secondary small" type="button">Import</button>
                   </div>
                   <p id="setup-tls-import-result" class="subtle action-note">
                     Import your own CA certificate if your NAS uses one.
@@ -518,7 +515,8 @@
             <div class="form-grid setup-ssh-body">
               <label class="field">
                 <span id="setup-ssh-host-label">SSH Host</span>
-                <input id="setup-ssh-host" data-ssh-field type="text" placeholder="Defaults to the same host">
+                <input id="setup-ssh-host" data-ssh-field type="text" placeholder="Defaults to the same host" aria-describedby="setup-ssh-host-bmc-warning">
+                <small id="setup-ssh-host-bmc-warning" class="subtle secret-reentry-note hidden" role="status"></small>
               </label>
               <label class="field">
                 <span>SSH User</span>
@@ -631,7 +629,7 @@
                     <span>Key name</span>
                     <input id="setup-generate-key-name" data-ssh-field type="text" placeholder="id_truenas_offsite">
                   </label>
-                  <button id="setup-generate-key-button" data-config-write class="button secondary small" data-ssh-field type="button">Create key</button>
+                  <button id="setup-generate-key-button" class="button secondary small" data-ssh-field type="button">Create key</button>
                 </div>
               </div>
 
@@ -707,15 +705,13 @@
               </p>
               <div class="button-row">
                 <button id="setup-preflight-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Check setup</button>
-                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" data-config-write class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
+                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
               </div>
               <p id="setup-bootstrap-key-problem" class="subtle action-note" role="status" hidden></p>
               <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
               <button id="setup-trust-host-key" class="button secondary hidden" type="button">Trust this host key</button>
               <button id="setup-replace-host-key" class="button danger hidden" type="button">Replace the saved host key</button>
-              <p id="setup-bootstrap-result" class="subtle action-note">
-                Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.
-              </p>
+              <p id="setup-bootstrap-result" class="subtle action-note">Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.</p>
               <div id="setup-bootstrap-sudoers-panel" class="sudoers-preview-panel">
                 <div class="preview-card-header">
                   <h4>Permission preview</h4>
@@ -897,12 +893,13 @@
                     </label>
                     <label class="field field-span" data-storage-view-field="slot_labels">
                       <span>Bay names</span>
-                      <textarea id="setup-storage-view-slot-labels" rows="3" placeholder="0=M2-1&#10;1=M2-2"></textarea>
+                      <textarea id="setup-storage-view-slot-labels" rows="3" placeholder="1=M2-1&#10;2=M2-2"></textarea>
                     </label>
                     <label class="field field-span" data-storage-view-field="slot_sizes">
                       <span>M.2 sizes</span>
-                      <textarea id="setup-storage-view-slot-sizes" rows="3" placeholder="0=2280&#10;1=22110"></textarea>
+                      <textarea id="setup-storage-view-slot-sizes" rows="3" placeholder="1=2280&#10;2=22110"></textarea>
                     </label>
+                    <p id="setup-storage-view-bays-note" class="subtle action-note field-span hidden" role="status"></p>
                   </div>
                   <div class="storage-view-candidate-panel">
                     <div class="preview-card-header">
@@ -939,10 +936,10 @@
           </section>
 
           <div class="button-row">
-            <button id="setup-create-button" data-config-write class="button" type="button">Save system</button>
+            <button id="setup-create-button" class="button" type="button">Save system</button>
           </div>
           <p id="setup-result" class="subtle action-note">
-            <span data-local-config-help>Saved systems appear after the main UI next handles a page or API request.</span>
+            Saved systems appear after the main UI next handles a page or API request.
           </p>
         </div>
 
@@ -986,19 +983,19 @@
                 <span>Selected system</span>
                 <select id="existing-system-select"></select>
               </label>
-              <button id="existing-system-delete-button" data-config-write class="button danger small" type="button">Delete</button>
+              <button id="existing-system-delete-button" class="button danger small" type="button">Delete</button>
               <button id="existing-system-reset-button" class="button secondary small" type="button">New system</button>
             </div>
             <div class="toggle-group">
               <label class="toggle">
-                <input id="existing-system-delete-history-toggle" data-config-write type="checkbox">
+                <input id="existing-system-delete-history-toggle" type="checkbox">
                 <span id="existing-system-delete-history-label">Also delete its history</span>
               </label>
             </div>
             <p id="existing-system-help" class="subtle action-note"></p>
             <div id="existing-system-summary" class="profile-preview-meta"></div>
             <div class="button-row compact-button-row">
-              <button id="setup-create-demo-button" data-config-write class="button secondary small" type="button">Add a sample system (fake data)</button>
+              <button id="setup-create-demo-button" class="button secondary small" type="button">Add a sample system (fake data)</button>
             </div>
           </section>
         </aside>
@@ -1013,8 +1010,8 @@
           <p class="eyebrow">Backup</p>
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
-            Copies this server keeps, here and on remote targets. <span data-local-config-help>Restore one without uploading it.</span>
-            The list shows the scheduler's settings. <span data-local-config-help>The editor saves to Admin's <code>config.yaml</code>.</span>
+            Copies this server keeps, here and on remote targets.
+            The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
             Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
           </p>
@@ -1035,11 +1032,9 @@
       <h3>Space used</h3>
       <div id="backup-library-storage" class="backup-library-section"></div>
 
+      <p id="backup-library-restore-note" class="subtle action-note"></p>
       <div id="backup-library-artifacts" class="backup-library-artifacts"></div>
 
-      <p class="subtle action-note">
-        Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.
-      </p>
       <dialog id="backup-library-dialog" class="backup-dialog" aria-modal="true"></dialog>
     </section>
 
@@ -1076,8 +1071,8 @@
             <div class="button-row compact-button-row">
               <button id="profile-builder-load-button" class="button secondary small" type="button">Load selected</button>
               <button id="profile-builder-reset-button" class="button secondary small" type="button">Reset</button>
-              <button id="profile-builder-save-button" data-config-write class="button secondary small" type="button">Save layout</button>
-              <button id="profile-builder-delete-button" data-config-write class="button danger small" type="button">Delete layout</button>
+              <button id="profile-builder-save-button" class="button secondary small" type="button">Save layout</button>
+              <button id="profile-builder-delete-button" class="button danger small" type="button">Delete layout</button>
             </div>
             <div class="form-grid">
               <label class="field">
@@ -1154,6 +1149,10 @@
                   <option value="custom-layout">Type the bay numbers</option>
                 </select>
               </label>
+              <label class="field">
+                <span>First bay number</span>
+                <input id="profile-builder-slot-number-base" type="number" step="1">
+              </label>
               <label class="field field-span">
                 <span>Row groups</span>
                 <input id="profile-builder-row-groups" type="text" placeholder="Optional, for example 12,12 or 6,6,3">
@@ -1170,6 +1169,7 @@
                   Type the bay numbers as they appear on the chassis, top row first. Use <code>--</code> for an empty spot.
                 </p>
               </label>
+              <p id="profile-builder-layout-note" class="subtle action-note field-span hidden" role="status"></p>
             </div>
             <p id="profile-builder-result" class="subtle action-note">
               Pick a layout on the left, change it, then save.
@@ -1189,6 +1189,16 @@
         <div id="profile-builder-preview-meta" class="profile-preview-meta"></div>
       </section>
     </section>
+    <dialog id="backup-unpaused-restore-dialog" class="backup-dialog" aria-modal="true" aria-labelledby="backup-unpaused-restore-title">
+      <h2 id="backup-unpaused-restore-title">Restore without pausing services</h2>
+      <div class="backup-dialog-body">
+        <p id="backup-unpaused-restore-risk">Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.</p>
+      </div>
+      <div class="button-row backup-dialog-actions">
+        <button id="backup-unpaused-restore-confirm" class="button danger" type="button">Restore anyway</button>
+        <button id="backup-unpaused-restore-cancel" class="button ghost" type="button">Cancel</button>
+      </div>
+    </dialog>
   </main>
 </div>
 

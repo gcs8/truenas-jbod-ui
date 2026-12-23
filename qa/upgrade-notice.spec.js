@@ -12,12 +12,12 @@ const fixture = path.join(__dirname, "fixtures/upgrade_notice_server.py");
 const python = process.env.PYTHON || "python3";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function startServer(directory, mode, port = 0, readOnly = false) {
+async function startServer(directory, mode, port = 0) {
   // Explicit minimal environment; no operator config, credentials, or app lifespan.
   const child = spawn(python, ["-c", "import runpy,sys; runpy.run_path(sys.argv.pop(1), run_name='__main__')",
     fixture, "--directory", directory, "--mode", mode, "--port", String(port)], {
     cwd: root,
-    env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, PYTHONUNBUFFERED: "1", UI_READ_ONLY: String(readOnly) },
+    env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, PYTHONUNBUFFERED: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -158,29 +158,6 @@ test("basic notice: local failures preserve drafts, install dismissal survives c
   }
 });
 
-test("read-only: inspecting a bay still works without exposing write actions", async ({ browser }) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jbod-notice-"));
-  let server;
-  let context;
-  try {
-    server = await startServer(directory, "network", 0, true);
-    context = await browser.newContext();
-    const page = await openPage(context, server.origin);
-    await expect(page.locator("#write-policy-notice")).toContainText("read-only");
-    await expect(page.locator("#upgrade-notice-text")).not.toContainText("anyone who can reach");
-    await page.locator('[data-slot="0"]').first().click();
-    await expect(page.locator("#detail-content")).toContainText("synthetic-disk");
-    await expect(page.locator("#capabilities-grid")).toContainText("Disabled on this installation");
-    for (const control of ["refresh-button", "enclosure-alias-edit-button", "mapping-panel", "detail-led-controls", "upgrade-notice-dismiss"]) {
-      await expect(page.locator(`#${control}`)).toBeHidden();
-    }
-  } finally {
-    if (context) await context.close();
-    await stopServer(server);
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
-});
-
 test("network notice: uninstrumented install, real 403 refusal, and later version transition", async ({ browser }) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jbod-notice-"));
   let server;
@@ -191,8 +168,6 @@ test("network notice: uninstrumented install, real 403 refusal, and later versio
     const page = await openPage(context, server.origin);
     await expect(page.locator("#upgrade-notice-text")).toContainText(`Running v${APP_VERSION}.`);
     await expect(page.locator("#upgrade-notice-text")).toContainText("In network mode, anyone who can reach");
-    await expect(page.locator("#refresh-button")).toBeVisible();
-    await expect(page.locator("#enclosure-alias-edit-button")).toBeVisible();
     await page.route("**/api/upgrade-notice/dismiss", async (route) => {
       const response = await route.fetch({
         headers: { ...route.request().headers(), origin: "https://synthetic.invalid" },

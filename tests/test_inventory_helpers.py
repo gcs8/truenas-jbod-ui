@@ -330,14 +330,14 @@ class InventoryHelpersTests(unittest.TestCase):
                     warnings,
                     MagicMock(),
                     None,
-                    3,
+                    "03",
                     target_by_platform[platform],
                 )
                 self.assertEqual(warnings, [expected])
 
         warnings = []
-        inventory_module._warn_unmatched_mapping(warnings, None, None, 3, "disk")
-        inventory_module._warn_unmatched_mapping(warnings, MagicMock(), MagicMock(), 3, "disk")
+        inventory_module._warn_unmatched_mapping(warnings, None, None, "03", "disk")
+        inventory_module._warn_unmatched_mapping(warnings, MagicMock(), MagicMock(), "03", "disk")
         self.assertEqual(warnings, [])
 
     def test_index_disk_records_matches_core_and_scale_lookup_shapes(self) -> None:
@@ -736,6 +736,13 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(storage_view_slot_label(storage_view, 0, selected_profile=profile(1)), "01")
         self.assertEqual(storage_view_slot_label(storage_view, 41, selected_profile=profile(1)), "42")
         self.assertEqual(storage_view_slot_label(storage_view, 0, selected_profile=profile(None)), "00")
+        # A layout without its own base prints the site-wide one, as live bays do.
+        self.assertEqual(
+            storage_view_slot_label(storage_view, 0, selected_profile=profile(None), default_slot_number_base=1), "01"
+        )
+        self.assertEqual(
+            storage_view_slot_label(storage_view, 0, selected_profile=profile(0), default_slot_number_base=1), "00"
+        )
         self.assertEqual(storage_view_slot_label(storage_view, 7, selected_profile=profile(0)), "07")
 
     def test_ordered_storage_view_candidates_do_not_mutate_shared_payloads(self) -> None:

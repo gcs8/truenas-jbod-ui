@@ -205,6 +205,7 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "last_backup_error_kind",
     "collector_starting",
     "retention_consecutive_failures",
+    "collector_standby_notice",
 )
 SLOT_HISTORY_METRIC_LIMITS: dict[str, int] = {
     "temperature_c": 96,
@@ -340,6 +341,7 @@ async def _execute_history_plan(plan: HistoryReadPlan) -> tuple[list[dict[str, o
             slots=list(scope.slots),
             event_limit=plan.event_limit,
             since=plan.since,
+            now=plan.accepted_at,
             metric_limits=dict(plan.metric_limits),
         )
         returned_rows += count_history_rows(histories.values())
@@ -724,7 +726,7 @@ async def healthz() -> JSONResponse:
         degraded_reason = degraded_reason or SEGMENT_CATALOG_UNREADABLE_REASON
     payload = {
         "status": "degraded" if degraded_reason else "ok",
-        "detail": degraded_reason,
+        "detail": degraded_reason or collector_status.get("collector_standby_notice"),
         "collector": collector_status,
         "database_size_bytes": database_size_bytes,
         # Informational only; it never changes status above (#864).
@@ -1031,11 +1033,13 @@ async def scopes_history_bundle(request: Request) -> Response:
         budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
         return bounded_history_json_response({"scopes": scope_payloads, "budget": budget})
 
-    # Execution failures are storage/server failures, never document admission.
+    # Other execution failures are storage/server failures, never document admission.
     try:
         return await _execute_admitted_history_plan(plan, render)
     except HistoryReadBusy:
         return _history_read_busy_response()
+    except (HistoryRequestShapeError, HistoryBudgetExceeded) as exc:
+        return _history_error_response(exc)
 
 
 def collector_state_label(status: dict[str, object]) -> str:
@@ -1166,6 +1170,9 @@ def dashboard_activity_labels(status: dict[str, object]) -> tuple[str, str]:
             "History background collection is backed off for "
             f"{format_duration(backoff_seconds)} after repeated failures.",
         )
+    standby_notice = status.get("collector_standby_notice")
+    if isinstance(standby_notice, str) and standby_notice:
+        return current_collection, standby_notice
     return current_collection, ""
 
 

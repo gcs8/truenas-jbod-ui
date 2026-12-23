@@ -200,8 +200,8 @@ test("loading a saved system paints the storage-view panel once, not four times"
       renderStorageViewPreview: stub("renderStorageViewPreview"),
       renderStorageViewCandidates: stub("renderStorageViewCandidates"),
       renderProfileOptions: stub("renderProfileOptions"),
-      setRedactedSecretField: stub("setRedactedSecretField"),
-      savedSecretConfigured: () => false,
+      redactSecretFields: stub("redactSecretFields"),
+      clearTlsInspection: stub("clearTlsInspection"),
       recommendedSshUserForPlatform: () => "jbodmap",
       loadSshCommandState: stub("loadSshCommandState"),
       syncTlsTrustStatus: stub("syncTlsTrustStatus"),
@@ -686,8 +686,10 @@ test("syncSshFields looks the SSH fields up once and toggles them on every call"
     maybeLoadRecommendedSshUser() {},
     syncPlatformSpecificSetupFields() {},
     syncBootstrapFields() {},
+    syncBootstrapHost() {},
     syncEsxiHostPrepFields() {},
     syncKeyMode() {},
+    syncSshHostBmcWarning() {},
   });
 
   functions.syncSshFields();

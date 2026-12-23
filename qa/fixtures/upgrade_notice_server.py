@@ -15,7 +15,6 @@ from app.config import AppConfig, PathConfig, Settings
 from app.models.domain import (
     EnclosureOption, InventorySnapshot, SlotView, StorageViewRuntimePayload, SystemOption,
 )
-from app.read_ui_auth_config import load_read_ui_auth_settings
 from app.services import upgrade_notice
 from tests.test_read_ui_auth import build_app
 
@@ -38,7 +37,7 @@ def main() -> None:
     )
     snapshot = InventorySnapshot(
         slots=[SlotView(slot=0, slot_label="00", row_index=0, column_index=0,
-                        present=True, state="healthy", led_supported=True, device_name="synthetic-disk", enclosure_id="synthetic-shelf")],
+                        present=True, device_name="synthetic-disk", enclosure_id="synthetic-shelf")],
         layout_rows=[[0]], layout_slot_count=1, layout_columns=1,
         refresh_interval_seconds=3600,
         selected_system_id="synthetic-system", selected_system_label="Synthetic system",
@@ -59,8 +58,6 @@ def main() -> None:
             return runtime
 
     app = build_app(auth_mode=args.mode, public_origin=origin)
-    if args.mode == "network":
-        app.state.operator_auth_settings = load_read_ui_auth_settings()
     # The index handler looks these up in app.routes at call time.
     app_routes.get_settings = lambda: settings
     app_routes.get_inventory_registry = lambda: SimpleNamespace(get_service=lambda _id: Service())

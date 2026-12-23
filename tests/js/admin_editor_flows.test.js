@@ -229,6 +229,7 @@ test("setup collection preserves saved SSH secrets and configured timeout", () =
   const state = { loadedSystemId: "saved-esxi", storageViews: [] };
   const bindings = {
     PRESERVE_SECRET_SENTINEL,
+    draftViewOrder: () => [],
     collectSshCommandUpdate: () => ({
       ssh_commands: [],
       ssh_commands_action: "preserve",
@@ -305,6 +306,7 @@ test("a clone sends its source system id whatever happens to the SSH commands", 
       ["collectSetupPayload"],
       {
         PRESERVE_SECRET_SENTINEL,
+        draftViewOrder: () => [],
         collectSshCommandUpdate: () => ({ ...sshUpdate }),
         collectTlsServerName: () => null,
         currentQuantastorHaNodes: () => [],
@@ -748,6 +750,7 @@ function collectPayloadFor(state, fieldOverrides = {}) {
     ["collectSetupPayload"],
     {
       PRESERVE_SECRET_SENTINEL,
+      draftViewOrder: () => [],
       collectSshCommandUpdate: () => ({ ssh_commands: [], ssh_commands_action: "default" }),
       collectTlsServerName: () => null,
       currentQuantastorHaNodes: () => [],
@@ -982,6 +985,7 @@ function profileBuilderHarness(values) {
         "currentBuilderOrdering", "resolveBuilderDraftLayout", "readProfileBuilderDraft",
         "builderDraftUsesSourceLayout", "renderProfileBuilder", "profileReferenceCount",
         "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
+        "firstBayNumber", "firstBayOf", "builderFirstBay", "padBay", "keptBuilderLayout", "existingBuilderLayout",
       ),
     ],
     ["renderProfileBuilder", "saveCustomProfile"],

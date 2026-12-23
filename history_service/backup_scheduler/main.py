@@ -99,7 +99,12 @@ def build_scheduler(policy: BackupPolicy) -> Any:
     history_settings = get_history_settings()
     backup_service = SystemBackupService(
         history_settings,
-        HistoryStore(history_settings.sqlite_path, segment_catalog_path=history_settings.segment_catalog_path),
+        HistoryStore(
+            history_settings.sqlite_path,
+            recover_unreadable_database=False,
+            segment_catalog_path=history_settings.segment_catalog_path,
+            initialize=False,
+        ),
     )
     config_path = os.getenv("APP_CONFIG_PATH") or "/app/config/config.yaml"
     layout = _derive_runtime_layout_paths(config_path)

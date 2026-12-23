@@ -13,7 +13,22 @@
     readErrorCountLabel, writeErrorCountLabel, formatMediaErrorsValue, formatPredictiveErrorsValue,
     formatNonMediumErrorsValue, formatUnsafeShutdownsValue, formatHardwareResetsValue, formatInterfaceCrcErrorsValue,
     formatSmartHealthStatusValue, nullableMetricNumber,
+    formatAttachedSasAddressValue, formatLinkRateValue, formatNamespaceNguidValue, formatNamespaceEui64Value,
+    formatFirmwareValue, formatProtocolVersionValue, formatWarningTemperatureValue, formatCriticalTemperatureValue,
+    appendSmartTooltipMetrics,
   } = window.AppSmartFormatters;
+  // Pure History sorting, windowing, counter-summary, rate and chart-geometry helpers
+  // are defined in app_history_view_helpers.js, loaded before this script.
+  const {
+    historyEventTypeLabel, formatHistoryScalar, formatHistoryMetricValue, sampleTimestampMs,
+    sortHistorySamplesAscending, formatHistoryWindowLabel, formatHistoryWindowDescription,
+    historyWindowCutoffMs, filterHistorySamplesToWindow, sortHistoryEventsDescending,
+    filterHistoryEventsToWindow, collectHistoryTimestamps, isHistoryCounterScaleDiscontinuity,
+    hasHistoryCounterScaleDiscontinuity, summarizeHistoryCounterChanges, computeHistoryCounterAverage,
+    formatHistoryWindowDelta, formatHistoryAverage, formatHistoryRateValue, historyMetricCard,
+    buildHistorySummary, buildHistoryChartScale, buildHistoryRateSamples, buildHistoryChartPoints,
+    buildHistoryPointHoverMarkup,
+  } = window.createHistoryViewHelpers({ formatMetricBytes, nullableMetricNumber, escapeHtml, formatTimestamp });
   const bootstrap = window.APP_BOOTSTRAP || {};
   const supportedRefreshIntervals = [15, 30, 60, 300];
   const bootstrapRefreshInterval = Number(bootstrap.refreshIntervalSeconds) > 0 ? Number(bootstrap.refreshIntervalSeconds) : 30;
@@ -102,8 +117,6 @@
   const preloadedSnapshotSmartSummaries = bootstrap.preloadedSnapshotSmartSummaries || {};
   const preloadedStorageViewSmartSummaries = bootstrap.preloadedStorageViewSmartSummaries || {};
   const preloadedHistorySummary = bootstrap.preloadedHistorySummary || { counts: {}, collector: {} };
-  const availableSetupProfiles = Array.isArray(bootstrap.availableSetupProfiles) ? bootstrap.availableSetupProfiles : [];
-  const setupPlatformDefaults = bootstrap.setupPlatformDefaults || {};
   const snapshotHistoryAvailable = Boolean(bootstrap.historyConfigured);
   const initialSelection = resolveInitialSnapshotSelection(
     bootstrap,
@@ -123,6 +136,9 @@
     storageViewsRuntime: bootstrap.storageViewsRuntime || { system_id: bootstrap.snapshot?.selected_system_id || null, views: [] },
     selectedStorageViewRuntimeId: initialStorageViewId,
     storageViewsRuntimeLoading: false,
+    storageViewsOutdated: false,
+    mappingReadback: null,
+    mappingFocus: null,
     layoutRows: bootstrap.layoutRows || [],
     selectedSlot: initialSelectedSlot,
     hoveredSlot: null,
@@ -160,6 +176,7 @@
     preloadedSnapshotSmartSummaries,
     preloadedStorageViewSmartSummaries,
     smartSummaryGeneration: 0,
+    smartReadController: new AbortController(),
     detailSmartRetry: null,
     smartPrefetchToken: 0,
     smartPrefetchTimerId: null,
@@ -306,11 +323,13 @@
   const sasFabricInspectorTitle = document.getElementById("sas-fabric-inspector-title");
   const sasFabricInspectorBody = document.getElementById("sas-fabric-inspector-body");
   const chassisShell = document.getElementById("chassis-shell");
+  const slotScrollHint = document.getElementById("slot-scroll-hint");
   const slotTooltipEl = document.getElementById("slot-tooltip");
   const detailEmpty = document.getElementById("detail-empty");
   const detailContent = document.getElementById("detail-content");
   const detailSecondary = document.getElementById("detail-secondary");
   const detailLedControls = document.getElementById("detail-led-controls");
+  const detailLightNotice = document.getElementById("detail-light-notice");
   const diskInventorySyncControls = document.getElementById("disk-inventory-sync-controls");
   const searchClearButton = document.getElementById("search-clear");
   const searchSummary = document.getElementById("search-summary");
@@ -417,7 +436,6 @@
   const historyMetricGrid = document.getElementById("history-metric-grid");
   const historyTemperatureLabel = document.getElementById("history-temperature-label");
   const historyIoLabel = document.getElementById("history-io-label");
-  const historyIoModeToggle = document.getElementById("history-io-mode-toggle");
   const historyIoModeButtons = Array.from(document.querySelectorAll("[data-history-io-mode]"));
   const historyTemperatureChart = document.getElementById("history-temperature-chart");
   const historyIoChart = document.getElementById("history-io-chart");
@@ -441,7 +459,8 @@
   }
 
   // A bay prints its server label, so a chassis counting from 1
-  // (slot_number_base, UniFi NVRs, #1068) reads the same on every tab.
+  // (slot_number_base, UniFi NVRs, #1068) reads the same on every tab. A bay
+  // without a row counts like the bays that have one, as in sas_fabric_view.js.
   function formatSlotLabel(slotNumber) {
     const number = Number(slotNumber);
     if (!Number.isInteger(number)) {
@@ -451,7 +470,8 @@
     if (/^\d+$/.test(label)) {
       return label;
     }
-    const base = Number(state.snapshot?.selected_profile?.slot_number_base);
+    const numbered = (state.snapshot?.slots || []).find((slot) => /^\d+$/.test(String(slot.slot_label ?? "")));
+    const base = numbered ? Number(numbered.slot_label) - numbered.slot : Number(state.snapshot?.selected_profile?.slot_number_base);
     return String(number + (Number.isInteger(base) ? base : 0)).padStart(2, "0");
   }
 
@@ -738,7 +758,7 @@
     buildNvmeRuntimeTileMarkup, buildSatadomRuntimeTileMarkup, isSatadomBootTemplate,
     buildEmbeddedBootMediaRuntimeTileMarkup, nvmeCarrierBoardLayout, nvmeCarrierSlotMetrics,
     storageViewRuntimeShortLabel, storageViewRuntimeSecondaryLabel, storageViewRuntimeTertiaryLabel,
-    chooseStateChipSpot,
+    chooseStateChipSpot, scrollTileIntoShell,
   } = window.createStorageViewTiles({ slotOccupancy, escapeHtml, stateLabel });
 
   function storageViewRuntimeMatchesFilter(slot) {
@@ -767,6 +787,11 @@
     return buildStorageViewTooltipLines(slot, selectedView, getStorageViewSmartSummaryEntry(selectedView, slot), heatmapContext).join("\n");
   }
 
+  // What tiles, details and counts say until a saved view is read again.
+  function withheldStorageViewText() {
+    return state.storageViewsRuntimeError ? "Storage view unavailable. Retry the refresh." : "Refreshing storage view...";
+  }
+
   function renderStorageViewGrid(selectedView, target = grid) {
     hideSlotTooltip();
     target.innerHTML = "";
@@ -775,6 +800,7 @@
     const peerContext = getSelectedPeerContext();
     const profile = buildViewProfile();
     const heatmapContext = buildHeatmapContext();
+    const runtimeStale = state.storageViewsOutdated;
     renderHeatmapControls(heatmapContext);
 
     if (selectedView.kind === "nvme_carrier") {
@@ -790,7 +816,7 @@
       const orderedSlots = slotLayout.flat().filter((slotValue) => Number.isInteger(slotValue));
 
       orderedSlots.forEach((slotValue, orderIndex) => {
-        const slot = slotsByIndex.get(Number(slotValue)) || {
+        let slot = slotsByIndex.get(Number(slotValue)) || {
           slot_index: Number(slotValue),
           slot_label: `Slot ${Number(slotValue) + 1}`,
           occupied: false,
@@ -798,6 +824,12 @@
           state: "unknown",
           slot_size: null,
         };
+        if (runtimeStale) {
+          slot = {
+            slot_index: slot.slot_index, slot_label: slot.slot_label, slot_size: slot.slot_size || null,
+            occupied: false, presence_known: false, state: "unknown",
+          };
+        }
         const visualState = slot.state === "matched" ? "healthy" : slot.state;
         const tile = document.createElement("button");
         tile.type = "button";
@@ -814,15 +846,15 @@
         tile.style.top = metrics.top;
         tile.style.width = metrics.width;
         tile.style.minHeight = metrics.minHeight;
-        if (!storageViewRuntimeMatchesFilter(slot)) {
+        if (runtimeStale ? Boolean(state.search) : !storageViewRuntimeMatchesFilter(slot)) {
           tile.classList.add("filtered-out");
         }
         if (state.selectedSlot === slot.slot_index) {
           tile.classList.add("selected");
         }
         tile.innerHTML = buildNvmeRuntimeTileMarkup(slot, selectedView);
-        applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
-        bayName(tile, buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
+        if (!runtimeStale) applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
+        bayName(tile, runtimeStale ? withheldStorageViewText() : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
         board.appendChild(tile);
       });
 
@@ -858,15 +890,16 @@
       };
       const visualState = slot.state === "matched" ? "healthy" : slot.state;
       const liveSlot = getLiveBackedStorageViewSlot(selectedView, slot);
+      const withheld = runtimeStale && !liveSlot;
       const tile = document.createElement("button");
       tile.type = "button";
       tile.className = liveSlot
         ? `slot-tile state-${liveSlot.state || "unknown"}`
-        : `slot-tile state-${visualState} storage-view-slot`;
+        : `slot-tile state-${withheld ? "unknown" : visualState} storage-view-slot`;
       if (selectedView.kind === "boot_devices") {
         tile.classList.add("storage-view-slot-boot");
       }
-      if (liveSlot ? !passesFilter(liveSlot) : !storageViewRuntimeMatchesFilter(slot)) {
+      if (liveSlot ? !passesFilter(liveSlot) : (withheld ? Boolean(state.search) : !storageViewRuntimeMatchesFilter(slot))) {
         tile.classList.add("filtered-out");
       }
       if (state.selectedSlot === slot.slot_index) {
@@ -888,8 +921,15 @@
       if (liveSlot) {
         tile.setAttribute("aria-describedby", "slot-tooltip");
       }
-      tile.innerHTML =
-        selectedView.kind === "boot_devices"
+      tile.innerHTML = withheld
+        ? `
+          <span class="slot-status-led" aria-hidden="true"></span>
+          <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
+          <span class="slot-device">${state.storageViewsRuntimeError ? "Unavailable" : "Updating..."}</span>
+          <span class="slot-pool"></span>
+          <span class="slot-tertiary"></span>
+          <span class="slot-latch" aria-hidden="true"></span>`
+        : selectedView.kind === "boot_devices"
           ? (isSatadomBootTemplate(selectedView)
             ? buildSatadomRuntimeTileMarkup(slot, selectedView)
             : buildEmbeddedBootMediaRuntimeTileMarkup(slot))
@@ -903,9 +943,9 @@
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
           `;
-      applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
+      if (!withheld) applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
       if (liveSlot) bayName(tile, slotAccessibleName(liveSlot), slotNameLead(liveSlot));
-      else bayName(tile, buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
+      else bayName(tile, withheld ? withheldStorageViewText() : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
       container.appendChild(tile);
     };
 
@@ -1095,7 +1135,6 @@
     const enclosure = getSelectedEnclosureOption();
     return Boolean(
       !state.snapshotMode
-      && state.writePolicy?.mode !== "read_only"
       && !state.selectedStorageViewRuntimeId
       && enclosure
       && enclosure.kind !== "virtual"
@@ -1814,17 +1853,20 @@
     return buildSelectionParams().toString() || "default";
   }
 
-  function resetSasFabricData() {
+  function resetSasFabricData(keepSelection = false) {
     state.sasFabric.loading = false;
     state.sasFabric.error = null;
     state.sasFabric.data = null;
     state.sasFabric.scopeKey = null;
     state.sasFabric.pendingScopeKey = null;
-    state.sasFabric.selectedTraceId = null;
-    state.sasFabric.selectedNodeId = null;
-    state.sasFabric.selectionCleared = false;
-    state.sasFabric.expandedSlotLists = {};
     state.sasFabric.requestToken += 1;
+    if (!keepSelection || (String(state.sasFabric.selectedTraceId).startsWith("bay:")
+      && sasFabricBayForViewSlot(state.selectedSlot) === null)) {
+      state.sasFabric.selectedTraceId = null;
+      state.sasFabric.selectedNodeId = null;
+      state.sasFabric.selectionCleared = false;
+      state.sasFabric.expandedSlotLists = {};
+    }
   }
 
   function sasFabricNodeMap(fabric = state.sasFabric.data) {
@@ -2016,7 +2058,9 @@
           ? storageView.backing_enclosure_id : null
       );
       if (typeof slotEnclosureId !== "string" || !slotEnclosureId.trim()) return null;
-      if (slotEnclosureId === enclosureId) matches.push(slot);
+      // A withheld slot's old link must not claim the disk now in that bay.
+      if (slotEnclosureId === enclosureId
+        && (!state.storageViewsOutdated || getLiveBackedStorageViewSlot(storageView, slot))) matches.push(slot);
     }
     if (matches.length !== 1) return null;
     const slotIndex = matches[0].slot_index;
@@ -2052,6 +2096,7 @@
     if (!slot) {
       return "";
     }
+    if (state.storageViewsOutdated) return "Storage view not yet verified.";
     if (!slot.device_name && slotOccupancy(slot) !== "present") {
       return slotOccupancy(slot) === "unknown" ? "Whether this slot holds a disk is not known." : "This slot is empty.";
     }
@@ -2758,7 +2803,7 @@
   }
 
   async function fetchSasFabric(force = false, quiet = true) {
-    if (state.snapshotMode || !sasFabricPanel) {
+    if (state.snapshotMode || state.mappingReadback || !sasFabricPanel) {
       return;
     }
     const scopeKey = sasFabricScopeKey();
@@ -2831,7 +2876,7 @@
   }
 
   function inventoryScopeMatchesSelection() {
-    return Boolean(state.snapshot
+    return Boolean(!state.mappingReadback && state.snapshot
       && state.snapshot.selected_system_id === state.selectedSystemId
       && (!state.selectedEnclosureId || state.snapshot.selected_enclosure_id === state.selectedEnclosureId));
   }
@@ -2859,11 +2904,9 @@
   }
 
   function mutationContextIsCurrent(context) {
-    return Boolean(context && context.scope === currentUiScopeKey()
+    return Boolean(context && isSelectedBay(context)
       && context.epoch === (state.latestRefreshToken || 0)
       && context.selectionEpoch === (state.selectionEpoch || 0)
-      && context.slot === state.selectedSlot
-      && context.view === (state.selectedStorageViewRuntimeId || "")
       && context.draft === (state.mappingDraftRevision || 0));
   }
 
@@ -2884,16 +2927,40 @@
     const runtimeUnavailable = Boolean(state.selectedStorageViewRuntimeId
       && (state.storageViewsRuntimeLoading || state.storageViewsRuntimeError));
     const unavailable = !matched || runtimeUnavailable;
+    if (unavailable && state.storageViewsOutdated && mappingForm?.contains(document.activeElement)) {
+      state.mappingFocus = { element: document.activeElement, scope: state.mappingFormScopeKey };
+    }
     for (const element of [grid, detailContent, detailSecondary, mappingForm]) {
       if (element) element.inert = unavailable;
+    }
+    // A committed write may have returned the pre-write snapshot. Leave the
+    // selectors and Refresh available, but not those bays or their counts.
+    const waiting = Boolean(state.mappingReadback);
+    if (!state.snapshotMode) {
+      document.querySelectorAll("main.content-grid, .mapping-health-panel, #inventory-evidence-disclosure")
+        .forEach((panel) => panel.classList.toggle("hidden", waiting));
+    }
+    if (waiting) {
+      detailSecondary?.classList.add("hidden");
+      detailHistoryPanel?.classList.add("hidden");
+      hideSlotTooltip();
+    }
+    if (!unavailable && state.mappingFocus) {
+      const { element, scope } = state.mappingFocus;
+      state.mappingFocus = null;
+      if (document.activeElement === document.body && state.mappingFormScopeKey === scope) {
+        element.focus({ preventScroll: true });
+      }
     }
     grid?.setAttribute("aria-busy", String(unavailable));
     const note = document.getElementById("inventory-scope-note");
     if (note) {
       note.classList.toggle("hidden", !unavailable);
-      note.textContent = !matched
+      note.textContent = waiting && state.mappingReadback.scope !== currentUiScopeKey()
+        ? "The bays are hidden until the new enclosure loads. Use Refresh to retry."
+        : state.mappingReadback?.warning || (!matched
         ? "Still showing the previous enclosure. Bay actions are off until the new one loads. Use Refresh to retry."
-        : "Previous storage view. Slot actions are unavailable until its refresh succeeds.";
+        : "Previous storage view. Slot actions are unavailable until its refresh succeeds.");
     }
     if (exportSnapshotButton) exportSnapshotButton.disabled = unavailable || state.export.running;
     if (mappingImportFile) mappingImportFile.disabled = !matched;
@@ -2975,9 +3042,19 @@
     return true;
   }
 
-  function applySnapshot(snapshot) {
+  // A new device name alone is not another disk (#525), nor is an unread bay.
+  function bayHoldsAnotherDisk(before, now) {
+    if (now && slotOccupancy(now) === "unknown") return false;
+    if (smartDiskIdentity(before) || smartDiskIdentity(now)) return !savedSmartIdentityMatchesLive(before, now);
+    return slotOccupancy(before) !== slotOccupancy(now) || (before?.device_name || "") !== (now?.device_name || "");
+  }
+
+  function applySnapshot(snapshot, mappingChanged = false) {
+    const replacingBays = Boolean(state.mappingReadback);
+    state.mappingReadback = null;
     rememberReusableSnapshot(snapshot);
-    const previousSmartKeys = (state.snapshot.slots || []).map(getSmartCacheKey).sort().join("\n");
+    const previousSlots = state.snapshot.slots || [];
+    const previousSmartKeys = previousSlots.map(getSmartCacheKey).sort().join("\n");
     const previousSmartScope = currentSmartPrefetchScopeKey();
     const nextSystemId = snapshot.selected_system_id || state.selectedSystemId;
     state.snapshot = snapshot;
@@ -2987,9 +3064,20 @@
     state.selectedSystemId = nextSystemId;
     state.selectedEnclosureId = snapshot.selected_enclosure_id || null;
     advanceSnapshotExportSourceGeneration();
-    if (previousSmartScope !== currentSmartPrefetchScopeKey()
+    const scopeChanged = previousSmartScope !== currentSmartPrefetchScopeKey();
+    if (mappingChanged || scopeChanged
       || previousSmartKeys !== (snapshot.slots || []).map(getSmartCacheKey).sort().join("\n")) {
       invalidateSmartRequests();
+    }
+    const disksChanged = scopeChanged || previousSlots.length !== (snapshot.slots || []).length
+      || previousSlots.some((slot) => bayHoldsAnotherDisk(slot, getSlotById(slot.slot)));
+    if (!state.snapshotMode && (mappingChanged || disksChanged || replacingBays)) {
+      if (mappingChanged) state.smartSummaries = {};
+      state.storageViewsOutdated = true;
+      state.storageViewsRuntimeRequestToken += 1;
+      state.storageViewsRuntimeError = null;
+      state.storageViewsRuntimeLoading = true;
+      resetSasFabricData(!disksChanged);
     }
     pruneSmartSummaryCache();
     if (state.selectedSlot !== null && !getSlotById(state.selectedSlot) && !getSelectedStorageViewRuntimeSlot(state.selectedSlot)) {
@@ -3037,6 +3125,18 @@
   function setStatus(message, tone = "info") {
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
+  }
+
+  function isSelectedBay({ scope, view, slot }) {
+    return scope === currentUiScopeKey() && view === (state.selectedStorageViewRuntimeId || "") && slot === state.selectedSlot;
+  }
+
+  // The notice below the light buttons. It belongs to one bay and is separate from the status line.
+  function showLightNotice(notice = state.lightNotice) {
+    state.lightNotice = notice && isSelectedBay(notice) ? notice : null;
+    if (!detailLightNotice) return;
+    setTextIfChanged(detailLightNotice, state.lightNotice?.text || "");
+    detailLightNotice.dataset.tone = state.lightNotice?.tone || "info";
   }
 
   function noteServerAppVersion(serverVersion) {
@@ -3344,12 +3444,6 @@
     if (!nextPolicy.publicOrigin) {
       nextPolicy.publicOrigin = retainedOrigin;
     }
-    if (nextPolicy.mode === "read_only" && state.writePolicy?.mode !== "read_only") {
-      if (upgradeNoticeText) upgradeNoticeText.textContent = `Running v${upgradeNoticeVersion()}.`;
-      for (const id of ["mapping-panel", "sas-fabric-refresh-button", "upgrade-notice-dismiss"]) {
-        document.getElementById(id)?.classList.add("hidden");
-      }
-    }
     state.writePolicy = nextPolicy;
     renderWritePolicyNotice();
     syncWritePolicyControls();
@@ -3383,7 +3477,6 @@
       return;
     }
     upgradeNotice.classList.toggle("hidden", state.snapshotMode);
-    if (state.writePolicy?.mode === "read_only") return;
     if (upgradeNoticeDismissedLocally() || upgradeNotice.dataset.dismissedLocally === "true") {
       // A server-rendered pending notice is not proof of install-wide dismissal.
       if (upgradeNoticeText) {
@@ -3531,6 +3624,7 @@
   }
 
   function refreshStatusMessage(force, reason) {
+    if (reason === "mapping-readback") return state.mappingReadback.warning;
     if (reason === "system-switch" || reason === "enclosure-switch") {
       return "Loading...";
     }
@@ -3541,7 +3635,7 @@
   }
 
   function shouldQueueIdentifyVerify() {
-    if (state.snapshotMode || !state.snapshot || state.writePolicy?.mode === "read_only") {
+    if (state.snapshotMode || !state.snapshot) {
       return false;
     }
     if (currentPlatform() !== "quantastor") {
@@ -3985,6 +4079,10 @@
   }
 
   function invalidateSmartRequests() {
+    if (state.smartReadController) {
+      state.smartReadController.abort();
+      state.smartReadController = new AbortController();
+    }
     state.smartPrefetchToken += 1;
     state.smartSummaryGeneration += 1;
     if (state.smartPrefetchTimerId) window.clearTimeout(state.smartPrefetchTimerId);
@@ -3998,6 +4096,7 @@
   }
 
   function smartSnapshotMatchesSelection() {
+    if (state.mappingReadback) return false;
     return (!state.selectedSystemId || state.selectedSystemId === state.snapshot.selected_system_id)
       && (!state.selectedEnclosureId || state.selectedEnclosureId === state.snapshot.selected_enclosure_id);
   }
@@ -4198,11 +4297,14 @@
   }
 
   function getStorageViewSmartCacheKey(view, slot) {
-    if (!smartSnapshotMatchesSelection()) return null;
+    if (state.storageViewsOutdated || !smartSnapshotMatchesSelection()) return null;
     if (Number.isInteger(slot.snapshot_slot) && !storageViewSlotIsManualOnly(slot)
       && (!view.backing_enclosure_id || view.backing_enclosure_id === state.snapshot.selected_enclosure_id)) {
       const liveSlot = getSlotById(slot.snapshot_slot);
       if (!savedSmartIdentityMatchesLive(slot, liveSlot)) return null;
+      // The same disk may already have a live read or a batch owner when the
+      // saved view catches up. Offline copies have separate preloaded data.
+      if (!state.snapshotMode && getLiveBackedStorageViewSlot(view, slot)) return getSmartCacheKey(liveSlot);
     }
     const systemPart = state.snapshot.selected_system_id || state.selectedSystemId || "system";
     const identity = smartDiskIdentity(slot);
@@ -4216,11 +4318,12 @@
     const liveEnclosureId = view.backing_enclosure_id || currentLiveEnclosureId();
     const usesLiveSlotHistory = Number.isInteger(slot.snapshot_slot) && !storageViewSlotIsManualOnly(slot)
       && storageViewSlotBayInEnclosure(slot, liveEnclosureId);
+    const identitySlot = (state.storageViewsOutdated && getLiveBackedStorageViewSlot(view, slot)) || slot;
     return {
       slot: usesLiveSlotHistory ? slot.snapshot_slot : slot.slot_index,
       slot_label: slot.slot_label,
-      device_name: slot.device_name || null,
-      serial: slot.serial || null,
+      device_name: identitySlot.device_name || null,
+      serial: identitySlot.serial || null,
       enclosure_id: usesLiveSlotHistory
         ? (liveEnclosureId || `${view.id}`)
         : `storage-view:${view.id}`,
@@ -4242,10 +4345,13 @@
   }
 
   function getSelectedHistoryTarget() {
+    if (state.mappingReadback) return null;
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
     if (selectedStorageView && storageViewSlot) {
+      if (state.storageViewsOutdated && !getLiveBackedStorageViewSlot(selectedStorageView, storageViewSlot)) return null;
+      if (selectedStorageView.source === "inventory_binding" && slotOccupancy(storageViewSlot) === "unknown") return null;
       const slot = buildStorageViewHistoryContextSlot(selectedStorageView, storageViewSlot);
       const params = storageViewHistoryParams(selectedStorageView);
       if (Number.isInteger(windowHours)) {
@@ -4263,8 +4369,7 @@
     if (!slot) {
       return null;
     }
-    const baseUrl = buildScopedUrl(`/api/slots/${slot.slot}/history`);
-    const url = new URL(baseUrl, window.location.origin);
+    const url = new URL(buildScopedUrl(`/api/slots/${slot.slot}/history`), window.location.origin);
     if (Number.isInteger(windowHours)) {
       url.searchParams.set("window_hours", String(windowHours));
     }
@@ -4342,7 +4447,10 @@
   // Each attempt gets its own native deadline: a hung read must not keep
   // ownership of its bay (#1161). Wall-clock steps do not end it early.
   function smartSummaryRequestSignal(timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
-    return AbortSignal.timeout(timeoutMs);
+    const deadline = AbortSignal.timeout(timeoutMs);
+    return state.smartReadController && AbortSignal.any
+      ? AbortSignal.any([deadline, state.smartReadController.signal])
+      : deadline;
   }
 
   function isSmartSummaryTimeout(error) {
@@ -4624,9 +4732,7 @@
         generation: state.smartSummaryGeneration,
       };
     }
-    if (state.hoveredSlot === slot.slot) {
-      refreshHoveredTooltip();
-    }
+    refreshHoveredTooltip();
     return Promise.resolve();
   }
 
@@ -4656,36 +4762,6 @@
       return null;
     }
     return slot.ssh_ses_targets.find((target) => target && (target.ssh_host || target.ses_device)) || null;
-  }
-
-  function formatAttachedSasAddressValue(slot, smartEntry) {
-    if (smartFieldNotRead(smartEntry, "attached_sas_address")) {
-      return "not read";
-    }
-    const formatted = formatHexIdentifier(
-      smartEntry?.data?.attached_sas_address || slot?.raw_status?.attached_sas_address
-    );
-    if (formatted && formatted !== "0x0") {
-      return formatted;
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
-  }
-
-  function formatLinkRateValue(smartEntry) {
-    const linkRate = smartEntry?.data?.negotiated_link_rate;
-    if (linkRate) {
-      return linkRate;
-    }
-    if (smartFieldNotRead(smartEntry, "negotiated_link_rate")) {
-      return "not read";
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
   }
 
   function formatSesHostValue(slot) {
@@ -4838,87 +4914,6 @@
     return events.map((row) => kvRow(`SATA PHY event 0x${row.id.toString(16).padStart(4, "0")}`,
       `${row.name || "Event name not reported"}: ${formatSataPhyCounter(row)}`)).join("")
       + kvRow("SATA counter scope", "Cumulative totals from smartctl disk-side SATA PHY event log. Not expander counters. No timestamps or change rate.");
-  }
-
-  function formatNamespaceIdentifierValue(value, smartEntry) {
-    if (value) {
-      return value;
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
-  }
-
-  function formatNamespaceNguidValue(smartEntry) {
-    return smartNotReadOr(smartEntry, ["namespace_nguid"],
-      formatNamespaceIdentifierValue(smartEntry?.data?.namespace_nguid, smartEntry));
-  }
-
-  function formatNamespaceEui64Value(slot, smartEntry) {
-    const namespaceEui64 = smartEntry?.data?.namespace_eui64;
-    const persistentId = slot?.gptid;
-    if (
-      namespaceEui64 &&
-      (!persistentId || namespaceEui64.toLowerCase() !== String(persistentId).toLowerCase())
-    ) {
-      return namespaceEui64;
-    }
-    if (smartFieldNotRead(smartEntry, "namespace_eui64")) {
-      return "not read";
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
-  }
-
-  function formatFirmwareValue(smartEntry) {
-    const firmwareVersion = smartEntry?.data?.firmware_version;
-    if (firmwareVersion) {
-      return firmwareVersion;
-    }
-    if (smartFieldNotRead(smartEntry, "firmware_version")) {
-      return "not read";
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
-  }
-
-  function formatProtocolVersionValue(smartEntry) {
-    const protocolVersion = smartEntry?.data?.protocol_version;
-    if (protocolVersion) {
-      return protocolVersion;
-    }
-    if (smartFieldNotRead(smartEntry, "protocol_version")) {
-      return "not read";
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
-  }
-
-  function formatThresholdTemperatureValue(value, smartEntry) {
-    if (Number.isInteger(value)) {
-      return `${value} C`;
-    }
-    if (smartEntry?.loading) {
-      return "Loading...";
-    }
-    return "n/a";
-  }
-
-  function formatWarningTemperatureValue(smartEntry) {
-    return smartNotReadOr(smartEntry, ["warning_temperature_c"],
-      formatThresholdTemperatureValue(smartEntry?.data?.warning_temperature_c, smartEntry));
-  }
-
-  function formatCriticalTemperatureValue(smartEntry) {
-    return smartNotReadOr(smartEntry, ["critical_temperature_c"],
-      formatThresholdTemperatureValue(smartEntry?.data?.critical_temperature_c, smartEntry));
   }
 
   function heatmapMetricDefinitions() {
@@ -5691,6 +5686,14 @@
 
   function heatmapStorageViewEntry(view, storageViewSlot) {
     const liveSlot = getLiveBackedStorageViewSlot(view, storageViewSlot);
+    if (!liveSlot && state.storageViewsOutdated) {
+      const index = storageViewSlot.slot_index;
+      return {
+        key: String(index),
+        slot: { slot: index, slot_label: storageViewSlot.slot_label, present: false, presence_known: false, state: "unknown" },
+        storageViewSlot: null, liveSlot: null, smartEntry: null, historyPayload: null,
+      };
+    }
     const historySlot = buildStorageViewHistoryContextSlot(view, storageViewSlot);
     const historyPayload = state.heatmap.histories[String(storageViewSlot.slot_index)] || (
       state.snapshotMode && historySlot
@@ -5708,7 +5711,7 @@
     return {
       key: String(storageViewSlot.slot_index),
       slot: slotLike,
-      storageViewSlot,
+      storageViewSlot: liveSlot && state.storageViewsOutdated ? null : storageViewSlot,
       liveSlot,
       smartEntry: getStorageViewSmartSummaryEntry(view, storageViewSlot) || (liveSlot ? getSmartSummaryEntry(liveSlot) : null),
       historyPayload,
@@ -6059,6 +6062,7 @@
   }
 
   function heatmapHistoryScopeRequest() {
+    if (state.mappingReadback || (state.selectedStorageViewRuntimeId && state.storageViewsOutdated)) return null;
     if (state.snapshotMode || !state.heatmap.enabled || !heatmapMetricNeedsHistory() || !isHistoryAvailable()) {
       return null;
     }
@@ -6260,6 +6264,7 @@
     }
     const legendBands = Boolean(heatmapContext.temperatureBands);
     heatmapLegend?.classList.toggle("heatmap-legend-banded", legendBands);
+    heatmapLegend?.classList.toggle("heatmap-legend-reversed", !legendBands && activeMetric.polarity === "low");
     renderHeatmapLegendBands(legendBands ? heatmapContext.bandSummary : null);
     if (heatmapLegendMin) {
       setTextIfChanged(heatmapLegendMin, Number.isFinite(heatmapContext.min) ? activeMetric.format(heatmapContext.min) : "Low");
@@ -6345,99 +6350,6 @@
     }
   }
 
-  function appendSmartTooltipMetrics(lines, slot, smartEntry) {
-    if (smartEntry?.loading) {
-      lines.push("SMART: loading...");
-      if (smartEntry.retryNote) lines.push(smartEntry.retryNote);
-      return;
-    }
-
-    const temperature = formatTemperatureValue(slot, smartEntry);
-    if (temperature !== "n/a") {
-      lines.push(`Temp: ${temperature}`);
-    }
-
-    const smartHealth = formatSmartHealthStatusValue(smartEntry);
-    if (smartHealth !== "n/a") {
-      lines.push(`SMART: ${smartHealth}`);
-    }
-
-    const powerOn = formatPowerOnValue(smartEntry);
-    if (powerOn !== "n/a" && powerOn !== "Unavailable") {
-      lines.push(`Power On: ${powerOn}`);
-    }
-
-    const endurance = formatEnduranceValue(smartEntry);
-    if (endurance !== "n/a") {
-      lines.push(`Wear: ${endurance}`);
-    }
-
-    const availableSpare = formatAvailableSpareValue(smartEntry);
-    if (availableSpare !== "n/a") {
-      lines.push(`Spare: ${availableSpare}`);
-    }
-
-    const bytesRead = formatBytesReadValue(smartEntry);
-    if (bytesRead !== "n/a") {
-      lines.push(`Reads: ${bytesRead}`);
-    }
-
-    const bytesWritten = formatBytesWrittenValue(smartEntry);
-    if (bytesWritten !== "n/a") {
-      lines.push(`Writes: ${bytesWritten}`);
-    }
-
-    const annualizedRead = formatAnnualizedReadValue(smartEntry);
-    if (annualizedRead !== "n/a") {
-      lines.push(`Annualized Read: ${annualizedRead}`);
-    }
-
-    const annualizedWrite = formatAnnualizedWriteValue(smartEntry);
-    if (annualizedWrite !== "n/a") {
-      lines.push(`Annualized Write: ${annualizedWrite}`);
-    }
-
-    const estimatedRemaining = formatEstimatedRemainingWriteValue(smartEntry);
-    if (estimatedRemaining !== "n/a") {
-      lines.push(`Est. TBW Left: ${estimatedRemaining}`);
-    }
-
-    const mediaErrors = formatMediaErrorsValue(smartEntry);
-    if (mediaErrors !== "n/a") {
-      lines.push(`Media Errors: ${mediaErrors}`);
-    }
-
-    const predictiveErrors = formatPredictiveErrorsValue(smartEntry);
-    if (predictiveErrors !== "n/a") {
-      lines.push(`Predictive Errors: ${predictiveErrors}`);
-    }
-
-    const transport = formatTransportValue(smartEntry);
-    if (transport !== "n/a") {
-      lines.push(`Transport: ${transport}`);
-    }
-
-    const protocolVersion = formatProtocolVersionValue(smartEntry);
-    if (protocolVersion !== "n/a") {
-      lines.push(`Protocol: ${protocolVersion}`);
-    }
-
-    const firmware = formatFirmwareValue(smartEntry);
-    if (firmware !== "n/a") {
-      lines.push(`Firmware: ${firmware}`);
-    }
-
-    const linkRate = formatLinkRateValue(smartEntry);
-    if (linkRate !== "n/a") {
-      lines.push(`Link Rate: ${linkRate}`);
-    }
-
-    const attachedSas = formatAttachedSasAddressValue(slot, smartEntry);
-    if (attachedSas !== "n/a") {
-      lines.push(`Attached SAS: ${attachedSas}`);
-    }
-  }
-
   function buildStorageViewTooltipLines(slot, selectedView, smartEntry, heatmapContext = null) {
     if (!slot) {
       return [];
@@ -6447,7 +6359,7 @@
       `${selectedView?.label || "Storage View"} • ${slot.slot_label}`,
       {
         present: slot.serial || slot.device_name || "Matched disk",
-        unknown: "Whether this slot holds a disk is not known.",
+        unknown: slot.description || "Whether this slot holds a disk is not known.",
       }[slotOccupancy(slot)] || "No live disk matched",
       slot.device_name ? `Device: ${slot.device_name}` : null,
       slot.serial ? `Serial: ${slot.serial}` : "Serial: n/a",
@@ -6483,7 +6395,7 @@
     return appendHeatmapTooltipLines(lines, slot.slot_index, heatmapContext);
   }
 
-  function buildTooltipLines(slot, smartEntry) {
+  function buildTooltipLines(slot, smartEntry, heatmapEntryKey = slot.slot) {
     const persistentIdText = slot.gptid ? `${persistentIdLabel(slot)}: ${slot.gptid}` : `${persistentIdLabel(slot)}: n/a`;
     const poolLabel = currentPlatform() === "linux" ? "Mount" : "Pool";
     const vdevLabel = currentPlatform() === "linux" ? "Array" : "Vdev";
@@ -6512,7 +6424,7 @@
       lines.push(`SES Flags: ${sesState}`);
     }
 
-    return appendHeatmapTooltipLines(lines, slot.slot);
+    return appendHeatmapTooltipLines(lines, heatmapEntryKey);
   }
 
   function slotNameLead(slot) {
@@ -6609,7 +6521,8 @@
         return !state.search;
       }
       const liveSlot = getLiveBackedStorageViewSlot(selectedView, storageViewSlot);
-      return liveSlot ? passesFilter(liveSlot) : storageViewRuntimeMatchesFilter(storageViewSlot);
+      if (liveSlot) return passesFilter(liveSlot);
+      return state.storageViewsOutdated ? !state.search : storageViewRuntimeMatchesFilter(storageViewSlot);
     }
     const liveSlot = getSlotById(slotNumber);
     return liveSlot ? passesFilter(liveSlot) : !state.search;
@@ -6662,7 +6575,7 @@
   }
 
   function refreshHoveredTooltip(anchorElement = null) {
-    if (state.hoveredSlot === null || !slotTooltipEl) {
+    if (state.mappingReadback || state.hoveredSlot === null || !slotTooltipEl) {
       return;
     }
     const selectedView = getSelectedStorageViewRuntime();
@@ -6675,8 +6588,18 @@
         hideSlotTooltip();
         return;
       }
-      const smartEntry = getStorageViewSmartSummaryEntry(selectedView, storageViewSlot);
-      lines = buildStorageViewTooltipLines(storageViewSlot, selectedView, smartEntry);
+      const liveSlot = state.storageViewsOutdated ? getLiveBackedStorageViewSlot(selectedView, storageViewSlot) : null;
+      if (!liveSlot && state.storageViewsOutdated) {
+        hideSlotTooltip();
+        return;
+      }
+      if (liveSlot) {
+        const smartEntry = getStorageViewSmartSummaryEntry(selectedView, storageViewSlot) || getSmartSummaryEntry(liveSlot);
+        lines = buildTooltipLines({ ...liveSlot, slot_label: storageViewSlot.slot_label || liveSlot.slot_label }, smartEntry, storageViewSlot.slot_index);
+      } else {
+        const smartEntry = getStorageViewSmartSummaryEntry(selectedView, storageViewSlot);
+        lines = buildStorageViewTooltipLines(storageViewSlot, selectedView, smartEntry);
+      }
     } else {
       const slot = getSlotById(state.hoveredSlot);
       if (!slot) {
@@ -6803,13 +6726,15 @@
     return Number.isInteger(liveSlot?.slot) ? liveSlot.slot : null;
   }
 
-  function refreshGridSelectionState() {
+  function refreshGridSelectionState({ scrollSelected = false } = {}) {
     const peerContext = getSelectedPeerContext();
     const fabricSlots = sasFabricSelectedSlotSet();
     const selectedStorageView = getSelectedStorageViewRuntime();
+    let selectedTile = null;
     grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
       const slotNumber = Number(tile.dataset.slot);
       const selected = state.selectedSlot === slotNumber;
+      if (selected) selectedTile = tile;
       tile.classList.toggle("selected", selected);
       tile.setAttribute("aria-pressed", selected ? "true" : "false");
 
@@ -6826,6 +6751,7 @@
         tile.classList.remove("peer-dimmed");
       }
     });
+    if (scrollSelected && selectedTile) scrollTileIntoShell(chassisShell, selectedTile);
     // Ring tiles change with the selection, and so does the set of chips to place.
     scheduleStateChipPlacement();
   }
@@ -6863,6 +6789,13 @@
 
   function requestDelegatedSlotSmartSummary(target) {
     if (target.view) {
+      const liveSlot = target.view.kind === "ses_enclosure" ? getLiveBackedStorageViewSlot(target.view, target.viewSlot) : null;
+      if (state.storageViewsOutdated) {
+        return liveSlot ? ensureSmartSummaryOnInteraction(liveSlot) : Promise.resolve();
+      }
+      if (liveSlot && !getStorageViewSmartCacheKey(target.view, target.viewSlot)) {
+        return ensureSmartSummaryOnInteraction(liveSlot);
+      }
       return ensureStorageViewSmartSummary(target.view, target.viewSlot);
     }
     return ensureSmartSummaryOnInteraction(target.liveSlot);
@@ -7014,6 +6947,7 @@
         return;
       }
       event.preventDefault();
+      scrollTileIntoShell(chassisShell, nextTile);
       nextTile.focus({ preventScroll: true });
     });
   }
@@ -7297,6 +7231,7 @@
       bays.push({ width: box.right - left - borders.right, height: box.bottom - top - borders.bottom, parts });
       tiles.push(tile);
     });
+    slotScrollHint?.classList.toggle("is-visible", bays.length > 0 && chassisShell.scrollWidth > chassisShell.clientWidth + 1);
     if (!bays.length) {
       delete chassisShell.dataset.chipSpot;
       delete chassisShell.dataset.chipSize;
@@ -7579,94 +7514,6 @@
     return state.history.configured && state.history.available;
   }
 
-  function historyEventTypeLabel(eventType) {
-    switch (eventType) {
-      case "slot_state_changed":
-        return "State Change";
-      case "slot_identity_changed":
-        return "Identity Change";
-      case "slot_topology_changed":
-        return "Topology Change";
-      case "slot_multipath_changed":
-        return "Multipath Change";
-      default:
-        return eventType || "History Event";
-    }
-  }
-
-  function formatHistoryScalar(value) {
-    if (value === null || value === undefined || value === "") {
-      return "n/a";
-    }
-    if (value === true) {
-      return "true";
-    }
-    if (value === false) {
-      return "false";
-    }
-    return String(value);
-  }
-
-  function formatHistoryMetricValue(metricName, value) {
-    const numericValue = nullableMetricNumber(value);
-    if (numericValue === null) {
-      return "n/a";
-    }
-    switch (metricName) {
-      case "temperature_c":
-        return `${numericValue} C`;
-      case "bytes_read":
-      case "bytes_written":
-        return numericValue === 0 ? "0 B" : formatMetricBytes(numericValue) || "n/a";
-      case "annualized_bytes_read":
-      case "annualized_bytes_written": {
-        const formatted = numericValue === 0 ? "0 B" : formatMetricBytes(numericValue);
-        return formatted ? `${formatted}/yr` : "n/a";
-      }
-      case "power_on_hours": {
-        const days = Math.floor(numericValue / 24);
-        return `${numericValue} hr (${days} d)`;
-      }
-      default:
-        return String(numericValue);
-    }
-  }
-
-  function sampleTimestampMs(sample) {
-    if (sample && typeof sample === "object") {
-      const cache = sampleTimestampMs._cache || (sampleTimestampMs._cache = new WeakMap());
-      if (cache.has(sample)) {
-        return cache.get(sample);
-      }
-      const raw = sample.observed_at;
-      const timestamp = typeof raw === "string" ? Date.parse(raw) : new Date(raw).getTime();
-      const result = Number.isFinite(timestamp) ? timestamp : null;
-      cache.set(sample, result);
-      return result;
-    }
-    const timestamp = new Date(sample?.observed_at).getTime();
-    return Number.isFinite(timestamp) ? timestamp : null;
-  }
-
-  function sortHistorySamplesAscending(samples) {
-    const source = samples || [];
-    const pairs = [];
-    for (let index = 0; index < source.length; index += 1) {
-      const sample = source[index];
-      if (!Number.isFinite(nullableMetricNumber(sample?.value))) {
-        continue;
-      }
-      const ts = sampleTimestampMs(sample);
-      pairs.push([sample, ts === null ? Number.NaN : ts]);
-    }
-    pairs.sort((left, right) => left[1] - right[1]);
-    const ordered = new Array(pairs.length);
-    for (let index = 0; index < pairs.length; index += 1) {
-      ordered[index] = pairs[index][0];
-    }
-    return ordered;
-  }
-
   function currentHistoryWindowHours() {
     return state.history.timeframeHours;
   }
@@ -7679,32 +7526,6 @@
       }
     }
     return Date.now();
-  }
-
-  function formatHistoryWindowLabel(windowHours) {
-    if (!Number.isFinite(Number(windowHours)) || Number(windowHours) <= 0) {
-      return "All";
-    }
-    const numericWindow = Number(windowHours);
-    if (numericWindow === 24) {
-      return "24h";
-    }
-    if (numericWindow < 24) {
-      return `${numericWindow}h`;
-    }
-    if (numericWindow === 24 * 365) {
-      return "1y";
-    }
-    if (numericWindow % 24 === 0) {
-      return `${numericWindow / 24}d`;
-    }
-    return `${numericWindow}h`;
-  }
-
-  function formatHistoryWindowDescription(windowHours) {
-    return Number.isFinite(Number(windowHours)) && Number(windowHours) > 0
-      ? formatHistoryWindowLabel(windowHours)
-      : "all history";
   }
 
   function formatArtifactSize(sizeBytes) {
@@ -8392,248 +8213,6 @@
     }
   }
 
-  function historyWindowCutoffMs(windowHours, referenceTimestampMs = Date.now()) {
-    if (!Number.isFinite(Number(windowHours)) || Number(windowHours) <= 0) {
-      return null;
-    }
-    return referenceTimestampMs - Number(windowHours) * 3600000;
-  }
-
-  function filterHistorySamplesToWindow(samples, windowHours, referenceTimestampMs = Date.now()) {
-    const ordered = sortHistorySamplesAscending(samples);
-    const cutoff = historyWindowCutoffMs(windowHours, referenceTimestampMs);
-    if (!ordered.length || cutoff === null) {
-      return ordered;
-    }
-    return ordered.filter((sample) => {
-      const timestamp = sampleTimestampMs(sample);
-      return Number.isFinite(timestamp) && timestamp >= cutoff;
-    });
-  }
-
-  function sortHistoryEventsDescending(events) {
-    return [...(events || [])].sort(
-      (left, right) => new Date(right?.observed_at).getTime() - new Date(left?.observed_at).getTime()
-    );
-  }
-
-  function filterHistoryEventsToWindow(events, windowHours, referenceTimestampMs = Date.now()) {
-    const ordered = sortHistoryEventsDescending(events);
-    const cutoff = historyWindowCutoffMs(windowHours, referenceTimestampMs);
-    if (!ordered.length || cutoff === null) {
-      return ordered;
-    }
-    return ordered.filter((event) => {
-      const timestamp = new Date(event?.observed_at).getTime();
-      return Number.isFinite(timestamp) && timestamp >= cutoff;
-    });
-  }
-
-  function collectHistoryTimestamps(payload) {
-    const timestamps = [];
-    (payload?.events || []).forEach((event) => {
-      if (event?.observed_at) {
-        timestamps.push(event.observed_at);
-      }
-    });
-    Object.values(payload?.metrics || {}).forEach((samples) => {
-      (samples || []).forEach((sample) => {
-        if (sample?.observed_at) {
-          timestamps.push(sample.observed_at);
-        }
-      });
-    });
-    return timestamps;
-  }
-
-  function isHistoryCounterScaleDiscontinuity(metricName, previousValue, currentValue) {
-    if (metricName !== "bytes_read" && metricName !== "bytes_written") {
-      return false;
-    }
-    if (!Number.isFinite(previousValue) || !Number.isFinite(currentValue) || previousValue <= 0 || currentValue < previousValue) {
-      return false;
-    }
-    return previousValue <= 1024 ** 3 && (currentValue / previousValue) >= 1024;
-  }
-
-  function hasHistoryCounterScaleDiscontinuity(metricName, samples, windowHours = null, referenceTimestampMs = Date.now()) {
-    const ordered = filterHistorySamplesToWindow(samples, windowHours, referenceTimestampMs);
-    if (ordered.length < 2) {
-      return false;
-    }
-
-    for (let index = 1; index < ordered.length; index += 1) {
-      const previousValue = Number(ordered[index - 1]?.value);
-      const currentValue = Number(ordered[index]?.value);
-      if (isHistoryCounterScaleDiscontinuity(metricName, previousValue, currentValue)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function summarizeHistoryCounterChanges(metricName, samples, windowHours = null, referenceTimestampMs = Date.now()) {
-    const ordered = filterHistorySamplesToWindow(samples, windowHours, referenceTimestampMs);
-    if (ordered.length < 2) {
-      return null;
-    }
-
-    let totalDelta = 0;
-    let totalHours = 0;
-    let segmentCount = 0;
-    for (let index = 1; index < ordered.length; index += 1) {
-      const previous = ordered[index - 1];
-      const current = ordered[index];
-      const previousValue = Number(previous?.value);
-      const currentValue = Number(current?.value);
-      const previousTimestamp = sampleTimestampMs(previous);
-      const currentTimestamp = sampleTimestampMs(current);
-      if (
-        !Number.isFinite(previousValue)
-        || !Number.isFinite(currentValue)
-        || currentValue < previousValue
-        || isHistoryCounterScaleDiscontinuity(metricName, previousValue, currentValue)
-        || !Number.isFinite(previousTimestamp)
-        || !Number.isFinite(currentTimestamp)
-        || currentTimestamp <= previousTimestamp
-      ) {
-        continue;
-      }
-      totalDelta += currentValue - previousValue;
-      totalHours += (currentTimestamp - previousTimestamp) / 3600000;
-      segmentCount += 1;
-    }
-
-    if (!segmentCount) {
-      return null;
-    }
-
-    return {
-      totalDelta,
-      totalHours,
-      segmentCount,
-    };
-  }
-
-  function computeHistoryCounterAverage(metricName, samples, windowHours = null, referenceTimestampMs = Date.now()) {
-    const summary = summarizeHistoryCounterChanges(metricName, samples, windowHours, referenceTimestampMs);
-    if (!summary || !(summary.totalHours > 0) || summary.totalDelta <= 0) {
-      return null;
-    }
-
-    return summary.totalDelta / summary.totalHours;
-  }
-
-  function formatHistoryWindowDelta(metricName, samples, windowHours = null, prefix = "Delta", referenceTimestampMs = Date.now()) {
-    const summary = summarizeHistoryCounterChanges(metricName, samples, windowHours, referenceTimestampMs);
-    if (!summary || summary.totalDelta < 0) {
-      return null;
-    }
-
-    const windowLabel = Number.isFinite(Number(windowHours)) && Number(windowHours) > 0
-      ? formatHistoryWindowLabel(windowHours)
-      : "";
-    const prefixLabel = `${prefix}${windowLabel ? ` ${windowLabel}` : ""}`;
-    if (metricName === "bytes_written" || metricName === "bytes_read") {
-      if (summary.totalDelta === 0) {
-        return `${prefixLabel} +0 B`;
-      }
-      const formatted = formatMetricBytes(summary.totalDelta);
-      return formatted ? `${prefixLabel} +${formatted}` : null;
-    }
-    return null;
-  }
-
-  function formatHistoryAverage(metricName, samples, windowHours = null, prefix = "Rate", referenceTimestampMs = Date.now()) {
-    const ratePerHour = computeHistoryCounterAverage(metricName, samples, windowHours, referenceTimestampMs);
-    if (!Number.isFinite(ratePerHour) || ratePerHour <= 0) {
-      return null;
-    }
-    if (metricName === "bytes_written" || metricName === "bytes_read") {
-      const formatted = formatMetricBytes(ratePerHour);
-      if (!formatted) {
-        return null;
-      }
-      const windowLabel = Number.isFinite(Number(windowHours)) && Number(windowHours) > 0
-        ? formatHistoryWindowLabel(windowHours)
-        : "";
-      return `${prefix}${windowLabel ? ` ${windowLabel}` : ""} +${formatted}/hr`;
-    }
-    return null;
-  }
-
-  function formatHistoryRateValue(value) {
-    const numericValue = nullableMetricNumber(value);
-    if (numericValue === null) {
-      return "n/a";
-    }
-    if (numericValue === 0) {
-      return "0 B/hr";
-    }
-    const formatted = formatMetricBytes(numericValue);
-    return formatted ? `${formatted}/hr` : "n/a";
-  }
-
-  function historyMetricCard(label, metricName, payload, windowHours, referenceTimestampMs = Date.now()) {
-    const allSamples = payload?.metrics?.[metricName] || [];
-    const filteredSamples = filterHistorySamplesToWindow(allSamples, windowHours, referenceTimestampMs);
-    const latestValue = filteredSamples.length ? filteredSamples[filteredSamples.length - 1].value : null;
-    const sampleCount = filteredSamples.length;
-    const totalCount = payload?.sample_counts?.[metricName] ?? allSamples.length;
-    const noteParts = [];
-    if (sampleCount > 0) {
-      if (windowHours === null) {
-        noteParts.push(`${sampleCount} stored sample${sampleCount === 1 ? "" : "s"}`);
-      } else {
-        noteParts.push(`${sampleCount} sample${sampleCount === 1 ? "" : "s"} in ${formatHistoryWindowLabel(windowHours)}`);
-      }
-    } else if (windowHours === null) {
-      noteParts.push("No stored samples yet");
-    } else {
-      noteParts.push(`No samples in ${formatHistoryWindowLabel(windowHours)}`);
-    }
-    if (windowHours !== null && totalCount > sampleCount) {
-      noteParts.push(`${totalCount} total stored`);
-    }
-    const windowDeltaLabel = formatHistoryWindowDelta(metricName, allSamples, windowHours, "Delta", referenceTimestampMs);
-    if (windowDeltaLabel) {
-      noteParts.push(windowDeltaLabel);
-    }
-    const averageLabel = formatHistoryAverage(metricName, allSamples, windowHours, "Rate", referenceTimestampMs);
-    if (averageLabel) {
-      noteParts.push(averageLabel);
-    }
-    return `
-      <div class="history-metric-card">
-        <div class="history-metric-label">${escapeHtml(label)}</div>
-        <div class="history-metric-value">${escapeHtml(formatHistoryMetricValue(metricName, latestValue))}</div>
-        <div class="history-metric-note">${escapeHtml(noteParts.join(" | "))}</div>
-      </div>
-    `;
-  }
-
-  function buildHistorySummary(payload, windowHours, referenceTimestampMs = Date.now()) {
-    const allTimestamps = collectHistoryTimestamps(payload);
-    if (!allTimestamps.length) {
-      return "No slot-specific history collected yet.";
-    }
-    const windowLabel = formatHistoryWindowDescription(windowHours);
-    const cutoff = historyWindowCutoffMs(windowHours, referenceTimestampMs);
-    const filteredTimestamps = cutoff === null
-      ? [...allTimestamps]
-      : allTimestamps.filter((timestamp) => {
-        const numericTimestamp = new Date(timestamp).getTime();
-        return Number.isFinite(numericTimestamp) && numericTimestamp >= cutoff;
-      });
-    filteredTimestamps.sort((left, right) => new Date(right).getTime() - new Date(left).getTime());
-    if (filteredTimestamps.length) {
-      return `Showing ${windowLabel} • Latest point ${formatTimestamp(filteredTimestamps[0])}`;
-    }
-
-    allTimestamps.sort((left, right) => new Date(right).getTime() - new Date(left).getTime());
-    return `No history points in ${windowLabel}. Latest stored point ${formatTimestamp(allTimestamps[0])}`;
-  }
-
   function getSelectedHistorySmartEntry() {
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
@@ -8757,120 +8336,6 @@
       fragments.push(sourceLabel);
     }
     return fragments.join(" | ");
-  }
-
-  function buildHistoryChartScale(sampleGroups) {
-    let minTimestamp = Infinity;
-    let maxTimestamp = -Infinity;
-    let minValue = Infinity;
-    let maxValue = -Infinity;
-    let count = 0;
-
-    const visitSample = (sample) => {
-      const value = nullableMetricNumber(sample?.value);
-      if (!Number.isFinite(value)) {
-        return;
-      }
-      const timestamp = sampleTimestampMs(sample);
-      if (timestamp === null) {
-        return;
-      }
-      if (timestamp < minTimestamp) minTimestamp = timestamp;
-      if (timestamp > maxTimestamp) maxTimestamp = timestamp;
-      if (value < minValue) minValue = value;
-      if (value > maxValue) maxValue = value;
-      count += 1;
-    };
-
-    for (let g = 0; g < sampleGroups.length; g += 1) {
-      const group = sampleGroups[g];
-      if (Array.isArray(group)) {
-        for (let i = 0; i < group.length; i += 1) {
-          visitSample(group[i]);
-        }
-      } else if (group) {
-        visitSample(group);
-      }
-    }
-    if (!count) {
-      return null;
-    }
-
-    return {
-      minTimestamp,
-      maxTimestamp,
-      minValue,
-      maxValue,
-    };
-  }
-
-  function buildHistoryRateSamples(metricName, samples) {
-    const ordered = sortHistorySamplesAscending(samples);
-    if (ordered.length < 2) {
-      return [];
-    }
-
-    const rateSamples = [];
-    for (let index = 1; index < ordered.length; index += 1) {
-      const previous = ordered[index - 1];
-      const current = ordered[index];
-      const previousValue = Number(previous?.value);
-      const currentValue = Number(current?.value);
-      const previousTimestamp = sampleTimestampMs(previous);
-      const currentTimestamp = sampleTimestampMs(current);
-      if (
-        !Number.isFinite(previousValue)
-        || !Number.isFinite(currentValue)
-        || currentValue < previousValue
-        || isHistoryCounterScaleDiscontinuity(metricName, previousValue, currentValue)
-        || !Number.isFinite(previousTimestamp)
-        || !Number.isFinite(currentTimestamp)
-        || currentTimestamp <= previousTimestamp
-      ) {
-        continue;
-      }
-      const elapsedHours = (currentTimestamp - previousTimestamp) / 3600000;
-      rateSamples.push({
-        ...current,
-        value: elapsedHours > 0 ? (currentValue - previousValue) / elapsedHours : 0,
-      });
-    }
-    return rateSamples;
-  }
-
-  function buildHistoryChartPoints(samples, scale, width, height, padding) {
-    const innerWidth = width - padding * 2;
-    const innerHeight = height - padding * 2;
-    const timeRange = scale.maxTimestamp - scale.minTimestamp;
-    const valueRange = scale.maxValue - scale.minValue;
-    return samples.map((sample) => {
-      const timestamp = sampleTimestampMs(sample);
-      const x = samples.length === 1 || !(timeRange > 0)
-        ? width / 2
-        : padding + ((timestamp - scale.minTimestamp) / timeRange) * innerWidth;
-      const numericValue = Number(sample.value);
-      const scaled = valueRange > 0 ? (numericValue - scale.minValue) / valueRange : 0.5;
-      const y = padding + innerHeight - scaled * innerHeight;
-      return [x, y];
-    });
-  }
-
-  function escapeSvgTitle(value) {
-    return escapeHtml(String(value)).replaceAll("\n", "&#10;");
-  }
-
-  function buildHistoryPointHoverMarkup(pointPairs, samples, className, buildTitle) {
-    return pointPairs
-      .map(([x, y], index) => {
-        const title = buildTitle(samples[index], index);
-        return `
-          <circle class="${escapeHtml(className)}" cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="3.25"></circle>
-          <circle class="history-hit-dot" cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="7">
-            <title>${escapeSvgTitle(title)}</title>
-          </circle>
-        `;
-      })
-      .join("");
   }
 
   function renderHistoryChart(target, labelTarget, samples, metricName, emptyMessage, windowHours, referenceTimestampMs = Date.now()) {
@@ -9382,8 +8847,8 @@
   function buildSmartNoteText(slotLike, smartEntry) {
     const smartMessage = smartEntry?.data?.message;
     const ledControlNote = (
-      !slotLike?.led_supported && String(slotLike?.led_reason || "").trim()
-      && state.writePolicy?.mode !== "read_only"
+      !slotLike?.led_supported
+      && String(slotLike?.led_reason || "").trim()
     )
       ? String(slotLike.led_reason).trim()
       : null;
@@ -9590,8 +9055,7 @@
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
     const showQuantastorContext = currentPlatform() === "quantastor";
-    const showLedControls = !state.snapshotMode && state.writePolicy?.mode !== "read_only"
-      && (slot.led_supported || slot.identify_active);
+    const showLedControls = !state.snapshotMode && (slot.led_supported || slot.identify_active);
 
     detailEmpty.classList.add("hidden");
     detailContent.classList.remove("hidden");
@@ -9706,6 +9170,7 @@
   }
 
   function renderDetail() {
+    showLightNotice();
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     if (selectedStorageView) {
@@ -9724,8 +9189,14 @@
         renderLiveSlotDetail(liveBackedSlot, {
           detailTitle: `Slot ${storageViewSlot.slot_label}`,
           smartEntry: getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot) || getSmartSummaryEntry(liveBackedSlot),
-          ensureSmart: () => ensureStorageViewSmartSummary(selectedStorageView, storageViewSlot),
+          ensureSmart: () => getStorageViewSmartCacheKey(selectedStorageView, storageViewSlot)
+            ? ensureStorageViewSmartSummary(selectedStorageView, storageViewSlot)
+            : ensureSmartSummary(liveBackedSlot),
         });
+        return;
+      }
+      if (state.storageViewsOutdated) {
+        renderEmptyDetailState(withheldStorageViewText(), { showDetailSecondary: false });
         return;
       }
 
@@ -10177,7 +9648,7 @@
   }
 
   function renderWarnings() {
-    const warnings = state.snapshot.warnings || [];
+    const warnings = [...(state.snapshot.warnings || []), ...((!state.storageViewsOutdated && getSelectedStorageViewRuntime()?.warnings) || [])].map((text) => globalThis.localInventoryTimes?.(text) ?? text);
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';
@@ -10288,6 +9759,7 @@
       sshStatusChip.textContent = sshChip.textContent;
       sshStatusChip.title = sshMessage;
     }
+    state.inventoryStale = Boolean(globalThis.renderInventoryAge?.(state, platformApiName(currentPlatform()), renderStatus));
 
     if (historyStatusChip) {
       if (!state.history.configured) {
@@ -10340,16 +9812,18 @@
     syncLocation();
   }
 
-  function mappingHealthScope(snapshot, selectedView) {
+  function mappingHealthScope(snapshot, selectedView, liveBays = false) {
     if (selectedView) {
       const slots = (Array.isArray(selectedView.slots) ? selectedView.slots : []).map((slot) => {
-        const occupancy = slotOccupancy(slot);
+        const live = liveBays ? getLiveBackedStorageViewSlot(selectedView, slot) : null;
+        const sourceSlot = live || slot;
+        const occupancy = slotOccupancy(sourceSlot);
         return {
           slot: slot.slot_index,
-          state: slot.state || ({ present: "matched", empty: "empty" }[occupancy] || "unknown"),
+          state: sourceSlot.state || ({ present: "matched", empty: "empty" }[occupancy] || "unknown"),
           present: occupancy === "present",
           presence_known: occupancy !== "unknown",
-          mapping_source: slot.source || "unknown",
+          mapping_source: live ? (live.mapping_source || "unknown") : (slot.source || "unknown"),
         };
       });
       const layoutCount = (Array.isArray(selectedView.slot_layout) ? selectedView.slot_layout : [])
@@ -10523,7 +9997,6 @@
     return ({
       available: "Available",
       partial: "Some setup needed",
-      disabled: "Disabled",
       unavailable: "Unavailable",
       unsupported: "Not supported",
     })[String(status || "").toLowerCase()] || "Unknown";
@@ -10545,9 +10018,6 @@
       { label: "SMART details", aliases: ["smart_detail", "smart_details", "smart"] },
       { label: "Locate light", aliases: ["identify", "identify_leds", "locate_light", "locate"], perView: true },
     ].map((definition) => {
-      if (definition.perView && state.writePolicy?.mode === "read_only") {
-        return { ...definition, capability: { status: "disabled", summary: "Disabled on this installation" } };
-      }
       const capability = capabilityEntry(capabilities, definition.aliases);
       return {
         ...definition,
@@ -10588,14 +10058,19 @@
     summaryMappedSlotCount.textContent = String(summary.mapped_slot_count ?? 0);
     summaryManualMappingCount.textContent = String(summary.manual_mapping_count ?? 0);
     summarySshSlotHintCount.textContent = String(summary.ssh_slot_hint_count ?? 0);
-    const healthScope = mappingHealthScope(state.snapshot, getSelectedStorageViewRuntime());
-    const health = summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
+    const selectedView = getSelectedStorageViewRuntime();
+    const withheld = Boolean(selectedView && state.storageViewsOutdated
+      && !(selectedView.slots?.length && selectedView.slots.every((slot) => getLiveBackedStorageViewSlot(selectedView, slot))));
+    const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
+    const health = withheld
+      ? { headline: withheldStorageViewText(), tone: "unknown" }
+      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
     if (mappingHealthSummary) {
       setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
       mappingHealthSummary.dataset.tone = health.tone;
     }
     if (mappingHealthEvidence) {
-      setTextIfChanged(mappingHealthEvidence, mappingHealthSourceNote(healthScope.slots, currentPlatform()));
+      setTextIfChanged(mappingHealthEvidence, withheld ? "" : mappingHealthSourceNote(healthScope.slots, currentPlatform()));
     }
     renderCapabilities();
   }
@@ -10767,7 +10242,7 @@
     refreshIntervalSelect.disabled = state.snapshotMode || !state.autoRefresh;
     // A saved copy cannot refresh, so the controls are hidden rather than left greyed out.
     for (const control of [refreshButton, autoRefreshField, refreshIntervalField, inventoryEvidenceDisclosure]) {
-      control?.classList?.toggle("hidden", state.snapshotMode || (control === refreshButton && state.writePolicy?.mode === "read_only"));
+      control?.classList?.toggle("hidden", state.snapshotMode);
     }
     renderTimingSurfaces();
     ensureTimingTick();
@@ -11163,7 +10638,7 @@
           Array.isArray(state.storageViewsRuntime?.view_order) ? state.storageViewsRuntime.view_order : [],
         ).map((entry) => {
           if (entry.kind === "view") {
-            const disabled = state.storageViewsRuntimeLoading || state.storageViewsRuntimeError;
+            const disabled = state.storageViewsOutdated || state.storageViewsRuntimeLoading || state.storageViewsRuntimeError;
             return `<option value="view:${escapeHtml(entry.item.id)}"${disabled ? " disabled" : ""}>${escapeHtml(selectorLabelForStorageViewOption(entry.item))}${disabled ? " (previous)" : ""}</option>`;
           }
           return `<option value="enclosure:${escapeHtml(entry.item.id)}">${escapeHtml(selectorLabelForEnclosureOption(entry.item))}</option>`;
@@ -11212,7 +10687,7 @@
     state.selectedSlot = slotNumber;
     state.history.panelError = null;
     syncSasFabricTraceToSlot(sasFabricSlot === undefined ? sasFabricBayForViewSlot(slotNumber) : sasFabricSlot);
-    refreshGridSelectionState();
+    refreshGridSelectionState({ scrollSelected: true });
     renderSasFabric();
     renderDetail();
     return true;
@@ -11262,6 +10737,7 @@
       failure.retryAfterSeconds = /^\s*\d+\s*$/.test(retryAfter ?? "") ? Number(retryAfter) : null;
       throw failure;
     }
+    globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     return payload;
   }
 
@@ -11298,12 +10774,13 @@
     const isCurrent = options.isCurrent || (() => true);
     const onRetry = options.onRetry || null;
     const wait = options.wait || waitMs;
+    const limit = options.limit || BUSY_READ_RETRY_LIMIT;
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await read();
       } catch (error) {
         const delayMs = busyReadRetryDelayMs(error);
-        if (delayMs === null || attempt > BUSY_READ_RETRY_LIMIT || !isCurrent()) throw error;
+        if (delayMs === null || attempt > limit || !isCurrent()) throw error;
         if (onRetry) onRetry(attempt, delayMs, error);
         await wait(delayMs);
         // A superseded read ends with its last error; callers ignore it.
@@ -11317,15 +10794,18 @@
   }
 
   function applyStorageViewRuntime(payload) {
-    const hadViewBay = state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay";
-    const previousSmartKeys = (state.storageViewsRuntime?.views || []).flatMap((view) => (view.slots || []).map((slot) => getStorageViewSmartCacheKey(view, slot))).sort().join("\n");
+    // A withheld slot had no bay trace. Pick its default again with the new view.
+    const hadViewBay = state.selectedStorageViewRuntimeId && (selectedSasFabricTrace()?.kind === "bay"
+      || (state.storageViewsOutdated && !selectedSasFabricTrace() && !selectedSasFabricNode()));
     state.storageViewsRuntime = payload || {
       system_id: state.selectedSystemId || state.snapshot.selected_system_id || null,
       system_label: state.snapshot.selected_system_label || state.selectedSystemId || null,
       views: [],
     };
-    const nextSmartKeys = (state.storageViewsRuntime.views || []).flatMap((view) => (view.slots || []).map((slot) => getStorageViewSmartCacheKey(view, slot))).sort().join("\n");
-    if (previousSmartKeys !== nextSmartKeys) invalidateSmartRequests();
+    // A saved view does not own live requests. Drop obsolete keys (including
+    // their in-flight owners), but leave the live SMART batch running.
+    state.storageViewsOutdated = false;
+    state.storageViewsRuntimeLoading = false;
     pruneSmartSummaryCache();
     ensureStorageViewRuntimeSelection();
     // The old bay can still exist in the fabric after the selected view slot
@@ -11334,12 +10814,13 @@
   }
 
   async function fetchStorageViewRuntime(force = false, quiet = true) {
-    if (state.snapshotMode) {
+    if (state.snapshotMode || state.mappingReadback) {
       return;
     }
     const requestToken = ++state.storageViewsRuntimeRequestToken;
     const scope = currentUiScopeKey();
     const selectedViewAtStart = state.selectedStorageViewRuntimeId;
+    const replacingBays = state.storageViewsOutdated;
     const isCurrent = () => requestToken === state.storageViewsRuntimeRequestToken && scope === currentUiScopeKey();
     try {
       state.storageViewsRuntimeLoading = true;
@@ -11394,12 +10875,16 @@
         return;
       }
       state.storageViewsRuntimeError = error.message || String(error);
-      setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+      // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
+      if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
+        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+      }
     } finally {
       if (isCurrent()) {
         state.storageViewsRuntimeLoading = false;
         if (selectedViewAtStart || state.selectedStorageViewRuntimeId) renderAll();
         else renderSelectors();
+        if (replacingBays && !state.storageViewsOutdated && state.selectedStorageViewRuntimeId) ensureHeatmapData();
         renderStorageViewRuntimeStatus();
       }
     }
@@ -11531,7 +11016,9 @@
         ? await readInventory()
         : await retryBusyRead(readInventory, {
           isCurrent: () => refreshToken === state.latestRefreshToken && (!completionIsCurrent || completionIsCurrent()),
-          onRetry: (attempt, delayMs) => setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`),
+          // After a write the bays stay hidden, so that read waits for the server.
+          limit: reason === "mapping-readback" ? Infinity : null,
+          onRetry: (attempt, delayMs) => reason === "mapping-readback" || setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`),
         });
       if (refreshToken !== state.latestRefreshToken || (completionIsCurrent && !completionIsCurrent())) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11554,6 +11041,7 @@
       if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
         perfRun.inventoryResponseAt = uiPerfNow();
       }
+      const readback = state.mappingReadback;
       applySnapshot(snapshot);
       invalidateHistoryCaches();
       renderAll();
@@ -11589,8 +11077,9 @@
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
       if (!background) {
-        setStatus("Up to date.");
+        setStatus(state.inventoryStale ? "" : "Up to date.");
       }
+      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11611,6 +11100,8 @@
         renderHistoryPanel();
         renderHeatmapControls();
         setStatus(`Refresh failed: ${error.message || error}`, "error");
+        // The bays are still hidden after a write: go on waiting for the server.
+        if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
       }
     } finally {
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
@@ -11654,11 +11145,21 @@
       originSnapshot?.selected_system_label || originSnapshot?.selected_system_id || mutation.systemId,
       originSnapshot?.selected_enclosure_label || originSnapshot?.selected_enclosure_id,
     ].filter(Boolean).join(" / ");
+    let notice = "";
     // Slot labels repeat across shelves. A result that lands after the
     // operator moved to another system or enclosure names where it came from.
     const reportLocate = (message, tone) => {
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
-      setStatus(stillCurrent || !originLabel ? message : `${originLabel}: ${message}`, tone);
+      const text = notice ? `${message} ${notice}` : message;
+      const buttonTop = detailLedControls.getBoundingClientRect().top;
+      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone);
+      // A failed request says nothing new about the light, so an earlier warning stays.
+      if (!isSelectedBay(mutation) || (tone === "error" && state.lightNotice?.tone === "warning")) return;
+      showLightNotice(notice || tone ? { ...mutation, text: notice || message, tone: notice ? "warning" : tone } : null);
+      if (!state.lightNotice || buttonTop < 0 || buttonTop > window.innerHeight) return;
+      // The status line above can grow. Keep the tapped button still, and scroll only as far as the notice needs.
+      window.scrollBy({ top: detailLedControls.getBoundingClientRect().top - buttonTop, behavior: "instant" });
+      detailLightNotice.scrollIntoView({ block: "nearest", behavior: "instant" });
     };
     let retainedSnapshot = null;
     let succeeded = false;
@@ -11670,6 +11171,7 @@
         body: JSON.stringify({ action }),
       });
       succeeded = true;
+      notice = payload.warning || "";
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
@@ -11851,13 +11353,12 @@
       return;
     }
     const platform = currentPlatform();
-    const canChange = !state.snapshotMode && state.writePolicy?.mode !== "read_only";
-    const showGroup = canChange && diskInventorySyncPlatformSupported(platform);
+    const showGroup = !state.snapshotMode && diskInventorySyncPlatformSupported(platform);
     const notice = document.getElementById("bootstrap-write-notice");
     if (notice) {
       const sudoControls = (showGroup && state.snapshot?.sources?.ssh?.enabled)
         || state.snapshot?.slots?.some(slot => slot.led_supported && ledBootstrapWriteReason(slot, "IDENTIFY"));
-      const reason = canChange && sudoControls ? bootstrapWriteReason() : "";
+      const reason = !state.snapshotMode && sudoControls ? bootstrapWriteReason() : "";
       notice.textContent = reason;
       notice.classList.toggle("hidden", !reason);
     }
@@ -12102,6 +11603,65 @@
     setStatus(message, "error");
   }
 
+  function applyMappingChangeSnapshot(mutation, result) {
+    const current = mutationContextIsCurrent(mutation);
+    const elsewhere = !current && mutation.scope !== currentUiScopeKey();
+    // Until the other shelf loads, the page still holds the written one's old bays.
+    if (elsewhere && mutation.scope !== JSON.stringify([state.snapshot?.selected_system_id || null, state.snapshot?.selected_enclosure_id || null])) {
+      // Saved views belong to the system, so a write on another shelf outdates them too.
+      if (mutation.systemId === state.selectedSystemId && !state.mappingReadback) {
+        state.storageViewsOutdated = true;
+        if (state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay") syncSasFabricTraceToSlot(sasFabricBayForViewSlot(state.selectedSlot));
+        renderAll();
+        void fetchStorageViewRuntime(false, true);
+      }
+      return false;
+    }
+
+    // Also retire reads started *during* the write. A newer draft, selection
+    // or refresh owns the UI, not this reply. Read its shelf again instead.
+    if (!elsewhere) state.latestRefreshToken += 1;
+    // readback_after_write puts its warning in the fallback snapshot too, after
+    // the notice of a failed host. A light warning is only in the write result.
+    const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
+    const stale = Boolean(beforeChange);
+    const light = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
+    // This save turned the light off, so the notice goes. Not if the light was tapped again since, or still reads as on.
+    if (mutation.clearsNotice && mutation.clearsNotice === state.lightNotice && !light
+      && (stale || !result.snapshot?.slots?.some((item) => item.slot === result.mapping?.slot && item.identify_active))) showLightNotice(null);
+    if (!current || stale) {
+      state.mappingReadback = {
+        scope: mutation.scope,
+        warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
+        light,
+      };
+      state.storageViewsOutdated = true;
+      state.storageViewsRuntimeRequestToken += 1;
+      state.storageViewsRuntimeLoading = false;
+      state.storageViewsRuntimeError = null;
+      resetSasFabricData(true);
+      invalidateSmartRequests();
+      state.smartSummaries = {};
+      invalidateHistoryCaches();
+      renderScopeAvailability();
+      // A refresh that ran in between does not turn the saved form into a new draft.
+      if (mutationContextIsCurrent({ ...mutation, epoch: state.latestRefreshToken })) {
+        state.mappingFormDirty = false;
+        state.mappingFormScopeKey = null;
+      }
+      if (!elsewhere) void refreshSnapshot(false, "mapping-readback");
+      return false;
+    }
+    applySnapshot(result.snapshot, true);
+    invalidateHistoryCaches();
+    state.mappingFormScopeKey = null;
+    renderAll();
+    void fetchStorageViewRuntime(false, true);
+    if (state.sasFabric?.open) void fetchSasFabric(false, true);
+    scheduleSmartPrefetch();
+    return true;
+  }
+
   async function saveMapping(event) {
     if (state.snapshotMode) {
       setStatus("Mapping changes are disabled in an offline snapshot export.", "error");
@@ -12145,6 +11705,7 @@
 
     const mutation = captureMutationContext("saveMapping");
     if (!mutation) return;
+    if (payload.clear_identify_after_save) mutation.clearsNotice = state.lightNotice;
     let succeeded = false;
     try {
       setStatus(`Saving bay assignment for bay ${slot.slot_label}...`);
@@ -12154,13 +11715,8 @@
         body: JSON.stringify(payload),
       });
       succeeded = true;
-      if (!mutationContextIsCurrent(mutation)) return;
-      applySnapshot(result.snapshot);
-      invalidateHistoryCaches();
-      state.mappingFormScopeKey = null;
-      renderAll();
-      scheduleSmartPrefetch();
-      setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`);
+      if (!applyMappingChangeSnapshot(mutation, result)) return;
+      setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`, result.warning ? "warning" : "info");
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
@@ -12221,12 +11777,7 @@
         queryParams,
       );
       succeeded = true;
-      if (!mutationContextIsCurrent(mutation)) return;
-      applySnapshot(result.snapshot);
-      invalidateHistoryCaches();
-      state.mappingFormScopeKey = null;
-      renderAll();
-      scheduleSmartPrefetch();
+      if (!applyMappingChangeSnapshot(mutation, result)) return;
       setStatus(`Cleared mapping for slot ${slot.slot_label}.`);
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
@@ -12286,7 +11837,8 @@
       if (!Array.isArray(entries) || entries.length === 0) return "none";
       return entries
         .map((entry) => {
-          const identity = `${entry.enclosure_id || "default enclosure"} slot ${entry.slot}`;
+          // The file counts bays from 0. The question names the number on the bay (#2061).
+          const identity = `${entry.enclosure_id || "default enclosure"} slot ${Number(formatSlotLabel(entry.slot))}`;
           const renderedDetail = detail(entry);
           return renderedDetail ? `${identity} [${renderedDetail}]` : identity;
         })
@@ -12379,12 +11931,7 @@
         }),
       });
       succeeded = true;
-      if (!mutationContextIsCurrent(mutation)) return;
-      applySnapshot(result.snapshot);
-      invalidateHistoryCaches();
-      state.mappingFormScopeKey = null;
-      renderAll();
-      scheduleSmartPrefetch();
+      if (!applyMappingChangeSnapshot(mutation, result)) return;
       setStatus(`Restored ${result.imported} bay assignment${result.imported === 1 ? "" : "s"}.`);
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
@@ -12458,9 +12005,7 @@
     if (!cacheKey) return;
     const entry = state.smartSummaries[cacheKey];
     if (isSmartEntryInFlight(entry) || isSmartEntryCurrent(entry)) {
-      if (state.hoveredSlot === slot.slot) {
-        refreshHoveredTooltip();
-      }
+      refreshHoveredTooltip();
       return;
     }
 
@@ -12471,9 +12016,7 @@
       requestedAt: Date.now(),
       generation: state.smartSummaryGeneration,
     };
-    if (state.hoveredSlot === slot.slot) {
-      refreshHoveredTooltip();
-    }
+    refreshHoveredTooltip();
     try {
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/smart`, { signal: smartSummaryRequestSignal() });
       if (state.smartSummaries[cacheKey] !== owner) return;
@@ -12496,19 +12039,21 @@
       };
     }
 
-    if (state.selectedSlot === slot.slot) {
+    // A saved chassis can number its bays differently.
+    const selectedLive = state.selectedStorageViewRuntimeId
+      ? getLiveBackedStorageViewSlot(getSelectedStorageViewRuntime(), getSelectedStorageViewRuntimeSlot(state.selectedSlot))?.slot
+      : state.selectedSlot;
+    if (selectedLive === slot.slot) {
       renderDetail();
     }
-    if (state.hoveredSlot === slot.slot) {
-      refreshHoveredTooltip();
-    }
+    refreshHoveredTooltip();
     if (state.heatmap.enabled) {
       refreshHeatmapTileOverlays();
     }
   }
 
   async function ensureStorageViewSmartSummary(view, slot) {
-    if (state.snapshotMode || !view || !slot) {
+    if (state.snapshotMode || !view || !slot || state.storageViewsOutdated) {
       return;
     }
     const cacheKey = getStorageViewSmartCacheKey(view, slot);
@@ -12578,6 +12123,7 @@
 
     if (
       requestScope === null
+      || state.storageViewsOutdated
       || state.selectedStorageViewRuntimeId !== view.id
       || buildSelectionParams().toString() !== requestScope
     ) {
@@ -12631,7 +12177,7 @@
       renderTimingSurfaces();
       return;
     }
-    scheduleAutoRefresh();
+    scheduleAutoRefresh(0);
   }
 
   async function requestManualRefresh() {
@@ -12642,6 +12188,7 @@
       setStatus("Refresh canceled. Your unsaved changes were kept.");
       return false;
     }
+    showLightNotice(null);
     await refreshSnapshot(true, "manual-refresh");
     return true;
   }
@@ -12667,7 +12214,8 @@
       ensureTimingTick();
       return;
     }
-    const waitMs = Math.max(1000, Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000);
+    const interval = Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000;
+    const waitMs = Math.max(1000, globalThis.inventoryRefreshDelay?.(state, interval) ?? interval);
     state.timerScheduledAt = Date.now();
     state.timerDueAt = state.timerScheduledAt + waitMs;
     state.timerDelayMs = waitMs;
@@ -12695,18 +12243,16 @@
     }, waitMs);
   }
 
-  function resetTimer() {
-    scheduleAutoRefresh();
-  }
-
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
-    void fetchStorageViewRuntime(state.writePolicy?.mode !== "read_only", false);
+    void fetchStorageViewRuntime(true, false);
   });
 
   bindDelegatedGridInteractions();
   bindDelegatedGridKeyboardNavigation();
   if (typeof ResizeObserver === "function") {
-    new ResizeObserver(scheduleStateChipPlacement).observe(grid);
+    const shellResizeObserver = new ResizeObserver(scheduleStateChipPlacement);
+    shellResizeObserver.observe(grid);
+    if (chassisShell) shellResizeObserver.observe(chassisShell);
   }
 
   searchBox.addEventListener("input", (event) => {
@@ -12785,7 +12331,8 @@
         renderSelectors();
         return;
       }
-      if (rawValue.startsWith("view:") && (state.storageViewsRuntimeLoading || state.storageViewsRuntimeError)) {
+      if (rawValue.startsWith("view:")
+        && (state.storageViewsOutdated || state.storageViewsRuntimeLoading || state.storageViewsRuntimeError)) {
         renderSelectors();
         return;
       }
@@ -12878,14 +12425,15 @@
   }
   autoRefreshToggle.addEventListener("change", (event) => {
     state.autoRefresh = event.target.checked;
-    resetTimer();
+    scheduleAutoRefresh();
     renderRefreshControls();
   });
   refreshIntervalSelect.addEventListener("change", (event) => {
     const selected = Number(event.target.value);
     state.refreshIntervalSeconds = refreshIntervalOptions.includes(selected) ? selected : 30;
-    resetTimer();
     renderRefreshControls();
+    renderStatus();
+    scheduleAutoRefresh();
     setStatus(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
   });
   if (upgradeNoticeDismiss) {
@@ -13243,6 +12791,6 @@
   void refreshHistoryStatus(true);
   scheduleReleaseNoteRefresh();
   scheduleSmartPrefetch();
-  resetTimer();
+  scheduleAutoRefresh();
   queueIdentifyVerify("startup");
 })();

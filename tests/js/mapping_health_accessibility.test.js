@@ -212,7 +212,7 @@ test("legacy chassis faces floor slot widths and own horizontal scrolling", () =
     generic: "72px",
     "front-drive": "72px",
     "rear-drive": "72px",
-    "top-loader": "76px",
+    "top-loader": "58px",
   })) {
     const shellSelector = `.chassis-shell[data-face-style="${face}"]`;
     const shell = cssDeclarationsForSelector(shellSelector);

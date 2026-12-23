@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import json
 import re
+import sqlite3
 
 MAX_DIAGNOSTIC_SUMMARY_CHARS = 160
 
@@ -236,3 +237,107 @@ def classify_backup_failure(exc: BaseException) -> tuple[str, str]:
         BACKUP_FAILURE_SENTENCES,
         UNEXPECTED_BACKUP_SUMMARY,
     )
+
+
+# Structured fields for the "History collection pass failed" record (#1170).
+# The safe formatters keep only the exception class, never its message, so the
+# record names the failing stage and a coarse error class from fixed values.
+HISTORY_METRICS_SERVICE_NAME = "enclosure-history"
+COLLECTION_FAILURE_EVENT = "history_collection_failed"
+COLLECTION_FAILURE_STAGES = frozenset(
+    {
+        "pass_start",
+        "inventory_read",
+        "scope_enumeration",
+        "slot_state_write",
+        "smart_read",
+        "metric_write",
+        "backup",
+        "retention",
+        "completion",
+        "post_pass_status",
+    }
+)
+COLLECTION_FAILURE_CONTEXT_ATTRIBUTE = "_history_collection_failure_context"
+_SQLITE_PRIMARY_CODE_CLASSES = {
+    sqlite3.SQLITE_BUSY: "busy_locked",
+    sqlite3.SQLITE_LOCKED: "busy_locked",
+    sqlite3.SQLITE_FULL: "full",
+    sqlite3.SQLITE_IOERR: "io",
+    sqlite3.SQLITE_CORRUPT: "corrupt",
+    sqlite3.SQLITE_NOTADB: "corrupt",
+}
+# Only for errors raised without SQLite's codes; the message itself is never logged.
+_SQLITE_MESSAGE_CLASSES = (
+    ("database is locked", "busy_locked"),
+    ("database table is locked", "busy_locked"),
+    ("database or disk is full", "full"),
+    ("disk i/o error", "io"),
+    ("database disk image is malformed", "corrupt"),
+    ("file is not a database", "corrupt"),
+)
+_SAFE_SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+_SAFE_SQLITE_ERRORNAME = re.compile(r"SQLITE_[A-Z_]{1,48}")
+_SAFE_SOURCE_ERROR_KIND = re.compile(r"[a-z][a-z_]{0,47}")
+_FAILURE_CHAIN_LIMIT = 16
+
+
+def _failure_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(chain) < _FAILURE_CHAIN_LIMIT:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _sqlite_error_class(error: sqlite3.Error, code: int | None) -> str:
+    if code is not None:
+        return _SQLITE_PRIMARY_CODE_CLASSES.get(code & 0xFF, "other")
+    message = str(error).lower()
+    for fragment, error_class in _SQLITE_MESSAGE_CLASSES:
+        if fragment in message:
+            return error_class
+    return "other"
+
+
+def collection_failure_log_fields(
+    exc: BaseException,
+    *,
+    stage: str | None,
+    scope_id: str | None,
+) -> dict[str, str | int]:
+    """Allowlisted log fields for a failed collection pass.
+
+    Every value is an int, a fixed vocabulary word, or an identifier matching
+    a narrow pattern. Exception messages, SQL text, paths and host names never
+    leave this function.
+    """
+
+    fields: dict[str, str | int] = {
+        "event": COLLECTION_FAILURE_EVENT,
+        "component": HISTORY_METRICS_SERVICE_NAME,
+        "failure_stage": stage if stage in COLLECTION_FAILURE_STAGES else "unknown",
+    }
+    if isinstance(scope_id, str) and _SAFE_SCOPE_ID.fullmatch(scope_id):
+        fields["scope_id"] = scope_id
+    chain = _failure_chain(exc)
+    source_error = next((item for item in chain if isinstance(item, HistorySourceError)), None)
+    if source_error is not None:
+        kind = getattr(source_error, "kind", None)
+        if isinstance(kind, str) and _SAFE_SOURCE_ERROR_KIND.fullmatch(kind):
+            fields["source_error_kind"] = kind
+    sqlite_error = next((item for item in chain if isinstance(item, sqlite3.Error)), None)
+    if sqlite_error is not None:
+        code = getattr(sqlite_error, "sqlite_errorcode", None)
+        if isinstance(code, bool) or not isinstance(code, int):
+            code = None
+        name = getattr(sqlite_error, "sqlite_errorname", None)
+        if code is not None:
+            fields["sqlite_errorcode"] = code
+        if isinstance(name, str) and _SAFE_SQLITE_ERRORNAME.fullmatch(name):
+            fields["sqlite_errorname"] = name
+        fields["sqlite_error_class"] = _sqlite_error_class(sqlite_error, code)
+    return fields

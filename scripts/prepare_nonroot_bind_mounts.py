@@ -4,8 +4,10 @@ import argparse
 import contextlib
 import errno
 import os
+import signal
 import stat
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -17,6 +19,9 @@ APP_CONFIG_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "s
 # app/writer_fence.py (CONTRIBUTING.md "Things that must move together").
 WRITER_FENCE_NAME = "writer-fence"
 WRITER_FENCE_MODE = 0o750
+APP_DIR_MODE = 0o770
+APP_FILE_MODE = 0o660
+SSH_FILE_MODE = 0o640
 MAX_ENTRIES = 100_000
 MAX_TREE_DEPTH = 256
 DESCRIPTOR_RESERVE = 64
@@ -55,7 +60,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("root", type=Path, help="Deployment directory containing config, data, history and logs, e.g. /srv/enclosure.")
     parser.add_argument("--uid", type=int, default=10001, help="Target numeric user ID, e.g. 10001 (default: 10001).")
     parser.add_argument("--gid", type=int, default=10001, help="Target numeric group ID, e.g. 10001 (default: 10001).")
-    parser.add_argument("--apply", action="store_true", help="As root, apply ownership and modes 0770 for directories / 0660 for files after a complete safe preflight.")
+    parser.add_argument("--apply", action="store_true", help="As root, apply ownership and modes (0770 for directories, 0640 for files under config/ssh, 0660 for other files) after a complete safe preflight.")
     return parser.parse_args()
 
 
@@ -380,8 +385,33 @@ def inventory(root: Path) -> OwnershipEntries:
     return OwnershipEntries(absolute_root, root_metadata, entries)
 
 
-def _target_mode(metadata: os.stat_result) -> int:
-    return 0o770 if stat.S_ISDIR(metadata.st_mode) else 0o660
+def _target_mode(relative: Path, metadata: os.stat_result) -> int:
+    if stat.S_ISDIR(metadata.st_mode):
+        return APP_DIR_MODE
+    if relative.parts[:2] == ("config", "ssh"):
+        return SSH_FILE_MODE
+    return APP_FILE_MODE
+
+
+def _restore_changed(
+    changed: list[tuple[int, Path, os.stat_result]],
+) -> list[tuple[Path, Exception]]:
+    rollback_failures: list[tuple[Path, Exception]] = []
+    previous_handler = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        previous_handler = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+    try:
+        for descriptor, path, metadata in reversed(changed):
+            try:
+                os.fchown(descriptor, metadata.st_uid, metadata.st_gid)
+                os.fchmod(descriptor, stat.S_IMODE(metadata.st_mode))
+            except Exception as exc:  # pragma: no cover - catastrophic host failure
+                rollback_failures.append((path, exc))
+    finally:
+        if in_main_thread:
+            signal.signal(signal.SIGINT, previous_handler)
+    return rollback_failures
 
 
 def _close_opened_descriptors(opened: list[tuple[int, Path, os.stat_result]]) -> None:
@@ -422,7 +452,7 @@ def apply_ownership(
         (root_descriptor, root, current_root_metadata)
     ]
     descriptors_by_relative_path = {Path(): root_descriptor}
-    changed: list[tuple[int, os.stat_result]] = []
+    changed: list[tuple[int, Path, os.stat_result]] = []
     try:
         for path, expected in entries:
             relative = path.relative_to(root)
@@ -452,27 +482,30 @@ def apply_ownership(
                 raise ValueError(f"runtime descriptor changed before ownership migration: {path}")
 
         try:
-            for descriptor, _, metadata in opened[1:]:
-                desired_mode = _target_mode(metadata)
+            for descriptor, path, metadata in opened[1:]:
+                desired_mode = _target_mode(path.relative_to(root), metadata)
                 if (
                     metadata.st_uid == uid
                     and metadata.st_gid == gid
                     and stat.S_IMODE(metadata.st_mode) == desired_mode
                 ):
                     continue
-                changed.append((descriptor, metadata))
+                changed.append((descriptor, path, metadata))
                 os.fchown(descriptor, uid, gid)
                 os.fchmod(descriptor, desired_mode)
-        except Exception:
-            rollback_failures: list[Exception] = []
-            for descriptor, metadata in reversed(changed):
-                try:
-                    os.fchown(descriptor, metadata.st_uid, metadata.st_gid)
-                    os.fchmod(descriptor, stat.S_IMODE(metadata.st_mode))
-                except Exception as exc:  # pragma: no cover - catastrophic host failure
-                    rollback_failures.append(exc)
+        except BaseException as apply_error:
+            rollback_failures = _restore_changed(changed)
             if rollback_failures:
-                raise RuntimeError("ownership migration failed and rollback was incomplete") from rollback_failures[0]
+                failed_paths = ", ".join(str(path) for path, _ in rollback_failures[:20])
+                if len(rollback_failures) > 20:
+                    failed_paths += f" (and {len(rollback_failures) - 20} more)"
+                if isinstance(apply_error, KeyboardInterrupt):
+                    raise KeyboardInterrupt(
+                        f"ownership migration interrupted and rollback was incomplete; could not restore: {failed_paths}"
+                    ) from rollback_failures[0][1]
+                raise RuntimeError(
+                    f"ownership migration failed and rollback was incomplete; could not restore: {failed_paths}"
+                ) from rollback_failures[0][1]
             raise
     finally:
         _close_opened_descriptors(opened)
@@ -554,16 +587,21 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    if args.apply:
-        if os.geteuid() != 0:
-            raise PermissionError("--apply requires root so rollback can restore every original owner")
-        try:
-            entries = apply_with_writer_fence(args.root, uid=args.uid, gid=args.gid)
-        except WriterFenceBusy as exc:
-            print(f"writer fence busy: {exc}", file=sys.stderr)
-            return 1
-    else:
-        entries = inventory(args.root)
+    try:
+        if args.apply:
+            if os.geteuid() != 0:
+                raise PermissionError("--apply requires root so rollback can restore every original owner")
+            try:
+                entries = apply_with_writer_fence(args.root, uid=args.uid, gid=args.gid)
+            except WriterFenceBusy as exc:
+                print(f"writer fence busy: {exc}", file=sys.stderr)
+                return 1
+        else:
+            entries = inventory(args.root)
+    except KeyboardInterrupt as exc:
+        detail = str(exc).strip()
+        print(f"interrupted: {detail}" if detail else "interrupted", file=sys.stderr)
+        return 128 + signal.SIGINT
     print(f"preflight=ok entries={len(entries)} apply={str(args.apply).lower()} uid={args.uid} gid={args.gid}")
     return 0
 

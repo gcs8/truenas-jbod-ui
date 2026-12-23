@@ -675,10 +675,10 @@
         "sha256:39de09fc25e538bb2bb7ccf330b7ffbdfaf157185f2e123cf78e2ddb148909e8": 1
       },
       "sas_wwn_identifier": {
-        "sha256:13c9402a05021632b674dacb0c4eaf0b524a4db26dd750733629c19046d124de": 145
+        "sha256:bfe3af4f5b2d0e9871679b69f6c4c02e00e2401ecbddf3600e1be06e0acf4fea": 144
       }
     },
-    "reason": "Synthetic or adversarial test literals; exact detector counts are pinned. Issue 926 adds four literal occurrences of one invented enclosure identifier for dual-path locate-light parsing; no captured device identity is added."
+    "reason": "Synthetic or adversarial test literals; exact detector counts are pinned. Issue 926 adds four literal occurrences of one invented enclosure identifier for dual-path locate-light parsing; no captured device identity is added. Issue 1952 reduces the count from 145 to 144 by removing one obsolete overwritten-address assertion; the new two-phy test uses shorter synthetic hex values."
   },
   "tests/test_perf.py": {
     "findings": {
@@ -749,6 +749,14 @@
       }
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
+  },
+  "tests/test_setup_leftovers.py": {
+    "findings": {
+      "private_posix_host_path": {
+        "sha256:4416ac89f72a0a4675b9f1ee157a7271e660377c429f3f5f1aacf177cad0bfbf": 2
+      }
+    },
+    "reason": "Made-up service home on the pretend setup host (#2064)."
   },
   "tests/test_slot_bounds_routes.py": {
     "findings": {

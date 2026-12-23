@@ -160,8 +160,17 @@ The standalone check requires a trusted host key and does not add one. Inspect
 `includedir` or `skipped`). Warnings include account creation and sudo grants to review.
 
 On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
-service account. Admin refuses users with effective `ALL` grants or membership
-in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+service account. Admin refuses `ALL`, directory and wildcard command grants
+and membership in `sudo`, `wheel` or `admin`. A command with the separate word
+`ALL` as an argument is refused too, because the listing does not reliably show
+where one command ends and the next begins.
+Global `Defaults requiretty` can block this check even as root
+because setup uses SSH without a terminal. If the listing fails, setup stops.
+
+Check the listed files and unsafe arguments. Setup reports deny rules separately
+and shows a fresh command summary after installation. If the listing includes
+`SETENV:`, Admin leaves other fragments in place: removing a later rule could
+restore the earlier permission to set environment variables.
 **Remove other sudo grants for this user** is off by default. It archives only
 dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
 optional `!requiretty` default. Admin reports the backup directory, validates
@@ -207,12 +216,36 @@ Restore any temporary SSH settings after setup.
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
 | `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
 | `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `freebsd_unsupported` | Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the `midclt` installation. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `scale_root_uid` | The account has UID 0, so it is a root account. Use a dedicated service account. |
+| `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
+| `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
+| `linux_admin` | On Linux or QuantaStor, the account has admin rights, or a new account would get them from a group or an existing sudo rule. Change that rule or group, or use a limited account. |
+| `user_management_unavailable` | The account doesn't exist and the host has no `useradd`. Install it or create the account yourself. |
+| `sudo_no_devices` | Sudo is older than 1.9.10 and the host shows no supported disks or shelves. Check device access. |
+| `key_merge_failed` | TrueNAS did not return the account's SSH keys in a readable form. Check the account in TrueNAS. |
 | `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |
+
+### If setup stops halfway
+
+**Check setup** finds most problems before anything is changed. A few show up
+only once the account exists, such as a sudo rule that names it through an
+alias. The SSH key is installed last.
+
+On Linux and QuantaStor, setup then removes what this run created: the account,
+its home folder, the key, new folders and the sudo rules. It never removes an
+account, home folder, key file or sudo file that was there before. If setup
+can't be sure that something is its own, it leaves it. The message lists what is
+left and how to remove it. If the connection drops, the message says where to
+look on the host.
+
+On TrueNAS nothing is undone. The message names the account that was created or
+the key and sudo commands that were already saved.
 
 ## First Test Matrix
 
@@ -847,12 +880,14 @@ that identify lights are unavailable. Both modes validate the fragment with
 `visudo -cf` before installation and check the active policy afterwards.
 
 **QuantaStor multipath SMART:** the SSH reader checks sysfs on the target
-node without sudo. If the disk is encrypted, the encryption layer must have
+node without sudo only when it has a usable SCSI ID or logical unit ID.
+If the disk is encrypted, the encryption layer must have
 exactly one slave, a whole multipath map. The reader checks the map WWID
 against the selected disk's SCSI ID or logical unit ID before running SMART
 on a physical `sd` disk. If several paths exist, it selects the first running
-path in name order. A reused mapper number on a partner node is not an
-identity match. A restricted SSH gateway must allow the read-only lookup.
+path in lexical name order (`sdaa` before `sdb`). A reused mapper number
+on a partner node is not an identity match. A restricted SSH gateway must
+allow the read-only lookup.
 
 Exact mode grants SMART only for installed executables. The 4096-rule limit
 includes identify slots. Multipath maps and aliases consume no additional

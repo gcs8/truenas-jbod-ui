@@ -210,8 +210,8 @@ not print `OK`.** Do not run an unverified download as root.
 ```bash
 unset helper
 if download="$(mktemp)" &&
-   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/c4a0661d53e867a9e970c7e9f25c09abdc531c0d/scripts/prepare_nonroot_bind_mounts.py &&
-   printf '%s  %s\n' 99e692048b7ae35557efe6718152da8576ef09d632fa8841adc915cfee952872 "$download" | sha256sum --check -; then
+   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/051eafd4540d743df013295523f4703255143054/scripts/prepare_nonroot_bind_mounts.py &&
+   printf '%s  %s\n' 8cccfc78659ad91581d49866742beed45b251ed6e57609c33c8f364ccdaffa4d "$download" | sha256sum --check -; then
     helper="$download"
 else
     rm -f -- "$download"
@@ -241,7 +241,7 @@ sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid"
 ```
 
 Only after `preflight=ok`, apply the app ownership and modes (`0770` for
-directories, `0660` for files):
+directories, `0640` for files under `config/ssh`, `0660` for other files):
 
 ```bash
 sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid" --gid "$app_gid" --apply
@@ -275,15 +275,13 @@ PY
 
 Before restarting, check the two kinds of SSH files separately:
 
-- **Private keys:** `--apply` sets files under `config/ssh/` to `0660`.
-  Group write on a configured private key makes `/healthz` report degraded.
-  With writers still stopped, tighten each private key, not its `.pub` file.
-  Open each directory component with `O_DIRECTORY | O_NOFOLLOW` relative to
-  its parent descriptor, then open the key relative to the last directory with
-  `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. Use `os.fstat(fd)` to confirm it is a
-  regular file with one link and check its ownership. Use `os.fchmod` on that
-  same descriptor: set mode `0600` for an `APP_UID`-owned key or `0640` for a
-  `root:APP_GID` key. Stop on any other ownership. See [Docker host key setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SSH_READ_ONLY_SETUP.md#docker-host-key-setup).
+- **Private keys:** `--apply` sets files under `config/ssh/` to `0640` owned
+  by `APP_UID:APP_GID`, so `/healthz` stays healthy and the backup group keeps
+  read access. If a configured private key sits outside `config/ssh/` or is
+  intentionally owned by `root:APP_GID`, tighten that key (not its `.pub` file)
+  via `O_DIRECTORY | O_NOFOLLOW` and `os.fchmod` to `0600` for `APP_UID`-owned
+  keys or `0640` for `root:APP_GID` keys, and stop on any other ownership. See
+  [Docker host key setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SSH_READ_ONLY_SETUP.md#docker-host-key-setup).
 - **Known hosts:** If SSH cannot load `data/known_hosts` (or the file named by
   `ssh.known_hosts_path` / `SSH_KNOWN_HOSTS_PATH`), verify that the UI can read
   a regular file, not a directory. With strict checking on every enabled SSH
@@ -388,6 +386,34 @@ Some network shares accept a lock without enforcing it between clients (NFS
 mounted with local-only locks, older SMB). Saves then succeed, but two app
 hosts writing the same share are not kept apart. Run one writer per mapping
 file there.
+
+## Running more than one copy on the same folder
+
+Two copies may use one folder at the same time, for example during a Kubernetes
+rolling update or with several web workers.
+
+- **Main UI:** bay assignments, friendly names and saved disk details are each
+  saved by one process at a time, using a lock file next to the data file
+  (`sas_fabric_aliases.json.lock`, `slot_detail_cache.json.lock`). If another
+  process keeps one for more than 2 s, a friendly name save asks you to try
+  again. A disk detail save is skipped with a warning in the log, and the next
+  reading saves it.
+- **History:** every copy answers and accepts a manual refresh, and one copy per
+  database collects. The others say `This copy of History is not collecting
+  because another one is.` and show the time of its last collection. When the
+  collecting copy stops, is killed or fails a collection, another one takes over
+  within 30 seconds.
+- **A copy that hangs** keeps the collector lock, so the others can't take over.
+  After two missed intervals plus the longest retry delay (25 minutes with the
+  defaults) they report `degraded`. Stop or restart the copy that hangs. A
+  collection or index build that takes longer than that shows the same message
+  until it ends.
+- **The History lock file** is `.<database-name>.collector.lock`, next to the
+  database. Don't delete it while History runs, or two copies may collect.
+- **If a lock can't be used,** because the storage has no file locks or the lock
+  file can't be opened, names, disk details and History go on without it and the
+  log says so once. Run only one copy there. Bay assignments are refused without
+  their lock, as described above.
 
 ## SCALE shows a generic runtime profile
 
