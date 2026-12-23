@@ -486,6 +486,7 @@ def _diagnostic_metric_summary(summary: dict[str, Any] | None) -> dict[str, Any]
     return {
         "event_count": summary.get("event_count", 0),
         "error_count": summary.get("error_count", 0),
+        "warning_count": summary.get("warning_count", 0),
         "retry_count": summary.get("retry_count", 0),
         "sense_count": summary.get("sense_count", 0),
         "ioc_terminated_count": summary.get("ioc_terminated_count", 0),

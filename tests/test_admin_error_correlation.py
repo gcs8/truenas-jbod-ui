@@ -20,7 +20,8 @@ from unittest.mock import patch
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN
 from admin_service.config import AdminSettings
-from admin_service.main import create_app
+from fastapi.exceptions import RequestValidationError
+from admin_service.main import create_app, validation_error_handler
 from admin_service.route_support import (
     admin_request_id,
     build_offline_recovery_state,
@@ -215,6 +216,27 @@ class AdminRequestIdTests(unittest.TestCase):
         self.assertRegex(header_value, REQUEST_ID_PATTERN)
         self.assertNotIn("<script>", raw_body)
         self.assertNotIn("alert(1)", raw_body)
+
+
+class AdminValidationErrorTests(unittest.TestCase):
+    def test_refused_input_has_a_request_id_and_survives_an_unusual_error(self) -> None:
+        """A 422 is one Admin error like the others, without the submitted values (#1810)."""
+        error = RequestValidationError([
+            {"type": "missing", "loc": ("body", "host"), "msg": "Field required", "input": "synthetic-secret"},
+            {"type": "custom"},
+        ])
+
+        response = asyncio.run(validation_error_handler(None, error))
+        body = json.loads(response.body)
+
+        self.assertEqual(response.status_code, 422)
+        self.assertRegex(body["request_id"], REQUEST_ID_PATTERN)
+        self.assertEqual(response.headers[REQUEST_ID_HEADER], body["request_id"])
+        self.assertEqual(body["detail"], [
+            {"type": "missing", "loc": ["body", "host"], "msg": "Field required"},
+            {"type": "custom", "loc": None, "msg": None},
+        ])
+        self.assertNotIn("synthetic-secret", response.body.decode())
 
 
 class AdminOfflineRecoveryStateTests(unittest.TestCase):

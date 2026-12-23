@@ -23,6 +23,9 @@ app. If access must be limited, use one or more of these controls:
 - an authenticated reverse proxy while direct access to port `8082` remains blocked;
 - an equivalent private management network.
 
+Admin keeps running until you stop it. To limit that, set
+`ADMIN_AUTO_STOP_SECONDS` in `.env`, for example `3600`, and Admin stops that
+many seconds after it starts.
 Auto-stop limits exposure time, but it is not authentication. The Docker socket
 and writable configuration mounts make reachability the authorization boundary
 in this mode.
@@ -101,7 +104,7 @@ misleading isolation. A custom allowlisting proxy would need to validate the
 HTTP method, exact path, configured container name, and query parameters before
 forwarding each request. Until that separately reviewed boundary exists, treat
 admin compromise as Docker-host compromise and rely on explicit profile start,
-auto-stop, authentication/network restrictions, and the absence of the socket
+authentication/network restrictions, the optional auto-stop timer, and the absence of the socket
 from every other service.
 
 ## Basic authentication mode
@@ -116,6 +119,9 @@ ADMIN_AUTH_PASSWORD=replace-with-a-long-random-secret
 APP_PUBLIC_ORIGIN=https://storage-ui.example.local
 ADMIN_PUBLIC_ORIGIN=https://storage-admin.example.local
 ```
+
+**System Setup** in the main UI opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
 
 The same credentials protect main-UI mutation endpoints and all admin HTML,
 static assets, and APIs. Main-UI inventory, history, SMART, export, and
@@ -157,9 +163,7 @@ arguments, logs, status payloads, or metrics. The schedule is disabled by
 default and refuses to run unless the operator explicitly configures its
 destination, status file, retention count, included groups, and passphrase-file
 reference. A host timer invokes a separate one-shot container with no network,
-published port, or Docker socket. The Admin service keeps its auto-stop
-boundary: the published Compose files set `ADMIN_AUTO_STOP_SECONDS=3600`; the
-application default is `0` (no auto-stop), so set it explicitly elsewhere.
+published port, or Docker socket. It doesn't need the Admin service to run.
 
 ## Deployment check
 

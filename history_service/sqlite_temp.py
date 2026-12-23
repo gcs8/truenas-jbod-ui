@@ -205,9 +205,11 @@ def configure_sqlite_temporary_directory(history_directory: str | os.PathLike[st
                 prepared,
             )
             return None
+        repeated = _configured_directory == prepared  # The start can try more than once.
         _configured_directory = prepared
         _created_directory = prepared if created else None
-    logger.info("SQLite temporary files go to %s.", host_repair_path(prepared))
+    if not repeated:
+        logger.info("SQLite temporary files go to %s.", host_repair_path(prepared))
     return prepared
 
 

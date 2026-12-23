@@ -192,6 +192,11 @@ test("a healthy, fully read disk still scores 0 with no reason", () => {
   assert.equal(healthy.missingText, undefined);
   const failed = score({ smart_health_status: "FAILED", interface_crc_errors: 100, temperature_c: 30 });
   assert.deepEqual(plain([failed.value, failed.reasons]), [51, ["SMART FAILED", "100 CRC errors"]]);
+  // The reason names an unclear result as one, with the source's word (#2072).
+  const unclear = score({ smart_health_status: "STANDBY", temperature_c: 30 });
+  assert.deepEqual(plain([unclear.value, unclear.reasons]), [35, ["SMART no clear result (STANDBY)"]]);
+  // QuantaStor shows N/A for most good SATA disks: it says nothing.
+  assert.deepEqual(plain(score({ smart_health_status: "N/A", temperature_c: 30 }).reasons), []);
 });
 
 // The score weighs both thresholds, so each one refused on its own makes a

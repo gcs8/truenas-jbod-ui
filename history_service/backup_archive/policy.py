@@ -62,8 +62,9 @@ from history_service.backup_archive.settings import (
 
 logger = logging.getLogger(__name__)
 
-TRUE_VALUES = {"1", "true", "yes", "on"}
-FALSE_VALUES = {"0", "false", "no", "off"}
+# The words the scheduler takes for "on" (pydantic's), so that the main UI and
+# Admin record changes whenever the scheduler waits for them.
+TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 DEFAULT_LOCAL_ARCHIVE_ROOT = "/app/backups/archive"
 
 # Environment variable -> (class, field). Values are parsed by the model.
@@ -283,8 +284,19 @@ def load_backup_policy(
     """Load and validate the policy. Raises ``ConfigurationError`` on any problem."""
 
     env = os.environ if environ is None else environ
-    path = Path(config_path or env.get("APP_CONFIG_PATH") or "/app/config/config.yaml")
+    path = Path(config_path or (env.get("APP_CONFIG_PATH") or "").strip() or "/app/config/config.yaml")
     return policy_from_section(_read_backups_section(path), source=str(path), environ=env)
+
+
+def env_policy_value(env: Mapping[str, str], env_name: str) -> str | None:
+    """One override as the scheduler reads it, or None when it isn't set."""
+    raw = env.get(env_name) or ""
+    value = raw.strip()
+    field_name = ENV_POLICY_OVERRIDES[env_name][1]
+    if not value:
+        # Only spaces always meant "no limit" for these two.
+        return value if raw and field_name in {"remote_keep", "remote_max_age_days"} else None
+    return value.lower() if field_name == "archive_format" else value
 
 
 def policy_from_section(
@@ -309,11 +321,9 @@ def policy_from_section(
         document[key] = section[key]
     env_sources: dict[tuple[str, str], str] = {}
     for env_name, (class_name, field_name) in ENV_POLICY_OVERRIDES.items():
-        raw = env.get(env_name)
-        if raw is None or raw == "":
-            continue
-        if isinstance(document.get(class_name), dict):
-            document[class_name][field_name] = raw.strip()
+        value = env_policy_value(env, env_name)
+        if value is not None and isinstance(document.get(class_name), dict):
+            document[class_name][field_name] = value
             env_sources[(class_name, field_name)] = env_name
     targets_source = f"backups.targets in {path}"
     raw_targets = env.get(TARGETS_ENV)
@@ -321,12 +331,12 @@ def policy_from_section(
         try:
             document["targets"] = json.loads(raw_targets)
         except json.JSONDecodeError:
-            raise ConfigurationError([f"{TARGETS_ENV} in the environment must be valid JSON."]) from None
-        targets_source = f"{TARGETS_ENV} in the environment"
+            raise ConfigurationError([f"{TARGETS_ENV} in .env must be valid JSON."]) from None
+        targets_source = f"{TARGETS_ENV} in .env"
 
     def resolve(location: tuple[int | str, ...]) -> tuple[str, str] | None:
         if len(location) >= 2 and (location[0], location[1]) in env_sources:
-            return env_sources[(str(location[0]), str(location[1]))], "the environment"
+            return env_sources[(str(location[0]), str(location[1]))], ".env"
         if location and location[0] == "targets":
             return targets_source.split(" in ", 1)[0], targets_source.split(" in ", 1)[1]
         return "backups." + ".".join(str(part) for part in location), str(path)

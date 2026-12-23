@@ -32,6 +32,10 @@ const inventory = loadInventory();
 
 test.use({ serviceWorkers: "block" });
 
+// Every test here builds its own fixture, context and output folder, so the
+// long crawls may run side by side when Playwright has more than one worker.
+test.describe.configure({ mode: "parallel" });
+
 test("every interactive control in the UI sources has an inventory entry", () => {
   expect(validateInventory(inventory)).toEqual([]);
   expect(controls.discoverUiSourceFiles(root), "a UI template or script is not scanned: add it to UI_SOURCES in qa/ui-crawl/controls.js")

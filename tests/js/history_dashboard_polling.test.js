@@ -12,6 +12,17 @@ async function flush() {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 }
 
+const attribute = (node, name) => (typeof node.getAttribute === "function" ? node.getAttribute(name) : node[name]);
+
+// The "-" of a missing count is one named mark inside its element, as the
+// count() macro renders it; the element itself carries no label or role.
+function assertNotCounted(element) {
+  const [mark] = element.children;
+  assert.equal(mark.textContent, "-");
+  assert.deepEqual(["role", "title", "aria-label"].map((name) => attribute(mark, name)), ["img", "not counted yet", "not counted yet"]);
+  for (const name of ["role", "title", "aria-label"]) assert.equal(attribute(element, name) ?? null, null, `${name} on the element itself`);
+}
+
 // Render the complete production template without importing service startup or
 // opening a database. The DOM adapter below supports only this asset's APIs;
 // these are offline DOM behavior tests, not browser layout or live-service QA.
@@ -71,7 +82,7 @@ print(json.dumps(dom.root))
       setAttribute(name, text) { attrs[name] = String(text); },
       removeAttribute(name) { delete attrs[name]; },
       addEventListener(event, callback) { this[event] = callback; },
-      replaceChildren(...children) { this.children = children; },
+      replaceChildren(...children) { this.children = children.map(child => (typeof child === "string" ? { textContent: child } : child)); },
       appendChild(child) { this.children.push(child); },
       classList: {
         toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
@@ -103,7 +114,9 @@ function dashboard({ hidden = false, buttons = true, initial = { collector_runni
       return elements.get(id);
     }
     if (!elements.has(id)) elements.set(id, {
-      textContent: id === "collector-state-value" ? "Running" : "",
+      text: id === "collector-state-value" ? "Running" : "",
+      get textContent() { return this.children?.length ? this.children.map(child => child.textContent ?? child).join("") : this.text; },
+      set textContent(value) { this.text = String(value); this.children = []; },
       disabled: false, hidden: false,
       classList: {
         names: new Set(),
@@ -126,7 +139,7 @@ function dashboard({ hidden = false, buttons = true, initial = { collector_runni
       return element(id);
     },
     querySelectorAll() { return dom?.times || []; },
-    createElement() { return dom ? dom.createElement() : { textContent: "", children: [], setAttribute(name, value) { this[name] = value; }, appendChild(child) { this.children.push(child); } }; },
+    createElement() { return dom ? dom.createElement() : { textContent: "", children: [], setAttribute(name, value) { this[name] = value; }, appendChild(child) { this.children.push(child); }, replaceChildren(...children) { this.children = children; this.textContent = children.map(child => child.textContent).join(""); } }; },
     addEventListener(event, callback) { listeners[event] = callback; },
   };
   const window = {
@@ -320,13 +333,18 @@ test("missing counts stay distinct from zero with accessible explanations", asyn
   await d.reply(0, { collector: { collector_running: true }, counts: { event_count: 0 }, counts_exact: true,
     scopes: [{ system_label: "-", event_count: 0, last_seen_at: "2026-09-09T12:00:00Z" }] });
   assert.equal(d.element("tracked-slots-value").textContent, "-");
-  assert.equal(d.element("tracked-slots-value")["aria-label"], "not counted yet");
+  assertNotCounted(d.element("tracked-slots-value"));
   assert.equal(d.element("slot-events-value").textContent, "0");
   const cells = d.element("tracked-scopes-body").children[0].children;
   assert.equal(cells[0]["aria-label"], undefined, "a system label is not a missing count");
   assert.equal(cells[2].textContent, "-");
-  assert.equal(cells[2]["aria-label"], "not counted yet");
+  assertNotCounted(cells[2]);
   assert.equal(cells[3].textContent, "0");
+  // A value takes the mark away again.
+  d.poll.pollOverviewStatus();
+  await d.reply(1, { collector: { collector_running: true }, counts: { tracked_slots: 7, event_count: 0 }, counts_exact: true, scopes: [] });
+  assert.equal(d.element("tracked-slots-value").textContent, "7");
+  assert.deepEqual(d.element("tracked-slots-value").children, []);
   assert.equal(cells[5].textContent, new Date("2026-09-09T12:00:00Z").toLocaleString());
 });
 
@@ -356,6 +374,34 @@ test(`skipped scopes ${recoveryFixture}: health names each skipped scope and its
     await d.reply(index, { status: "ok", collector: { collector_running: true, last_skipped_scopes: value } });
     assert.equal(d.element("status-last-skipped-scopes").textContent, text);
     assert.equal(d.element("status-last-skipped-scopes").classList.contains("status-error"), warning);
+  }
+});
+
+test("the page says when the failed-disk result is old and when it was read (#2063)", async () => {
+  const readAt = "2030-01-01T00:05:00+00:00";
+  const local = new Date(readAt).toLocaleString();
+  const d = recoveryDashboard({ initial: { collector_running: true } });
+  const known = { last_smart_failure_evidence_at: readAt, last_smart_failure_unread_at: readAt };
+  for (const [collector, text, warning] of [
+    [{}, "not recorded", false],
+    [{ last_smart_failure_evidence_disks: null }, "not read", false],
+    [{ last_smart_failure_evidence_disks: 0 }, "not read", false],
+    [{ last_smart_failure_evidence_disks: 1, last_smart_failure_unread_disks: 1, last_smart_failure_unread_at: "x" },
+      "1 failed disk has not been read again. This view keeps the result read at an unknown time.", true],
+    [{ ...known, last_smart_failure_evidence_disks: 0, last_smart_failure_unread_disks: 0 }, "none", false],
+    [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 0 }, "2", true],
+    [{ ...known, last_smart_failure_evidence_disks: 1, last_smart_failure_unread_disks: 1 },
+      `1 failed disk has not been read again. This view keeps the result read at ${local}.`, true],
+    [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 1 },
+      `2 in total. 1 failed disk has not been read again. This view keeps the result read at ${local}.`, true],
+    [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 2 },
+      `2 failed disks have not been read again. This view keeps the results, the oldest read at ${local}.`, true],
+  ]) {
+    const index = d.requests.length;
+    d.poll.pollCollectorStatus();
+    await d.reply(index, { status: "ok", collector: { collector_running: true, ...collector } });
+    assert.equal(d.element("status-failed-disks").textContent, text);
+    assert.equal(d.element("status-failed-disks").classList.contains("status-error"), warning);
   }
 });
 
@@ -422,7 +468,6 @@ const degradedOverview = reason => ({
   degraded_reason: reason,
 });
 // Both fixtures expose attributes and nested text differently; read either.
-const attribute = (node, name) => (typeof node.getAttribute === "function" ? node.getAttribute(name) : node[name]);
 const textOf = node => (node.children?.length ? node.children.map(textOf).join("") : node.textContent);
 
 test(`degraded storage ${recoveryFixture}: overview shows the reason and an unknown size, then clears`, async () => {
@@ -440,7 +485,7 @@ test(`degraded storage ${recoveryFixture}: overview shows the reason and an unkn
   assert.equal(d.element("db-size-value").textContent, "unknown", "an unread size is not 0 B");
   assert.equal(d.element("db-reclaimable").textContent, "Free inside the file: unknown");
   assert.equal(d.element("tracked-slots-value").textContent, "-");
-  assert.equal(attribute(d.element("tracked-slots-value"), "aria-label"), "not counted yet");
+  assertNotCounted(d.element("tracked-slots-value"));
   assert.equal(textOf(d.element("tracked-scopes-body")),
     "Systems and enclosures are unavailable until stored history can be read.");
 
@@ -749,7 +794,7 @@ test(`census ${recoveryFixture}: a census completing after page load reaches the
   }
   await pollHealth(d, censusHealth(censusPending));
   assert.equal(d.element("segment-census-indexed").textContent, "-");
-  assert.equal(d.element("segment-census-indexed").getAttribute?.("title") ?? d.element("segment-census-indexed").title, "not counted yet");
+  assertNotCounted(d.element("segment-census-indexed"));
   assert.equal(d.element("segment-census-last-at").textContent, "not run yet");
   await pollHealth(d, censusHealth(censusDone));
   assert.deepEqual(censusText(d), {
@@ -758,7 +803,7 @@ test(`census ${recoveryFixture}: a census completing after page load reaches the
     "segment-census-last-at": new Date(censusDone.last_census_at).toLocaleString(),
     "segment-census-errors": "segment-0004: segment_sha256_mismatch",
   });
-  assert.equal(d.element("segment-census-indexed").getAttribute?.("title") ?? d.element("segment-census-indexed").title ?? null, null);
+  assert.equal(attribute(d.element("segment-census-indexed").children[0] || {}, "aria-label") ?? null, null);
   // Polling read the health summary only; no census endpoint or write exists.
   assert.ok(d.requests.every(r => r.url === "/healthz" && r.options.method === undefined));
   // Informational only: an authentication error is not styled as degraded.
@@ -810,6 +855,7 @@ test(`census ${recoveryFixture}: missing, malformed or failed census evidence ke
   assert.equal(d.element("segment-census-indexed").textContent, "-");
   assert.equal(d.element("segment-census-unindexed").textContent, "-");
   assert.equal(d.element("segment-census-candidates").textContent, "- (not counted yet)");
+  assertNotCounted(d.element("segment-census-candidates"));
 });
 
 test(`census ${recoveryFixture}: a response fenced by hiding the page cannot repaint the card`, async () => {

@@ -16,6 +16,7 @@ from app.models.domain import (
     SystemOption,
     utcnow,
 )
+from app.models.smart_health import smart_health_result
 from app.services.inventory_accounting import build_disk_retention_accounting
 from app.services.parsers import format_bytes
 from app.services.proxmox_api import Cluster, Member
@@ -55,7 +56,7 @@ def view_runtime(system: SystemConfig, snapshot: InventorySnapshot, include_view
 
 def smart_summary(slot: SlotView) -> SmartSummaryView:
     return SmartSummaryView(
-        available=slot.health not in (None, "UNKNOWN", "SMART Disabled"),
+        available=smart_health_result(slot.health) is not None,
         smart_health_status=slot.health,
         message="Proxmox API whole-disk health only; no SMART attributes were read.",
     )
@@ -101,9 +102,9 @@ def build_snapshot(
                 device_name=disk.device_name,
                 health=disk.health,
                 state=SlotState.healthy
-                if disk.health in ("PASSED", "OK")
+                if smart_health_result(disk.health) == "healthy"
                 else SlotState.fault
-                if disk.health == "FAILED"
+                if smart_health_result(disk.health) == "failed"
                 else SlotState.unknown,
                 raw_status={
                     "virtual_enclosure": True,

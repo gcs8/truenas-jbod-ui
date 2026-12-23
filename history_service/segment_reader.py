@@ -10,6 +10,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -123,6 +124,46 @@ def metric_sample_identity(item: dict[str, Any]) -> tuple[Any, ...]:
         item.get("system_id"), item.get("enclosure_key"), item.get("slot"),
         item.get("metric_name"), item.get("disk_identity_key") or "",
     )
+
+
+class _NewestRows:
+    """The newest ``limit`` rows of each bay, whatever order the files are read in (#2043)."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._by_slot: dict[int, list[tuple[datetime, int, dict[str, Any]]]] = {}
+
+    def rows(self, slot: int) -> list[dict[str, Any]]:
+        return [row for _observed_at, _row_id, row in self._by_slot.get(slot, [])]
+
+    def count(self, slot: int) -> int:
+        return len(self._by_slot.get(slot, []))
+
+    def oldest_observed_at(self, slot: int) -> str | None:
+        kept = self._by_slot.get(slot)
+        return str(kept[-1][2]["observed_at"]) if kept else None
+
+    def wanted(self, slot: int, coverage_end: datetime | None) -> int:
+        """How many rows of a file that ends at ``coverage_end`` can still be among the newest.
+
+        A file that ends before every row kept so far can only fill the free
+        places. Any other file, or one without coverage, can replace them all.
+        """
+        kept = self._by_slot.get(slot)
+        if kept and coverage_end is not None and coverage_end < kept[-1][0]:
+            return self.limit - len(kept)
+        return self.limit
+
+    def add(self, rows: Iterable[dict[str, Any]]) -> None:
+        added: dict[int, list[tuple[datetime, int, dict[str, Any]]]] = {}
+        for row in rows:
+            added.setdefault(int(row["slot"]), []).append(
+                (_parse_catalog_timestamp(row["observed_at"]), int(row["id"]), row)
+            )
+        for slot, entries in added.items():
+            kept = [*self._by_slot.get(slot, []), *entries]
+            kept.sort(key=itemgetter(0, 1), reverse=True)
+            self._by_slot[slot] = kept[: self.limit]
 
 
 class SegmentedHistoryReader:
@@ -590,6 +631,17 @@ class SegmentedHistoryReader:
         # Catalog coverage is checked against the authenticated segment rows
         # when the reader loads. Uncatalogued sources have no coverage bound.
         return {segment.path: segment.coverage_end for segment in self._catalog_segments or ()}
+
+    def _segment_paths_newest_first(self, *, since: str | None) -> tuple[Path, ...]:
+        """Selected segments by coverage end; one without coverage can hold any time and goes first."""
+        paths = tuple(reversed(self._selected_segment_paths(since=since)))
+        coverage_ends = self._segment_coverage_ends()
+        bounded = [(end, path) for path in paths if (end := coverage_ends.get(path)) is not None]
+        bounded.sort(key=lambda item: item[0], reverse=True)
+        return (
+            *(path for path in paths if coverage_ends.get(path) is None),
+            *(path for _end, path in bounded),
+        )
 
     def _limited_source_rows(
         self,
@@ -1485,12 +1537,14 @@ class SegmentedHistoryReader:
         event_limit: int = 12,
         metric_limits: dict[str, int] | None = None,
         since: str | None = None,
+        now: datetime | None = None,
     ) -> dict[int, dict[str, Any]]:
         validate_store_scope_request(
             slots=slots,
             event_limit=event_limit,
             metric_limits=metric_limits,
             since=since,
+            now=now,
         )
         if type(event_limit) is not int or not 0 <= event_limit <= MAX_HISTORY_QUERY_LIMIT:
             raise ValueError("Segmented history query limit is invalid.")
@@ -1499,18 +1553,11 @@ class SegmentedHistoryReader:
         metric_limits = metric_limits or {}
         for limit in metric_limits.values():
             self._require_limit(limit)
-        requested_slots = bool(slot_numbers)
-        discovered_slots = set(slot_numbers)
-        where_clauses = ["system_id = ?", "enclosure_key = ?"]
-        parameters: list[Any] = [system_id, enclosure_key]
-        if requested_slots:
-            placeholders = ", ".join("?" for _ in slot_numbers)
-            where_clauses.append(f"slot IN ({placeholders})")
-            parameters.extend(slot_numbers)
-        events_by_slot: dict[int, list[dict[str, Any]]] = {}
-        raw_by_metric_slot: dict[str, dict[int, list[dict[str, Any]]]] = {
-            metric_name: {} for metric_name in metric_limits
-        }
+        placeholders = ", ".join("?" for _ in slot_numbers)
+        where_clauses = ["system_id = ?", "enclosure_key = ?", f"slot IN ({placeholders})"]
+        parameters: list[Any] = [system_id, enclosure_key, *slot_numbers]
+        newest_events = _NewestRows(event_limit)
+        newest_raw = {metric_name: _NewestRows(limit) for metric_name, limit in metric_limits.items()}
         rollups_by_metric_interval_slot: dict[str, dict[int, dict[int, list[dict[str, Any]]]]] = {
             metric_name: {3600: {}, 86400: {}} for metric_name in metric_limits
         }
@@ -1518,29 +1565,28 @@ class SegmentedHistoryReader:
             metric_name: {3600: [], 86400: []} for metric_name in metric_limits
         }
         observations = {}
-        for path in (self.hot_path, *reversed(self._selected_segment_paths(since=since))):
+        coverage_ends = self._segment_coverage_ends()
+        for path in (self.hot_path, *self._segment_paths_newest_first(since=since)):
+            coverage_end = coverage_ends.get(path)
+            events_wanted = any(newest_events.wanted(slot, coverage_end) for slot in slot_numbers)
+            raw_quotas_by_metric = {
+                metric_name: [
+                    (slot, wanted)
+                    for slot in slot_numbers
+                    if (wanted := newest.wanted(slot, coverage_end))
+                ]
+                for metric_name, newest in newest_raw.items()
+            }
+            if not events_wanted and not any(raw_quotas_by_metric.values()):
+                # This file and every later one end before the rows already kept.
+                break
             with self._query_connection(path) as connection:
                 if path == self.hot_path and metric_limits and has_observation_column(connection):
                     observations.update(connection.execute(
                         "SELECT slot, metric_observations_json FROM slot_state_current "
                         f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'", parameters,
                     ).fetchall())
-                if not requested_slots:
-                    rows = connection.execute(
-                        """
-                        SELECT slot FROM slot_state_current
-                        WHERE system_id = ? AND enclosure_key = ?
-                        UNION SELECT slot FROM slot_events
-                        WHERE system_id = ? AND enclosure_key = ?
-                        UNION SELECT slot FROM metric_samples
-                        WHERE system_id = ? AND enclosure_key = ?
-                        UNION SELECT slot FROM metric_rollups
-                        WHERE system_id = ? AND enclosure_key = ?
-                        """,
-                        (system_id, enclosure_key) * 4,
-                    ).fetchall()
-                    discovered_slots.update(int(row[0]) for row in rows)
-                if event_limit > 0:
+                if events_wanted:
                     event_where = [*where_clauses]
                     event_parameters = [*parameters]
                     if since:
@@ -1558,19 +1604,11 @@ class SegmentedHistoryReader:
                         """,
                         [*event_parameters, event_limit],
                     ).fetchall()
-                    for row in rows:
-                        item = dict(row)
+                    events = [dict(row) for row in rows]
+                    for item in events:
                         item.pop("row_number", None)
-                        slot = int(item["slot"])
-                        retained_events = events_by_slot.setdefault(slot, [])
-                        if len(retained_events) < event_limit:
-                            retained_events.append(item)
-                for metric_name, limit in metric_limits.items():
-                    raw_quotas = [
-                        (slot, limit - len(raw_by_metric_slot[metric_name].get(slot, [])))
-                        for slot in discovered_slots
-                        if len(raw_by_metric_slot[metric_name].get(slot, [])) < limit
-                    ]
+                    newest_events.add(events)
+                for metric_name, raw_quotas in raw_quotas_by_metric.items():
                     if not raw_quotas:
                         continue
                     quota_values = ", ".join("(?, ?)" for _ in raw_quotas)
@@ -1598,8 +1636,8 @@ class SegmentedHistoryReader:
                         """,
                         metric_parameters,
                     ).fetchall()
-                    for row in rows:
-                        item = dict(row)
+                    samples = [dict(row) for row in rows]
+                    for item in samples:
                         item.pop("remaining", None)
                         item.pop("row_number", None)
                         item["value"] = (
@@ -1607,8 +1645,7 @@ class SegmentedHistoryReader:
                             if item["value_integer"] is not None
                             else item["value_real"]
                         )
-                        slot = int(item["slot"])
-                        raw_by_metric_slot[metric_name].setdefault(slot, []).append(item)
+                    newest_raw[metric_name].add(samples)
                     for bucket_seconds in (3600, 86400):
                         rollup_where = [*where_clauses, "metric_name = ?", "bucket_seconds = ?"]
                         rollup_parameters: list[Any] = [*parameters, metric_name, bucket_seconds]
@@ -1626,22 +1663,6 @@ class SegmentedHistoryReader:
                             rollup_parameters,
                         ).fetchone()[0]:
                             rollup_paths_by_metric_interval[metric_name][bucket_seconds].append(path)
-            event_quotas_filled = event_limit == 0 or all(
-                len(events_by_slot.get(slot, [])) >= event_limit for slot in slot_numbers
-            )
-            metric_quotas_filled = all(
-                all(
-                    len(raw_by_metric_slot[metric_name].get(slot, []))
-                    + sum(
-                        len(rollups_by_metric_interval_slot[metric_name][interval].get(slot, []))
-                        for interval in (3600, 86400)
-                    ) >= limit
-                    for metric_name, limit in metric_limits.items()
-                )
-                for slot in slot_numbers
-            )
-            if event_quotas_filled and metric_quotas_filled:
-                break
 
         for metric_name, limit in metric_limits.items():
             interval_rollups = rollups_by_metric_interval_slot[metric_name]
@@ -1659,10 +1680,9 @@ class SegmentedHistoryReader:
                             for item in items
                         }
                     )
-                    quotas: list[tuple[int, int, str | None, int]] = []
-                    for slot in discovered_slots:
-                        raw = raw_by_metric_slot[metric_name].get(slot, [])
-                        retained_count = len(raw) + sum(
+                    quotas: list[tuple[int, int, str | None, str | None]] = []
+                    for slot in slot_numbers:
+                        retained_count = newest_raw[metric_name].count(slot) + sum(
                             len(
                                 {
                                     self._rollup_key(item)
@@ -1676,30 +1696,26 @@ class SegmentedHistoryReader:
                         current_keys = {self._rollup_key(item) for item in current_interval}
                         if remaining <= 0 and not current_keys:
                             continue
-                        prior = current_interval or (
-                            interval_rollups[3600].get(slot, [])
-                            if bucket_seconds == 86400
-                            else []
-                        ) or raw
-                        oldest = (
-                            min(
-                                prior,
-                                key=lambda item: _parse_catalog_timestamp(item["observed_at"]),
+                        hourly = interval_rollups[3600].get(slot, []) if bucket_seconds == 86400 else []
+                        before = (
+                            _utc_day_start(
+                                min(
+                                    (str(item["observed_at"]) for item in hourly),
+                                    key=_parse_catalog_timestamp,
+                                )
                             )
-                            if prior
+                            if hourly
+                            else newest_raw[metric_name].oldest_observed_at(slot)
+                        )
+                        oldest_kept = (
+                            min(
+                                (str(item["_bucket_start"]) for item in current_interval),
+                                key=_parse_catalog_timestamp,
+                            )
+                            if current_interval
                             else None
                         )
-                        before = str(oldest["observed_at"]) if oldest else None
-                        if before and bucket_seconds == 86400 and interval_rollups[3600].get(slot):
-                            before = _utc_day_start(before)
-                        quotas.append(
-                            (
-                                slot,
-                                max(0, remaining),
-                                before,
-                                int(bool(current_interval)),
-                            )
-                        )
+                        quotas.append((slot, max(0, remaining), before, oldest_kept))
                     if not quotas:
                         break
 
@@ -1741,7 +1757,7 @@ class SegmentedHistoryReader:
                             )
                         rows = connection.execute(
                             f"""
-                            WITH quotas(slot_number, remaining, boundary, inclusive) AS (
+                            WITH quotas(slot_number, remaining, boundary, oldest_kept) AS (
                                 VALUES {quota_values}
                             ),
                             candidates AS (
@@ -1768,7 +1784,7 @@ class SegmentedHistoryReader:
                                     last_observed_at AS _last_observed_at,
                                     quotas.remaining AS remaining,
                                     quotas.boundary AS boundary,
-                                    quotas.inclusive AS inclusive,
+                                    quotas.oldest_kept AS oldest_kept,
                                     {retained_expression} AS retained
                                 FROM metric_rollups
                                 JOIN quotas ON quotas.slot_number = metric_rollups.slot
@@ -1785,13 +1801,14 @@ class SegmentedHistoryReader:
                                 WHERE retained = 1
                                    OR boundary IS NULL
                                    OR julianday(_bucket_start) < julianday(boundary)
-                                   OR (
-                                       inclusive = 1
-                                       AND julianday(_bucket_start) = julianday(boundary)
-                                   )
                             )
                             SELECT * FROM ranked
                             WHERE retained = 1 OR new_row_number <= remaining
+                               -- Buckets newer than one already kept can replace it (#2043).
+                               OR (
+                                   new_row_number <= {limit}
+                                   AND julianday(_bucket_start) > julianday(oldest_kept)
+                               )
                             """,
                             [
                                 *quota_parameters,
@@ -1803,7 +1820,7 @@ class SegmentedHistoryReader:
                         for query_field in (
                             "remaining",
                             "boundary",
-                            "inclusive",
+                            "oldest_kept",
                             "retained",
                             "new_row_number",
                         ):
@@ -1812,27 +1829,13 @@ class SegmentedHistoryReader:
                         slot = int(item["slot"])
                         current_rollups.setdefault(slot, []).append(item)
         payload_by_slot: dict[int, dict[str, Any]] = {}
-        for slot in sorted(discovered_slots):
-            events = sorted(
-                events_by_slot.get(slot, []),
-                key=lambda item: (
-                    _parse_catalog_timestamp(item["observed_at"]),
-                    int(item["id"]),
-                ),
-                reverse=True,
-            )[:event_limit]
+        for slot in slot_numbers:
+            events = newest_events.rows(slot)
             metrics: dict[str, list[dict[str, Any]]] = {}
             sample_counts: dict[str, int] = {}
             latest_values: dict[str, Any] = {}
             for metric_name, limit in metric_limits.items():
-                samples = sorted(
-                    raw_by_metric_slot[metric_name].get(slot, []),
-                    key=lambda item: (
-                        _parse_catalog_timestamp(item["observed_at"]),
-                        int(item["id"]),
-                    ),
-                    reverse=True,
-                )[:limit]
+                samples = newest_raw[metric_name].rows(slot)
                 before = str(samples[-1]["observed_at"]) if samples else None
                 hourly_added = False
                 for bucket_seconds in (3600, 86400):

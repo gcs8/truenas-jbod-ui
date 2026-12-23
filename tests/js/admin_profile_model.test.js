@@ -18,7 +18,9 @@ const MODEL_NAMES = [
   "firstBayNumber", "shiftLayoutNumbers", "describeHighestBay", "describeBaysOutsideView",
   "countSlots", "buildRectangularProfileLayout", "serializeProfileLayoutText", "parseProfileLayoutText",
   "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows", "normalizeProfilePreviewRows",
-  "normalizeProfilePreviewRowGroups", "inferProfilePreviewDriveScale", "slugify", "splitDelimitedLines",
+  "normalizeProfilePreviewRowGroups", "inferProfilePreviewDriveScale", "buildProfilePreviewGeometry",
+  "splitProfilePreviewRowIntoGroups", "profilePreviewBreakpoints", "profilePreviewFlatGroupedTemplate",
+  "slugify", "splitDelimitedLines", "buildSequentialLayout", "storageViewKindLabel",
   "serializeDelimitedLines", "normalizeSlotLabelMap", "ALLOWED_M2_SIZES", "normalizeSlotSizeMap",
   "parseSlotLabelsText", "serializeSlotLabelsText", "parseSlotSizesText", "serializeSlotSizesText",
 ];
@@ -127,7 +129,7 @@ test("the profile model has no unreferenced functions", () => {
   const names = [...code.matchAll(/^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm)].map((match) => match[1]);
   assert.ok(names.length >= 19, "the scan must find at least the 19 moved functions");
   const exported = Object.entries(browserModel()).filter(([, value]) => typeof value === "function").map(([name]) => name);
-  assert.equal(exported.length, 23);
+  assert.equal(exported.length, 29);
   assert.deepEqual(exported.filter((name) => !names.includes(name)), [], "the scan must find every exported function");
   const unreferenced = names.filter((name) => referenceCount(code, name) < 2);
   assert.deepEqual(unreferenced, []);

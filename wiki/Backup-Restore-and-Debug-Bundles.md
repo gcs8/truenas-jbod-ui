@@ -57,15 +57,24 @@ control, both `Restore from backup` and `Restore` in the backup library verify
 that writers are stopped. By default Admin stops both the main UI and History
 in any state other than `created`, `exited`, `dead` or `removing` (including a
 container in a restart loop) and starts only the ones that were active before
-afterwards. A missing container does not block a restore. Leave both options
-checked for normal restores.
+afterwards. Leave both options checked for normal restores.
+
+If Docker lists no main UI or History container under the name Admin expects,
+Admin checks whether something still answers at that service's health URL. If so,
+the restore is refused and names the setting to correct
+(`ADMIN_CONTAINER_UI_NAME` or `ADMIN_CONTAINER_HISTORY_NAME`); you can also stop
+that container yourself. If nothing answers, a service that isn't installed
+doesn't block the restore. If Admin finds neither of them, it asks for the same
+extra confirmation as without Docker control.
+
 If you clear the pause option, stop the writers yourself first. Admin checks
 Docker again before replacing data, even with `stop_services=false`, and an
 extra confirmation never replaces stopping a running service that Docker
 reports. Check the container names, including History if deployed. Don't run
 other writers or start containers from outside Admin during a restore. If a
-stop or check fails, verify which services are running and inspect the backup
-again before retrying.
+stop or check fails, verify which services are running and try again. A refusal
+before data is replaced does not use up the inspection receipt. In Admin, press
+**Check backup** or **Restore from backup** again.
 
 **Without Docker control (Kubernetes, no socket, denied or unresponsive socket,
 a folder at that path, or none of the configured containers known):** Both
@@ -160,8 +169,6 @@ a separate backup UID, use the prepared non-root overlay and the explicit setup
 below. A separate UID cannot access a `root:root 0700` history directory just by
 adding a group. Changing only the producer's group also leaves old root-owned
 files inaccessible. Neither is an automatic upgrade repair.
-
-The admin application default for automatic stop is `0`. The supplied Compose files set the separately launched Admin service default to `3600` seconds.
 
 A scheduled backup that includes `history_db` uses the encrypted `.tar.zst.enc` stream format by default, including segmented history, or encrypted `.7z` when `BACKUP_FULL_ARCHIVE_FORMAT=7z` (see "Full backup archive format"). A backup without `history_db` uses the native encrypted `.tar.zst.enc` envelope. The restore path accepts every format, including `.7z` backups made by earlier versions.
 
@@ -848,8 +855,8 @@ Use `Debug Bundle` to capture selected local state for support inspection. It cr
 
 Choose the scrubbing controls before capture:
 
-- `Scrub obvious secrets` removes recognized secret values and keeps locked secret paths disabled.
-- `Scrub disk identifiers` masks recognized disk identifiers.
+- `Remove passwords and keys` removes recognized secret values and keeps locked secret paths disabled.
+- `Remove disk serial numbers` replaces serial numbers, WWN, LUN and GPT IDs, SAS addresses and multipath names with the same alias in every file, also inside notes; bundles made by v0.24.8 or earlier can still hold these values, and `debug/README.txt` lists what a search can't find, so look through every bundle before you share it.
 
 Scrubbing is bounded. Inspect the archive before sharing it. Do not include private keys, trust material, or unreviewed logs unless the recipient needs them and you intend to disclose them.
 
