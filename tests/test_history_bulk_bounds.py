@@ -1073,7 +1073,6 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             connection_count = 0
             with (
                 patch.object(scope_history_queries, "min_rows_for_union_all", return_value=2),
-                patch("history_service.store.min_rows_for_union_all", return_value=2),
                 patch.object(store, "_connect", side_effect=make_traced_connect(dense_selects)),
             ):
                 store.list_scope_history(

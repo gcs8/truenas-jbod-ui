@@ -276,7 +276,14 @@ h3 {
   color: #9ed5ff;
 }
 
+/* A stopped setup lists what is left on the host, one item per line. */
 #admin-status-banner,
+#setup-bootstrap-result {
+  white-space: pre-line;
+}
+
+#admin-status-banner,
+#setup-bootstrap-result,
 #backup-import-result,
 .backup-dialog-result {
   overflow-wrap: anywhere;
