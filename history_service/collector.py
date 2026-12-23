@@ -33,8 +33,8 @@ from history_service.scope_enumeration import (
     scope_skip_reason,
     skip_entry,
     skipped_scope_entry,
-    storcli_unread_text,
 )
+from history_service.storcli_unread import storcli_unread_text
 from history_service.diagnostics import (
     COLLECTION_FAILURE_CONTEXT_ATTRIBUTE,
     COLLECTION_FAILURE_EVENT,  # noqa: F401
