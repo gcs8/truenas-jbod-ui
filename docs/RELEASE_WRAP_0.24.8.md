@@ -7,9 +7,9 @@ Previous release tag: `v0.24.7`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-Published on December 23, 2026, at 1:43 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.8), tag `v0.24.8` on `f2078c3650e14d1ecfbaf2df403c982a9a9d612e`. Production is not updated yet, and its update is not approved.
+Published on December 23, 2026, at 1:43 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.8), tag `v0.24.8` on `f2078c3650e14d1ecfbaf2df403c982a9a9d612e`. Production runs v0.24.8 since December 23, 2026, 2:52 AM ET.
 
-**Owner decision,** December 23, 2026, 12:52 AM ET: publish with the warning about debug bundles ([release notes](RELEASE_NOTES_0.24.8.md)) and fix them in the next release.
+**Owner decision,** December 23, 2026, 12:52 AM ET: publish with the warning about debug bundles ([release notes](RELEASE_NOTES_0.24.8.md)) and fix them in the next release. About 2:00 AM ET: update production.
 
 Source freeze: [#2087](https://github.com/gcs8/truenas-jbod-ui/pull/2087) at `8dcb7869742fe5d36638292575955a69a04a5b1b` on `main`. Its tree `b488ff5ba4e03c2f39c08b00f42759ba0888a911` matches the reviewed PR head `0901d419`. The artifact PR after it, [#2109](https://github.com/gcs8/truenas-jbod-ui/pull/2109), changed only docs, wiki, pictures, the changelog and the demo, all outside the Docker build context. Its merge is the tagged commit. The image ID in the Docker build row belongs to a local QA build and is not the published image.
 
@@ -21,7 +21,7 @@ At the freeze, the other six of the 56 changes since v0.24.7 carry `dependencies
 
 - **Nothing was tried by hand on real hardware.** Nobody pressed a locate light (#2062), looked at a Dell MD1280 or another shelf whose printed numbers change (#2067), pinned a certificate (#1949) or ran the stricter SCALE account check (#2023) on a real system. The restored stack only read. It read TrueNAS CORE, TrueNAS SCALE, one Linux server, UniFi UNVR and UNVR Pro, QuantaStor through its API, and one ESXi host without StorCLI. It did not read ESXi with StorCLI, any BMC or Proxmox.
 - **Windows is not a full pass.** 66 of 67 modules ran: 1,526 tests, 1,495 passed, 30 skipped, 1 error. One module and one test need `fcntl` and ran only on Linux. [#2105](https://github.com/gcs8/truenas-jbod-ui/issues/2105) tracks it. Ryoko (maintainer agent) accepted this exception.
-- **One full History pass took 270 s, against 190 s with v0.24.7.** It was measured once, on restored data with real systems. The cause is unknown. The same step took between 171 and 253 s in the four releases before v0.24.7. For comparison after the update: production on v0.24.7 has done 434 passes since its last start. The 37 that took longer than a minute averaged roughly 105 to 130 s, taken from the histogram. The interval is 300 s, so passes of that length would start to overrun. Compare it in the canary first.
+- **One full History pass took 270 s, against 190 s with v0.24.7.** It was measured once, on restored data with real systems. The cause is unknown. The same step took between 171 and 253 s in the four releases before v0.24.7. For comparison after the update: production on v0.24.7 has done 434 passes since its last start. The 37 that took longer than a minute averaged roughly 105 to 130 s, taken from the histogram. The interval is 300 s, so passes of that length would start to overrun. The first complete pass in production on v0.24.8 took 168 s. That proves nothing yet, because it came right after a restart. More passes are being timed. See [Production update](#production-update).
 - **The Backups page with old catalogue rows** (#2053, #2066, #2092) and a restore over a damaged database with real data (#2010, #2097) were not covered by the restored stack. Tests with made-up data cover them.
 - **The crawl pictures had one reviewer,** the agent that ran the crawl. v0.24.7 had a second, independent one.
 
@@ -43,8 +43,8 @@ At the freeze, the other six of the 56 changes since v0.24.7 carry `dependencies
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.7 to the wiki, `README.md`, the example config, the profile, setup and SSH guides, the changelog and the release notes. Upgrade notes were checked against both versions with made-up data. Demo rebuilt from the freeze, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.8 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: f2078c3650e14d1ecfbaf2df403c982a9a9d612e; External wiki commit: c0389db1e5b174adc0f61a1ec784c592bb911781; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51268853774) succeeded on the tagged commit. The [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file (SHA-256 `dbfc7e2ebdfd418b50bfc4d7f093c85c6d5d2579ff583c81c35a8197ad1b994f`). | Pass | |
 | GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51268579498) succeeded on the tagged commit. `v0.24.8`, `0.24.8` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:217b5b8368b230535b08a90620f135d7e49ae3c9afbc98939f59fea9ed799bc0`. Its `linux/amd64` image has OCI revision `f2078c3650e14d1ecfbaf2df403c982a9a9d612e` and version `0.24.8`. | Pass | |
-| Deployment refresh/sniff tests | yes | Not done. Production still runs v0.24.7 and its update is not approved. Before it, take and check a fresh encrypted FULL and keep the previous digest. Compare the time of the History passes. | Blocked | |
-| Post-release reopen | yes | Follows the deployments. | Blocked | |
+| Deployment refresh/sniff tests | yes | The QA installation ran the published image first, then production was updated with one restart of 54 s. All containers run the published digest and none has restarted. Inventory, bays, saved views, History event count, Admin and outside access match the state before. The previous digest and a checked FULL are kept as the way back. See [Production update](#production-update). | Pass | |
+| Post-release reopen | yes | Development continues on `main` after `v0.24.8` on `f2078c3650e14d1ecfbaf2df403c982a9a9d612e`. The application version remains `0.24.8` until the next release. Follow-ups that need release notes use `changelog.d/` fragments, not a new `Unreleased` section. | Pass | |
 
 ## Version
 
@@ -72,3 +72,15 @@ Average of three, on the same restored data with real systems.
 - No migration rehearsal with a database larger than production ran.
 - Both QA machines are clean again: containers, networks, volumes, images and folders on Linux match the list from before.
 - The checklist's `gh pr list --limit 1000` no longer returns every merged pull request. The missing ones are the oldest, so coverage of this release is not affected. A higher limit gave the same result.
+
+## Production update
+
+December 23, 2026, times in ET.
+
+- **QA installation first:** ready at 2:32 AM, checked again six minutes later. Same counts as before, health `ok`, no warnings in its logs. It has one invented system, so it shows that the image starts and works, not how real systems behave.
+- **Way back:** a fresh encrypted FULL from 2:30 AM. Both copies were read back, matched in size and SHA-256 and are protected from the clean-up. The digest of v0.24.7 is kept.
+- **Restart:** one, 54 s, ready at 2:52 AM. All containers run the published digest without a container restart.
+- **Compared with before:** eight configured systems, their bays, saved views, the History event count, Admin and outside access are the same. The number of readings differs, because the regular clean-up was already condensing old ones under v0.24.7.
+- **Health:** one ESXi host without StorCLI is no longer reported as degraded. Two other systems still are, and so are the main UI and History overall. That was the same before the update.
+- **History passes:** the first one failed after 29 s on a SMART request with a 5 s limit, and the next one worked. The same happened after the update to v0.24.7. The first complete pass took 168 s. The longer passes on v0.24.7 averaged roughly 105 to 130 s. More passes are being timed.
+- **Not tried by hand:** locate lights, MD1280 numbers, certificate pinning and the SCALE setup check.
