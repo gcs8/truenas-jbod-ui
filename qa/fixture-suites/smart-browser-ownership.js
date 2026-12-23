@@ -51,6 +51,7 @@ async function open(page, { fabric = false, strategy = "single", delay = 600000,
       value.smartPrefetchStrategy = strategy;
       value.smartPrefetchDelayMs = delay;
       value.smartPrefetchChunkSize = 1;
+      value.smartPrefetchSingleThreshold = 1; // "auto" reads three bays in chunks
       Object.defineProperty(window, "APP_BOOTSTRAP", { value, writable: true });
     } });
     const raf = window.requestAnimationFrame.bind(window);
@@ -841,71 +842,102 @@ for (const kind of ["live", "card"]) {
   });
 }
 
-test("a batch that stays busy keeps the last reading with its time and reads again at the next refresh", async ({ page }) => {
-  const http = await open(page, { ...shelf([liveSlot(0)]), delay: 1 });
-  await expect.poll(() => http.pending.length).toBe(1);
-  await settle(http.pending[0], 41);
-  await expect.poll(() => cachedTemperatures(page)).toEqual([41, 41, 41]);
-  await page.locator('.slot-tile[data-slot="0"]').click();
-  let done = false, reads = 0;
-  await page.route("**/smart-batch?**", route => { reads++; return done ? settle(route, 47) : busy(route); });
-  await page.evaluate(() => { Object.values(smartTest.state.smartSummaries).forEach(entry => { entry.requestedAt = 1; }); smartTest.scheduleSmartPrefetch(); });
-  await expect(page.locator("#detail-smart-note")).toContainText(/SMART was not read again: The inventory is still refreshing.*Showing the reading from \d/, { timeout: 8000 });
-  await page.waitForTimeout(1500);
-  expect(reads).toBe(4);
-  expect(await cachedTemperatures(page)).toEqual([41, 41, 41]);
-  done = true;
-  // The open bay and the one below the mouse ask for themselves, the batch for the others.
-  await page.route("**/slots/*/smart?**", route => settle(route, 47));
-  await page.evaluate(() => smartTest.refreshSnapshot(false));
-  await expect.poll(() => cachedTemperatures(page)).toEqual([47, 47, 47]);
-  expect(reads).toBe(5);
-  await expect(page.locator("#detail-smart-note")).not.toContainText("not read again");
-  expect(http.errors).toEqual([]);
-});
+// Answers every SMART read, also those that follow an answer, until `count` readings are shown.
+async function settleAll(page, http, temperature, count) {
+  let next = 0;
+  await expect.poll(async () => {
+    while (next < http.pending.length) await settle(http.pending[next++], temperature);
+    return (await cachedTemperatures(page)).length;
+  }).toBe(count);
+}
 
-test("opening a view keeps the SMART batch that is already running", async ({ page }) => {
-  const http = await open(page, { ...shelf([liveSlot(0)]), delay: 1 });
-  await expect.poll(() => http.pending.length).toBe(1);
-  await openView(page);
-  await page.evaluate(() => smartTest.refreshSnapshot(false));
-  await quiet(page);
-  await settle(http.pending[0], 41);
-  await expect.poll(() => cachedTemperatures(page)).toEqual([41, 41, 41]);
-  expect(http.calls).toEqual(["/api/slots/smart-batch"]);
-});
+// The way the page reads its three bays: one request, or one for each bay with two at a time.
+for (const [strategy, batches, busyRequests] of [["single", 1, 4], ["chunked", 3, 8], ["auto", 3, 8]]) {
+  const BATCHES = Array(batches).fill("/api/slots/smart-batch");
 
-for (const order of ["heat map first", "view first"]) {
-  test(`heat map reads every kind of slot of a chassis view once without auto-refresh, ${order}`, async ({ page }) => {
-    const manual = viewSlot(1, "SANITIZED-MANUAL", { manual_mapping_only: true });
-    const foreign = viewSlot(2, "SANITIZED-OTHER-SHELF", { snapshot_slot: 2, snapshot_enclosure_id: "enc-b" });
-    const http = await open(page, shelf([liveSlot(0), manual, foreign], { backing_enclosure_id: "enc-b" }));
-    await page.evaluate(() => { smartTest.state.autoRefresh = false; });
-    const heatMap = () => page.locator("#heatmap-toggle-button").click();
-    // The first prefetch never ran, so every bay is still unread.
-    await page.evaluate(() => { window.realTimeout = window.setTimeout; window.setTimeout = (run, ms, ...rest) => window.realTimeout(run, ms === 600000 ? 1 : ms, ...rest); });
-    if (order === "heat map first") { await heatMap(); await expect.poll(() => http.pending.length).toBe(1); await settle(http.pending[0], 40); await openView(page); }
-    else { await openView(page); await heatMap(); }
-    await expect.poll(() => http.pending.length).toBe(3);
-    await quiet(page);
-    expect([...http.calls].sort()).toEqual(["/api/slots/smart-batch", "/api/storage-views/saved-view/slots/1/smart", "/api/storage-views/saved-view/slots/2/smart"]);
-    for (const [index, route] of http.pending.entries()) if (index || order === "view first") await settle(route, 40);
-    await expect.poll(async () => (await cachedTemperatures(page)).length).toBe(5);
-
-    // A late reply with the same disks asks for nothing, one with another disk only for that one.
-    const late = async () => {
-      await page.evaluate(() => document.getElementById("storage-view-runtime-retry").click());
-      await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
-      await quiet(page);
-    };
-    await late();
-    expect(http.calls).toHaveLength(3);
-    http.runtime.views[0].slots[1].serial = "SANITIZED-MANUAL-NEW";
-    await late();
-    expect(http.calls.slice(3)).toEqual(["/api/storage-views/saved-view/slots/1/smart"]);
+  test(`${strategy}: a batch that stays busy keeps the last reading with its time and reads again at the next refresh`, async ({ page }) => {
+    const http = await open(page, { ...shelf([liveSlot(0)]), strategy, delay: 1 });
+    await settleAll(page, http, 41, 3);
+    await page.locator('.slot-tile[data-slot="0"]').click();
+    let done = false, reads = 0;
+    const answered = [];
+    await page.route("**/smart-batch?**", route => {
+      reads++;
+      if (!done) return busy(route);
+      answered.push(...route.request().postDataJSON().slots);
+      return settle(route, 47);
+    });
+    await page.evaluate(() => { Object.values(smartTest.state.smartSummaries).forEach(entry => { entry.requestedAt = 1; }); smartTest.scheduleSmartPrefetch(); });
+    await expect(page.locator("#detail-smart-note")).toContainText(/SMART was not read again: The inventory is still refreshing.*Showing the reading from \d/, { timeout: 8000 });
+    await page.waitForTimeout(6000);
+    expect(reads).toBe(busyRequests);
+    expect(await cachedTemperatures(page)).toEqual([41, 41, 41]);
+    done = true;
+    // The open bay and the one below the mouse ask for themselves, the batch for the others.
+    await page.route("**/slots/*/smart?**", route => { answered.push(Number(route.request().url().match(/slots\/(\d+)/)[1])); return settle(route, 47); });
+    await page.evaluate(() => smartTest.refreshSnapshot(false));
+    await expect.poll(() => cachedTemperatures(page)).toEqual([47, 47, 47]);
+    expect(answered.sort()).toEqual([0, 1, 2]);
+    await expect(page.locator("#detail-smart-note")).not.toContainText("not read again");
     expect(http.errors).toEqual([]);
   });
+
+  test(`${strategy}: opening a view keeps the SMART batch that is already running`, async ({ page }) => {
+    const http = await open(page, { ...shelf([liveSlot(0)]), strategy, delay: 1 });
+    await expect.poll(() => http.pending.length).toBe(Math.min(2, batches));
+    await openView(page);
+    await page.evaluate(() => smartTest.refreshSnapshot(false));
+    await quiet(page);
+    await settleAll(page, http, 41, 3);
+    expect(http.calls).toEqual(BATCHES);
+  });
+
+  for (const order of ["heat map first", "view first"]) {
+    test(`${strategy}: heat map reads every kind of slot of a chassis view once without auto-refresh, ${order}`, async ({ page }) => {
+      const manual = viewSlot(1, "SANITIZED-MANUAL", { manual_mapping_only: true });
+      const foreign = viewSlot(2, "SANITIZED-OTHER-SHELF", { snapshot_slot: 2, snapshot_enclosure_id: "enc-b" });
+      const http = await open(page, { ...shelf([liveSlot(0), manual, foreign], { backing_enclosure_id: "enc-b" }), strategy });
+      await page.evaluate(() => { smartTest.state.autoRefresh = false; });
+      const heatMap = () => page.locator("#heatmap-toggle-button").click();
+      // The first prefetch never ran, so every bay is still unread.
+      await page.evaluate(() => { window.realTimeout = window.setTimeout; window.setTimeout = (run, ms, ...rest) => window.realTimeout(run, ms === 600000 ? 1 : ms, ...rest); });
+      if (order === "heat map first") { await heatMap(); await expect.poll(() => http.pending.length).toBeGreaterThan(0); await openView(page); }
+      else { await openView(page); await heatMap(); }
+      await settleAll(page, http, 40, 5);
+      await quiet(page);
+      expect([...http.calls].sort()).toEqual([...BATCHES, "/api/storage-views/saved-view/slots/1/smart", "/api/storage-views/saved-view/slots/2/smart"]);
+
+      // A late reply with the same disks asks for nothing, one with another disk only for that one.
+      const late = async () => {
+        await page.evaluate(() => document.getElementById("storage-view-runtime-retry").click());
+        await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
+        await quiet(page);
+      };
+      const before = http.calls.length;
+      await late();
+      expect(http.calls).toHaveLength(before);
+      http.runtime.views[0].slots[1].serial = "SANITIZED-MANUAL-NEW";
+      await late();
+      expect(http.calls.slice(before)).toEqual(["/api/storage-views/saved-view/slots/1/smart"]);
+      expect(http.errors).toEqual([]);
+    });
+  }
 }
+
+test("a busy card view is not asked for any more after another view was opened", async ({ page }) => {
+  const data = shelf([0, 1, 2, 3].map(cardSlot), CARD);
+  data.runtime.views.push({ ...data.runtime.views[0], id: "other-view", label: "Other View", slots: [] });
+  const http = await open(page, data);
+  const reads = [];
+  await page.route("**/saved-view/slots/*/smart?**", route => { reads.push(route.request().url()); return busy(route); });
+  await openView(page);
+  await page.locator("#heatmap-toggle-button").click();
+  await expect.poll(() => reads.length).toBe(1);
+  await page.locator("#enclosure-select").selectOption("view:other-view");
+  await page.waitForTimeout(2500);
+  expect(reads).toHaveLength(1);
+  expect(http.errors).toEqual([]);
+});
 
 // #2070: a view without bays is only empty when its disks were read.
 const NOT_READ = name => `The disks of this ${name} couldn't be read. Warnings below say why.`;

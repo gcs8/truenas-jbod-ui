@@ -44,6 +44,7 @@
   // Bounded retries of a read answered "still refreshing" (#1144); see retryBusyRead.
   const BUSY_READ_RETRY_LIMIT = 3;
   const BUSY_READ_RETRY_MAX_DELAY_MS = 10000;
+  const SMART_BUSY_PAUSE_MS = 60000;
   const SMART_PREFETCH_BATCH_CONCURRENCY = Math.max(1, Number(bootstrap.smartPrefetchBatchConcurrency) || 2);
   // A SMART summary read that has not answered by this deadline is aborted and
   // releases its bay (#1161). Storage Fabric uses the same deadline
@@ -4631,106 +4632,95 @@
     console.error(message, error);
   }
 
-  async function runSmartPrefetch(runToken, scopeKey) {
-    if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
+  async function runSmartPrefetch(runToken, scopeKey, isLastAttempt = false) {
+    const isCurrent = () => runToken === state.smartPrefetchToken && scopeKey === state.smartPrefetchScopeKey;
+    if (!isCurrent()) {
       return;
     }
     state.smartPrefetchRunning = true;
     const slots = candidateSlotsForSmartPrefetch().map((slot) => ({ slot: slot.slot, cacheKey: getSmartCacheKey(slot), owner: null }));
-    const runIsCurrent = () => runToken === state.smartPrefetchToken && scopeKey === state.smartPrefetchScopeKey;
-    if (!slots.length) {
-      state.smartPrefetchRunning = false;
-      return;
-    }
+    const fail = (failedSlots, message, error) => {
+      logSmartPrefetchFailure(message, error, { fallback: busyReadRetryDelayMs(error) !== null });
+      applySmartPrefetchError(failedSlots, error);
+    };
 
     try {
       slots.forEach((slot) => {
         slot.owner = startSmartRead(slot.cacheKey);
       });
-      updateSmartPrefetchViews();
+      if (slots.length) updateSmartPrefetchViews();
 
       const chunkedFetch = async () => {
-        const chunks = [];
+        const waiting = [];
         for (let index = 0; index < slots.length; index += SMART_PREFETCH_CHUNK_SIZE) {
-          chunks.push(slots.slice(index, index + SMART_PREFETCH_CHUNK_SIZE));
+          waiting.push(slots.slice(index, index + SMART_PREFETCH_CHUNK_SIZE));
         }
 
-        let nextChunkIndex = 0;
         const processNextChunk = async () => {
-          while (nextChunkIndex < chunks.length) {
-            if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-              return;
-            }
-            const chunk = chunks[nextChunkIndex];
-            nextChunkIndex += 1;
+          while (waiting.length && isCurrent()) {
+            const chunk = waiting.shift();
             try {
-              const payload = await requestSmartBatchForSlots(chunk, runIsCurrent);
-              if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-                return;
-              }
+              const payload = await requestSmartBatchForSlots(chunk, isCurrent);
+              if (!isCurrent()) return;
               applySmartPrefetchPayload(chunk, payload);
             } catch (error) {
-              if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-                return;
-              }
-              logSmartPrefetchFailure("SMART prefetch failed", error);
-              applySmartPrefetchError(chunk, error);
+              if (!isCurrent()) return;
+              // A server that is still refreshing gives every other chunk the same answer, so don't ask for them.
+              const unsent = busyReadRetryDelayMs(error) === null ? [] : waiting.splice(0).flat();
+              fail([...chunk, ...unsent], "SMART prefetch failed", error);
             }
             updateSmartPrefetchViews();
           }
         };
 
-        const workerCount = Math.min(SMART_PREFETCH_BATCH_CONCURRENCY, chunks.length);
+        const workerCount = Math.min(SMART_PREFETCH_BATCH_CONCURRENCY, waiting.length);
         await Promise.all(Array.from({ length: workerCount }, () => processNextChunk()));
       };
 
-      const useSingleRequest = shouldUseSingleSmartPrefetchRequest(slots);
-      if (useSingleRequest) {
-        try {
-          const payload = await requestSmartBatchForSlots(slots, runIsCurrent);
-          if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-            return;
-          }
-          applySmartPrefetchPayload(slots, payload);
-          updateSmartPrefetchViews();
-        } catch (error) {
-          // An exhausted timeout retry must not start another round as chunks.
-          if (SMART_PREFETCH_STRATEGY === "single" || isSmartSummaryTimeout(error)) {
-            if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-              return;
-            }
-            logSmartPrefetchFailure("SMART prefetch single-request path failed", error);
-            applySmartPrefetchError(slots, error);
-            updateSmartPrefetchViews();
-          } else if (busyReadRetryDelayMs(error) !== null) {
-            // Still refreshing after its bounded retries: chunks would only
-            // repeat the same answer, so wait for the next prefetch (#1144).
-            if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
-              return;
-            }
-            logSmartPrefetchFailure("SMART prefetch failed while the inventory refreshes", error, { fallback: true });
-            applySmartPrefetchError(slots, error);
-            updateSmartPrefetchViews();
-          } else {
-            logSmartPrefetchFailure("SMART prefetch single-request path failed; retrying chunked path", error, {
-              fallback: true,
-            });
-            await chunkedFetch();
-          }
-        }
-      } else {
+      if (!slots.length || !shouldUseSingleSmartPrefetchRequest(slots)) {
         await chunkedFetch();
+        return;
+      }
+      try {
+        const payload = await requestSmartBatchForSlots(slots, isCurrent);
+        if (!isCurrent()) return;
+        applySmartPrefetchPayload(slots, payload);
+        updateSmartPrefetchViews();
+      } catch (error) {
+        // Chunks must not repeat an exhausted timeout or a "still refreshing" answer (#1144).
+        if (SMART_PREFETCH_STRATEGY === "single" || isSmartSummaryTimeout(error) || busyReadRetryDelayMs(error) !== null) {
+          if (!isCurrent()) return;
+          fail(slots, "SMART prefetch single-request path failed", error);
+          updateSmartPrefetchViews();
+        } else {
+          logSmartPrefetchFailure("SMART prefetch single-request path failed; retrying chunked path", error, {
+            fallback: true,
+          });
+          await chunkedFetch();
+        }
       }
     } finally {
-      if (runToken === state.smartPrefetchToken && scopeKey === state.smartPrefetchScopeKey) {
+      if (isCurrent()) {
         state.smartPrefetchRunning = false;
-        if (candidateSlotsForSmartPrefetch().length) {
+        // Bays that were busy never start the next run themselves.
+        if (candidateSlotsForSmartPrefetch().some((slot) => !getSmartSummaryEntry(slot)?.transient)) {
           scheduleSmartPrefetch();
         } else {
           completeUiPerfSmart(scopeKey);
+          if (!isLastAttempt) readBusySmartLater((state.snapshot.slots || []).map(getSmartSummaryEntry), isCurrent, () => scheduleSmartPrefetch(true));
         }
       }
     }
+  }
+
+  // The next refresh, a click or a hover reads the disks that were busy. With
+  // automatic refresh off there may be none of these, so ask one more time after a longer pause.
+  function readBusySmartLater(entries, isCurrent, read) {
+    const busyUntil = entries.reduce((latest, entry) => (entry?.transient ? Math.max(latest, entry.retryNotBefore) : latest), 0);
+    if (!busyUntil) return;
+    window.setTimeout(() => {
+      if (!state.autoRefresh && isCurrent()) read();
+    }, Math.max(SMART_BUSY_PAUSE_MS, busyUntil - Date.now() + 1000));
   }
 
   function smartPrefetchPending() {
@@ -4770,7 +4760,7 @@
     return Promise.resolve();
   }
 
-  function scheduleSmartPrefetch() {
+  function scheduleSmartPrefetch(isLastAttempt = false) {
     if (state.snapshotMode) {
       return;
     }
@@ -4787,7 +4777,7 @@
     state.smartPrefetchScopeKey = scopeKey;
     state.smartPrefetchTimerId = window.setTimeout(() => {
       state.smartPrefetchTimerId = null;
-      void runSmartPrefetch(runToken, scopeKey);
+      void runSmartPrefetch(runToken, scopeKey, isLastAttempt);
     }, SMART_PREFETCH_DELAY_MS);
   }
 
@@ -6385,15 +6375,24 @@
     if (view) void readStorageViewSmart(view, slots.filter((slot) => !isLive(slot)));
   }
 
-  async function readStorageViewSmart(view, waiting) {
-    if (state.smartViewRun === view) return;
-    state.smartViewRun = view;
-    const isCurrent = () => state.smartViewRun === view && state.heatmap.enabled && getSelectedStorageViewRuntime() === view;
+  async function readStorageViewSmart(view, slots, isLastAttempt = false) {
+    if (state.smartViewRun?.view === view && !state.smartViewRun.done) return;
+    const run = state.smartViewRun = { view, done: false };
+    const isCurrent = () => state.smartViewRun === run && state.heatmap.enabled && getSelectedStorageViewRuntime() === view;
+    const entryOf = (slot) => state.smartSummaries[getStorageViewSmartCacheKey(view, slot)];
+    const waiting = slots.filter((slot) => getStorageViewSmartCacheKey(view, slot) && smartEntryNeedsRead(entryOf(slot)));
     const readNext = async () => {
-      while (waiting.length && isCurrent()) await ensureStorageViewSmartSummary(view, waiting.shift());
+      const slot = waiting.shift();
+      await ensureStorageViewSmartSummary(view, slot);
+      if (entryOf(slot)?.transient) waiting.length = 0;
     };
-    await Promise.all(Array.from({ length: SMART_BATCH_REQUEST_MAX_CONCURRENCY }, readNext));
-    if (state.smartViewRun === view) state.smartViewRun = null;
+    // One slot goes first: a server that is still refreshing gives all of them the same answer.
+    if (waiting.length) await readNext();
+    await Promise.all(Array.from({ length: SMART_BATCH_REQUEST_MAX_CONCURRENCY }, async () => {
+      while (waiting.length && isCurrent()) await readNext();
+    }));
+    run.done = true;
+    if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true));
   }
 
   function buildStorageViewTooltipLines(slot, selectedView, smartEntry, heatmapContext = null) {
@@ -12106,7 +12105,8 @@
       // "still refreshing". Retry it like the page's other reads, showing
       // the wait, while this request still owns the slot (#1144).
       const payload = await retryBusyRead(() => fetchJson(scopedUrl, { signal: smartSummaryRequestSignal() }), {
-        isCurrent: () => state.smartSummaries[cacheKey] === owner && buildSelectionParams().toString() === requestScope,
+        isCurrent: () => state.smartSummaries[cacheKey] === owner && state.selectedStorageViewRuntimeId === view.id
+          && buildSelectionParams().toString() === requestScope,
         onRetry: (attempt, delayMs) => {
           owner.retryNote = busyReadRetryMessage(attempt, delayMs);
           if (state.selectedStorageViewRuntimeId !== view.id) return;
