@@ -311,6 +311,30 @@ class ReadUIAuthorizationTests(unittest.TestCase):
                     self.assertIn("Ask the person who runs it", json.loads(body)["detail"])
             self.assertEqual(asyncio.run(invoke_asgi(app, "/api/mappings/import/preview", method="POST"))[0], 200)
 
+    def test_read_only_answers_only_after_sign_in_and_origin(self) -> None:
+        home, foreign = "http://ui.example.test", "https://other.example.test"
+        signed_in = basic_header("operator", "synthetic-passphrase")
+        for mode, origin, authorization, host, expected in (
+            ("basic", home, None, "ui.example.test", 401),
+            ("basic", foreign, None, "ui.example.test", 401),
+            ("basic", foreign, signed_in, "ui.example.test", 403),
+            ("network", foreign, None, "ui.example.test", 403),
+            ("network", None, None, "unlisted.example.test", 403),
+        ):
+            app = self.make_app(auth_mode=mode, public_origin=home if mode == "basic" else None)
+            for method, path in MUTATION_ROUTES:
+                with self.subTest(mode=mode, origin=origin, host=host, path=path, method=method):
+                    answers = []
+                    for read_only in (False, True):
+                        app.state.operator_auth_settings.ui_read_only = read_only
+                        answers.append(asyncio.run(invoke_asgi(
+                            app, path, method=method, origin=origin, authorization=authorization, host_header=host,
+                        )))
+                    usual, display = ((status, headers.get("www-authenticate"), json.loads(body)["detail"])
+                                      for status, headers, body in answers)
+                    self.assertEqual(display[0], expected)
+                    self.assertEqual(display, usual)
+
     def test_only_a_read_only_display_is_marked_on_both_pages(self) -> None:
         from unittest.mock import AsyncMock, MagicMock
         from app.config import SystemConfig

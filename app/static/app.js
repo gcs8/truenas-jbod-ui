@@ -3445,6 +3445,7 @@
       nextPolicy.publicOrigin = retainedOrigin;
     }
     state.writePolicy = nextPolicy;
+    document.body?.classList?.toggle("read-only-display", nextPolicy.mode === "read_only");
     renderWritePolicyNotice();
     syncWritePolicyControls();
     if (typeof renderDiskInventorySyncControls === "function") {

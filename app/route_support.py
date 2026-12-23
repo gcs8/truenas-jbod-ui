@@ -765,9 +765,14 @@ def require_read_ui_basic_credentials(request: Request) -> None:
 
 
 def require_read_ui_mutation_authorization(request: Request) -> None:
-    auth_settings = request.app.state.operator_auth_settings
-    if getattr(auth_settings, "ui_read_only", False) is True:
+    """Sign-in and origin first, then read-only, in the same order as Admin."""
+    _require_read_ui_sign_in_and_origin(request)
+    if getattr(request.app.state.operator_auth_settings, "ui_read_only", False) is True:
         raise HTTPException(status_code=403, detail=READ_UI_READ_ONLY_REASON)
+
+
+def _require_read_ui_sign_in_and_origin(request: Request) -> None:
+    auth_settings = request.app.state.operator_auth_settings
     if auth_settings.auth_mode == "network":
         # #779, #737: the Host-derived origin is only trusted for IPs, localhost and listed names.
         decision = browser_write_origin_decision(
