@@ -30,7 +30,7 @@ Each builder selects between two single-statement execution plans:
 from __future__ import annotations
 
 import json
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 # Stay 100 terms below SQLite's default SQLITE_MAX_COMPOUND_SELECT (500) while
 # covering dense 347-bay modeled enclosures on the UNION ALL fast path.
@@ -65,6 +65,26 @@ def min_rows_for_union_all(arm_count: int, row_limit: int) -> int:
         SCOPE_HISTORY_UNION_MIN_TABLE_ROWS,
         arm_count * max(row_limit + 1, SCOPE_HISTORY_UNION_MIN_ROWS_PER_SLOT),
     )
+
+
+def scope_density_probe_limits(
+    slot_count: int,
+    *,
+    event_limit: int,
+    metric_limits: Mapping[str, int],
+) -> dict[str, int] | None:
+    """Row counts at which each table of a scope is dense, or None above the slot cap."""
+
+    if not 1 <= slot_count <= SCOPE_HISTORY_UNION_MAX_SLOTS:
+        return None
+    limits: dict[str, int] = {}
+    if event_limit > 0:
+        limits["slot_events"] = min_rows_for_union_all(slot_count, event_limit)
+    for metric_name, limit in metric_limits.items():
+        threshold = min_rows_for_union_all(slot_count, limit)
+        limits[f"metric_samples:{metric_name}"] = threshold
+        limits[f"metric_rollups:{metric_name}"] = threshold
+    return limits
 
 
 def should_use_union_all(
