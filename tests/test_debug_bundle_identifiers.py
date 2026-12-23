@@ -71,8 +71,9 @@ FIELDS_WITHOUT_AN_IDENTIFIER = {
         "mapping_reason mapping_revision mapping_clear_revision notes search_text operator_context raw_status"
     ),
     "SmartSummaryView": (
-        "unavailable_since smart_health_status last_test_type last_test_status form_factor firmware_version "
-        "protocol_version transport_protocol negotiated_link_rate smartctl_status_flags unread_fields message"
+        "unavailable_since smart_health_status smart_health_words last_test_type last_test_status form_factor "
+        "firmware_version protocol_version transport_protocol negotiated_link_rate smartctl_status_flags "
+        "unread_fields message"
     ),
     "StorageViewBindingConfig": "target_system_id enclosure_ids pool_names pcie_addresses",
     "StorageViewConfig": "id label template_id profile_id",
