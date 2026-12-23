@@ -124,8 +124,10 @@ editing an existing one.
 
 Changing the **System ID** saves a copy, not a rename. Saved API keys and
 passwords stay with the old ID, so enter them again for the copy. Admin marks
-the boxes and asks before it saves a copy without them. Check that the copy
-works before you delete the old system.
+the boxes and asks before it saves a copy without them. The copy keeps the
+other settings and the storage views with their saved values, but not the old
+system's shelves and unassigned drives. Check that the copy works before you
+delete the old system.
 
 Use **Delete** when you want to remove the saved config entry. Pair it
 with the **Also delete its history** checkbox when you really want a clean break

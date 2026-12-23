@@ -595,6 +595,9 @@ function reentryHarness(system, { apiKey = "", apiPassword = "" } = {}) {
       "apiCredentialSettingsChanged",
       "syncApiSecretReentry",
       "savedSecretPlaceholder",
+      "secretFields",
+      "currentSetupPlatform",
+      "platformSupportsSavedSudo",
     ],
     { elements, state, collectTlsServerName: () => elements.setupTlsServerName.value.trim() }
   );

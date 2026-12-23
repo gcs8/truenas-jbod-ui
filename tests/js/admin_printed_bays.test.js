@@ -162,7 +162,7 @@ test("a saved chassis view prints the numbers of the live shelf behind it (#2061
     const p = page({ siteFirstBay, view: { ...view, profile_id } });
     p.set(NAMES, `${p.node(NAMES).value}\n${Number(p.node(NAMES).value.split("=")[0]) + 1}=Third`);
     p.state.systems = [{ id: "nas" }];
-    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = "nas";
+    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = p.node("setup-system-id").value = "nas";
     p.state.liveEnclosures = live.map((profile, index) => (profile === "virtual"
       ? { id: "virtual-system:nas" } : { id: `shelf-${index}`, profile_id: profile }));
     p.renderStorageViews();
