@@ -18,10 +18,11 @@ with `force=true` can still ask the appliance for new data, because History
 needs them. Keep the rules of your proxy if it limits those reads.
 
 **Managed settings.** Use this when something else supplies `config.yaml`, for
-example a Kubernetes deployment. Make changes there. Checks, setting up the
-user on the appliance, **Trust this host key**, exports that do not pause
-services, backup jobs and history maintenance still work, so this is not a
-read-only Admin: keep its port private.
+example a Kubernetes deployment. Make changes there. Checks, **Trust this host
+key**, exports that do not pause services, backup jobs and history maintenance
+still work, so this is not a read-only Admin: keep its port private. Setting up
+the user on the appliance also works, but only if Admin can write to its
+settings folder, where it records the result.
 
 Admin does not guess that settings are managed. If it cannot write to its
 settings folder, it says so at the top of the page and in the answer to a save
