@@ -78,7 +78,8 @@ opened.
 Pick a bay and see one card per hop from the host to the disk. Each card shows
 the main facts for that hop; a `More details` block at the bottom holds the
 rest (addresses, SES element ids, sense and log summaries). On TrueNAS CORE the
-kernel error panel for the controller or link sits under the cards.
+kernel error panel for the disk's own link sits under the cards. A PHY error
+counter that was not read is named as `not read` beside the ones that were.
 
 The inspector shows the selected disk's model, serial, size, pool and vdev, the
 path members, and a SMART summary fetched over SSH when SMART is available for
@@ -89,10 +90,12 @@ that platform.
 Under the map title, up to three shortcut cards point at the most useful
 starting points for the current selection:
 
-- `Fault focus`: the item with the most kernel errors. Opens Physical Trace.
+- `Fault focus`: the item with the most kernel errors, or in yellow with a
+  message to check. Missing when the log holds only normal messages. Opens
+  Physical Trace.
 - `Path focus`: the default path for the selection, with its state and bay
   count. Opens Impact Map.
-- `Disk path`: a bay with a disk in it. Opens Disk Path.
+- `Disk path`: the open bay, else a bay with a disk in it. Opens Disk Path.
 
 ## The status chip
 
@@ -136,14 +139,22 @@ settings.
 
 ## Kernel errors on TrueNAS CORE
 
-When the CORE kernel log holds errors for a controller or link, the Physical
-Trace and Disk Path views show a collapsed kernel error panel (labelled
-`Fault Evidence`) with a one-line summary. Open it to see:
+When the CORE kernel log holds events for the selected disk, the Disk Path view
+shows a collapsed panel labelled `Fault Evidence` with a one-line summary. When
+only other disks on the same controller have events, the view says that this disk
+has none and shows a neutral `Controller events` box that names the controller
+and the affected disks. Open a panel to see:
 
 - the affected devices, targets and the most likely layer,
 - the most recent events, and
 - a table of the newest events with filters for text, event type, severity
   and confidence, and pages of 25.
+
+Only messages known to be normal are context: what the controller driver prints
+when it starts, finds a disk or shuts down, a command that is done, and a changed
+disk setting. A failed command, a controller fault and a disk that is gone are
+errors. Everything else, also a message the app does not know, is a warning.
+Target numbers are the controller's own, not bay numbers.
 
 Only the newest events are collected, so the table says how many events the
 kernel log holds in total and how many are listed. If the log has no
