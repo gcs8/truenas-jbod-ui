@@ -5,6 +5,39 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.8.md):
+
+- **Bay numbers:** on TrueNAS CORE, SCALE without SES data, QuantaStor, ESXi and
+  BMC-only systems, the Dell MD1280 and UniFi layouts now print the numbers on
+  the chassis, one more than before (01 to 84 instead of 00 to 83). No disk
+  moved, and assignments, notes, lights and History stay on their bay. A layout
+  with its own first bay number now prints that, too. To keep the old numbers on
+  a relabelled shelf, see
+  [[Profiles and Custom Layouts|Profiles-and-Custom-Layouts]].
+- **Locate light:** with a Supermicro BMC on CORE, SCALE or QuantaStor, the light
+  now follows the bay and no longer the disk assigned to it. If you used
+  assignments to correct wrong bay numbers, it can come on at another bay than
+  before. Compare the serial number before you pull a disk.
+- **Saved views:** a saved serial number now also matches if only upper and lower
+  case differ. Such a view can show its drives in another order than before,
+  although no disk moved. Check the serial number before you pull a drive.
+- **TrueNAS SCALE:** **Check setup** and **Set up the user** refuse an account
+  with `FULL_ADMIN` rights or sudo commands from one of its groups. Use a separate
+  local account. An account that is already set up keeps working.
+- **Certificates:** pinning is new and stays off until you turn it on. See
+  [Admin UI](#admin-ui).
+- **Backups:** an old backup is deleted only when enough newer ones in the same
+  place contain everything in it, so more can stay than your limit says. Check
+  the free space, and check on the **Backups** page that the newest full backup
+  contains History. The one-shot job never deletes `.7z` archives from before the
+  update. A missing or damaged History database now makes a backup fail. The
+  scheduler still counts a new, empty one as History, so keep a full backup in a
+  place that the app doesn't clean up.
+- **Monitoring:** `/healthz` reports `degraded` (HTTP 200) when an automatic
+  refresh fails.
+- **Going back:** start the old image and restore the backup from before the
+  update. Finish an interrupted restore first (a `.pending` file next to the
+  History database): v0.24.7 would start with an empty History.
 - If a proxy filters Admin routes, allow `POST /api/admin/system-setup/preflight`
   for **Check setup**. Select a service key for both the check and setup.
   On SCALE, a non-root setup user needs a valid home directory and login
@@ -250,7 +283,8 @@ Segmented history is an advanced opt-in. Ignore its tools unless you set
 Existing installations stay unpinned after upgrading; upgrading never turns
 certificate pinning on by itself. To opt in for a self-signed appliance
 certificate, open Admin, choose **Show certificate**, compare its SHA-256
-fingerprint on the box itself, choose **Pin this certificate**, and save. For
+fingerprint on the box itself, choose **Pin this certificate**, enter the API
+key or password again, and save. For
 HA pairs, use **Add for other controller** after inspecting the second node.
 
 Reload any admin page that was open before the upgrade: an older page can show
