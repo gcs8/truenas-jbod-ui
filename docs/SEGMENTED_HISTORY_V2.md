@@ -1081,6 +1081,37 @@ ratio, metadata parser limits and manifest integrity checks still apply. Legacy 
 the compatibility byte cap. Locked secret groups require encrypted portable
 7z.
 
+## Sharing backup status with the UI and History
+
+In Compose, Kubernetes or another deployment, give the backup writer a
+writable status directory. Mount the same directory read-only in the UI
+and History. Compose uses `./backup-status` at `/app/backup-status`. Each
+reader needs permission to read the files and traverse the directory.
+Mount the directory so readers see files replaced by the writer.
+
+The scheduler writes `BACKUP_ARCHIVE_STATUS_FILE` (default
+`/app/backup-status/backup-archive.json`). The UI reads this for archive
+and offsite copy failures. Set the same path in the UI. To require the
+default path, pass the scheduler's `BACKUP_SCHEDULER_SOCKET` setting to
+the UI. The UI needs no socket mount. A nondefault archive path also
+opts in. The default path and the backup enable flags alone do not require
+a report. A new config-only installation may have no report until the
+first settings change.
+
+Set `SCHEDULED_BACKUP_STATUS_FILE` on the FULL backup writer, UI and History
+to share the scheduled run counts, age and retention evidence described
+below. When this path is set, the UI reports the scheduled status as
+unavailable until the first scheduled FULL run writes it. This file and
+the archive report serve different purposes. When both are configured,
+the UI expects both.
+
+If an expected file is missing, unreadable or invalid, UI `/healthz`
+reports `Backup status unavailable` as a degraded condition (HTTP 200).
+With metrics enabled, UI `/metrics` exposes
+`truenas_jbod_ui_backup_status_available` as 0 until all expected files
+are readable, then 1. A 1 says nothing about the success or age of the
+backup. The gauge is absent when neither file is required.
+
 ## Retention
 
 The writable hot database continues to receive collector writes. Existing raw,
