@@ -87,18 +87,57 @@ def bmc_list_gap(inventory: BMCInventory | None) -> str | None:
     return BMC_UNREAD if inventory is None else inventory.drive_list_gap
 
 
+def _raid_listings(ssh_commands: Iterable[str]) -> set[str]:
+    return {
+        command for command in map(canonicalize_ssh_command, ssh_commands)
+        if re.fullmatch(r"storcli /(?:c\d+|call)/eall/sall show all J", command)
+    }
+
+
 def raid_list_gap(drive_lists: Mapping[str, bool], ssh_commands: Iterable[str]) -> str | None:
     """None when every StorCLI drive listing configured and run passed the parser's census check.
 
     A bay such a list names no disk in is then empty, as before #1218. A
     listing that failed that check or did not answer proves no absence.
     """
-    configured = {
-        command for command in map(canonicalize_ssh_command, ssh_commands)
-        if re.fullmatch(r"storcli /(?:c\d+|call)/eall/sall show all J", command)
-    }
-    complete = bool(drive_lists) and all(drive_lists.values()) and configured <= drive_lists.keys()
+    complete = bool(drive_lists) and all(drive_lists.values()) and _raid_listings(ssh_commands) <= drive_lists.keys()
     return None if complete else RAID_LIST_UNREAD
+
+
+def bay_list_gap(
+    platform: str | None, bmc_used: bool, inventory: BMCInventory | None,
+    drive_lists: Mapping[str, bool], ssh_commands: Iterable[str],
+) -> str | None:
+    """What is missing from the lists that cover the bays the BMC numbers.
+
+    A BMC without a RAID controller list can't answer for a RAID card. On ESXi
+    the card's own list must then be complete too, or alone if the BMC lists
+    no disks at all.
+    """
+    ssh_commands = list(ssh_commands)
+    if platform != "ipmi" and not bmc_used and inventory is None:
+        return raid_list_gap(drive_lists, ssh_commands)
+    gap = bmc_list_gap(inventory)
+    if platform == "esxi" and inventory is not None and inventory.redfish_alone and (drive_lists or _raid_listings(ssh_commands)):
+        raid_gap = raid_list_gap(drive_lists, ssh_commands)
+        return raid_gap if inventory.source_details.get("simple_storage_absent") else gap or raid_gap
+    return gap
+
+
+def undrawn_disks_text(disks: Iterable[DiskRecord]) -> str | None:
+    """Names the disks that have a number, but no bay while the order isn't known."""
+    names = [
+        f"number {disk.slot}" + (f" (serial {disk.serial})" if disk.serial else "")
+        for disk in sorted(disks, key=lambda disk: disk.slot or 0) if disk.slot is not None
+    ]
+    if not names:
+        return None
+    one = len(names) == 1
+    return (
+        f"{len(names)} disk{'' if one else 's'} listed by the BMC {'is' if one else 'are'} not drawn, because the list is "
+        f"not complete: {_some(names)}. Check the BMC account and its web page, or choose an enclosure layout with "
+        "BMC bay numbers in Admin."
+    )
 
 
 def mark_unread_view_bays(

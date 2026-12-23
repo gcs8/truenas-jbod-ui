@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 SUPER_MICRO_STORAGE_PAGE = "/cgi/url_redirect.cgi?url_name=sys_storage"
 SUPER_MICRO_LOGIN_PATH = "/cgi/login.cgi"
 SUPER_MICRO_LOGOUT_PATH = "/cgi/logout.cgi"
+# The BMC answered, and has no such page or request. Every other failure means it could not be read.
+BMC_NOT_THERE = frozenset({404, 410, 501})
 # The longest a page or a light change waits for the sign-out that follows it.
 BMC_SIGN_OUT_SECONDS = 3
 # Only the Redfish error object's message is kept, as the error's separate
@@ -120,31 +122,35 @@ class BMCInventory:
     drives: list[BMCDriveRecord] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     source_details: dict[str, Any] = field(default_factory=dict)
-    # Controllers the BMC counted but gave no drive list for. None: it was asked and gave no count.
+    # Controllers the BMC counted but gave no drive list for. None: their number could not be read.
+    # Empty with ``web_xml_ok`` False: the BMC answered that it lists no such controllers.
     unread_controllers: list[int] | None = field(default_factory=list)
+    # This BMC has counted RAID controllers since the app started.
+    controllers_seen: bool = False
+
+    @property
+    def redfish_alone(self) -> bool:
+        """The BMC has no RAID controller list, so its Redfish list is the only one it can give."""
+        return self.source_details.get("web_xml_ok") is False and self.unread_controllers == []
 
     @property
     def drive_list_gap(self) -> str | None:
         """What is missing from the drive list, or None when all of it was read.
 
-        The Redfish fallback names two fixed resources and can miss a RAID
-        controller, so it adds drives but never completes the list (#1979).
+        The Redfish fallback can miss a RAID controller, so it completes the
+        list only where the BMC answers that it has none (#1979).
         """
         if self.unread_controllers:
             plural = "s" if len(self.unread_controllers) > 1 else ""
             return f"the BMC did not return the disks of RAID controller{plural} {', '.join(map(str, self.unread_controllers))}"
-        if self.source_details.get("web_xml_ok") is False:
+        if self.unread_controllers is None or self.source_details.get("simple_storage_ok") is False:
             return "the BMC did not return its disk list"
         return None
 
     @property
-    def drive_list_partial(self) -> bool:
-        """Drives can be missing from between the listed ones, so their order numbers no bays.
-
-        The Redfish fallback can't make up for a controller that wasn't read. It
-        stands alone only where the BMC itself counts no RAID controller.
-        """
-        return self.unread_controllers != [] or self.source_details.get("simple_storage_ok") is False
+    def drive_serials_unread(self) -> bool:
+        """The disks come from Redfish, without the serial numbers this BMC gives when it can be read."""
+        return self.controllers_seen and self.unread_controllers != [] and "simple_storage_ok" in self.source_details
 
 
 def _normalize_bmc_host(host: str) -> str:
@@ -362,6 +368,7 @@ class SupermicroBMCService:
     def __init__(self, config: BMCConfig) -> None:
         self.config = config
         self.base_url = _normalize_bmc_host(config.host)
+        self._controllers_seen = False
         self._basic_auth_header = {
             "Authorization": "Basic "
             + base64.b64encode(f"{config.username}:{config.password}".encode("utf-8")).decode("ascii")
@@ -383,14 +390,22 @@ class SupermicroBMCService:
             inventory.warnings.append(_bmc_warning(exc, "BMC Redfish inventory", "BMC Redfish inventory unavailable."))
             inventory.source_details["redfish_ok"] = False
 
+        inventory.unread_controllers = None  # Until the BMC has counted them.
         try:
             self._populate_web_inventory(inventory)
         except TrueNASAPIError as exc:
             _log_bmc_failure("BMC web inventory", exc)
             inventory.warnings.append(_bmc_warning(exc, "BMC web inventory", "BMC web inventory unavailable."))
             inventory.source_details["web_xml_ok"] = False
+            if exc.code in BMC_NOT_THERE and inventory.unread_controllers is None:
+                inventory.unread_controllers = []
+            if inventory.unread_controllers == [] and self._controllers_seen:
+                # It had RAID controllers before. A web server or host that is
+                # still starting answers like a BMC that has none.
+                inventory.unread_controllers = None
             if not inventory.drives:
                 self._populate_redfish_simple_storage_fallback(inventory)
+        inventory.controllers_seen = self._controllers_seen
 
         inventory.controllers.sort(key=lambda item: item.controller_id)
         inventory.drives.sort(
@@ -474,7 +489,7 @@ class SupermicroBMCService:
             try:
                 drives = self._read_redfish_simple_storage(path, BMC_MAX_DRIVES_PER_INVENTORY - len(inventory.drives))
             except TrueNASAPIError as exc:
-                if exc.code != 404:
+                if exc.code not in BMC_NOT_THERE:
                     failed = True
                 if exc.category == "response_invalid":
                     # An unusable resource adds no drives, and says so (#1312);
@@ -491,6 +506,7 @@ class SupermicroBMCService:
             read_any = True
             inventory.drives.extend(drives)
         inventory.source_details["simple_storage_ok"] = read_any and not failed
+        inventory.source_details["simple_storage_absent"] = not read_any and not failed
 
     def _read_redfish_simple_storage(
         self, path: str, drive_limit: int = BMC_MAX_DRIVES_PER_INVENTORY
@@ -544,8 +560,7 @@ class SupermicroBMCService:
         # its byte budget with the inventory XML.
         token = _WEB_INVENTORY_BYTES.set(_ReplyByteBudget(BMC_MAX_INVENTORY_RESPONSE_BYTES))
         try:
-            inventory.unread_controllers = None  # Until the BMC has counted them.
-            with self._web_session() as (opener, csrf):
+            with self._web_session(needs_token=False) as (opener, csrf):
                 self._read_web_inventory(inventory, opener, csrf)
         finally:
             _WEB_INVENTORY_BYTES.reset(token)
@@ -558,12 +573,19 @@ class SupermicroBMCService:
             "/cgi/ipmi.cgi",
             {"op": "Get_BrcmStorCtrlAttr.XML", "r": "(0,0)"},
         )
+        status = ctrl_attr_root.find("STATUS")
+        if status is not None and normalize_text(status.get("ERROR")):
+            raise LocalServiceError("Supermicro BMC refused to list its RAID controllers.", category="response_invalid")
         ctrl_attr_node = ctrl_attr_root.find("BrcmStorCtrlAttr")
-        controller_count = _int_from_decimal(ctrl_attr_node.get("ctrl_found_num")) if ctrl_attr_node is not None else None
+        count_text = normalize_text(ctrl_attr_node.get("ctrl_found_num")) if ctrl_attr_node is not None else None
+        controller_count = _int_from_decimal(count_text)
         if not controller_count:
-            if controller_count == 0:
+            if controller_count == 0 or not count_text:
                 inventory.unread_controllers = []
-            raise LocalServiceError("Supermicro BMC did not report any Broadcom controllers.", category="response_invalid")
+                message = "Supermicro BMC did not report any Broadcom controllers."
+            else:
+                message = "Supermicro BMC sent an unreadable number of RAID controllers."
+            raise LocalServiceError(message, category="response_invalid")
         # #737: the reported count sets how many requests follow (three per
         # controller), so an implausible value is refused before any of them.
         if not 0 < controller_count <= BMC_MAX_CONTROLLERS:
@@ -573,6 +595,7 @@ class SupermicroBMCService:
                 category="response_invalid",
             )
 
+        self._controllers_seen = True
         inventory.unread_controllers = list(range(controller_count))
         uid_root = self._post_web_xml(opener, csrf, "/cgi/ipmi.cgi", {"op": "GET_UID_STATUS.XML", "r": "(0,0)"})
         uid_node = uid_root.find("UID_INFO")
@@ -759,10 +782,16 @@ class SupermicroBMCService:
         return payload
 
     @contextmanager
-    def _web_session(self) -> Iterator[tuple[Any, str]]:
-        """One web session for one pass or one light change, always signed out (#2042)."""
+    def _web_session(self, *, needs_token: bool = True) -> Iterator[tuple[Any, str]]:
+        """One web session for one pass or one light change, always signed out (#2042).
+
+        Older firmware has no CSRF token. A read asks without one and lets the
+        BMC decide; a light is never switched without one.
+        """
         opener, csrf = self._open_web_session()
         try:
+            if needs_token and not csrf:
+                raise LocalServiceError("Supermicro BMC storage page did not expose a CSRF token.", category="response_invalid")
             yield opener, csrf
         finally:
             self._close_web_session(opener, csrf)
@@ -794,7 +823,7 @@ class SupermicroBMCService:
         worker.join(BMC_SIGN_OUT_SECONDS)
 
     def _open_web_session(self):
-        """Sign in and read the CSRF token. ``_web_session`` signs out again."""
+        """Sign in and read the CSRF token, "" for none. ``_web_session`` signs out again."""
         base_url = self._require_base_url(SUPER_MICRO_LOGIN_PATH)
         cookie_jar = http.cookiejar.CookieJar()
         opener = self._build_https_opener(cookie_jar)
@@ -827,21 +856,27 @@ class SupermicroBMCService:
                 method=SUPER_MICRO_LOGIN_PATH,
             )
         page = self._fetch_web_text(opener, bmc_request_url(base_url, SUPER_MICRO_STORAGE_PAGE))
-        csrf_match = re.search(r'SmcCsrfInsert\s*\(\s*"CSRF-TOKEN"\s*,\s*"([^"]+)"', page)
-        if not csrf_match:
-            raise LocalServiceError("Supermicro BMC storage page did not expose a CSRF token.", category="response_invalid")
-        return csrf_match.group(1)
+        # Firmware spells the name with "-" or "_"; a CGI program reads both headers as one.
+        csrf_match = re.search(r'SmcCsrfInsert\s*\(\s*"CSRF[-_]TOKEN"\s*,\s*"([^"]+)"', page)
+        return csrf_match.group(1) if csrf_match else ""
 
     def _post_web_xml(self, opener, csrf: str, path: str, params: dict[str, Any]) -> ET.Element:
         text = self._post_web_text(opener, path, params, csrf=csrf, referer=self.base_url + SUPER_MICRO_STORAGE_PAGE)
         try:
-            return ET.fromstring(text)
+            root = ET.fromstring(text)
         except ET.ParseError as exc:
             raise LocalServiceError(
                 "Supermicro BMC returned invalid XML.",
                 category="response_invalid",
                 method=path,
             ) from exc
+        if root.tag.rpartition("}")[2].lower() == "html":
+            raise LocalServiceError(
+                "Supermicro BMC sent a web page, such as its sign-in page, instead of data.",
+                category="response_invalid",
+                method=path,
+            )
+        return root
 
     def _post_web_text(
         self,
@@ -858,7 +893,7 @@ class SupermicroBMCService:
             data=urlencode(params).encode("utf-8"),
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
-                "CSRF-TOKEN": csrf,
+                **({"CSRF-TOKEN": csrf} if csrf else {}),
                 "Referer": referer,
                 "X-Requested-With": "XMLHttpRequest",
             },

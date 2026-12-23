@@ -26,7 +26,8 @@ class FakeBMC:
 
     def __init__(self, controllers: list[list[int] | None], *, redfish_devices: list[dict[str, Any]] | None = None) -> None:
         self.controllers, self.redfish_devices = controllers, redfish_devices
-        self.fail: dict[str, Any] = {}  # operation or path -> HTTP status, or the body to send instead
+        # Operation or path -> HTTP status, the body to send instead, seconds to wait, or None to hang up.
+        self.fail: dict[str, Any] = {}
         self.sign_out_delay = 0.0
         self.uid = False
         self.sessions: set[str] = set()
@@ -73,12 +74,17 @@ class FakeBMC:
         elif path == "/cgi/logout.cgi" and name not in self.fail:
             self.release.wait(self.sign_out_delay)
             self.sessions.discard(session)
-        outcome = self.fail.get(name, self.fail.get(f"{name} {form.get('r', '')}".strip()))
+        outcome = self.fail.get(name, self.fail.get(f"{name} {form.get('r', '')}".strip(), 200))
+        if outcome is None:
+            request.close_connection = True
+            return
+        if isinstance(outcome, float):
+            self.release.wait(outcome)
         status = outcome if isinstance(outcome, int) else 200
         if path.startswith("/cgi/") and path != "/cgi/login.cgi" and session not in self.sessions and "logout" not in path:
             status = 401
         body = outcome if isinstance(outcome, str) else self.body(path, form)
-        if body is None:
+        if body is None and status == 200:
             status = 404
         data = (body or "").encode()
         request.send_response(status)

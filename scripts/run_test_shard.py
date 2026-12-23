@@ -98,6 +98,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_admin_config",
         "test_backup_7z_split",
         "test_bay_lights",
+        "test_bmc_answer_kinds",
         "test_bmc_inventory_scale",
         "test_bmc_response_shapes",
         "test_bmc_unread_bays",

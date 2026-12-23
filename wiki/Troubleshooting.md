@@ -104,6 +104,14 @@ and a warning says what is missing:
   numbers than the layout. Choose another enclosure layout in Admin, or find
   the disk by its serial number at the chassis and assign the bay by hand.
 
+- **Disks listed by the BMC are not drawn:** the layout has no BMC bay numbers,
+  so the bays are filled in the order of the BMC's list, and that list is not
+  complete. Check the BMC account and its web page, or choose a layout with BMC
+  bay numbers.
+
+A BMC without a RAID controller list of its own is not a failure. The app then
+uses the disks from its Redfish interface.
+
 History keeps the last known disk of a bay that was not read.
 
 The app signs in to the BMC web page once per inventory refresh, light status

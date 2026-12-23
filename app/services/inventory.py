@@ -97,8 +97,9 @@ from app.services.inventory_ssh_failures import (
     InventorySSHFailureMixin,
 )
 from app.services.bmc_bays import (
-    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bays_with_disk, bmc_list_gap,
+    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bay_list_gap, bays_with_disk, bmc_list_gap,
     mark_unread_view_bays, profile_bmc_slot_numbers, raid_list_gap, record_ambiguous_bmc_bay,
+    undrawn_disks_text,
 )
 from app.services.bay_lights import (
     LED_READING_SOURCES,
@@ -9786,9 +9787,11 @@ class InventoryService(
         gap = bmc_list_gap(bmc_inventory)
         discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
         bays, listed = frame.actual_slot_ids(), disk_records
-        if bmc_inventory.drive_list_partial and not bmc_slot_hints.keys() >= set(bays):
+        if gap and not bmc_slot_hints.keys() >= set(bays):
             # Counting bays in reported order would move every disk after a missing one.
             discovered_slot_numbers, gap = [], f"{gap}, so the order of the bays isn't known"
+            undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
+            warnings.extend([undrawn] if undrawn else [])
             listed = [disk for disk in disk_records if disk.slot is None or disk.slot in bmc_slot_hints.values()]
         bay_numbers = {
             slot: bmc_slot_hints.get(slot, discovered_slot_numbers[ordinal] if ordinal < len(discovered_slot_numbers) else None)
@@ -13811,10 +13814,8 @@ class InventoryService(
         return records
 
     def _bay_list_gap(self, ssh_data: ParsedSSHData, bmc_inventory: BMCInventory | None) -> str | None:
-        """What is missing from the list that covers the bays the BMC numbers."""
-        if self.system.truenas.platform == "ipmi" or self.system.bmc.enabled or bmc_inventory is not None:
-            return bmc_list_gap(bmc_inventory)
-        return raid_list_gap(ssh_data.esxi_storcli_drive_lists, self.system.ssh.commands)
+        return bay_list_gap(self.system.truenas.platform, self.system.bmc.enabled, bmc_inventory,
+                            ssh_data.esxi_storcli_drive_lists, self.system.ssh.commands if self.system.ssh.enabled else ())
 
     def _drive_list_check(self, frame: _LayoutFrame, disks: list[DiskRecord], *args: Any, **kwargs: Any) -> DriveListCheck:
         if _profile_is_manual_only(frame.selected_profile):
@@ -13890,6 +13891,10 @@ class InventoryService(
             "uid_active": bmc_inventory.uid_active,
             "controller_count": len(bmc_inventory.controllers),
             "drive_count": len(bmc_inventory.drives),
+            # A redacted export masks the serials it finds here, also in the warning that names these disks.
+            **({"listed_drives": [{"slot_number": drive.slot_number, "serial": drive.serial} for drive in bmc_inventory.drives]}
+               if bmc_inventory.drive_list_gap else {}),
+            **({"drive_serials_unread": True} if bmc_inventory.drive_serials_unread else {}),
             "controllers": [
                 {
                     "controller_id": controller.controller_id,

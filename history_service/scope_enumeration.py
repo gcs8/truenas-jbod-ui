@@ -89,6 +89,20 @@ def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
     return False
 
 
+def _bmc_disks_lost_serials(snapshot: dict[str, Any]) -> bool:
+    """Whether a disk is shown without the serial number its BMC normally gives. Recording it would look like a swap."""
+    context = snapshot.get("platform_context")
+    if not isinstance(context, dict):
+        return False
+    bmc = context.get("bmc") if isinstance(context.get("bmc"), dict) else context
+    return bmc.get("drive_serials_unread") is True and any(
+        isinstance(slot, dict) and slot_occupancy(slot) == "present" and not normalize_text(slot.get("serial"))
+        # A saved view's slot doesn't say where its disk was read.
+        and ("raw_status" not in slot or (slot["raw_status"] or {}).get("bmc_slot_number") is not None)
+        for slot in snapshot.get("slots") or []
+    )
+
+
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     """The SCOPE_SKIP_REASONS code that keeps this snapshot out of history, or None to record it."""
     sources = snapshot.get("sources")
@@ -117,6 +131,8 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
                 return "bmc_untrusted" if bmc_failed else "storcli_missing"
             return "ssh_required_failed"
     if bmc_failed and (platform == "ipmi" or (platform == "esxi" and _bays_need_bmc(snapshot))):
+        return "bmc_untrusted"
+    if platform in {"ipmi", "esxi"} and _bmc_disks_lost_serials(snapshot):
         return "bmc_untrusted"
     if platform == "quantastor":
         platform_context = snapshot.get("platform_context")

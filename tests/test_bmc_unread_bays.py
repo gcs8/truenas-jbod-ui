@@ -208,16 +208,16 @@ class UnreadBmcBayTests(BmcHost):
                 self.assertCountEqual([slot_occupancy(slot) for slot in rear.slots], expected)
 
 
-class BmcHistoryTests(BmcHost):
-    """History keeps the disks of bays that were not read."""
-
-    async def history(self, service, break_bmc):
+class BmcHistoryHost(BmcHost):
+    async def history(self, service, *changes):
+        """One History pass as the BMC is, and one after each change. The first and last rows, all events, the last page."""
         store = HistoryStore(str(self.root / "history.db"))
         collector = HistoryCollector(HistorySettings(sqlite_path=str(self.root / "history.db")), store)
+        scopes = (service.system.default_profile_id, "storage-view:fat-twin-rear")
         recorded = {}
-        for step in ("good", "broken"):
-            if step == "broken":
-                break_bmc()
+        for number, change in enumerate((None, *changes)):
+            if change:
+                change()
             snapshot = await service.get_snapshot(force_refresh=True)
             views = await service.get_storage_view_runtime(snapshot=snapshot)
             replies = {"/api/inventory": json.loads(snapshot.model_dump_json()),
@@ -230,16 +230,19 @@ class BmcHistoryTests(BmcHost):
                 try:
                     await collector.run_once(force_fast=True, force_slow=False, include_due_intervals=False)
                 except Exception:  # noqa: BLE001 - a pass that records no scope reports that.
-                    self.assertEqual(step, "broken")
-            recorded[step] = {
+                    self.assertGreater(number, 0)
+            recorded["broken" if number else "good"] = {
                 (scope, slot): (state.present, state.serial)
-                for scope in (FATTWIN, "storage-view:fat-twin-rear")
-                for slot, state in store.get_slot_states("synthetic", scope).items()
+                for scope in scopes for slot, state in store.get_slot_states("synthetic", scope).items()
             }
-        events = [event for scope in (FATTWIN, "storage-view:fat-twin-rear") for slot in range(6)
+        events = [event for scope in scopes for slot in range(6)
                   for event in store.list_slot_events("synthetic", scope, slot)
                   if event["event_type"] != "slot_state_changed"]
         return recorded, events, replies["/api/inventory"]
+
+
+class BmcHistoryTests(BmcHistoryHost):
+    """History keeps the disks of bays that were not read."""
 
     async def test_unread_disks_are_not_recorded_as_removed(self) -> None:
         gap = {f"{DRIVES} (1,0)": 500}

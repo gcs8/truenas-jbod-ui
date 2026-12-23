@@ -240,6 +240,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_backup_uncertain_upload_provider",
             "tests.test_background_refresh_busy_routes",
             "tests.test_bay_lights",
+            "tests.test_bmc_answer_kinds",
             "tests.test_bmc_unread_bays",
             "tests.test_printed_bay_numbers",
             "tests.test_bootstrap_write_capability",
