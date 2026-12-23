@@ -9,7 +9,6 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -41,7 +40,8 @@ const CHANGES = [
 test("a declared, exactly bound light or write is refused on a real host and admitted on the fixture", () => {
   const { RequestGuard } = req("qa/ui-crawl/guard");
   for (const [cls, rule, route] of CHANGES) {
-    for (const [origin, allowed] of [[LIVE, false], ["http://127.0.0.1:8080", false], ["https://ui.synthetic.invalid.example.test", false], [FIXTURE, true]]) {
+    for (const [origin, allowed] of [[LIVE, false], ["http://127.0.0.1:8080", false], ["https://ui.synthetic.invalid.example.test", false],
+      ["http://ui.synthetic.invalid", false], ["https://ui.synthetic.invalid:8443", false], ["https://prod.synthetic.invalid", false], [FIXTURE, true]]) {
       const guard = new RequestGuard({ origins: { ui: origin } });
       guard.openWrites("state", [{ ...rule, max: 1 }], [], { bind: BIND, classes: [cls] });
       const verdict = guard.admit({ method: rule.method, url: `${origin}${route}?${SCOPE}`, body: JSON.stringify(rule.body_json || {}) });
@@ -58,7 +58,7 @@ test("the transport never forwards a write when there is no fixture to answer it
   const guard = new RequestGuard({ origins: { ui: FIXTURE } });
   guard.openWrites("state", [{ ...CHANGES[0][1], max: 1 }], [], { bind: BIND });
   const stats = { blocked: [], writes: [], routeErrors: [] };
-  await installRoutes({ route: async (_pattern, callback) => { handler = callback; } }, { guard, origins: { ui: FIXTURE }, stats });
+  await installRoutes({ route: async (_pattern, callback) => { handler = callback; }, routeWebSocket: async () => {} }, { guard, origins: { ui: FIXTURE }, stats });
   const calls = [];
   const call = (name) => async () => { calls.push(name); };
   await handler({
@@ -70,21 +70,72 @@ test("the transport never forwards a write when there is no fixture to answer it
   assert.match(stats.routeErrors.join(), /without the synthetic fixture is refused/);
 });
 
-test("#1120 a redirect out of the allowed reads ends the crawl and fails it", async (t) => {
-  const { Crawler } = req("qa/ui-crawl/crawler");
-  const { RequestGuard } = req("qa/ui-crawl/guard");
-  const guard = new RequestGuard({ origins: { ui: LIVE } });
-  guard.beginState("main.default", { reads: [{ method: "GET", path: "/", query: [] }] });
-  const page = Object.assign(new EventEmitter(), { setDefaultTimeout() {}, mainFrame: () => null });
-  const crawler = new Crawler({ context: { newPage: async () => page }, cdpFactory: async () => ({}), guard, inventory: {}, widths: [1600], outDir: tmpDir(t), log() {} });
-  await crawler.openPage();
-  const request = (url, from) => ({ method: () => "GET", url: () => url, postData: () => null, redirectedFrom: () => from });
-  const first = request(`${LIVE}/`, null);
-  page.emit("request", first);
-  page.emit("request", request(`${LIVE}/`, first));
-  assert.equal(crawler.aborted, null, "a redirect to an allowed read is fine");
-  page.emit("request", request("https://sign-in.example.test/", first));
-  assert.match(crawler.aborted, /redirected to GET \/ \(foreign origin\)/);
+// The live transport with a stack that gives `answer` to everything.
+async function liveTransport(answer) {
+  const { installRoutes, ReadCache } = req("qa/ui-crawl/transport");
+  const stats = { blocked: [], writes: [], routeErrors: [] };
+  const cache = new ReadCache();
+  const calls = [];
+  let handler;
+  let onSocket;
+  const context = { route: async (_pattern, callback) => { handler = callback; }, routeWebSocket: async (_pattern, callback) => { onSocket = callback; } };
+  await installRoutes(context, { guard: { admit: () => ({ allowed: true, cls: "read" }) }, origins: { ui: LIVE }, cache, stats });
+  const send = (method, target) => handler({
+    request: () => ({ method: () => method, url: () => `${LIVE}${target}`, postData: () => (method === "POST" ? "{}" : null) }),
+    fetch: async (options) => {
+      calls.push(`fetch maxRedirects ${options.maxRedirects}`);
+      return { status: () => answer.status, headers: () => ({ location: answer.location }), body: async () => Buffer.from("{}") };
+    },
+    fulfill: async ({ status }) => { calls.push(`fulfill ${status}`); },
+    continue: async () => { calls.push("continue"); },
+    abort: async () => { calls.push("abort"); },
+  });
+  return { stats, cache, calls, send, openSocket: (socket) => onSocket(socket) };
+}
+
+test("#1120 a redirect from a real system never reaches the browser or the cache, and fails the run", async () => {
+  const { evaluateGate } = req("qa/ui-crawl/gate");
+  const light = "/api/slots/5/led";
+  for (const [method, route, status, location, target] of [
+    ["POST", "/api/slots/smart-batch", 307, `${light}?${SCOPE}`, light], // cached answers
+    ["POST", "/api/admin/system-setup/sudoers-preview", 308, "/api/admin/backups/run", "/api/admin/backups/run"], // not cached
+    ["GET", "/", 302, "https://sign-in.example.test/login?token=secret", "https://sign-in.example.test/login"],
+    ["GET", "/api/inventory", 301, undefined, "no address"],
+    ["GET", "/static/app.js", 302, "http://[", "an unreadable address"],
+  ]) {
+    const { stats, cache, calls, send } = await liveTransport({ status, location });
+    await send(method, `${route}?${SCOPE}`);
+    assert.deepEqual(calls, ["fetch maxRedirects 0", "abort"], route);
+    assert.equal(cache.entries.size, 0);
+    assert.deepEqual(stats.blocked, [`${method} ${route} (answered ${status}, a redirect to ${target}; not followed)`]);
+    const gate = evaluateGate({ stats });
+    assert.equal(gate.exitCode, 2);
+    assert.match(gate.failures.join(), /blocked request: .* a redirect to/);
+  }
+  const { stats, calls, send } = await liveTransport({ status: 200 });
+  await send("GET", "/");
+  assert.deepEqual([calls, stats.blocked], [["fetch maxRedirects 0", "fulfill 200"], []]);
+});
+
+test("#1120 a WebSocket is closed on a real system and fails the run", async () => {
+  const { stats, openSocket } = await liveTransport({ status: 200 });
+  let closed = 0;
+  await openSocket({ url: () => "ws://ui.example.test/live?token=secret", close: () => { closed += 1; } });
+  assert.equal(closed, 1);
+  assert.deepEqual(stats.blocked, ["WebSocket /live (not allowed on a real system)"]);
+});
+
+test("#1120 discovery does not follow a redirect", async (t) => {
+  const { discoveryFetch } = req("scripts/ui_crawl");
+  const foreign = await countingServer(t);
+  const server = http.createServer((_request, response) => response.writeHead(302, { Location: `${foreign.origin}/other?token=secret` }).end());
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await assert.rejects(discoveryFetch(`http://127.0.0.1:${server.address().port}/`), (error) => {
+    assert.equal(error.message, `GET / answered 302, a redirect to ${foreign.origin}/other; not followed`);
+    return true;
+  });
+  assert.deepEqual(foreign.seen, []);
 });
 
 test("#1120 a reading class has to agree with the app's own code", () => {
@@ -131,18 +182,24 @@ test("#1117 #1118 leftovers names each light, note and name to check, and an unr
   assert.equal(found(), "", "an empty record is a clean one");
   fs.writeFileSync(ledLedger, JSON.stringify(LIGHT));
   assert.match(found(), /light on: bay 7, system sys-a, enclosure enc-1\. Turn it off in the app/);
-  for (const broken of ["", "{", "null", "[]", '{"armed":{}}']) {
+  for (const broken of ["", "{", "null", "false", "0", '""', "[]", "{}", '{"armed":{}}']) {
     fs.writeFileSync(ledLedger, broken);
     assert.match(found(), /cannot be read; .*Check the lights/, JSON.stringify(broken));
   }
+  fs.writeFileSync(ledLedger, JSON.stringify({ armed: [null, {}, { slot: "x" }, LIGHT.armed[0]] }));
+  assert.equal(found().match(/damaged entry; .*Check every light/g).length, 3);
+  assert.match(found(), /bay 7/);
+  assert.doesNotMatch(found(), /undefined|null/);
   fs.unlinkSync(ledLedger);
   fs.writeFileSync(writeRecord, JSON.stringify(NOTE));
   assert.match(found(), /note of bay 5, system sys-a, enclosure enc-1\. It had none before: clear it/);
   fs.writeFileSync(writeRecord, JSON.stringify(NAME));
   assert.match(found(), /name of enclosure enc-1, .*It was "Rack 2 top": restore it/);
-  for (const broken of ["", "{", "null", "{}"]) {
+  const without = (record, key) => JSON.stringify({ ...record, [key]: undefined });
+  for (const broken of ["", "{", "null", "false", "0", '""', "[]", "{}", without(NOTE, "object"), without(NAME, "object"), without(NAME, "prior")]) {
     fs.writeFileSync(writeRecord, broken);
     assert.match(found(), /the record cannot be read/, JSON.stringify(broken));
+    assert.doesNotMatch(found(), /undefined/, broken);
   }
 });
 
@@ -183,6 +240,18 @@ test("#1117 #1118 a live start with a leftover says so, sends nothing and leaves
     assert.equal((await cli(home, ["--led-sweep", "--led-ledger", ledger, "--out", path.join(home, "sweep")])).status, 3);
   }
   assert.deepEqual(seen, [], "no request, not even a CLEAR");
+});
+
+test("a damaged record stops --led-sweep and a live start too", async (t) => {
+  const { seen, origin } = await countingServer(t);
+  const home = tmpDir(t);
+  const ledger = path.join(home, "ledger.json");
+  for (const broken of ["false", "0", '""', "[]"]) {
+    fs.writeFileSync(ledger, broken);
+    assert.equal((await cli(home, ["--led-sweep", "--led-ledger", ledger, "--out", path.join(home, "sweep")])).status, 3, broken);
+    assert.equal((await cli(home, ["--ui", origin, "--led-ledger", ledger, "--out", path.join(home, "out")])).status, 3, broken);
+  }
+  assert.deepEqual(seen, []);
 });
 
 test("--led-sweep without a leftover succeeds with the receipt its callers read", async (t) => {

@@ -296,7 +296,7 @@ test("Sol: the crawler opens the load window around navigation and reloads only 
     locator: () => ({ count: async () => 0 }),
   };
   const crawler = Object.create(Crawler.prototype);
-  Object.assign(crawler, { guard: g, inventory: inv, page, widths: [1600], lastLoad: 0, paceMs: 0, settleMs: 0, readyTimeoutMs: 1, fixtureMode: false, writeSystem: null, log() {}, debug() {}, setWidth: async () => {} });
+  Object.assign(crawler, { guard: g, inventory: inv, page, widths: [1600], lastLoad: 0, paceMs: 0, settleMs: 0, readyTimeoutMs: 1, fixtureMode: false, log() {}, debug() {}, setWidth: async () => {} });
   const target = { page: "main", ready: null, url: `${ORIGIN}/?system_id=sys-q`, system: "sys-q", platform: "quantastor" };
   crawler.beginDocument(target, inventory.expandStates(inv).find(({ id }) => id === "main.default"));
   await crawler.load(target);

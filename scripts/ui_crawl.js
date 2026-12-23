@@ -31,32 +31,12 @@ const { leftovers } = require("../qa/ui-crawl/leftovers");
 const { chromium } = require("@playwright/test");
 const { EXIT } = require("../qa/ui-crawl/gate");
 const { BUSY_RETRY, busyRetryWaitMs } = require("../qa/ui-crawl/driver");
-const { RequestGuard } = require("../qa/ui-crawl/guard");
-const { installRoutes, fixtureHandler, ReadCache } = require("../qa/ui-crawl/transport");
+const { RequestGuard, FIXTURE_ORIGINS } = require("../qa/ui-crawl/guard");
+const { installRoutes, fixtureHandler, ReadCache, isRedirect, redirectTarget } = require("../qa/ui-crawl/transport");
 const { reachProblems } = require("../qa/ui-crawl/reach");
 const { Crawler, viewBoundEnclosure } = require("../qa/ui-crawl/crawler");
 const { writeReport, mergeReports } = require("../qa/ui-crawl/report");
 
-const FIXTURE_ORIGINS = {
-  ui: "https://ui.synthetic.invalid",
-  history: "https://history.synthetic.invalid",
-  admin: "https://admin.synthetic.invalid",
-  "admin-kubernetes": "https://admin-kubernetes.synthetic.invalid",
-  "admin-unknown": "https://admin-unknown.synthetic.invalid",
-  offline: "https://offline.synthetic.invalid",
-  // build_current_source_browser_fixture renders static URLs on this host.
-  assets: "https://synthetic.invalid",
-  // Fixture variants for states that need another configuration (Sol #1108).
-  "ui-write-sign-in": "https://ui-write-sign-in.synthetic.invalid",
-  "ui-storage-views-error": "https://ui-storage-views-error.synthetic.invalid",
-  // A QuantaStor system with LED-capable bays: the page sends a forced
-  // inventory read at startup (Sol #1108), declared in pages.main.load_requests.
-  "ui-quantastor": "https://ui-quantastor.synthetic.invalid",
-  // 24 narrow 2.5-inch sleds, where heat values once wrapped mid-number (#1145).
-  "ui-dense-sleds": "https://ui-dense-sleds.synthetic.invalid",
-  // A fabric with links and bay nodes, so Topology draws them (#937).
-  "ui-fabric-topology": "https://ui-fabric-topology.synthetic.invalid",
-};
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 function parseArgs(argv) {
@@ -106,12 +86,14 @@ function parseArgs(argv) {
 // Codex PRRT_kwDOSAqK-M61Jv7a: every discovery read checks its HTTP status.
 // A busy or other 5xx answer is retried with navigate()'s bounded busy policy
 // (BUSY_RETRY, Retry-After); a final 5xx or any other non-2xx answer fails
-// discovery, so a busy stack can never yield an empty, successful crawl.
+// discovery, so a busy stack can never yield an empty, successful crawl. A
+// redirect is not followed and fails it too.
 async function discoveryFetch(url, { accept = "application/json", sleep: wait = sleep } = {}) {
   const where = new URL(url).pathname;
   for (let attempt = 1; ; attempt += 1) {
-    const response = await fetch(url, { headers: { Accept: accept }, signal: AbortSignal.timeout(300_000) });
+    const response = await fetch(url, { headers: { Accept: accept }, redirect: "manual", signal: AbortSignal.timeout(300_000) });
     if (response.ok) return response;
+    if (isRedirect(response.status)) throw new Error(`GET ${where} answered ${response.status}, a redirect to ${redirectTarget(response.headers.get("location"), url)}; not followed`);
     const retryable = response.status >= 500 && response.status <= 599;
     if (!retryable || attempt >= BUSY_RETRY.attempts) {
       throw new Error(`GET ${where} answered ${response.status}${retryable ? ` after ${attempt} attempts` : ""}`);

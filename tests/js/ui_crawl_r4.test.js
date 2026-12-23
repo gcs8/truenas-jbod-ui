@@ -180,7 +180,7 @@ test("#1128 the follow-up window is declared, short and only on forced-refresh r
   g.openFollowUp("main.refresh-now", [{ method: "GET", path: "/api/storage-views", force: true, max: 1 }], { bind: { system_id: "sys-a" }, ms: 5000 });
   assert.equal(g.admit({ method: "GET", url: `${ORIGIN}/api/storage-views?system_id=sys-a&force=true` }).allowed, true);
   const crawler = Object.create(Crawler.prototype);
-  Object.assign(crawler, { guard: g, inventory, fixtureMode: false, writeSystem: null });
+  Object.assign(crawler, { guard: g, inventory, fixtureMode: false });
   await crawler.withLoadWindow({ page: "main", label: "t", url: `${ORIGIN}/?system_id=sys-a`, system: "sys-a", platform: "core" }, async () => {
     assert.equal(g.followUp, null, "closed before the next navigation");
   });

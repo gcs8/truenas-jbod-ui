@@ -49,7 +49,7 @@ function stateGuard(stateId, scope, bind) {
 // The bind a live crawl gives a target (the real Crawler.bindFor).
 function liveBind(target) {
   const { Crawler } = req("qa/ui-crawl/crawler");
-  return Crawler.prototype.bindFor.call({ fixtureMode: false, writeSystem: null }, target);
+  return Crawler.prototype.bindFor.call({ fixtureMode: false }, target);
 }
 
 // A view target whose view resolved against the page's own enclosure (the

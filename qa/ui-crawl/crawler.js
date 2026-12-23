@@ -148,13 +148,6 @@ class Crawler {
     });
     page.on("pageerror", (error) => this.documentFinding(this.document, "page-error", "error", error.message));
     page.on("request", (request) => {
-      // The browser follows a redirect without asking the route handler again,
-      // so the guard judges the new address here (#1120). It cannot be stopped
-      // any more; the crawl ends and fails.
-      if (request.redirectedFrom?.()) {
-        const verdict = this.guard.admit({ method: request.method(), url: request.url(), body: request.postData?.() ?? null });
-        if (!verdict.allowed) this.aborted ||= `redirected to ${request.method()} ${verdict.path} (${verdict.reason})`;
-      }
       let owner = owners.get(request.redirectedFrom?.());
       if (!owner && this.navigation && request.isNavigationRequest?.()) {
         // A navigation request may precede its frame. That frame's request

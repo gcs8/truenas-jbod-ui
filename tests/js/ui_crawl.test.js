@@ -273,7 +273,7 @@ test("live routing serves repeated read API answers from the cache and answers o
   const { installRoutes, ReadCache } = require(path.join(root, "qa/ui-crawl/transport"));
   const OFFLINE = "https://offline.synthetic.invalid";
   let handler = null;
-  const context = { route: async (_pattern, callback) => { handler = callback; } };
+  const context = { route: async (_pattern, callback) => { handler = callback; }, routeWebSocket: async () => {} };
   const g = new RequestGuard({ origins: { ui: ORIGIN, offline: OFFLINE } });
   g.beginState("test", { reads: [...TEST_READS, { method: "GET", path: "/copy-{n}", query: [] }] });
   const stats = { blocked: [], writes: [], routeErrors: [] };
@@ -306,7 +306,8 @@ test("live routing serves repeated read API answers from the cache and answers o
   assert.equal(cache.hits, 1);
   const pageRoute = makeRoute("GET", `${ORIGIN}/`);
   await handler(pageRoute);
-  assert.deepEqual(pageRoute.calls, [["continue"]], "documents go to the stack");
+  assert.deepEqual(pageRoute.calls, [["fulfill", 200]], "documents come from the stack");
+  assert.equal(fetched.at(-1), `${ORIGIN}/`);
   const offline = makeRoute("GET", `${OFFLINE}/copy-0`);
   await handler(offline);
   assert.deepEqual(offline.calls, [["fulfill", 200]]);

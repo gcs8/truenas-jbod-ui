@@ -539,21 +539,24 @@ so reads for any other system stay refused. A refresh state may declare
 `follow_up_ms` (at most 60 s) for the requests its refresh chain sends after
 the steps end: only its declared forced reads with budget left, bound to the
 target, until that time passes or the next page load starts; a later
-follow-up fails the run. A redirect is judged like any other request; one
-that leaves the allowed reads ends the run and fails it.
+follow-up fails the run. On a live system the crawler follows no redirect and
+opens no WebSocket: a 3xx answer never reaches the browser, and the report
+names the route and where it pointed and fails the run. The app itself answers
+no crawled route with a redirect, so this points at something in front of it,
+such as a sign-in proxy or an HTTP to HTTPS rule. Give the final address.
 
 Lights and writes are for the synthetic fixture only:
-`--allow app-write-revert,led` needs `--fixture`, and the guard refuses a
-light, a write or a forbidden route on every host except the fixture's own
-(`*.synthetic.invalid`), whatever a state declares. So a live run that is
-stopped or killed leaves nothing switched on or changed. On the fixture a write
-state is still bound to its bay or enclosure, reads its store through the app's
-API (`semantic_reads`) before the write and after the revert, and fails when
-they differ. Crawlers up to v0.24.8 could change a live system and kept a
-record until that was undone. If one is still there (`~/.tnj-crawl-write.json`,
-or the file named by `--led-ledger`), a live start names the bay or enclosure
-to check, sends nothing and exits 3. `--led-sweep` only does that check.
-Disk sync previews must show and dismiss their
+`--allow app-write-revert,led` needs `--fixture`, and the guard refuses a light, a write
+or a forbidden route on every origin except the fixture's own
+(`FIXTURE_ORIGINS` in `qa/ui-crawl/guard.js`), whatever a state declares. So a
+live run that is stopped or killed leaves nothing switched on or changed. On
+the fixture a write state is still bound to its bay or enclosure, reads its
+store through the app's API (`semantic_reads`) before the write and after the
+revert, and fails when they differ. Crawlers up to v0.24.8 could change a live
+system and kept a record until that was undone. If one is still there
+(`~/.tnj-crawl-write.json`, or the file named by `--led-ledger`), a live start
+names the bay or enclosure to check, sends nothing and exits 3. `--led-sweep`
+only does that check. Disk sync previews must show and dismiss their
 confirmation and send nothing.
 
 Exit status is derived from the evidence, never from the absence of a bad row:

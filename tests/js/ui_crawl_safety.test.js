@@ -97,7 +97,7 @@ test("#1120 the guard admits exact manifest reads only; unknown routes and destr
   assert.equal(admit("POST", "/api/systems/a/disk-inventory-sync", "{}").allowed, false);
 });
 
-test("#1120 write windows are bound to the write system, enclosure and captured bay", () => {
+test("#1120 write windows are bound to the target system, enclosure and captured bay", () => {
   const g = manifestGuard();
   const bind = { system_id: "sys-a", enclosure_id: "enc-1" };
   g.openWrites("main.led", [

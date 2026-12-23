@@ -383,7 +383,7 @@ test("a storage view as the first scope: every main read state stays inside the 
   // beta.7 QA: the page's own enclosure, as liveTargets() records it (here the view's too).
   const pageEnclosure = fixture.api["ui:/api/inventory"].selected_enclosure_id;
   expect(pageEnclosure).toBe(viewEnclosure);
-  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false, writeSystem: null }, target);
+  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false }, target);
   crawler.bindFor = liveBindFor;
   const target = { page: "main", ready: "main", scopeIndex: 0, system, pageEnclosure, viewEnclosure, viewSource: viewRuntime.source, label: "fixture/main-view-first", url: `${origins.ui}/?system_id=${system}&storage_view_id=${view}` };
   expect(liveBindFor(target)).toEqual({ system_id: system, enclosure_id: viewEnclosure, storage_view_id: view, optional: ["enclosure_id"] });
@@ -465,7 +465,7 @@ test("a saved view backed by another enclosure (QuantaStor HA partner) stays ins
   const viewEnclosure = viewBoundEnclosure(viewRuntime);
   expect(viewRuntime.source).toBe("inventory_binding");
   expect(viewEnclosure && viewEnclosure !== pageEnclosure, "the fixture view is backed by another enclosure than the page's").toBe(true);
-  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false, writeSystem: null }, target);
+  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false }, target);
   crawler.bindFor = liveBindFor;
   // As liveTargets() emits a later view scope of the system.
   const target = { page: "main", ready: "main", scopeIndex: 1, system, pageEnclosure, viewEnclosure, viewSource: viewRuntime.source, label: "fixture/main-ha-view", url: `${origins["ui-ha-view"]}/?system_id=${system}&storage_view_id=${view}` };

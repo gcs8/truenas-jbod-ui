@@ -20,7 +20,7 @@
 //   app-write-revert  capture -> refuse unless the rules bind to one object
 //                     (bay, enclosure object) and the target has an
 //                     enclosure scope -> semantic store read -> open a window
-//                     for the declared writes, bound to the write system, the
+//                     for the declared writes, bound to the target system, the
 //                     target enclosure and the captured object -> steps -> revert
 //                     (always, once anything was written) -> close window ->
 //                     verify by re-reading -> semantic store read again, which

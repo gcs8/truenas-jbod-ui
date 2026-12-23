@@ -9,6 +9,10 @@
 //     not repeat appliance reads (Archive load rules). A live request that
 //     could change something never gets here: the guard admits those on the
 //     fixture's own hosts only, and without a fixture they are refused here too.
+//     The browser follows a redirect without asking this handler again, a
+//     307 or 308 with the same method and body. So the harness fetches every
+//     live request itself and follows nothing: a 3xx answer is refused, never
+//     handed to the browser and never cached. WebSockets are refused.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -67,6 +71,18 @@ function cacheable(method, url) {
   return method === "POST" && /\/smart-batch$|^\/api\/history\/scopes\/bundle$/.test(url.pathname);
 }
 
+// Where a 3xx answer points, for the report: no query, it may hold a token.
+function redirectTarget(location, from) {
+  if (!location) return "no address";
+  try {
+    const to = new URL(location, from);
+    return to.origin === new URL(from).origin ? to.pathname : `${to.origin}${to.pathname}`;
+  } catch {
+    return "an unreadable address";
+  }
+}
+const isRedirect = (status) => status >= 300 && status < 400;
+
 // origins: { ui: "http://host:port", history: ..., admin: ..., offline: ... }
 // `fixture` answers every admitted request (CI). `local` may answer a request
 // itself (live mode: downloaded offline copies) and returns false to let it
@@ -74,6 +90,12 @@ function cacheable(method, url) {
 async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats }) {
   const inflight = new Set();
   const serviceFor = (url) => Object.entries(origins).find(([, origin]) => origin && new URL(origin).origin === url.origin)?.[0] || null;
+  if (!fixture) {
+    await context.routeWebSocket(/.*/, (socket) => {
+      stats.blocked.push(`WebSocket ${new URL(socket.url()).pathname} (not allowed on a real system)`);
+      return socket.close();
+    });
+  }
   await context.route("**/*", (route) => {
     const task = (async () => {
       const request = route.request();
@@ -101,21 +123,23 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
       const info = { method, url, service: serviceFor(url), body: request.postData() };
       if (fixture) return fixture(route, info);
       if (local && (await local(route, info))) return undefined;
-      if (cache && cacheable(method, url)) {
-        const key = cache.key(method, url.href, request.postData());
-        const hit = cache.get(key);
-        if (hit) {
-          cache.hits += 1;
-          return route.fulfill({ status: hit.status, headers: hit.headers, body: hit.body });
-        }
-        cache.misses += 1;
-        const response = await route.fetch({ maxRedirects: 0, timeout: 300_000 });
-        const body = await response.body();
-        const headers = response.headers();
-        if (response.status() < 400) cache.set(key, { status: response.status(), headers, body });
-        return route.fulfill({ status: response.status(), headers, body });
+      const key = cache && cacheable(method, url) ? cache.key(method, url.href, info.body) : null;
+      const hit = key && cache.get(key);
+      if (hit) {
+        cache.hits += 1;
+        return route.fulfill({ status: hit.status, headers: hit.headers, body: hit.body });
       }
-      return route.continue();
+      if (key) cache.misses += 1;
+      const response = await route.fetch({ maxRedirects: 0, timeout: 300_000 });
+      const status = response.status();
+      const headers = response.headers();
+      if (isRedirect(status)) {
+        stats.blocked.push(`${method} ${url.pathname} (answered ${status}, a redirect to ${redirectTarget(headers.location, url)}; not followed)`);
+        return route.abort();
+      }
+      const answer = { status, headers, body: await response.body() };
+      if (key && status < 400) cache.set(key, answer);
+      return route.fulfill(answer);
     })().catch((error) => {
       let where = "?";
       try {
@@ -184,4 +208,4 @@ function fixtureHandler(data, { writes = [] } = {}) {
   };
 }
 
-module.exports = { installRoutes, fixtureHandler, ReadCache, cacheable };
+module.exports = { installRoutes, fixtureHandler, ReadCache, cacheable, isRedirect, redirectTarget };
