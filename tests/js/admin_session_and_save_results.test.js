@@ -345,6 +345,27 @@ test("once a request fails after the expiry the banner explains how to start adm
   assert.ok(buttons.every((button) => button.disabled));
 });
 
+test("the stop banner leaves the duration out when the timer value is missing or odd", () => {
+  for (const [seconds, expected] of [
+    [0, "Admin has stopped. To"], [undefined, "Admin has stopped. To"], ["", "Admin has stopped. To"],
+    ["abc", "Admin has stopped. To"], [-60, "Admin has stopped. To"],
+    [5400, "Admin has stopped (it stops itself after 90 minutes). To"],
+  ]) {
+    const banner = new FakeElement({ classes: ["hidden"] });
+    const { markAdminStopped } = loadFunctions(
+      SESSION_FUNCTIONS,
+      {
+        state: { admin: { auto_stop_seconds: seconds }, sessionStopped: false },
+        elements: sparseElements({ sessionBanner: banner }),
+        document: fakeDocument(),
+      },
+      SESSION_CONSTANTS
+    );
+    markAdminStopped();
+    assert.ok(banner.textContent.startsWith(expected), `${seconds}: ${banner.textContent}`);
+  }
+});
+
 test("a network failure after the expiry marks admin stopped; before the expiry it is just an error", async () => {
   const build = (expiresAt) => {
     const banner = new FakeElement({ classes: ["hidden"] });

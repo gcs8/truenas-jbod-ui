@@ -697,6 +697,9 @@
 
   function describeAutoStopDuration() {
     const seconds = Number(state.admin.auto_stop_seconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return "";
+    }
     if (seconds % 3600 === 0) {
       const hours = seconds / 3600;
       return hours === 1 ? "1 hour" : `${hours} hours`;
@@ -723,8 +726,9 @@
       } else {
         const command = document.createElement("code");
         command.textContent = ADMIN_START_COMMAND;
+        const duration = describeAutoStopDuration();
         elements.sessionBanner.replaceChildren(
-          `Admin has stopped (it stops itself after ${describeAutoStopDuration()}). To start it again run `,
+          `Admin has stopped${duration ? ` (it stops itself after ${duration})` : ""}. To start it again run `,
           command,
           ", then reload this page."
         );
@@ -6035,7 +6039,7 @@
         validateResult: validHaNodesResult,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          system_id: setupPayload.system_id,
+          system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
           new_system: !setupPayload.replace_existing,
           truenas_host: setupPayload.truenas_host,
           api_user: setupPayload.api_user,
@@ -6189,7 +6193,7 @@
     }
     const requestedTimeout = Number(setupPayload.ssh_timeout_seconds) || 15;
     return {
-      system_id: setupPayload.system_id,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
       new_system: !setupPayload.replace_existing,
       host: setupPayload.ssh_host,
       port: setupPayload.ssh_port || 22,

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ValidationError
 from app.config import (
     HANodeConfig,
     PIN_NEEDS_HTTPS,
+    Settings,
     SSHConfig,
     TrueNASConfig,
     StorageViewBindingConfig,
@@ -299,6 +300,11 @@ def _preserved_known_hosts_path(config_path: str | Path, raw_system: Any) -> str
     if is_placeholder_known_hosts_path(configured, known_hosts_placeholder_paths(config_path)):
         return derived
     return str(configured)
+
+
+def new_system_known_hosts_path(settings: Settings) -> str | None:
+    """The trust file a system gets once ``save_system`` has added it, for the steps before that."""
+    return settings.loaded_known_hosts_path(_preserved_known_hosts_path(settings.config_file, None))
 
 
 def _legacy_sections(

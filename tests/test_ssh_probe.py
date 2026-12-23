@@ -1833,6 +1833,7 @@ class KnownHostsPathSettingsTests(unittest.TestCase):
                 "  - id: primary",
                 "    ssh:",
                 "      host: primary.example.test",
+                "      known_hosts_path: /srv/primary/known_hosts",
                 "  - id: secondary",
                 "    ssh:",
                 "      host: secondary.example.test",
@@ -1843,12 +1844,13 @@ class KnownHostsPathSettingsTests(unittest.TestCase):
         )
 
         for host, system_id, new_system, expected in (
-            ("primary.example.test", "primary", False, "/srv/default/known_hosts"),
+            ("primary.example.test", "primary", False, "/srv/primary/known_hosts"),
             ("secondary.example.test", "secondary", False, "/srv/secondary/known_hosts"),
-            # No saved ID: the host decides, unless it is a new system, which gets the shared file on save.
+            # No saved ID: the host decides. A new system and an unknown host get the shared file.
             ("PEER.example.test", None, False, "/srv/secondary/known_hosts"),
             ("peer.example.test", "not-saved-yet", False, "/srv/secondary/known_hosts"),
             ("peer.example.test", "not-saved-yet", True, "/srv/default/known_hosts"),
+            ("peer.example.test", "secondary", True, "/srv/default/known_hosts"),
             ("new.example.test", None, False, "/srv/default/known_hosts"),
         ):
             with self.subTest(host=host, system_id=system_id, new_system=new_system):

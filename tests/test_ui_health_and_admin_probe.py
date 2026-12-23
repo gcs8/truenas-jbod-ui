@@ -1257,9 +1257,8 @@ class AdminProbeHotPathTests(unittest.TestCase):
         settings.admin.service_url = self.URL
         with (
             patch.object(app_route_support, "_probe_admin_service", return_value=False) as probe,
-            patch.object(app_route_support.time, "sleep"),
         ):
-            app_main.warm_admin_probe(settings)
+            app_main.warm_admin_probe(settings, Mock(wait=Mock(return_value=False)))
             self.assertIn(self.URL, app_route_support.ADMIN_PROBE_CACHE)
             probe.reset_mock()
             app_route_support.resolve_admin_launch_url(_request(), settings)
@@ -1271,16 +1270,36 @@ class AdminProbeHotPathTests(unittest.TestCase):
         settings.admin.service_url = self.URL
         with (
             patch.object(app_route_support, "_probe_admin_service", side_effect=[False, False, True]) as probe,
-            patch.object(app_route_support.time, "sleep"),
         ):
-            app_main.warm_admin_probe(settings)
+            app_main.warm_admin_probe(settings, Mock(wait=Mock(return_value=False)))
             state = app_route_support.resolve_admin_launch_url(_request(), settings)
         self.assertEqual(probe.call_count, 3)
         self.assertFalse(state.stopped)
 
+    def test_startup_warm_ends_when_the_app_stops(self) -> None:
+        with (
+            patch.dict("os.environ", {"ADMIN_SERVICE_URL": self.URL}),
+            patch.object(app_main, "warm_admin_probe") as warm,
+        ):
+            app = app_main.create_app()
+
+            async def run() -> threading.Event:
+                async with app.router.lifespan_context(app):
+                    stopping = warm.call_args.args[1]
+                    self.assertFalse(stopping.is_set())
+                return stopping
+
+            stopping = asyncio.run(run())
+        self.assertTrue(stopping.is_set())
+        settings = Settings()
+        settings.admin.service_url = self.URL
+        with patch.object(app_route_support, "_probe_admin_service", return_value=False) as probe:
+            app_route_support.warm_admin_probe(settings, stopping)
+        self.assertEqual(probe.call_count, 1)
+
     def test_startup_warm_skips_an_unconfigured_admin(self) -> None:
         with patch.object(app_route_support, "_probe_admin_service") as probe:
-            app_main.warm_admin_probe(Settings())
+            app_main.warm_admin_probe(Settings(), threading.Event())
         probe.assert_not_called()
 
 

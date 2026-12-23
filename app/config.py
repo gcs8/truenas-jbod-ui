@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
 from app.env_values import annotation_is_text, env_is_set
@@ -733,6 +733,19 @@ class Settings(BaseModel):
     paths: PathConfig = Field(default_factory=PathConfig)
     profiles: list[EnclosureProfileConfig] = Field(default_factory=list)
     config_file: str = Field(default_factory=_default_config_file)
+    # ``ssh`` becomes the default system's section after loading; this stays the top-level file.
+    _shared_known_hosts_path: str | None = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def remember_shared_known_hosts_path(self) -> "Settings":
+        self._shared_known_hosts_path = self.ssh.known_hosts_path
+        return self
+
+    def loaded_known_hosts_path(self, saved: str | None) -> str | None:
+        """The trust file the loader gives a system whose saved value is ``saved``."""
+        if is_placeholder_known_hosts_path(saved, known_hosts_placeholder_paths(self.config_file)):
+            return self._shared_known_hosts_path
+        return saved
 
     @model_validator(mode="after")
     def validate_proxmox_token_secret_bindings(self) -> "Settings":

@@ -1129,17 +1129,16 @@ def admin_service_reachable(service_url: str, timeout_seconds: float) -> bool:
 ADMIN_PROBE_WARM_RETRY_SECONDS = (5, 10, 20, 40)
 
 
-def warm_admin_probe(settings: Settings) -> None:
-    """Probe admin at startup so the first page load has an answer ready."""
+def warm_admin_probe(settings: Settings, stopping: threading.Event) -> None:
+    """Probe admin at startup so the first page load has an answer ready; end when the app stops."""
 
     service_url = str(settings.admin.service_url or "").strip()
     if not service_url:
         return
     reachable = admin_service_reachable(service_url, settings.admin.timeout_seconds)
     for delay_seconds in ADMIN_PROBE_WARM_RETRY_SECONDS:
-        if reachable:
+        if reachable or stopping.wait(delay_seconds):
             return
-        time.sleep(delay_seconds)
         reachable = _refresh_admin_probe(service_url, settings.admin.timeout_seconds)
 
 

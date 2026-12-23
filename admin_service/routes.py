@@ -125,7 +125,7 @@ from app.services.parsers import fixed_device_sg_ses_note, fixed_device_sg_ses_r
 from app.services.profile_builder import ProfileBuilderService
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
-from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
+from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService, new_system_known_hosts_path
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
@@ -223,6 +223,9 @@ def bootstrap_ssh_target(
     settings: Settings, host: str, system_id: str | None, new_system: bool = False,
 ) -> tuple[str, str | None]:
     """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
+    if new_system:
+        # Never read or change a saved system's file, whatever ID was typed.
+        return host, new_system_known_hosts_path(settings)
     name = normalize_ssh_host(host)
     targets = [system.ssh for system in settings.systems if system_id is None or system.id == system_id]
     if system_id is not None and not targets:
@@ -237,22 +240,19 @@ def bootstrap_ssh_target(
     if system_id is not None:
         ssh = targets[0]
         return spelling(ssh) or host, ssh.known_hosts_path
-    if new_system:
-        # Saving gives it the shared file. Never read or change another system's own file.
-        return spelling(settings.ssh) or host, settings.ssh.known_hosts_path
     # An older client may omit the ID. Don't guess between trust files.
     matches = [(saved, ssh.known_hosts_path) for ssh in targets if (saved := spelling(ssh))]
     if len({path for _, path in matches}) > 1:
         raise HTTPException(status_code=409, detail=(
             "Save this system first. If it already exists, select the saved system before checking SSH trust."
         ))
-    return matches[0] if matches else (spelling(settings.ssh) or host, settings.ssh.known_hosts_path)
+    return matches[0] if matches else (host, new_system_known_hosts_path(settings))
 
 
 def setup_trust_file(settings: Settings, host: str, system_id: str | None, new_system: bool) -> str | None:
     """The trust file for a setup step that also runs before the system is saved (#1848)."""
     saved = system_id if any(system.id == system_id for system in settings.systems) else None
-    return bootstrap_ssh_target(settings, host, saved, new_system and saved is None)[1]
+    return bootstrap_ssh_target(settings, host, saved, new_system)[1]
 
 
 async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
