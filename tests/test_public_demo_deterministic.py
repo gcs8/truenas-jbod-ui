@@ -46,6 +46,7 @@ EXPECTED_INPUT_PATHS = {
     Path("app/services/snapshot_export.py"),
     Path("app/services/snapshot_redaction.py"),
     Path("app/services/storage_view_templates.py"),
+    Path("app/services/storage_view_bays.py"),
     Path("app/services/storage_views.py"),
     Path("scripts/build_public_demo.py"),
     Path("scripts/public_demo_inputs.py"),

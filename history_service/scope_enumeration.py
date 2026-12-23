@@ -95,7 +95,8 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     if not isinstance(sources, dict):
         sources = {}
     api_source = sources.get("api")
-    if isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok"):
+    if (isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok")
+            and api_source.get("required_ok") is not True):
         return "api_untrusted"
     platform = normalize_text(snapshot.get("selected_system_platform"))
     bmc_source = sources.get("bmc")
@@ -120,7 +121,9 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
         return "bmc_untrusted"
     if platform == "quantastor":
         platform_context = snapshot.get("platform_context")
-        if isinstance(platform_context, dict) and platform_context.get("topology_complete") is False:
+        if isinstance(platform_context, dict) and (
+            platform_context.get("topology_complete") is False or platform_context.get("bays_unread") is True
+        ):
             return "topology_incomplete"
     return None
 

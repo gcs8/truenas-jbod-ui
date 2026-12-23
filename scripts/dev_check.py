@@ -292,6 +292,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_platform_parity_fixtures",
             "tests.test_quantastor_enclosure_options_limit",
             "tests.test_quantastor_pool_device_scope",
+            "tests.test_quantastor_second_node",
             "tests.test_quantastor_ses_projection",
             "tests.test_quantastor_smart_admission",
             "tests.test_quantastor_storage_view_claims",
