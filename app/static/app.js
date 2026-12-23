@@ -4665,7 +4665,7 @@
               applySmartPrefetchPayload(chunk, payload);
             } catch (error) {
               if (!isCurrent()) return;
-              // A server that is still refreshing gives every other chunk the same answer, so don't ask for them.
+              // A server that is still refreshing gives every other chunk the same answer: skip them.
               const unsent = busyReadRetryDelayMs(error) === null ? [] : waiting.splice(0).flat();
               fail([...chunk, ...unsent], "SMART prefetch failed", error);
             }
