@@ -439,6 +439,148 @@
     return "n/a";
   }
 
+  function formatAttachedSasAddressValue(slot, smartEntry) {
+    if (smartFieldNotRead(smartEntry, "attached_sas_address")) {
+      return "not read";
+    }
+    const formatted = formatHexIdentifier(
+      smartEntry?.data?.attached_sas_address || slot?.raw_status?.attached_sas_address
+    );
+    if (formatted && formatted !== "0x0") {
+      return formatted;
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatLinkRateValue(smartEntry) {
+    const linkRate = smartEntry?.data?.negotiated_link_rate;
+    if (linkRate) {
+      return linkRate;
+    }
+    if (smartFieldNotRead(smartEntry, "negotiated_link_rate")) {
+      return "not read";
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatNamespaceIdentifierValue(value, smartEntry) {
+    if (value) {
+      return value;
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatNamespaceNguidValue(smartEntry) {
+    return smartNotReadOr(smartEntry, ["namespace_nguid"],
+      formatNamespaceIdentifierValue(smartEntry?.data?.namespace_nguid, smartEntry));
+  }
+
+  function formatNamespaceEui64Value(slot, smartEntry) {
+    const namespaceEui64 = smartEntry?.data?.namespace_eui64;
+    const persistentId = slot?.gptid;
+    if (
+      namespaceEui64 &&
+      (!persistentId || namespaceEui64.toLowerCase() !== String(persistentId).toLowerCase())
+    ) {
+      return namespaceEui64;
+    }
+    if (smartFieldNotRead(smartEntry, "namespace_eui64")) {
+      return "not read";
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatFirmwareValue(smartEntry) {
+    const firmwareVersion = smartEntry?.data?.firmware_version;
+    if (firmwareVersion) {
+      return firmwareVersion;
+    }
+    if (smartFieldNotRead(smartEntry, "firmware_version")) {
+      return "not read";
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatProtocolVersionValue(smartEntry) {
+    const protocolVersion = smartEntry?.data?.protocol_version;
+    if (protocolVersion) {
+      return protocolVersion;
+    }
+    if (smartFieldNotRead(smartEntry, "protocol_version")) {
+      return "not read";
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatThresholdTemperatureValue(value, smartEntry) {
+    if (Number.isInteger(value)) {
+      return `${value} C`;
+    }
+    if (smartEntry?.loading) {
+      return "Loading...";
+    }
+    return "n/a";
+  }
+
+  function formatWarningTemperatureValue(smartEntry) {
+    return smartNotReadOr(smartEntry, ["warning_temperature_c"],
+      formatThresholdTemperatureValue(smartEntry?.data?.warning_temperature_c, smartEntry));
+  }
+
+  function formatCriticalTemperatureValue(smartEntry) {
+    return smartNotReadOr(smartEntry, ["critical_temperature_c"],
+      formatThresholdTemperatureValue(smartEntry?.data?.critical_temperature_c, smartEntry));
+  }
+
+  function appendSmartTooltipMetrics(lines, slot, smartEntry) {
+    if (smartEntry?.loading) {
+      lines.push("SMART: loading...");
+      if (smartEntry.retryNote) lines.push(smartEntry.retryNote);
+      return;
+    }
+    for (const [label, value, skipUnavailable] of [
+      ["Temp", formatTemperatureValue(slot, smartEntry)],
+      ["SMART", formatSmartHealthStatusValue(smartEntry)],
+      ["Power On", formatPowerOnValue(smartEntry), true],
+      ["Wear", formatEnduranceValue(smartEntry)],
+      ["Spare", formatAvailableSpareValue(smartEntry)],
+      ["Reads", formatBytesReadValue(smartEntry)],
+      ["Writes", formatBytesWrittenValue(smartEntry)],
+      ["Annualized Read", formatAnnualizedReadValue(smartEntry)],
+      ["Annualized Write", formatAnnualizedWriteValue(smartEntry)],
+      ["Est. TBW Left", formatEstimatedRemainingWriteValue(smartEntry)],
+      ["Media Errors", formatMediaErrorsValue(smartEntry)],
+      ["Predictive Errors", formatPredictiveErrorsValue(smartEntry)],
+      ["Transport", formatTransportValue(smartEntry)],
+      ["Protocol", formatProtocolVersionValue(smartEntry)],
+      ["Firmware", formatFirmwareValue(smartEntry)],
+      ["Link Rate", formatLinkRateValue(smartEntry)],
+      ["Attached SAS", formatAttachedSasAddressValue(slot, smartEntry)],
+    ]) {
+      if (value !== "n/a" && (!skipUnavailable || value !== "Unavailable")) {
+        lines.push(`${label}: ${value}`);
+      }
+    }
+  }
+
   function nullableMetricNumber(value) {
     // Missing observations and non-numeric types must not become measured zero.
     if (typeof value !== "number" && typeof value !== "string") {
@@ -463,5 +605,8 @@
     readErrorCountLabel, writeErrorCountLabel, formatMediaErrorsValue, formatPredictiveErrorsValue,
     formatNonMediumErrorsValue, formatUnsafeShutdownsValue, formatHardwareResetsValue, formatInterfaceCrcErrorsValue,
     formatSmartHealthStatusValue, nullableMetricNumber,
+    formatAttachedSasAddressValue, formatLinkRateValue, formatNamespaceNguidValue, formatNamespaceEui64Value,
+    formatFirmwareValue, formatProtocolVersionValue, formatWarningTemperatureValue, formatCriticalTemperatureValue,
+    appendSmartTooltipMetrics,
   };
 });

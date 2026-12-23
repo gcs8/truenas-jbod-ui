@@ -982,6 +982,7 @@ function profileBuilderHarness(values) {
         "currentBuilderOrdering", "resolveBuilderDraftLayout", "readProfileBuilderDraft",
         "builderDraftUsesSourceLayout", "renderProfileBuilder", "profileReferenceCount",
         "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
+        "firstBayNumber", "firstBayOf", "builderFirstBay", "padBay", "keptBuilderLayout", "existingBuilderLayout",
       ),
     ],
     ["renderProfileBuilder", "saveCustomProfile"],

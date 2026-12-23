@@ -12,27 +12,27 @@ If you are unsure whether to purge or adopt history, stop and export the backup 
 
 The `Existing Systems` panel provides two delete actions.
 
-### Delete System
+### Delete
 
-`Delete System` removes the saved configuration entry and leaves matching history rows in place. Use it when you plan to recreate the system with the same ID or adopt its history into another saved system.
+`Delete` removes the saved configuration entry and leaves matching history rows in place. Use it when you plan to recreate the system with the same ID or adopt its history into another saved system.
 
 If you recreate the system with the same `system_id`, the old history continues to match it.
 
-### Delete + Purge History
+### Delete with Also delete its history
 
-`Delete + Purge History` removes the saved configuration entry and deletes matching history rows. Use it only when you want a clean start and no longer need that history.
+Checking `Also delete its history` before selecting `Delete` removes the saved configuration entry and deletes matching history rows. Use it only when you want a clean start and no longer need that history.
 
 Segmented history operations fail closed because these delete, purge, and adopt actions do not rewrite immutable segments. Use the version-checked recovery tools in [Segmented history v2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SEGMENTED_HISTORY_V2.md) and publish a complete replacement catalog generation.
 
 ## Purge orphaned data
 
-Use `Purge Orphaned Data` when a system no longer exists in `config.yaml` and you no longer need its history.
+Use `Preview Orphan Purge` when a system no longer exists in `config.yaml` and you no longer need its history.
 
 The action removes rows only for `system_id` values that are absent from the saved configuration. It does not remove rows for active saved systems.
 
 ## Adopt removed system history
 
-Use `Adopt Removed System History` after renaming a saved system or recreating the same appliance under a new ID.
+Use `Move history` after renaming a saved system or recreating the same appliance under a new ID.
 
 1. Select one orphaned source `system_id`.
 2. Select one current saved target `system_id`.
@@ -73,6 +73,21 @@ service logs.
 | `Cleanup waiting` | Retention is holding off because no recent backup exists. |
 | `Cleanup resumes by` | The deadline after which retention prunes anyway. |
 | `Full refresh available` | When the next manual full refresh is allowed, instead of a refusal after the fact. |
+
+On ESXi, `storcli_missing` means History skipped the bay map because StorCLI
+is not installed. History keeps the last known disks and their SMART readings
+at the original observation time. Other systems still update the failed-disk
+count and maximum temperature. This skip alone does not degrade health if
+History can record another scope and already holds both failure and temperature
+evidence for those disks. If every scope has this skip on a full pass,
+`/healthz` reports `degraded` and explains why no bays could be read; a Quick
+refresh does not overwrite fleet health with that message. If History restarts
+or lacks carried-forward failure or temperature evidence while previously
+recorded ESXi disks cannot be read, it leaves the affected fleet SMART evidence
+time empty and reports `degraded` until those disks are read again. A failed
+BMC read on the same host also degrades health (`bmc_untrusted`). To restore
+the map, install the matching Broadcom StorCLI VIB and, on ESXi 8, reboot the
+host.
 
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
@@ -121,10 +136,10 @@ written and nothing is pruned at all until the database is writable again.
 
 If SQLite reports the history database as damaged while the service is running
 (`database disk image is malformed` or `file is not a database`), collection
-stops writing to protect what is left. `/healthz` reports `degraded` with "The
-history database is damaged; collection is paused to protect it." The
-dashboard shows `Collection paused: yes`, and a manual refresh is refused. Reads
-stay available. The pause is recorded in a small marker file next to the
+stops writing to protect what is left. `/healthz` reports `degraded` with
+"History found its database damaged and paused collection. Restore a backup
+with History in Admin." The dashboard shows `Collection paused: yes`, and a
+manual refresh is refused. Reads stay available. The pause is recorded in a small marker file next to the
 database (`history.sqlite3.collection-paused`, holding only a timestamp), so a
 restart does not resume writing.
 
@@ -132,18 +147,50 @@ The same state is used when startup had to quarantine an unreadable database
 and start an empty one (`Recovery required: yes`). The original file is kept
 next to the database as `*.broken-*` and is never deleted automatically.
 
-To recover:
+A FULL restore of **unsegmented** History first checks a private copy of the
+live database. If SQLite can read or recover it, the restore replaces it as
+usual; a leftover journal or log does not stop that. If the database is
+damaged, Admin sets it aside with its journal, WAL and SHM files as
+`*.damaged-before-restore-*`, and the restore goes on. It does the same with a
+journal or log whose database is missing, and with a database that has an
+unfinished journal or a log when there is no space for the private copy. Both restore screens list the paths.
+These files are never deleted automatically. Keep each set together, and
+delete it only when you have checked the restored data and a fresh backup and
+need nothing more from the old files.
 
-1. Restore a full backup that includes the history database from the admin
-   **Backups** page, or put a known-good copy of the database in place.
-2. Check the result:
+If such a restore is interrupted, a `.pending` file stays next to the database
+and History does not start. Restore the backup again in Admin. That works in
+this state, keeps and lists the earlier files, and removes the `.pending` file.
+Do not delete it by hand: History could then start with an empty database.
+
+To recover, restore a full backup that includes History on the admin
+**Backups** page. As its last step Admin checks the restored database, and if
+it is good, ends the pause and any notice about the replaced database. History
+records again within one collection interval, without a command or a restart.
+This works with and without Docker control. With **segmented** History the
+restore can fail while the damaged database is still in place. Then restart
+History, which sets the damaged file aside as `*.broken-*`, and restore again.
+A restore that fails, is undone or contains no History leaves the
+pause as it was. If something is left to do, Admin says so after the restore:
+
+- **The pause marker could not be deleted.** Delete the file Admin names.
+- **The restored database could not be checked.** Restore the backup again.
+- **The restored History has a notice of its own.** The backup was made after
+  an earlier database had been quarantined, so older readings can be missing.
+  History records, and the notice stays until you restore an older backup or
+  acknowledge it as below.
+
+The commands below are for these cases, and for a database that you replaced
+by hand with a known-good copy:
+
+1. Check the database:
 
    ```bash
    docker compose exec enclosure-history python -m history_service.recovery status
    ```
 
    `database_check` must read `ok`.
-3. Acknowledge the recovery:
+2. Acknowledge the recovery:
 
    ```bash
    docker compose exec enclosure-history python -m history_service.recovery acknowledge
@@ -195,21 +242,21 @@ rolling back across such a change. Take the backup before upgrading; see
 ### Rename a system
 
 1. Save the replacement system under the new `system_id`.
-2. Delete the old system with `Delete System`. Do not purge its history.
-3. Run `Adopt Removed System History` from the old ID to the new ID.
+2. Delete the old system with `Delete`. Leave `Also delete its history` unchecked.
+3. Run `Move history` from the old ID to the new ID.
 4. Verify the target system's history.
 
 ### Start with no old history
 
 1. Export a full backup if you may need the data later.
-2. Select `Delete + Purge History` for the saved system.
+2. Check `Also delete its history` and select `Delete` for the saved system.
 3. Add the system again.
 4. Verify that its new history starts cleanly.
 
 ### Remove history from deleted test systems
 
 1. Delete the stale saved system entries without purging.
-2. Open `Purge Orphaned Data`.
+2. Select `Preview Orphan Purge`.
 3. Confirm that only the intended orphaned IDs appear.
 4. Run the purge and verify current systems still have history.
 

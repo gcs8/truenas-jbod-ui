@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -37,6 +38,10 @@ CONFIGURATION_RECOVERY_INCOMPLETE = "configuration-recovery-incomplete"
 # the history lock holds more than its scan bounds.
 RECOVERY_SCAN_LIMIT_REACHED = "recovery-scan-limit-reached"
 MAX_ACTIVATION_JOURNAL_BYTES = 1024 * 1024
+SEGMENTED_CATALOG_NOT_SET_MESSAGE = (
+    "This backup contains segmented history but HISTORY_SEGMENT_CATALOG_PATH is not "
+    "set on this deployment."
+)
 RESTORE_PHASES = frozenset(
     {
         "prepared",
@@ -52,6 +57,13 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IMPORT_SEAL_NAME = re.compile(r"\.truenas-jbod-ui-import-seal-[A-Za-z0-9_-]{1,64}\Z")
 
 
+logger = logging.getLogger(__name__)
+
+
+class ImportRollbackIncompleteError(RuntimeError):
+    """A failed import could not be fully undone; the message names what is left."""
+
+
 class UnreadableRestoreJSON(ValueError):
     """The private file was read but did not contain complete JSON."""
 
@@ -62,6 +74,22 @@ class SegmentedRestoreRecoveryRefused(ValueError):
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
         self.reason = reason
+
+
+def segmented_integrity_message(stage: str) -> str:
+    logger.error("Segmented history restore integrity check failed at stage: %s.", stage)
+    return (
+        "The restore was stopped because a history file changed while it was being "
+        "copied or swapped into place."
+    )
+
+
+def journaled_restore_integrity_message(stage: str) -> str:
+    logger.error("Journaled restore integrity check failed at stage: %s.", stage)
+    return (
+        "The restore was stopped because a restored file changed while it was being "
+        "copied or swapped into place."
+    )
 
 
 def _fsync_directory(path: Path) -> None:

@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 import urllib.error
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, chdir, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -80,6 +80,14 @@ def freeze_history_store_now(now: datetime):
 
     with patch("history_service.store.datetime", FrozenDateTime):
         yield
+
+
+def bind_unix_socket(path: Path) -> socket.socket:
+    """Bind by bare name: a full path under a long TMPDIR exceeds the AF_UNIX address limit."""
+    owner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    with chdir(path.parent):
+        owner.bind(path.name)
+    return owner
 
 
 class HistoryDashboardRouteTests(unittest.TestCase):
@@ -5240,8 +5248,7 @@ class HistoryStoreTests(unittest.TestCase):
                 elif fixture_type == "directory":
                     intent_path.mkdir()
                 else:
-                    socket_owner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    socket_owner.bind(str(intent_path))
+                    socket_owner = bind_unix_socket(intent_path)
 
                 sqlite_opens: list[object] = []
 
@@ -5609,8 +5616,7 @@ class HistoryStoreTests(unittest.TestCase):
                 elif fixture_type == "directory":
                     evidence_path.mkdir()
                 else:
-                    socket_owner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    socket_owner.bind(str(evidence_path))
+                    socket_owner = bind_unix_socket(evidence_path)
 
                 try:
                     status = store.quarantine_recovery_status()
@@ -7231,6 +7237,25 @@ class HistoryCollectorTests(unittest.TestCase):
             )
 
             self.assertFalse(competing_mutation_entered)
+
+    def test_segmented_retention_defers_to_full_without_consuming_the_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+            settings = HistorySettings(
+                sqlite_path=str(Path(temp_dir) / "history.db"),
+                segment_catalog_path=str(Path(temp_dir) / "segments" / "catalog.json"),
+            )
+            store = HistoryStore(settings.sqlite_path, segment_catalog_path=settings.segment_catalog_path)
+            collector = HistoryCollector(settings, store)
+            with history_write_lock(store.file_path, blocking=False):
+                collector._run_retention_if_due(now, backup_succeeded=True, backup_at=now)
+            self.assertEqual(collector.retention_consecutive_failures, 0)
+            self.assertIn("lock", str(collector.last_retention_skip_reason))
+            self.assertIsNone(collector.last_retention_attempt_at)
+            later = now + timedelta(minutes=1)
+            collector._run_retention_if_due(later, backup_succeeded=True, backup_at=now)
+            self.assertEqual(collector.last_retention_at, later.isoformat())
+            self.assertIsNone(collector.last_retention_skip_reason)
 
     def test_segmented_retention_consumption_survives_collector_restart(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -28,6 +28,7 @@ def contract(root):
             for key, val in re.findall(r'\$\{([A-Z_]+):-([^{}]*)\}', str(entry)):
                 defaults.setdefault(key, val)
     return {'compose': compose, 'secretOverlay': overlay, 'defaults': defaults, 'platforms': platforms,
+            'pinsLeaf': 'tls_pin_leaf' in truenas,
             'appVersion': __version__, 'platformDefault': truenas['platform']['default'],
             'sshPort': ssh['port']['default'], 'sshKey': ssh['key_path']['default'],
             'fields': {k: list(v) for k, v in ENV_OVERRIDES.items() if v[0] in {'truenas', 'ssh'}},

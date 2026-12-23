@@ -34,6 +34,7 @@ from typing import Any, get_args
 
 import yaml
 
+from app.compose_profiles import kubernetes_runtime
 from app.config import validate_settings_document
 from app.config_errors import ConfigurationError
 from history_service.backup_archive.policy import (
@@ -200,7 +201,7 @@ def load_editor_view(config_path: str | Path, environ: Mapping[str, str]) -> dic
         "target_fields": list(TARGET_PLAIN_FIELDS),
         "secret_fields": list(SECRET_FILE_FIELDS),
         "problems": problems,
-        "restart_command": RESTART_COMMAND,
+        "restart_command": None if kubernetes_runtime(environ) else RESTART_COMMAND,
     }
 
 

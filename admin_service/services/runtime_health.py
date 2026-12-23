@@ -15,13 +15,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from admin_service.config import AdminSettings
+from admin_service.services.backup_scheduler_client import BackupSchedulerClient, SchedulerUnavailableError
 
 
 _MAX_BODY = 16 * 1024
 _TIMEOUT = "Health check timed out."
 # A slow DNS lookup can outlive the socket timeout. Limit each service
 # separately and never queue work behind a previous refresh.
-_slots = {key: threading.BoundedSemaphore(2) for key in ("ui", "history", "admin")}
+_slots = {key: threading.BoundedSemaphore(2) for key in ("ui", "history", "admin", "backup-scheduler")}
 
 
 def _remaining(deadline: float) -> float:
@@ -117,9 +118,25 @@ def _probe(url: str, timeout: float) -> dict[str, Any]:
     return result
 
 
+def _probe_scheduler(deadline: float) -> dict[str, Any]:
+    started = time.monotonic()
+    try:
+        response = BackupSchedulerClient().request("GET", "/internal/healthz", deadline=deadline)
+    except (SchedulerUnavailableError, RecursionError):
+        return {"status_text": "Could not verify the backup scheduler over its socket."}
+    result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
+    if response.status == 200 and isinstance(response.payload, dict) and response.payload.get("status") == "ok":
+        result.update(status="up", status_text="Health check passed.")
+    elif 500 <= response.status < 600:
+        result.update(status="down", status_text=f"Health check failed (HTTP {response.status}).")
+    else:
+        result["status_text"] = "Health response did not confirm the scheduler is up."
+    return result
+
+
 def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
     try:
-        result.update(_probe(url, _remaining(deadline)))
+        result.update(_probe_scheduler(deadline) if key == "backup-scheduler" else _probe(url, _remaining(deadline)))
     except TimeoutError:
         result["status_text"] = _TIMEOUT
     finally:
@@ -133,13 +150,18 @@ def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[s
     ports = {"ui": 8000, "history": 8001, "admin": 8002}
     probes = {}
     observations: dict[str, dict] = {}
+    # The scheduler has a private socket, not a Docker control target or a /livez URL.
+    services = {**services, "backup-scheduler": {
+        "label": "Backup scheduler", "description": "Runs scheduled backups.",
+    }}
     for key, meta in services.items():
-        url = meta["livez_url"].strip()
-        default = AdminSettings.model_fields[f"container_{key}_livez_url"].default
-        if mode == "kubernetes" and (not url or url == default):
-            url = f"http://127.0.0.1:{ports[key]}/livez"
+        url = meta.get("livez_url", "").strip()
+        if mode == "kubernetes" and key in ports:
+            default = AdminSettings.model_fields[f"container_{key}_livez_url"].default
+            if not url or url == default:
+                url = f"http://127.0.0.1:{ports[key]}/livez"
         observations[key] = result = {}
-        if not url:
+        if not url and key != "backup-scheduler":
             result["status_text"] = "No health URL is configured."
         elif not _slots[key].acquire(blocking=False):
             result["status_text"] = "Health checks are already in progress."

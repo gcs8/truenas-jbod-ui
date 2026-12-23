@@ -13,8 +13,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-preflight-${{ github.ref }}
-  cancel-in-progress: true
+  # Branches and PRs keep per-ref cancellation; main runs each get their own
+  # group without cancellation so back-to-back pushes cannot cancel an
+  # in-progress or queued run and drop main's wide mutation check (#1191).
+  group: ci-preflight-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   route:
@@ -512,8 +515,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           node --check app/static/app.js
+          node --check app/static/app_inventory_age.js
           node --check app/static/app_smart_formatters.js
           node --check app/static/app_storage_view_tiles.js
+          node --check app/static/app_history_view_helpers.js
           node --check app/static/sas_fabric_view.js
           node --check app/static/sas_fabric_topology_layout.js
           node --check app/static/sas_fabric_topology_ui.js
@@ -1371,11 +1376,18 @@ jobs:
   topology-mutants:
     # #1516: the Storage Fabric Topology mutation tests. Each mutant is one
     # deliberate bug planted in the topology code; some topology test must
-    # fail with it in place. Runs when the topology code, its producer or its
-    # tests change, and on manual dispatch. A surviving mutant fails the job
-    # unless tests/mutation/topology_equivalent_mutants.json lists it with a
-    # reason; a mutant that cannot be planted, a missing module and a run
-    # that reports no test count fail it too.
+    # fail with it in place. On pull requests, runs when a mutated file, a
+    # listed topology test, a fixture or helper those tests read (including
+    # qa/ui-states.json, qa/ui-crawl/**, the fixture/preview scripts, and
+    # imported Python test helpers except tests/test_inventory.py), a mutation
+    # runner or list, package/requirements locks, or ci.yml changes; other
+    # app/history_service imports and tests/test_inventory.py wait for pushes
+    # to main, which keep the full read-closure scope (#1191). Manual dispatch
+    # always runs. A
+    # surviving mutant fails the job unless
+    # tests/mutation/topology_equivalent_mutants.json lists it with a reason;
+    # a mutant that cannot be planted, a missing module and a run that
+    # reports no test count fail it too.
     name: Topology mutation tests (${{ matrix.part }})
     needs: route
     if: needs.route.outputs.run == 'true'
@@ -1423,13 +1435,24 @@ jobs:
           # each runner's unmutated run fails when its tests read a tracked
           # file this pattern misses (tests/mutation/read_trace/).
           pattern='^(app/.*|history_service/.*|qa/ui-crawl/.*|qa/ui-states\.json|scripts/(build_current_source_browser_fixture|build_ui_crawl_fixture|preview_system_sas_fabric)\.py|tests/js/helpers/.*|tests/js/fabric_topology[^/]*\.test\.js|tests/js/fabric_linux_sas_transport\.test\.js|tests/js/fabric_aggregate_provenance\.test\.js|tests/fixtures/.*|tests/mutation/.*|tests/(__init__|inventory_fixtures|topology_generality_fixtures|test_inventory|test_core_fabric_direct_paths|test_sas_fabric|test_core_fabric_legacy_controller|test_linux_sas_transport|test_fabric_topology_fixture|test_core_adapter_summary_admission|test_topology_mutation_runners|test_history_bulk_bounds|test_snapshot_export|wait_bounds)\.py|package(-lock)?\.json|requirements[^/]*\.(txt|lock)|\.github/workflows/ci\.yml)$'
+          # On pull requests, narrow to mutated files, listed topology tests,
+          # their fixtures and helpers (qa/ui-states.json, qa/ui-crawl/**,
+          # fixture/preview scripts, and imported Python test helpers except
+          # tests/test_inventory.py), the mutation harness, locks, and this
+          # workflow (#1191). Other app/history_service imports and
+          # tests/test_inventory.py wait for pushes to main (`pattern` above).
+          pr_pattern='^(app/services/sas_fabric[^/]*\.py|app/static/sas_fabric[^/]*\.js|app/static/sas_fabric_topology\.css|app/templates/sas_fabric\.html|qa/ui-crawl/.*|qa/ui-states\.json|scripts/(build_current_source_browser_fixture|build_ui_crawl_fixture|preview_system_sas_fabric)\.py|tests/js/helpers/(fabric_topology[^/]*|topology_node_names)\.js|tests/js/fabric_topology[^/]*\.test\.js|tests/js/fabric_linux_sas_transport\.test\.js|tests/js/fabric_aggregate_provenance\.test\.js|tests/fixtures/sas_fabric/.*|tests/mutation/.*|tests/(inventory_fixtures|topology_generality_fixtures|test_core_fabric_direct_paths|test_sas_fabric|test_core_fabric_legacy_controller|test_linux_sas_transport|test_fabric_topology_fixture|test_core_adapter_summary_admission|test_topology_mutation_runners|test_history_bulk_bounds|test_snapshot_export|wait_bounds)\.py|package(-lock)?\.json|requirements[^/]*\.(txt|lock)|\.github/workflows/ci\.yml)$'
+          active_pattern="${pattern}"
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            active_pattern="${pr_pattern}"
+          fi
           # The changed names go to a file first: a pipe into an early-exiting
           # grep can kill git with SIGPIPE and, under pipefail, skip the run.
           changed="${RUNNER_TEMP:-/tmp}/topology-changed-files.txt"
           # --no-renames: a renamed file is its old path and its new one, so
           # moving a covered file away still runs the job.
           git diff --name-only --no-renames "${range}" > "${changed}"
-          if grep -Eq "${pattern}" "${changed}"; then
+          if grep -Eq "${active_pattern}" "${changed}"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "Topology code or tests changed in ${range}: running the mutants."
           else

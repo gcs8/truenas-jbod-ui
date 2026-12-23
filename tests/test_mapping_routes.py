@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -2333,6 +2334,7 @@ class MappingImportRouteTests(unittest.TestCase):
         service.system.id = "system-a"
         service.system.truenas.platform = "core"
         service.set_slot_led = AsyncMock(side_effect=TrueNASAPIError("Synthetic refusal."))
+        service.printed_bay.return_value = "03"
         registry = Mock()
         registry.get_service.return_value = service
 
@@ -2355,7 +2357,7 @@ class MappingImportRouteTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("system-a", " ".join(logged.output))
-        self.assertIn("bay 2", " ".join(logged.output))
+        self.assertIn("bay 03", " ".join(logged.output))
         self.assertIn("Synthetic refusal.", " ".join(logged.output))
         service.schedule_led_snapshot_refresh.assert_not_called()
 
@@ -2979,7 +2981,11 @@ class InventoryResponseCacheTests(unittest.IsolatedAsyncioTestCase):
         first = await response()
         etag1 = first.headers["etag"]
         self.assertEqual(json.loads(bytes(first.body))["warnings"], ["initial"])
-        self.assertEqual((await response(etag1)).status_code, 304)
+        with patch("app.snapshot_http_cache.utcnow", return_value=datetime(2026, 1, 2, tzinfo=timezone.utc)):
+            unchanged = await response(etag1)
+        self.assertEqual(unchanged.status_code, 304)
+        self.assertEqual(unchanged.headers["x-server-time"], "2026-01-02T00:00:00+00:00")
+        self.assertNotEqual(first.headers["x-server-time"], unchanged.headers["x-server-time"])
 
         snap.warnings.append("opening-order fallback")
         mutated = await response(etag1)

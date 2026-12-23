@@ -246,6 +246,12 @@
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
+          if (state.data.available && els.status) {
+            // Why older copies stay (#1965). Not a problem, so no problem colour.
+            for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
+              els.status.append(" ", el("span", { text: scrubText(notice) }));
+            }
+          }
           scheduleRunningPoll();
         } catch (error) {
           state.loadError = error?.status === 404
@@ -472,7 +478,7 @@
     function setDialogActions(...nodes) {
       const row = els.dialog?.querySelector(".backup-dialog-actions");
       row?.replaceChildren(...nodes);
-      (row?.querySelector("[data-dialog-primary]") || row?.querySelector("button"))?.focus?.();
+      (row?.querySelector("[data-dialog-initial-focus]") || row?.querySelector("[data-dialog-primary]") || row?.querySelector("button"))?.focus?.();
     }
 
     // A slow response must only touch the dialog that asked for it. Each open
@@ -959,22 +965,29 @@
       });
     }
 
+    const UNPAUSED_RESTORE_RISK =
+      "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.";
+
     // Restore reuses the upload path's wording, passphrase header and
     // inspection receipt; only the archive comes from the server, not a file.
     function openRestore(id, trigger) {
       const artifact = findArtifact(id);
       if (!artifact || !isRestorable(artifact)) return;
+      const withoutDocker = Boolean(deps.restoreWithoutDocker?.());
       state.dialogArtifactId = id;
       state.restoreInspection = null;
+      const pauseControl = withoutDocker
+        ? el("p", { className: "subtle action-note", text: "Admin can't pause or check the main UI and History here. You will be asked for one extra confirmation before restoring." })
+        : el("div", { className: "toggle-group" },
+            el("label", { className: "toggle" }, el("input", { id: "backup-restore-stop", type: "checkbox", checked: true }), el("span", { text: "Pause the main UI and History unless already stopped" })),
+            el("label", { className: "toggle" }, el("input", { id: "backup-restore-restart", type: "checkbox", checked: true }), el("span", { text: "Start them again afterwards" })));
       openDialog("Restore from this backup", [
         el("p", { text: describeArtifactLine(artifact) }),
         el("label", { className: "field", for: "backup-restore-passphrase" },
           el("span", { text: "Passphrase" }),
           el("input", { id: "backup-restore-passphrase", type: "password", autocomplete: "off", placeholder: "Only needed for encrypted backups" })),
         el("p", { className: "subtle action-note", text: "The backup is checked first, then you confirm what it replaces. Passphrases keep all spaces." }),
-        el("div", { className: "toggle-group" },
-          el("label", { className: "toggle" }, el("input", { id: "backup-restore-stop", type: "checkbox", checked: true }), el("span", { text: "Pause the main UI and history while importing (recommended)" })),
-          el("label", { className: "toggle" }, el("input", { id: "backup-restore-restart", type: "checkbox", checked: true }), el("span", { text: "Start them again afterwards" }))),
+        pauseControl,
       ], [primary("Check backup", "restore-inspect"), cancelButton()], trigger);
       els.dialog?.querySelectorAll("input[type=checkbox]").forEach((box) => {
         box.checked = true;
@@ -1007,15 +1020,28 @@
           state.restoreInspection = inspection;
           scope.result("");
           const body = scope.body();
+          body?.querySelector?.(".backup-restore-confirmation")?.remove?.();
           body?.append(el("p", { className: "backup-restore-confirmation", text: deps.describeBackupRestoreConfirmation(inspection) }));
-          scope.actions(primary("Restore", "restore-import", "danger"), cancelButton());
+          const withoutDocker = Boolean(deps.restoreWithoutDocker?.());
+          scope.actions(primary("Restore", withoutDocker ? "restore-confirm-unpaused" : "restore-import", "danger"), cancelButton());
         } catch (error) {
           scope.result(`Check failed: ${errorText(error)}`);
         }
       });
     }
 
-    function restoreImport() {
+    function restoreConfirmUnpaused() {
+      const scope = dialogScope();
+      if (!state.restoreInspection || !scope.live()) return;
+      const body = scope.body();
+      body?.querySelector?.(".backup-restore-unpaused-risk")?.remove?.();
+      body?.append(el("p", { className: "backup-restore-unpaused-risk", text: UNPAUSED_RESTORE_RISK }));
+      const cancel = cancelButton();
+      cancel.dataset.dialogInitialFocus = "true";
+      scope.actions(button("Restore anyway", { action: "restore-import-unpaused", cls: "danger" }), cancel);
+    }
+
+    function restoreImport({ confirmUnpaused = false } = {}) {
       const id = state.dialogArtifactId;
       const scope = dialogScope();
       const inspection = state.restoreInspection;
@@ -1023,16 +1049,24 @@
       if (!inspection || !scope.live()) return Promise.resolve();
       return once(`restore:${id}`, async () => {
         if (!scope.live() || state.restoreInspection !== inspection) return;
+        const withoutDocker = Boolean(deps.restoreWithoutDocker?.());
+        if (withoutDocker && !confirmUnpaused) {
+          restoreConfirmUnpaused();
+          return;
+        }
         // An admitted apply may consume the receipt even if its reply is lost.
         // Never retain it for a retry; the operator must check the backup again.
         state.restoreInspection = null;
         const stopServices = Boolean(els.dialog?.querySelector("#backup-restore-stop")?.checked);
         const restartServices = stopServices && Boolean(els.dialog?.querySelector("#backup-restore-restart")?.checked);
+        const query = withoutDocker
+          ? "stop_services=false&restart_services=false&confirm_unpaused=true"
+          : `stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`;
         scope.result("Restoring...");
         scope.actions(cancelButton("Close"));
         try {
           const payload = await deps.fetchBackupRestore(
-            `${artifactUrl(id, "/restore/import")}?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
+            `${artifactUrl(id, "/restore/import")}?${query}`,
             {
               method: "POST",
               headers: {
@@ -1053,29 +1087,41 @@
                 ? Object.keys(payload.restart_failures).join(",")
                 : "",
             });
+            const detail = payload.restoreDetail;
             const node = scope.result("");
-            if (node) deps.renderMaintenanceResult(node, "Restored", outcome);
-            setBanner(outcome.ok ? "Backup restored." : `Backup restored, but ${outcome.sentence}`, outcome.ok ? "success" : "error");
+            if (node) {
+              deps.renderMaintenanceResult(node, "Restored", outcome);
+              if (detail) node.append(detail);
+            }
+            setBanner(outcome.ok ? `Backup restored.${detail}` : `Backup restored, but ${outcome.sentence}${detail}`,
+              !outcome.ok ? "error" : payload.history_follow_up ? "warning" : detail ? "info" : "success");
             const passphrase = els.dialog?.querySelector("#backup-restore-passphrase");
             if (passphrase) passphrase.value = "";
           }
+          const failureMessage = `Backup restored, but the page could not refresh. Refresh to check the current settings and service status.${payload.restoreDetail}`;
           try {
             await deps.refreshAdminState?.({
               canPublish: scope.live,
-              failureMessage: "Backup restored, but the page could not refresh. Refresh to check the current settings and service status.",
+              failureMessage,
             });
             await load({ quiet: true, fresh: true });
           } catch (_) {
             if (scope.live()) {
-              setBanner("Backup restored, but the page could not refresh. Refresh to check the current settings and service status.", "error");
+              setBanner(failureMessage, "error");
             }
           }
         } catch (error) {
-          if (!scope.live()) return;
           const message = scrubText(deps.describeBackupRestoreFailure(error));
           scope.result(message);
           scope.actions(primary("Check backup", "restore-inspect"), cancelButton("Close"));
-          setBanner(message, "error");
+          if (scope.live()) setBanner(message, "error");
+          if (!error?.status || error.outcomeUnknown) return;
+          // Docker control may have come or gone; offer what the server accepts now.
+          await deps.refreshAdminState?.({ canPublish: scope.live, failureMessage: message });
+          if (scope.live() && withoutDocker !== Boolean(deps.restoreWithoutDocker?.())) {
+            openRestore(id, state.dialogReturnFocus);
+            dialogResult(message);
+          }
         }
       });
     }
@@ -1094,10 +1140,10 @@
           state.cleanupPlan = plan;
           const body = scope.body();
           const guardedNote = plan.guarded
-            ? el("p", { className: "subtle", text: `${plan.guarded} more ${plan.guarded === 1 ? "is" : "are"} over a limit but kept, because ${plan.guarded === 1 ? "it is" : "each is"} the newest copy in its place that passed its last completed check. That check may have been by size only; the Verified column says which.` })
+            ? el("p", { className: "subtle", text: `${plan.guarded} more ${plan.guarded === 1 ? "is" : "are"} over a limit but kept, because too few newer copies contain everything in ${plan.guarded === 1 ? "it" : "them"}.` })
             : null;
           if (!plan.items.length) {
-            body?.replaceChildren(el("p", { text: "Nothing to clean up. Every copy is within its limits." }), guardedNote || "");
+            body?.replaceChildren(el("p", { text: plan.guarded ? "Nothing to clean up." : "Nothing to clean up. Every copy is within its limits." }), guardedNote || "");
             scope.actions(cancelButton("Close"));
             return;
           }
@@ -1105,7 +1151,7 @@
             throw new Error("The plan came back without a token, so it can't be applied safely.");
           }
           body?.replaceChildren(
-            el("p", { className: "backup-cleanup-intro", text: `${plan.items.length === 1 ? "This copy" : `These ${plan.items.length} copies`} will be deleted. Kept copies and the newest copy in each place that passed its last completed check are never deleted.` }),
+            el("p", { className: "backup-cleanup-intro", text: `${plan.items.length === 1 ? "This copy" : `These ${plan.items.length} copies`} will be deleted, if newer copies that contain everything in ${plan.items.length === 1 ? "it" : "them"} pass a fresh check. Kept copies are never deleted.` }),
             el("ul", { className: "backup-change-list backup-cleanup-list" }, plan.items.map((item) => {
               const artifact = findArtifact(item.id);
               const what = artifact
@@ -1177,7 +1223,7 @@
           const summary = stopped
             ? `Clean up stopped after ${deleted} of ${deleted + count(payload.not_attempted) + (payload.failed ? 1 : 0)}${failedDetail ? `: ${scrubText(failedDetail)}` : "."}`
             : `Deleted ${deleted} ${deleted === 1 ? "copy" : "copies"}.`;
-          // #1188: kept copies that failed their check, and deletions not carried out because of it.
+          // #1188: kept copies that failed their check, and deletions the rule no longer allowed.
           const downgraded = count(payload.downgraded);
           const skipped = count(payload.kept_after_replan);
           const one = downgraded === 1;
@@ -1187,7 +1233,7 @@
             notes.push(`${downgraded} of the copies it kept failed the size and SHA-256 check and ${one ? "was" : "were"} marked unverified.`);
           }
           if (skipped) {
-            notes.push(`${skipped} planned ${skipped === 1 ? "deletion was" : "deletions were"} not carried out, because the copies that would have stayed could not be confirmed good.`);
+            notes.push(`${skipped} planned ${skipped === 1 ? "deletion was" : "deletions were"} not carried out, because ${skipped === 1 ? "that copy is still needed or was" : "those copies are still needed or were"} not checked this time.`);
           }
           if (downgraded) {
             // Verify re-reads a copy and marks it verified again when it matches;
@@ -1260,8 +1306,14 @@
         case "restore-inspect":
           void restoreInspect();
           break;
+        case "restore-confirm-unpaused":
+          restoreConfirmUnpaused();
+          break;
         case "restore-import":
           void restoreImport();
+          break;
+        case "restore-import-unpaused":
+          void restoreImport({ confirmUnpaused: true });
           break;
         case "cleanup-apply":
           void applyCleanup();
@@ -1309,7 +1361,7 @@
       render,
       state,
       // exposed for tests
-      actions: { verify, runNow, testTarget, unpreserve, openPreserve, submitPreserve, openRestore, restoreInspect, restoreImport, openCleanup, applyCleanup, showDetails, closeDialog, openPolicyEditor, savePolicy, addPolicyTarget, removePolicyTarget },
+      actions: { verify, runNow, testTarget, unpreserve, openPreserve, submitPreserve, openRestore, restoreInspect, restoreConfirmUnpaused, restoreImport, openCleanup, applyCleanup, showDetails, closeDialog, openPolicyEditor, savePolicy, addPolicyTarget, removePolicyTarget },
     };
   }
 

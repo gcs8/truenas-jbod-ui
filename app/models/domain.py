@@ -53,6 +53,24 @@ def trim_optional_text(value: str | None, *, max_length: int) -> str | None:
     return cleaned[:max_length] if cleaned else None
 
 
+def comparable_host(value: str | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", raw, flags=re.IGNORECASE)
+    host = re.split(r"[/?#]", host, maxsplit=1)[0]
+    if host.startswith("[") and "]" in host:
+        host = host[1 : host.index("]")]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.rstrip(".").lower()
+
+
+def same_host(left: str | None, right: str | None) -> bool:
+    normalized_left = comparable_host(left)
+    return bool(normalized_left and normalized_left == comparable_host(right))
+
+
 def preserve_optional_secret(value: str | None, *, max_length: int) -> str | None:
     if value is None:
         return None
@@ -406,6 +424,9 @@ class SlotView(BaseModel):
     led_supported: bool = False
     led_backend: str | None = None
     led_reason: str | None = None
+    # What to tell the person who turns this light on, by the reading behind the
+    # light. It names serial numbers, so it never leaves in a snapshot.
+    led_notices: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     ssh_ses_device: str | None = None
     ssh_ses_element_id: int | None = None
     ssh_ses_targets: list[dict[str, Any]] = Field(default_factory=list)
@@ -428,6 +449,8 @@ class SourceStatus(BaseModel):
     # so the bay map is complete although `ok` is False. None, and left out of
     # the JSON, where nothing assessed it.
     required_ok: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    # A missing tool still leaves the bay map untrusted, even when it is not a service failure.
+    unavailable_reason: Literal["storcli_missing"] | None = Field(default=None, exclude_if=lambda value: value is None)
     # Internal discovery evidence. A disk list can answer even when the bay map is incomplete.
     disk_list_read: bool | None = Field(default=None, exclude=True)
 
@@ -522,6 +545,7 @@ class InventorySnapshot(BaseModel):
     enclosures: list[EnclosureOption] = Field(default_factory=list)
     platform_context: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
+    stale_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
     sources: dict[str, SourceStatus] = Field(default_factory=dict)
     capabilities: dict[str, PlatformCapability] = Field(default_factory=dict)
     summary: InventorySummary = Field(default_factory=InventorySummary)
@@ -1107,6 +1131,11 @@ class StorageViewRuntimeSlot(BaseModel):
     led_supported: bool = False
     slot_size: str | None = None
 
+    @property
+    def held_for_missing_drive(self) -> bool:
+        """A saved view keeps this slot for a drive that was not found (#1956): display only."""
+        return self.source == "placeholder" and slot_occupancy(self) == "unknown" and not self.manual_mapping_only
+
 
 class StorageViewRuntimeView(BaseModel):
     id: str
@@ -1137,6 +1166,9 @@ class StorageViewRuntimeView(BaseModel):
     backing_enclosure_id: str | None = None
     backing_enclosure_label: str | None = None
     notes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    # Structured, so that a redacted export can mask the serials named in a warning.
+    unplaced_drives: list[dict[str, str | None]] = Field(default_factory=list, exclude_if=lambda value: not value)
     matched_count: int = 0
     slot_count: int = 0
     slots: list[StorageViewRuntimeSlot] = Field(default_factory=list)
@@ -1174,6 +1206,7 @@ class SystemSetupRequest(BaseModel):
     api_password: str | None = None
     verify_ssl: bool = False
     tls_ca_bundle_path: str | None = None
+    tls_pin_leaf: bool = False
     tls_server_name: str | None = None
     enclosure_filter: str | None = None
     timeout_seconds: int = 15
@@ -1323,7 +1356,10 @@ class SystemSetupRequest(BaseModel):
             self.truenas_host = primary_host
         if bmc_only_host_platform and not self.truenas_host:
             self.truenas_host = primary_host
-        if self.ssh_enabled and not self.ssh_host:
+        has_ha_ssh_hosts = self.platform == "quantastor" and any(node.host for node in self.ha_nodes)
+        if self.ssh_enabled and not self.ssh_host and not has_ha_ssh_hosts:
+            if bmc_only_host_platform or same_host(primary_host, self.bmc_host):
+                raise ValueError("Enter an SSH host.")
             self.ssh_host = primary_host
         if self.ssh_enabled and not self.ssh_user:
             raise ValueError("An SSH user is required when SSH enrichment is enabled.")
@@ -1384,10 +1420,13 @@ class TLSCertificateImportRequest(BaseModel):
 
 class TLSRemoteCertificateTrustRequest(BaseModel):
     host: str
+    expected_fingerprint: str | None = Field(default=None, max_length=95)
     timeout_seconds: int = 10
     bundle_name: str | None = None
     system_id: str | None = None
     tls_server_name: str | None = None
+    mode: Literal["replace", "add"] = "replace"
+    existing_bundle_path: str | None = Field(default=None, max_length=512)
 
     @field_validator("host", "bundle_name", "system_id", "tls_server_name")
     @classmethod
@@ -1413,6 +1452,7 @@ class QuantastorNodeDiscoveryRequest(BaseModel):
     api_password: str
     verify_ssl: bool = False
     tls_ca_bundle_path: str | None = None
+    tls_pin_leaf: bool = False
     tls_server_name: str | None = None
     timeout_seconds: int = 15
     ssh_enabled: bool = False
@@ -1497,6 +1537,8 @@ class SSHKeyGenerateRequest(BaseModel):
 
 
 class SystemSetupBootstrapRequest(BaseModel):
+    # Trust follows the saved system, not the optional source of sudo commands.
+    system_id: str | None = Field(default=None, max_length=128)
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
     host: str
     port: int = 22

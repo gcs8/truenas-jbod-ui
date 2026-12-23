@@ -12,6 +12,7 @@ from urllib.request import Request
 
 from app.config import TrueNASConfig
 from app.services.tls_context import (
+    TlsLeafChanged,
     build_tls_client_context,
     presented_tls_server_name,
     resolve_tls_server_name,
@@ -219,7 +220,8 @@ class QuantastorRESTClient:
         except URLError as exc:
             category, _code = classify_remote_failure(exc)
             raise TrueNASAPIError(
-                f"Quantastor API request to {endpoint} failed.",
+                exc.reason.verify_message if isinstance(exc.reason, TlsLeafChanged)
+                else f"Quantastor API request to {endpoint} failed.",
                 category=category,
                 method=endpoint,
             ) from exc

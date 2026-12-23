@@ -50,6 +50,7 @@ def _service(
     service.system.id = "system-a"
     service.system.truenas.platform = "scale"
     service.slot_detail_store = None
+    service.printed_bay = lambda slot, enclosure_id, *, guess: f"{slot + 1:02d}"
     if layout_slot_count is None:
         service.get_snapshot = AsyncMock(side_effect=RuntimeError("collector down"))
     else:
@@ -140,7 +141,7 @@ class SlotBoundsFollowSelectedEnclosureTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(app_route_support.ensure_slot_bounds(40, service, "small-shelf"))
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertIn("Slot 40", raised.exception.detail)
+        self.assertIn("Slot 41", raised.exception.detail)
 
     def test_negative_slot_never_touches_the_service(self) -> None:
         service = _service(layout_slot_count=84)
@@ -359,7 +360,7 @@ class SlotBoundsFollowRenderedSlotsTests(unittest.TestCase):
             with self.subTest(slot=slot), self.assertRaises(HTTPException) as raised:
                 asyncio.run(app_route_support.ensure_slot_bounds(slot, service, BOTTOM_DRAWER_ID))
             self.assertEqual(raised.exception.status_code, 404)
-            self.assertIn(f"Slot {slot}", raised.exception.detail)
+            self.assertIn(f"Slot {slot + 1} ", raised.exception.detail)
 
     def test_layout_rows_bound_the_view_when_no_slot_views_are_rendered_yet(self) -> None:
         service = _drawer_service(layout_rows_in_snapshot=True)
@@ -417,7 +418,7 @@ class SlotBoundsFollowRenderedSlotsTests(unittest.TestCase):
                 asyncio.run(route.endpoint(payload=payload, system_id="system-a", enclosure_id=BOTTOM_DRAWER_ID))
 
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertIn("Slot 5", raised.exception.detail)
+        self.assertIn("Slot 6", raised.exception.detail)
         self.assertEqual(service.get_snapshot.await_count, 2)
 
     def test_history_scope_admits_drawer_bays_and_rejects_the_other_drawer(self) -> None:
@@ -460,7 +461,7 @@ class SlotBoundsFollowRenderedSlotsTests(unittest.TestCase):
         history_backend.get_scope_history.assert_awaited_once()
         self.assertEqual(history_backend.get_scope_history.await_args.kwargs["slots"], [42, 83])
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertIn("Slot 41", raised.exception.detail)
+        self.assertIn("Slot 42", raised.exception.detail)
         self.assertEqual(service.get_snapshot.await_count, 2)
 
 

@@ -21,7 +21,7 @@
   function storageViewRuntimeTileSummary(slot, selectedView) {
     const occupancy = slotOccupancy(slot);
     if (occupancy === "unknown") {
-      return "Whether this slot holds a disk is not known.";
+      return slot.description || "Whether this slot holds a disk is not known.";
     }
     if (occupancy === "empty") {
       return selectedView?.kind === "nvme_carrier"
@@ -108,7 +108,7 @@
           slot.smart_device_type ? `smartctl -d ${slot.smart_device_type}` : null,
         ].filter(Boolean).join(" • ") || "Matched from live inventory."
       : occupancy === "unknown"
-        ? "Whether this slot holds a disk is not known."
+        ? (slot.description || "Whether this slot holds a disk is not known.")
         : "No live boot device is currently landing in this storage-view slot.";
     const tertiary = occupancy === "present"
       ? [
@@ -230,7 +230,7 @@
   function storageViewRuntimeSecondaryLabel(slot) {
     const occupancy = slotOccupancy(slot);
     if (occupancy === "unknown") {
-      return "Whether this slot holds a disk is not known.";
+      return slot.description || "Whether this slot holds a disk is not known.";
     }
     if (occupancy === "empty") {
       return "No live disk is currently landing in this storage-view slot.";
@@ -367,10 +367,25 @@
     return scanFree(exactShapes, null);
   }
 
+  function scrollTileIntoShell(shell, tile) {
+    if (!shell || !tile || shell.scrollWidth <= shell.clientWidth + 1) {
+      return;
+    }
+    const shellRect = shell.getBoundingClientRect();
+    const tileRect = tile.getBoundingClientRect();
+    const left = shellRect.left + (shell.clientLeft || 0);
+    const right = left + shell.clientWidth;
+    if (tileRect.left < left || tileRect.width > shell.clientWidth) {
+      shell.scrollLeft -= Math.ceil(left - tileRect.left);
+    } else if (tileRect.right > right) {
+      shell.scrollLeft += Math.ceil(tileRect.right - right);
+    }
+  }
+
   return {
     buildNvmeRuntimeTileMarkup, buildSatadomRuntimeTileMarkup, isSatadomBootTemplate,
     buildEmbeddedBootMediaRuntimeTileMarkup, nvmeCarrierBoardLayout, nvmeCarrierSlotMetrics,
     storageViewRuntimeShortLabel, storageViewRuntimeSecondaryLabel, storageViewRuntimeTertiaryLabel,
-    chooseStateChipSpot,
+    chooseStateChipSpot, scrollTileIntoShell,
   };
 });

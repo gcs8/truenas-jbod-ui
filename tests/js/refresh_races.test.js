@@ -80,19 +80,35 @@ function smartDeadlineHelpers(source) {
     : "";
 }
 
+const MAPPING_CHANGE_NAMES = new Set(["saveMapping", "clearMapping", "importMappingsFromFile"]);
+function mappingChangeHelpers(source, names) {
+  return names.some((name) => MAPPING_CHANGE_NAMES.has(name))
+    ? `${functionSource(source, "applyMappingChangeSnapshot")}\n`
+    : "";
+}
+
+function raceSandbox(context) {
+  return vm.createContext({
+    inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope",
+    captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {},
+    renderStorageViewRuntimeStatus() {}, fetchStorageViewRuntime() {}, fetchSasFabric() {},
+    AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, ...context,
+  });
+}
+
 function loadFunction(source, name, context = {}) {
-  const sandbox = vm.createContext({ inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope", captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {}, renderStorageViewRuntimeStatus() {}, AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, ...context });
-  vm.runInContext(`${smartDeadlineHelpers(source)}\n${functionSource(source, name)}\nthis.__loaded = ${name};`, sandbox, {
+  const sandbox = raceSandbox(context);
+  vm.runInContext(`${smartDeadlineHelpers(source)}\n${mappingChangeHelpers(source, [name])}${functionSource(source, name)}\nthis.__loaded = ${name};`, sandbox, {
     filename: `${name}.behavior.js`,
   });
   return { fn: sandbox.__loaded, context: sandbox };
 }
 
 function loadFunctions(source, names, context = {}) {
-  const sandbox = vm.createContext({ inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope", captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {}, renderStorageViewRuntimeStatus() {}, ...context });
+  const sandbox = raceSandbox(context);
   const declarations = names.map((name) => functionSource(source, name)).join("\n");
   vm.runInContext(
-    `${declarations}\n${names.map((name) => `this.${name} = ${name};`).join("\n")}`,
+    `${mappingChangeHelpers(source, names)}${declarations}\n${names.map((name) => `this.${name} = ${name};`).join("\n")}`,
     sandbox,
     { filename: "combined.behavior.js" },
   );
@@ -772,7 +788,7 @@ test("virtual detail and aria location copy says disk while physical copy says s
 });
 
 test("mapping import preview lists every exact scope and slot classification", () => {
-  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", {});
+  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", { formatSlotLabel: (slot) => String(slot).padStart(2, "0") });
   const message = mappingImportPreviewMessage({
     additions: [{ enclosure_id: "enc-a", slot: 1, incoming: { serial: "ADD" } }],
     updates: [{
@@ -794,7 +810,7 @@ test("mapping import preview lists every exact scope and slot classification", (
 });
 
 test("mapping import preview warns about bays that now hold a different disk (#1141)", () => {
-  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", {});
+  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", { formatSlotLabel: (slot) => String(slot).padStart(2, "0") });
   const message = mappingImportPreviewMessage({
     additions: [{ enclosure_id: "enc-a", slot: 1, incoming: { serial: "SANITIZED-A" } }],
     updates: [],
@@ -811,6 +827,18 @@ test("mapping import preview warns about bays that now hold a different disk (#1
     /This bay now holds a different disk \(2\): enc-a slot 1 \[backup Serial SANITIZED-A, bay now Serial SANITIZED-B\], enc-a slot 2 \[backup Persistent ID SANITIZED-ID, bay now empty\]/,
   );
   assert.match(message, /Confirming restores the backup's assignments to these bays anyway\./);
+});
+
+test("the restore question names bays by their printed number (#2061)", () => {
+  const ask = (slots) => {
+    const { mappingImportPreviewMessage } = loadFunctions(APP_SOURCE, ["mappingImportPreviewMessage", "formatSlotLabel"], {
+      state: { snapshot: { slots } }, getSlotById: (number) => slots.find((slot) => slot.slot === number) || null,
+    });
+    return mappingImportPreviewMessage({ additions: [0, 7].map((slot) => ({ enclosure_id: "enc-a", slot, incoming: { serial: "SANITIZED-A" } })) });
+  };
+  // Bay 7 of the file isn't on this shelf. It counts like the bays that are.
+  assert.match(ask([{ slot: 0, slot_label: "01" }]), /Add \(2\): enc-a slot 1 \[.*enc-a slot 8 \[/);
+  assert.match(ask([{ slot: 0, slot_label: "00" }]), /Add \(2\): enc-a slot 0 \[.*enc-a slot 7 \[/);
 });
 
 test("mapping import previews and confirms the exact diff before rendering imported state", async () => {

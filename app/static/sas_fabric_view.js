@@ -92,6 +92,7 @@
     mode: modeIds.has(initialMode) ? initialMode : "lanes",
     loading: false,
     error: null,
+    loadError: null,
     refreshRequestToken: 0,
     staleRefetchTimer: null,
     staleAgeTimer: null,
@@ -244,7 +245,7 @@
     state.writeAuthRequestToken = requestToken;
     renderFabricReadUiAuth();
     try {
-      await fetchJson("/api/read-ui/auth/verify", { readUiAuth: true });
+      await fetchJson(appUrl("/api/read-ui/auth/verify"), { readUiAuth: true });
       if (requestToken !== state.writeAuthRequestToken) {
         return;
       }
@@ -277,10 +278,20 @@
     render();
   }
 
-  function fabricScopeIsCurrent() {
-    return state.fabricScopeReady && !state.loading && Boolean(state.fabric)
-      && state.fabric.system_id === state.selectedSystemId
-      && (state.fabric.selected_enclosure_id || null) === state.selectedEnclosureId;
+  function matchesFabricScope(snapshot, fabric, systemId, enclosureId) {
+    const validShelf = enclosureId === null
+      ? Array.isArray(snapshot?.enclosures) && snapshot.enclosures.length === 0
+      : typeof enclosureId === "string" && enclosureId.trim() !== "";
+    return validShelf && typeof systemId === "string" && systemId.trim() !== ""
+      && snapshot?.selected_system_id === systemId
+      && snapshot.selected_enclosure_id === enclosureId
+      && fabric?.system_id === systemId
+      && fabric.selected_enclosure_id === enclosureId;
+  }
+
+  function fabricScopeIsCurrent(requireReady = true) {
+    return (!requireReady || (state.fabricScopeReady && !state.loading))
+      && matchesFabricScope(state.snapshot, state.fabric, state.selectedSystemId, state.selectedEnclosureId);
   }
 
   function fabricAliasWriteAttributes() {
@@ -394,7 +405,7 @@
 
   // A bay prints the number the server labelled it with, so a profile whose
   // chassis counts from 1 (slot_number_base, the UniFi NVRs in #1068) reads
-  // the same on every tab. A bay missing from the snapshot uses that base.
+  // the same on every tab. A bay without a row counts like the others, as in app.js.
   function formatSlotLabel(slotNumber) {
     const number = Number(slotNumber);
     if (!Number.isInteger(number)) {
@@ -404,7 +415,8 @@
     if (/^\d+$/.test(label)) {
       return label;
     }
-    const base = Number(state.snapshot?.selected_profile?.slot_number_base);
+    const numbered = (state.snapshot?.slots || []).find((slot) => /^\d+$/.test(String(slot.slot_label ?? "")));
+    const base = numbered ? Number(numbered.slot_label) - numbered.slot : Number(state.snapshot?.selected_profile?.slot_number_base);
     return String(number + (Number.isInteger(base) ? base : 0)).padStart(2, "0");
   }
 
@@ -1005,13 +1017,18 @@
     `;
   }
 
-  function selectedParams({ force = null, includeMode = false } = {}) {
+  function selectedParams({
+    systemId = state.selectedSystemId,
+    enclosureId = state.selectedEnclosureId,
+    force = null,
+    includeMode = false,
+  } = {}) {
     const params = new URLSearchParams();
-    if (state.selectedSystemId) {
-      params.set("system_id", state.selectedSystemId);
+    if (systemId) {
+      params.set("system_id", systemId);
     }
-    if (state.selectedEnclosureId) {
-      params.set("enclosure_id", state.selectedEnclosureId);
+    if (enclosureId) {
+      params.set("enclosure_id", enclosureId);
     }
     if (force !== null) {
       params.set("force", force ? "true" : "false");
@@ -1084,6 +1101,7 @@
       failure.retryAfterSeconds = /^\s*\d+\s*$/.test(retryAfter ?? "") ? Number(retryAfter) : null;
       throw failure;
     }
+    globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     return payload;
   }
 
@@ -1500,11 +1518,12 @@
   }
 
   function smartCacheKey(slotNumber) {
+    if (!fabricScopeIsCurrent(false)) return null;
     const slot = slotByNumber(slotNumber);
     if (!slot || slot.identity_state === "unknown" || slot.present === false) return null;
     const identity = [slot.serial, slot.logical_unit_id, slot.gptid].map((value) => String(value || "").trim());
     if (!identity.some(Boolean)) return null;
-    return JSON.stringify([state.selectedSystemId, state.selectedEnclosureId, slot.enclosure_id, slotNumber, slot.device_name, identity]);
+    return JSON.stringify([state.snapshot.selected_system_id, state.snapshot.selected_enclosure_id || null, slot.enclosure_id, slotNumber, slot.device_name, identity]);
   }
 
   function pruneSmartCache() {
@@ -1620,7 +1639,7 @@
   function renderSmartSummaryCard(slotNumber, slot) {
     const summary = smartSummaryForSlot(slotNumber);
     const key = smartCacheKey(slotNumber);
-    const loading = state.smartRequests[key];
+    const loading = Boolean(key && state.smartRequests[key]);
     if (!summary && loading) {
       return '<div class="fabric-identity-card"><span>Loading selected-disk SMART...</span></div>';
     }
@@ -1669,9 +1688,9 @@
   }
 
   function ensureSelectedSmartSummary() {
-    if (state.offline) return;
+    if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
-    if (state.loading || !Number.isInteger(slotNumber) || !state.fabric || state.fabric.available === false) {
+    if (!Number.isInteger(slotNumber) || state.fabric.available === false) {
       return;
     }
     const slot = slotByNumber(slotNumber);
@@ -1685,24 +1704,22 @@
     }
     const owner = {};
     state.smartRequests[key] = owner;
+    const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
     fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
       .then((summary) => {
-        if (state.smartRequests[key] !== owner) return;
+        if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = Date.now();
         state.smartSummaries[key] = summary || { available: false, message: "SMART detail returned an empty payload." };
       })
       .catch((error) => {
-        if (state.smartRequests[key] !== owner) return;
+        if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = Date.now();
         state.smartSummaries[key] = { available: false, message: error.message || String(error) };
       })
       .finally(() => {
-        if (state.smartRequests[key] !== owner) return;
-        delete state.smartRequests[key];
-        if (state.aliasEditObjectId) {
-          return;
-        }
-        if (smartCacheKey(selectedSmartSlotNumber()) === key) {
+        const accepted = stillCurrent();
+        if (state.smartRequests[key] === owner) delete state.smartRequests[key];
+        if (accepted && !state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) {
           render();
         }
       });
@@ -2152,17 +2169,6 @@
       rememberDiskTrace(fallbackTrace.id, fabric);
     }
     return fallbackTrace;
-  }
-
-  function layoutSlotCount(fabric) {
-    const hostSlotCount = Number(nodeMap(fabric).get("host")?.metrics?.slot_count);
-    if (Number.isInteger(hostSlotCount) && hostSlotCount > 0) {
-      return hostSlotCount;
-    }
-    const slotNumbers = list(state.snapshot?.slots)
-      .map((slot) => Number(slot.slot))
-      .filter((slot) => Number.isInteger(slot));
-    return slotNumbers.length ? Math.max(...slotNumbers) + 1 : 0;
   }
 
   function backplaneZoneForSlot(slotNumber, fabric) {
@@ -3286,7 +3292,7 @@
           [linuxSes ? "HCTL" : "Remote", linuxSes ? seed.pathState?.scsi_hctl : storageFabric ? null : expanderPhy?.remote_phy],
           [linuxSes ? "Transport" : "Handle", linuxSes ? [seed.pathState?.transport_protocol, seed.pathState?.target_port_protocol].filter(Boolean).join(" / ") : storageFabric ? null : mprDevice?.handle],
           ["Parent", linuxSes || storageFabric ? null : mprDevice?.parent],
-          ["Disk slot", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
+          ["HBA slot", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
           ["Events", linuxSes || storageFabric ? null : diagnosticSummary(linkDiagnostics)],
         ],
         hoverFacts: [
@@ -3843,7 +3849,7 @@
       const fabric = await fetchJson(readbackUrl);
       if (!ownsCompletion()) return;
       closeAliasEditor();
-      applyFabric(fabric);
+      applyFabric(fabric, state.snapshot);
       render();
     } catch (error) {
       if (!ownsCompletion()) return;
@@ -4002,22 +4008,17 @@
   }
 
   function renderSelectors() {
-    const systems = list(state.snapshot.systems);
-    const enclosures = list(state.snapshot.enclosures);
-    const systemOptions = systems.map((system) => {
-      const selected = system.id === state.selectedSystemId ? " selected" : "";
-      return `<option value="${escapeHtml(system.id)}"${selected}>${escapeHtml(system.label || system.id)}</option>`;
+    const options = (items, current) => list(items).map(({ id, label }) => {
+      const selected = id === current ? " selected" : "";
+      return `<option value="${escapeHtml(id)}"${selected}>${escapeHtml(label || id)}</option>`;
     }).join("");
+    const systemOptions = options(state.snapshot.systems, state.selectedSystemId);
     setSelectOptionsIfChanged(elements.systemSelect, systemOptions);
     elements.systemSelect.value = state.selectedSystemId || "";
     syncSelectTitle(elements.systemSelect);
 
-    const enclosureOptions = enclosures.length
-      ? enclosures.map((enclosure) => {
-        const selected = enclosure.id === state.selectedEnclosureId ? " selected" : "";
-        return `<option value="${escapeHtml(enclosure.id)}"${selected}>${escapeHtml(enclosure.label || enclosure.id)}</option>`;
-      }).join("")
-      : '<option value="">No enclosures found</option>';
+    const enclosureOptions = options(state.snapshot.enclosures, state.selectedEnclosureId)
+      || '<option value="">No enclosures found</option>';
     setSelectOptionsIfChanged(elements.enclosureSelect, enclosureOptions);
     elements.enclosureSelect.value = state.selectedEnclosureId || "";
     syncSelectTitle(elements.enclosureSelect);
@@ -4202,15 +4203,15 @@
       text = "Saved map";
       elements.statusText.textContent = "This offline copy shows a saved connection map. It cannot refresh.";
       elements.statusText.dataset.tone = "info";
-    } else if (state.error) {
+    } else if (state.loadError || state.error) {
       className += " error";
       text = `${copy.statusBase} ERR`;
-      elements.statusText.textContent = state.error;
+      elements.statusText.textContent = state.loadError || state.error;
       elements.statusText.dataset.tone = "error";
     } else if (state.loading) {
       className += " partial";
       text = `${copy.statusBase} LOADING`;
-      elements.statusText.textContent = fabric ? `Refreshing ${copy.statusBase.toLowerCase()} data.` : `Loading ${copy.statusBase.toLowerCase()} data.`;
+      elements.statusText.textContent = `Loading ${copy.statusBase.toLowerCase()} data.`;
       elements.statusText.dataset.tone = "info";
     } else if (fabric?.available === false) {
       className += " partial";
@@ -4229,6 +4230,11 @@
     } else {
       elements.statusText.textContent = "Ready.";
       elements.statusText.dataset.tone = "info";
+    }
+    if (state.loading && fabric) {
+      const system = elements.systemSelect.title || fabric.system_label || "the previous system";
+      const shelf = state.selectedEnclosureId && elements.enclosureSelect.title;
+      elements.statusText.textContent += ` Still showing ${[system, shelf].filter(Boolean).join(" / ")}.`;
     }
     elements.apiChip.className = className;
     elements.apiChip.textContent = text;
@@ -4418,7 +4424,7 @@
           inventory: state.snapshot,
           formatTimestamp,
           openEvidencePanels: state.openEvidencePanels,
-          enclosureHref: (id) => { const params = selectedParams({ includeMode: true }); params.set("enclosure_id", id); return `/sas-fabric?${params}`; },
+          enclosureHref: (id) => scopedUrl("sas-fabric", { includeMode: true, enclosureId: id }),
           width: elements.mapPanel.clientWidth,
           // The box's height limit (78vh in the stylesheet), not rounded.
           height: (window.innerHeight || 0) * 0.78,
@@ -4601,24 +4607,35 @@
   }
 
   function applySnapshot(snapshot) {
-    state.snapshot = snapshot || state.snapshot;
-    state.selectedSystemId = state.snapshot.selected_system_id || state.selectedSystemId;
-    state.selectedEnclosureId = state.snapshot.selected_enclosure_id || state.selectedEnclosureId;
+    state.snapshot = snapshot;
+    state.selectedSystemId = snapshot.selected_system_id;
+    state.selectedEnclosureId = snapshot.selected_enclosure_id;
     pruneSmartCache();
   }
 
-  function applyFabric(fabric) {
-    state.fabric = fabric || null;
-    state.error = null;
-    if (state.selectedNodeId && !nodeById(state.selectedNodeId, fabric)) {
-      state.selectedNodeId = null;
+  function applyFabric(fabric, snapshot, {
+    systemId = state.selectedSystemId,
+    enclosureId = state.selectedEnclosureId,
+  } = {}) {
+    // Only an unspecified target can take the server's choice.
+    const system = systemId ?? snapshot?.selected_system_id;
+    const shelf = enclosureId ?? snapshot?.selected_enclosure_id;
+    if (!matchesFabricScope(snapshot, fabric, system, shelf)) {
+      state.fabricScopeReady = false;
+      state.loadError = "Inventory and Storage Fabric did not match the requested system and enclosure.";
+      return false;
     }
-    if (state.selectedTraceId && !traceById(state.selectedTraceId, fabric)) {
-      state.selectedTraceId = null;
+    if (system !== state.selectedSystemId || shelf !== state.selectedEnclosureId) {
+      clearFabricSelection();
+      state.selectedDiskTraceId = null;
+      state.expandedSlotLists = {};
+      state.diagnosticTables = {};
     }
-    rememberedDiskTrace(fabric);
-    ensureSelectionForMode(fabric);
-    pruneSelectionTrail(fabric);
+    state.fabric = fabric;
+    applySnapshot(snapshot);
+    state.loadError = state.error = null;
+    state.fabricScopeReady = true;
+    return true;
   }
 
   function cancelStaleRefetch() {
@@ -4646,13 +4663,22 @@
     }, FABRIC_STALE_REFETCH_DELAY_MS);
   }
 
-  async function refreshFabric(force = false, { revalidation = false } = {}) {
+  async function refreshFabric(force = false, {
+    revalidation = false,
+    systemId = state.selectedSystemId,
+    enclosureId = state.selectedEnclosureId,
+  } = {}) {
     if (state.offline) return;
     cancelStaleRefetch();
     const requestToken = ++state.refreshRequestToken;
+    const target = { systemId, enclosureId, force };
     state.fabricScopeReady = false;
     state.loading = true;
-    state.error = null;
+    state.loadError = state.error = null;
+    if (systemId !== state.selectedSystemId || enclosureId !== state.selectedEnclosureId) {
+      closeAliasEditor();
+      renderSelectors();
+    }
     if (state.fabric) {
       renderStatus();
       renderInteractionGuards();
@@ -4661,13 +4687,13 @@
     }
     try {
       const [snapshot, fabric] = await Promise.all([
-        fetchJson(scopedUrl("/api/inventory", { force })),
-        fetchJson(scopedUrl("/api/sas-fabric", { force })),
+        fetchJson(scopedUrl("/api/inventory", target)),
+        fetchJson(scopedUrl("/api/sas-fabric", target)),
       ]);
       if (requestToken !== state.refreshRequestToken) {
         return;
       }
-      applySnapshot(snapshot);
+      if (!applyFabric(fabric, snapshot, target)) return;
       // A completed inventory refresh is an explicit retry opportunity. Avoid a
       // render/failure loop while still bounding warm results on later renders.
       Object.keys(state.smartSummaries).forEach((key) => {
@@ -4676,14 +4702,12 @@
           delete state.smartSummaryTimes[key];
         }
       });
-      applyFabric(fabric);
-      state.fabricScopeReady = true;
       if (!revalidation && fabricHasStaleHit(fabric)) {
         scheduleStaleRefetch(requestToken);
       }
     } catch (error) {
       if (requestToken === state.refreshRequestToken) {
-        state.error = error.message || String(error);
+        state.loadError = state.error = error.message || String(error);
       }
     } finally {
       if (requestToken === state.refreshRequestToken) {
@@ -4718,38 +4742,11 @@
   });
 
   elements.systemSelect.addEventListener("change", () => {
-    syncSelectTitle(elements.systemSelect);
-    syncHeaderSelectRoom();
-    state.smartRequests = {};
-    state.smartSummaries = {};
-    state.smartSummaryTimes = {};
-    state.selectedSystemId = elements.systemSelect.value || null;
-    state.selectedEnclosureId = null;
-    state.selectedTraceId = null;
-    state.selectedNodeId = null;
-    state.selectedDiskTraceId = null;
-    state.selectionTrail = [];
-    state.expandedSlotLists = {};
-    state.diagnosticTables = {};
-    closeAliasEditor();
-    void refreshFabric(false);
+    void refreshFabric(false, { systemId: elements.systemSelect.value, enclosureId: null });
   });
 
   elements.enclosureSelect.addEventListener("change", () => {
-    syncSelectTitle(elements.enclosureSelect);
-    syncHeaderSelectRoom();
-    state.smartRequests = {};
-    state.smartSummaries = {};
-    state.smartSummaryTimes = {};
-    state.selectedEnclosureId = elements.enclosureSelect.value || null;
-    state.selectedTraceId = null;
-    state.selectedNodeId = null;
-    state.selectedDiskTraceId = null;
-    state.selectionTrail = [];
-    state.expandedSlotLists = {};
-    state.diagnosticTables = {};
-    closeAliasEditor();
-    void refreshFabric(false);
+    void refreshFabric(false, { enclosureId: elements.enclosureSelect.value });
   });
 
   function handleFabricActivation(target) {
@@ -4988,6 +4985,10 @@
     });
   }
 
+  if (!state.offline && state.fabric && state.selectedSystemId && !fabricScopeIsCurrent(false)) {
+    state.fabric = null;
+    state.fabricScopeReady = false;
+  }
   ensureSelectionForMode(state.fabric);
   render();
   if (!state.fabric) {

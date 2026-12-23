@@ -15,7 +15,7 @@ the combined view stacked them, and the bay falls inside exactly one shelf.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 COMBINED_ID_SEPARATOR = "+"
 # Bounds for operator-facing text: a warning names at most this many scopes
@@ -63,10 +63,6 @@ def locate_member_slot(slot: int, members: Sequence[tuple[str, int]]) -> tuple[s
     return None
 
 
-def _bay(slot: int) -> str:
-    return f"bay {slot:02d}"
-
-
 def _more(total: int, shown: int) -> str:
     return f"; and {total - shown} more" if total > shown else ""
 
@@ -78,6 +74,7 @@ def combined_mapping_warnings(
     bay_counts: Mapping[str, int | None],
     has_assignment: Mapping[tuple[str, int], bool],
     reopenable_ids: Iterable[str] = (),
+    printed_bay: Callable[[int, str], str | None],
 ) -> list[str]:
     """One warning per combined mapping scope that no offered view uses.
 
@@ -86,6 +83,7 @@ def combined_mapping_warnings(
     (shelf id, bay) pairs that already hold a saved assignment, so the text
     can flag its presence without comparing contents. ``reopenable_ids`` are
     combined ids the platform still opens when selected explicitly (CORE).
+    ``printed_bay`` gives the number printed on a bay of a shelf.
     """
 
     offered = set(offered_ids)
@@ -117,7 +115,9 @@ def combined_mapping_warnings(
                     unplaced += 1
                     continue
                 member_id, local_slot = located
-                text = f"{_bay(slot)} -> {member_id} {_bay(local_slot)}"
+                text = (
+                    f"bay {printed_bay(slot, enclosure_id)} -> {member_id} bay {printed_bay(local_slot, member_id)}"
+                )
                 if has_assignment.get((member_id, local_slot)):
                     text += " (that bay already has a saved assignment)"
                 placements.append(text)
