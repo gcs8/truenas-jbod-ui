@@ -155,8 +155,8 @@ class HistoryEnvDocumentationDriftTests(unittest.TestCase):
         self.assertIs(
             settings.force_inventory_on_fast_collection, defaults.force_inventory_on_fast_collection
         )
-        # Text keys keep their existing handling: a blank value stays blank.
-        self.assertEqual(settings.release_check_repo, "")
+        # Text too, as in the main UI (#2021).
+        self.assertEqual(settings.release_check_repo, defaults.release_check_repo)
 
     def test_example_says_compose_derives_the_published_bind_address(self) -> None:
         example = self.env_example()

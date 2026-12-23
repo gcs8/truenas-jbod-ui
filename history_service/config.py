@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error
-from app.env_values import annotation_is_text
+from app.env_values import annotation_is_text, env_switch, env_text, env_whole_number, parse_env_scalar
 from app.http_auth import configured_origin_identity
 from app.secret_files import load_secret_environment_value
 
 
+SettingsT = TypeVar("SettingsT", bound=BaseModel)
 DEFAULT_BACKUP_RETENTION_COUNT = 7
 DEFAULT_BACKUP_INTERVAL_SECONDS = 86400
 DEFAULT_FRESH_REQUEST_TIMEOUT_SECONDS = 120
@@ -226,19 +228,13 @@ ENV_OVERRIDES: dict[str, str] = {
     "HISTORY_FULL_REFRESH_COOLDOWN_SECONDS": "full_refresh_cooldown_seconds",
 }
 
+# A blank value means "not set", as in the other services, except for these:
+# blank turns the long-term copies off, Docker publishes a blank address on every
+# interface, and a blank sign-in mode must not count as "no sign-in".
+BLANK_HAS_A_MEANING = frozenset(
+    {"HISTORY_LONG_TERM_BACKUP_DIR", "HISTORY_PUBLISHED_BIND_ADDRESS", "HISTORY_REFRESH_AUTH_MODE"}
+)
 PERMISSION_MODE_ENV_VARS = frozenset({"HISTORY_SHARED_DIR_MODE", "HISTORY_SHARED_FILE_MODE"})
-
-
-def _parse_scalar(value: str) -> Any:
-    stripped = value.strip()
-    lowered = stripped.lower()
-    if lowered in {"true", "false"}:
-        return lowered == "true"
-
-    try:
-        return int(stripped)
-    except ValueError:
-        return stripped
 
 
 def _parse_permission_mode(value: str) -> int:
@@ -261,7 +257,7 @@ def get_history_settings() -> HistorySettings:
     field_to_env["refresh_token"] = "HISTORY_REFRESH_TOKEN"
     for env_name, field_name in ENV_OVERRIDES.items():
         raw_value = os.getenv(env_name)
-        if raw_value is None:
+        if raw_value is None or (not raw_value.strip() and env_name not in BLANK_HAS_A_MEANING):
             continue
         if env_name in PERMISSION_MODE_ENV_VARS:
             try:
@@ -272,12 +268,8 @@ def get_history_settings() -> HistorySettings:
                 ) from None
         elif _field_is_text(field_name):
             payload[field_name] = raw_value.strip()
-        elif not raw_value.strip():
-            # Compose passes unset keys as "${KEY:-}", an empty string. Keep the
-            # default instead of failing bool/number validation (as app/config.py does).
-            continue
         else:
-            payload[field_name] = _parse_scalar(raw_value)
+            payload[field_name] = parse_env_scalar(raw_value)
 
     refresh_token = load_secret_environment_value("HISTORY_REFRESH_TOKEN")
     if refresh_token is not None:
@@ -304,3 +296,32 @@ def get_history_settings() -> HistorySettings:
     HistoryStore.prepare_backup_directory(Path(settings.sqlite_path).parent)
     HistoryStore.prepare_backup_directory(Path(settings.backup_dir))
     return settings
+
+
+def load_scheduled_backup_settings(model: type[SettingsT]) -> SettingsT:
+    """The one-shot backup job's settings (``ScheduledBackupSettings``), with the messages of the other services."""
+    try:
+        groups = json.loads(env_text("SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON", "[]"))
+    except ValueError:
+        groups = None
+    if not isinstance(groups, list):
+        raise ConfigurationError(
+            ['SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must be a JSON list such as ["first", "second"].']
+        )
+    try:
+        return model(
+            enabled=env_switch("SCHEDULED_BACKUP_ENABLED", default=False),
+            destination_dir=os.getenv("SCHEDULED_BACKUP_DIR"),
+            status_file=os.getenv("SCHEDULED_BACKUP_STATUS_FILE"),
+            retention_count=env_whole_number("SCHEDULED_BACKUP_RETENTION_COUNT") or 0,
+            included_groups=groups,
+            passphrase_file=os.getenv("SCHEDULED_BACKUP_PASSPHRASE_FILE"),
+            app_gid=env_whole_number("APP_GID"),
+            archive_format=env_text("BACKUP_FULL_ARCHIVE_FORMAT", model.model_fields["archive_format"].default).lower(),
+        )
+    except ValidationError as exc:
+        raise ConfigurationError(describe_validation_error(
+            exc,
+            resolve_location=lambda _: ("SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON", ".env"),
+            default_source=".env",
+        )) from None

@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 # valid answer for these: an appliance with no storage pools yet is not an
 # unreachable API, and the inventory can render its disks and enclosures without pools.
 REQUIRED_ENDPOINTS_ALLOWING_EMPTY_ROWS = frozenset({"storagePoolEnum"})
+OPTIONAL_ENDPOINTS = ("storagePoolDeviceEnum", "haGroupEnum", "hwDiskEnum", "hwEnclosureEnum")
 SUPPORTED_COLLECTION_KEYS = ("result", "list", "items", "objects", "data")
 
 
@@ -74,15 +75,13 @@ class QuantastorRESTClient:
         self.config = config
 
     async def fetch_all(self) -> TrueNASRawData:
-        systems, disks, pools, pool_devices, ha_groups, hw_disks, hw_enclosures = await asyncio.gather(
+        systems, disks, pools, *optional = await asyncio.gather(
             asyncio.to_thread(self._fetch_required_list, "storageSystemEnum"),
             asyncio.to_thread(self._fetch_required_list, "physicalDiskEnum"),
             asyncio.to_thread(self._fetch_required_list, "storagePoolEnum"),
-            asyncio.to_thread(self._fetch_optional_list, "storagePoolDeviceEnum"),
-            asyncio.to_thread(self._fetch_optional_list, "haGroupEnum"),
-            asyncio.to_thread(self._fetch_optional_list, "hwDiskEnum"),
-            asyncio.to_thread(self._fetch_optional_list, "hwEnclosureEnum"),
+            *(asyncio.to_thread(self._fetch_optional_list, endpoint) for endpoint in OPTIONAL_ENDPOINTS),
         )
+        pool_devices, ha_groups, hw_disks, hw_enclosures = (rows or [] for rows in optional)
         return TrueNASRawData(
             enclosures=systems,
             disks=disks,
@@ -94,11 +93,12 @@ class QuantastorRESTClient:
             ha_groups=ha_groups,
             hw_disks=hw_disks,
             hw_enclosures=hw_enclosures,
+            failed_requests=tuple(name for name, rows in zip(OPTIONAL_ENDPOINTS, optional) if rows is None),
         )
 
     async def fetch_network_ports(self) -> list[dict[str, Any]]:
         # Every grid node's ports, with owner UUID and gateway, through any one endpoint.
-        return await asyncio.to_thread(self._fetch_optional_list, "targetPortEnum")
+        return await asyncio.to_thread(self._fetch_optional_list, "targetPortEnum") or []
 
     def _fetch_required_list(self, endpoint: str) -> list[dict[str, Any]]:
         payload = self._request_json(endpoint, {"flags": 0})
@@ -149,7 +149,8 @@ class QuantastorRESTClient:
                     return isinstance(value, list) and not value
         return False
 
-    def _fetch_optional_list(self, endpoint: str) -> list[dict[str, Any]]:
+    def _fetch_optional_list(self, endpoint: str) -> list[dict[str, Any]] | None:
+        """The rows, or None when the request failed. An empty list is an answer; None is not (#1962)."""
         try:
             payload = self._request_json(endpoint, {"flags": 0})
         except TrueNASAPIError as exc:
@@ -159,11 +160,44 @@ class QuantastorRESTClient:
                 endpoint,
                 type(exc.__cause__ or exc).__name__,
             )
-            return []
+            return None
         if self._is_error_payload(payload):
             logger.warning("Quantastor endpoint %s returned an API error payload; continuing without it.", endpoint)
-            return []
-        return self._ensure_list(payload)
+            return None
+        rows = self.read_rows(payload)
+        if rows is None:
+            logger.warning("Quantastor endpoint %s returned no usable rows; continuing without it.", endpoint)
+            return None
+        return rows
+
+    @classmethod
+    def read_rows(cls, payload: Any) -> list[dict[str, Any]] | None:
+        """The rows of a valid answer, or None when any part of it is not a row (#1962).
+
+        Besides the lists that required requests accept, this reads what the
+        app has accepted from optional requests since 0.5: one row without a
+        list, or rows keyed by ID. Such rows must name their ID and their node,
+        pool or cluster, so that a gateway's error object is never one of them.
+        """
+        if cls._is_error_payload(payload):
+            return None
+        if cls._is_valid_collection_payload(payload):
+            return cls._ensure_list(payload)
+        if not isinstance(payload, dict):
+            return None
+        wrapped = [key for key in SUPPORTED_COLLECTION_KEYS if key in payload]
+        content = payload[wrapped[0]] if len(wrapped) == 1 else payload
+        if not isinstance(content, dict) or not content:
+            return None
+        rows = list(content.values()) if all(isinstance(value, dict) for value in content.values()) else [content]
+        return rows if all(cls._is_owned_row(row) for row in rows) else None
+
+    @staticmethod
+    def _is_owned_row(row: dict[str, Any]) -> bool:
+        owners = ("systemid", "clusterid", "poolid", "controllerid")
+        return bool(row.get("id")) and any(
+            value and key.lower().replace("_", "").endswith(owners) for key, value in row.items()
+        )
 
     def _request_json(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         if not self.config.api_user or not self.config.api_password:

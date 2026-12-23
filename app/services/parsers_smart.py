@@ -1105,6 +1105,9 @@ def parse_smartctl_summary(output: str) -> dict[str, Any]:
         unread, "smart_health_status",
     )
     smart_health_status = None if passed is None else ("PASSED" if passed else "FAILED")
+    # For SAS disks smartctl also gives the reason, which can be a warning.
+    scsi_status = smart_status.get("scsi") if passed is False and smart_status else None
+    reason = scsi_status.get("ie_string") if isinstance(scsi_status, dict) else None
     rotation_rate = _reported(payload, "rotation_rate", _coerce_non_negative_int, unread, "rotation_rate_rpm")
     form_factor = _reported_text(
         _reported_object(payload, "form_factor", unread, "form_factor"), "name", unread, "form_factor",
@@ -1214,6 +1217,7 @@ def parse_smartctl_summary(output: str) -> dict[str, Any]:
             "warning_temperature_c": warning_temperature_c,
             "critical_temperature_c": critical_temperature_c,
             "smart_health_status": smart_health_status,
+            "smart_health_words": normalize_text(reason) if isinstance(reason, str) else None,
             "power_cycle_count": power_cycle_count,
             "power_on_resets": power_on_resets,
             "power_on_hours": power_on_hours,
