@@ -128,6 +128,12 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     return None
 
 
+def scope_activity_label(scope: ScopeSnapshot) -> str:
+    system_label = scope.system_label or scope.system_id or "unknown system"
+    enclosure_label = scope.enclosure_label or scope.enclosure_id or "default view"
+    return f"{system_label} / {enclosure_label}"
+
+
 def skipped_scope_entry(scope: ScopeSnapshot, reason: str) -> dict[str, Any]:
     return skip_entry(
         reason,

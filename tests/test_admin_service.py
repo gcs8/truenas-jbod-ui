@@ -1333,7 +1333,8 @@ class MainAppBoundaryTests(unittest.TestCase):
 
             self.assertIs(created, service)
             service_type.assert_called_once_with(
-                "/synthetic/host-prep",
+                "/synthetic/host-prep/esxi-packages",
+                work_root="/synthetic/host-prep",
                 stale_ttl_seconds=1234,
                 max_staged_packages=3,
                 max_staged_bytes=1073741824,
@@ -5710,7 +5711,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                 real_stage_reserved_package = service.stage_reserved_package
 
                 def blocking_package_mkdir(path: Path, *args: Any, **kwargs: Any) -> None:
-                    if path.parent == service.staging_root and len(path.name) == 32:
+                    if path.parent == service.work_root and path.name.endswith("-package"):
                         stage_entered.set()
                         if not stage_release.wait(timeout=5):
                             raise AssertionError("Timed out waiting to release staged package")

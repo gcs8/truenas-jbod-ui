@@ -19,6 +19,7 @@ from admin_service.config import AdminSettings, get_admin_settings
 from admin_service.services.backup_receipts import BackupInspectionReceiptStore
 from admin_service.services.backup_scheduler_client import BackupSchedulerClient
 from admin_service.services.esxi_host_prep import (
+    PACKAGES_FOLDER,
     ESXiHostPrepService,
 )
 from admin_service.services.maintenance import AdminMaintenanceService
@@ -578,7 +579,8 @@ def get_maintenance_service() -> AdminMaintenanceService:
 def get_esxi_host_prep_service() -> ESXiHostPrepService:
     admin_settings = get_admin_settings()
     return ESXiHostPrepService(
-        admin_settings.host_prep_temp_dir,
+        str(Path(admin_settings.host_prep_temp_dir) / PACKAGES_FOLDER),
+        work_root=admin_settings.host_prep_temp_dir,
         stale_ttl_seconds=admin_settings.host_prep_stale_ttl_seconds,
         max_staged_packages=admin_settings.host_prep_max_packages,
         max_staged_bytes=admin_settings.host_prep_max_bytes,

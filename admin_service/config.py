@@ -14,7 +14,7 @@ from app.secret_files import load_secret_environment_value
 
 
 def _default_host_prep_temp_dir() -> str:
-    temp_root = os.getenv("TMPDIR") or "/tmp"
+    temp_root = os.getenv("TMPDIR", "").strip() or "/tmp"
     return str(Path(temp_root) / "truenas-jbod-ui-host-prep")
 
 
@@ -69,7 +69,7 @@ FILE_SECRET_ENV_OVERRIDES = frozenset({"ADMIN_AUTH_PASSWORD"})
 
 # Blank keeps the default here, as in the other services. A blank number stops
 # Admin instead, because it could switch off auto-stop without a word (#782).
-BLANK_IS_DEFAULT_FIELDS = frozenset({"allow_plaintext_backup_export", "clean_backup_targets"})
+BLANK_IS_DEFAULT_FIELDS = frozenset({"allow_plaintext_backup_export", "clean_backup_targets", "host_prep_temp_dir"})
 
 
 def _field_is_text(field_name: str) -> bool:
