@@ -217,7 +217,7 @@ class OtherPrintedNumberTests(unittest.TestCase):
         config.default_system_id = "by-shelf"
         cases = [
             ("by-shelf", SHELF, "03"), ("by-shelf", OTHER_SHELF, "stored"),
-            ("by-default", SHELF, "03"), ("by-default", "storage-view:boot", "stored"),
+            ("by-default", OTHER_SHELF, "stored"), ("by-default", "storage-view:boot", "stored"),
             ("by-default", "virtual-system:by-default", "stored"),
             ("not-said", SHELF, "stored"), ("not-said", f"{SHELF}::dell-md1280-drawer-top-42", "03"),
             ("missing-layout", SHELF, "stored"), ("removed", SHELF, "stored"),
@@ -237,6 +237,37 @@ class OtherPrintedNumberTests(unittest.TestCase):
         for service in registry._services.values():
             service._canonical_enclosure_options = {SHELF: EnclosureOption(id=SHELF, label=SHELF, rows=1, columns=4, slot_count=4)}
         self.assertEqual(numbers(), [expected for *_, expected in cases])
+
+    def test_the_default_layout_never_numbers_a_shelf_that_is_not_loaded(self) -> None:
+        # Both layouts are built in: the MD1280 counts from 1, the 24-bay head from 0 (#2073).
+        md1280, head = "dell-md1280-drawer-84", "supermicro-ssg-6048r-front-24"
+        for name, default, own_setting, detected, stored, not_loaded, loaded in (
+            ("default from 0, shelf from 1", head, None, md1280, "01", "01", "01"),
+            ("default from 1, shelf from 0", md1280, None, head, "00", "00", "00"),
+            ("default from 1, row from before #2067", md1280, None, None, "00", "00", "01"),
+            ("shelf set in the configuration", head, md1280, None, "00", "01", "01"),
+            ("shelf set, detected as another", md1280, head, md1280, "01", "00", "00"),
+        ):
+            with self.subTest(name):
+                service = self.service(default_profile_id=default, enclosure_profiles={SHELF: own_setting} if own_setting else {})
+                registry = self.registry(service.settings)
+
+                def number() -> str:
+                    homes = [{"system_id": "synthetic", "enclosure_id": SHELF, "slot": 0, "slot_label": stored}]
+                    return _number_history_homes({"disk_history": {"homes": homes}}, registry)["disk_history"]["homes"][0]["slot_label"]
+
+                other = EnclosureOption(id=OTHER_SHELF, label=OTHER_SHELF, rows=1, columns=4, slot_count=4)
+                self.assertEqual(number(), not_loaded, "never opened")
+                registry._services["synthetic"] = service
+                service._canonical_enclosure_options = None
+                self.assertEqual(number(), not_loaded, "opened, not read yet")
+                service._canonical_enclosure_options = {
+                    SHELF: EnclosureOption(id=SHELF, label=SHELF, rows=1, columns=4, slot_count=4, profile_id=detected),
+                    OTHER_SHELF: other,
+                }
+                self.assertEqual(number(), loaded, "read")
+                service._canonical_enclosure_options = {OTHER_SHELF: other}
+                self.assertEqual(number(), not_loaded, "gone")
 
     def test_the_combined_shelf_warning_names_the_printed_bays(self) -> None:
         combined = "500cccc00000010+500cccc00000020"
