@@ -95,7 +95,8 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     if not isinstance(sources, dict):
         sources = {}
     api_source = sources.get("api")
-    if isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok"):
+    if (isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok")
+            and api_source.get("required_ok") is not True):
         return "api_untrusted"
     platform = normalize_text(snapshot.get("selected_system_platform"))
     bmc_source = sources.get("bmc")
@@ -120,9 +121,17 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
         return "bmc_untrusted"
     if platform == "quantastor":
         platform_context = snapshot.get("platform_context")
-        if isinstance(platform_context, dict) and platform_context.get("topology_complete") is False:
+        if isinstance(platform_context, dict) and (
+            platform_context.get("topology_complete") is False or platform_context.get("bays_unread") is True
+        ):
             return "topology_incomplete"
     return None
+
+
+def scope_activity_label(scope: ScopeSnapshot) -> str:
+    system_label = scope.system_label or scope.system_id or "unknown system"
+    enclosure_label = scope.enclosure_label or scope.enclosure_id or "default view"
+    return f"{system_label} / {enclosure_label}"
 
 
 def skipped_scope_entry(scope: ScopeSnapshot, reason: str) -> dict[str, Any]:

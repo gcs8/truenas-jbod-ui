@@ -8,13 +8,13 @@ from typing import Literal
 from pydantic import Field, StrictInt, ValidationError
 
 from app.config_errors import ConfigurationError, describe_validation_error
-from app.env_values import annotation_is_text
-from app.read_ui_auth_config import AUTH_ENV_OVERRIDES, ReadUiAuthSettings, _parse_scalar
+from app.env_values import annotation_is_text, parse_env_scalar
+from app.read_ui_auth_config import AUTH_ENV_OVERRIDES, ReadUiAuthSettings, parse_auth_text
 from app.secret_files import load_secret_environment_value
 
 
 def _default_host_prep_temp_dir() -> str:
-    temp_root = os.getenv("TMPDIR") or "/tmp"
+    temp_root = os.getenv("TMPDIR", "").strip() or "/tmp"
     return str(Path(temp_root) / "truenas-jbod-ui-host-prep")
 
 
@@ -67,7 +67,9 @@ ENV_OVERRIDES: dict[str, str] = {
 FILE_SECRET_ENV_OVERRIDES = frozenset({"ADMIN_AUTH_PASSWORD"})
 
 
-EXACT_TEXT_FIELDS = frozenset({"auth_username", "auth_password"})
+# Blank keeps the default here, as in the other services. A blank number stops
+# Admin instead, because it could switch off auto-stop without a word (#782).
+BLANK_IS_DEFAULT_FIELDS = frozenset({"allow_plaintext_backup_export", "clean_backup_targets", "host_prep_temp_dir"})
 
 
 def _field_is_text(field_name: str) -> bool:
@@ -85,12 +87,14 @@ def get_admin_settings() -> AdminSettings:
         )
         if raw_value is None:
             continue
-        if field_name in EXACT_TEXT_FIELDS:
-            payload[field_name] = raw_value
+        if field_name in BLANK_IS_DEFAULT_FIELDS and not raw_value.strip():
+            continue
+        if env_name in AUTH_ENV_OVERRIDES:
+            payload[field_name] = parse_auth_text(field_name, raw_value)
         elif _field_is_text(field_name):
             payload[field_name] = raw_value.strip()
         else:
-            payload[field_name] = _parse_scalar(raw_value)
+            payload[field_name] = parse_env_scalar(raw_value)
 
     field_to_env = {field_name: env_name for env_name, field_name in ENV_OVERRIDES.items()}
     try:

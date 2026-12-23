@@ -403,7 +403,7 @@ npx playwright test qa/admin-draft-target-ownership.spec.js qa/chassis-row-overf
 
 In CI they run as four parallel `Fixture browser specs (leg N)` jobs. Each leg
 runs the explicit spec list in its matrix entry in `.github/workflows/ci.yml`,
-in the `Run fixture-only browser specs` step, with one Playwright worker; leg 1
+in the `Run fixture-only browser specs` step, with two Playwright workers; leg 4
 also runs the public demo checks and the current-source demo smoke once. The
 legs need only the route job, so they start beside the unit shards. The
 required `Checked-in public demo artifact` check waits for all four legs and

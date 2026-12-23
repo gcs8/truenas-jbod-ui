@@ -78,6 +78,7 @@ from admin_service.services.esxi_host_prep import (
 )
 from admin_service.services.esxi_host_prep import (
     STAGING_QUOTA_ERROR,
+    HostPrepStagingLeftoverError,
     HostPrepStagingQuotaError,
 )
 from admin_service.services.runtime_control import (
@@ -755,7 +756,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                     request,
                     max_bytes=reservation.max_bytes,
                     body_description="ESXi host-prep upload",
-                    workspace_parent=service.staging_root,
+                    workspace_parent=service.work_root,
                     workspace_prefix=reservation.workspace_prefix,
                 )
                 try:
@@ -786,10 +787,20 @@ def build_router(admin_settings: Any) -> APIRouter:
                         upload_path.parent.rmdir()
                     except FileNotFoundError:
                         pass
+        except HostPrepStagingLeftoverError as exc:
+            raise HTTPException(status_code=507, detail=(
+                f"Something in {service.packages_path} is not a complete ESXi package, so Admin accepts no new upload. "
+                "Look in that folder in the Admin container, move or remove what doesn't belong there, then upload again."
+            )) from exc
         except HostPrepStagingQuotaError as exc:
             raise HTTPException(status_code=507, detail=STAGING_QUOTA_ERROR) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=507, detail=(
+                f"Admin can't store the package in {service.packages_path}: {exc.strerror or exc}. Check that Admin "
+                f"can write there and in {service.work_root}, and that there is free space, then upload again."
+            )) from exc
 
     @router.post("/api/admin/esxi-host-prep/install")
     async def install_esxi_host_prep_package(payload: ESXiHostPrepInstallRequest) -> JSONResponse:

@@ -1861,6 +1861,7 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
             slot_view = SimpleNamespace(
                 slot=3,
                 slot_label="03",
+                raw_status={},
                 led_reason=None,
                 ssh_ses_targets=[
                     {

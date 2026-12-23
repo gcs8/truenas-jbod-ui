@@ -73,6 +73,9 @@ path, and restrict port reachability with firewall rules or segmentation.
 Segmentation limits reachability but does not authenticate a client. See
 [[Advanced Configuration|Advanced-Configuration]] for the full explanation.
 
+**System Setup** in the main UI then opens `ADMIN_PUBLIC_ORIGIN`. Set
+`ADMIN_PUBLIC_URL` only if your proxy serves Admin under a path.
+
 With the shipped Compose file, the Admin service:
 
 - listens on port `8082`
@@ -398,12 +401,20 @@ The current workflow is intentionally conservative:
 - choose a `.zip` offline bundle or `.vib` from your machine
 - keep the incoming upload spool under `/app/host-prep`, then stage the package
   there on the dedicated disk-backed `host-prep-staging` Compose volume; no
-  other shipped service mounts this volume
+  other shipped service mounts this volume. Complete packages have their own
+  folder there, `esxi-packages`, so a backup or an unfinished upload beside it
+  doesn't count as a package
 - reuse the current saved ESXi SSH host, user, and password-or-key settings
   from the form
 - upload it to the host and run the matching `esxcli software component apply`
   or `esxcli software vib install` command
 - get back a short verification summary instead of only a blind success/fail
+
+Each command on the host has the SSH timeout from the form, at least 120 seconds,
+and the copy to the host has 15 minutes. If the install command gives no result in
+that time, Admin says that the outcome is unknown: the host can still be working
+on it. Check `esxcli software component list` (`.zip`) or `esxcli software vib list`
+(`.vib`) on the host before you install the package again.
 
 Important guardrails:
 
@@ -415,7 +426,9 @@ Important guardrails:
 - aggregate admission defaults to at most 8 retained packages and 2 GiB across
   restarts; tune `ADMIN_HOST_PREP_MAX_PACKAGES` and `ADMIN_HOST_PREP_MAX_BYTES`
   for the Docker host, and remove unsafe/unaccountable entries manually rather
-  than expecting the service to delete them to make room
+  than expecting the service to delete them to make room. If something in
+  `esxi-packages` isn't a complete package, an upload is refused and the message
+  names the folder
 - this path is for one-time host prep / remediation, not ongoing RAID control
 - if a host only needs BMC-backed inventory, you can still use the `ipmi`
   platform and skip ESXi SSH entirely
