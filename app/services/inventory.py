@@ -4050,7 +4050,9 @@ class InventoryService(
         if self.system.truenas.platform in {"esxi", "ipmi"}:
             ssh_data = self._parsed_ssh_data_for_enclosure(source_bundle, active_snapshot.selected_enclosure_id)
             mark_unread_view_bays(
-                storage_views, runtime_views, active_snapshot.slots, self._bay_list_gap(ssh_data, source_bundle.bmc_inventory),
+                storage_views, runtime_views, active_snapshot.slots,
+                [*self._build_bmc_disk_records(source_bundle.bmc_inventory), *self._build_esxi_disk_records(ssh_data)],
+                self._bay_list_gap(ssh_data, source_bundle.bmc_inventory),
                 [row.get("slot") for row in ssh_data.esxi_storcli_physical_drives] if source_bundle.bmc_inventory is None else (),
                 all_views=self.system.truenas.platform == "ipmi",
             )
@@ -9786,7 +9788,7 @@ class InventoryService(
         bays, listed = frame.actual_slot_ids(), disk_records
         if bmc_inventory.drive_list_partial and not bmc_slot_hints.keys() >= set(bays):
             # Counting bays in reported order would move every disk after a missing one.
-            discovered_slot_numbers, gap = [], f"{gap}, and without them the order of the bays isn't known"
+            discovered_slot_numbers, gap = [], f"{gap}, so the order of the bays isn't known"
             listed = [disk for disk in disk_records if disk.slot is None or disk.slot in bmc_slot_hints.values()]
         bay_numbers = {
             slot: bmc_slot_hints.get(slot, discovered_slot_numbers[ordinal] if ordinal < len(discovered_slot_numbers) else None)

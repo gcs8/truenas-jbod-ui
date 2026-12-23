@@ -120,8 +120,8 @@ class BMCInventory:
     drives: list[BMCDriveRecord] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     source_details: dict[str, Any] = field(default_factory=dict)
-    # Controllers the BMC counted but gave no drive list for.
-    unread_controllers: list[int] = field(default_factory=list)
+    # Controllers the BMC counted but gave no drive list for. None: it was asked and gave no count.
+    unread_controllers: list[int] | None = field(default_factory=list)
 
     @property
     def drive_list_gap(self) -> str | None:
@@ -139,8 +139,12 @@ class BMCInventory:
 
     @property
     def drive_list_partial(self) -> bool:
-        """Drives are known to be missing from between the listed ones."""
-        return self.source_details.get("simple_storage_ok", not self.unread_controllers) is not True
+        """Drives can be missing from between the listed ones, so their order numbers no bays.
+
+        The Redfish fallback can't make up for a controller that wasn't read. It
+        stands alone only where the BMC itself counts no RAID controller.
+        """
+        return self.unread_controllers != [] or self.source_details.get("simple_storage_ok") is False
 
 
 def _normalize_bmc_host(host: str) -> str:
@@ -540,6 +544,7 @@ class SupermicroBMCService:
         # its byte budget with the inventory XML.
         token = _WEB_INVENTORY_BYTES.set(_ReplyByteBudget(BMC_MAX_INVENTORY_RESPONSE_BYTES))
         try:
+            inventory.unread_controllers = None  # Until the BMC has counted them.
             with self._web_session() as (opener, csrf):
                 self._read_web_inventory(inventory, opener, csrf)
         finally:
@@ -556,6 +561,8 @@ class SupermicroBMCService:
         ctrl_attr_node = ctrl_attr_root.find("BrcmStorCtrlAttr")
         controller_count = _int_from_decimal(ctrl_attr_node.get("ctrl_found_num")) if ctrl_attr_node is not None else None
         if not controller_count:
+            if controller_count == 0:
+                inventory.unread_controllers = []
             raise LocalServiceError("Supermicro BMC did not report any Broadcom controllers.", category="response_invalid")
         # #737: the reported count sets how many requests follow (three per
         # controller), so an implausible value is refused before any of them.
@@ -566,12 +573,12 @@ class SupermicroBMCService:
                 category="response_invalid",
             )
 
+        inventory.unread_controllers = list(range(controller_count))
         uid_root = self._post_web_xml(opener, csrf, "/cgi/ipmi.cgi", {"op": "GET_UID_STATUS.XML", "r": "(0,0)"})
         uid_node = uid_root.find("UID_INFO")
         if uid_node is not None:
             inventory.uid_active = uid_node.get("uid_status") == "1"
 
-        inventory.unread_controllers = list(range(controller_count))
         for controller_id in range(controller_count):
             ctrl_info_root = self._post_web_xml(
                 opener,

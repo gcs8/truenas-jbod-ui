@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import ManualMapping, slot_occupancy
+from app.services.inventory import MappingSlotDiskUnverifiable
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID as FATTWIN
 from app.services.ssh_probe import SSHCommandResult
 from app.services.supermicro_bmc import SupermicroBMCService
@@ -111,14 +112,53 @@ class UnreadBmcBayTests(BmcHost):
                 self.assertEqual((snapshot.summary.disk_count, snapshot.summary.mapped_slot_count), (expected.count("D"),) * 2)
 
     async def test_a_bmc_list_with_a_gap_does_not_renumber_the_other_disks(self) -> None:
-        bmc = FakeBMC([[4, 5], [0, 1]])
-        service = self.build("ipmi", bmc, profile=GENERIC)
-        _bays, before = await self.read(service)
-        self.assertEqual([bay.serial for bay in before.slots[:4]], [f"SANITIZED-{n}" for n in (0, 1, 4, 5)])
+        numbered = [{"Name": f"Physical Drive {slot}", "Model": "SYN-DISK"} for slot in (4, 5)]
+        for name, controllers, fail, reason in (
+            ("second controller fails", [[4, 5], [0, 1]], {f"{DRIVES} (1,0)": 500}, "RAID controller 1,"),
+            ("first controller fails, Redfish answers", [[0, 1], [4, 5]], {f"{DRIVES} (0,0)": 500}, "RAID controllers 0, 1,"),
+            ("only an empty controller is read, Redfish answers", [[], [0, 1, 4, 5]], {f"{DRIVES} (1,0)": 500}, "RAID controller 1,"),
+            ("UID read fails, Redfish answers", [[0, 1], [4, 5]], {"GET_UID_STATUS.XML": 500}, "RAID controllers 0, 1,"),
+            ("web page fails, Redfish answers", [[0, 1], [4, 5]], WEB_DOWN, "did not return its disk list"),
+        ):
+            with self.subTest(name):
+                bmc = FakeBMC(controllers, redfish_devices=numbered)
+                service = self.build("ipmi", bmc, profile=GENERIC)
+                _bays, before = await self.read(service)
+                self.assertEqual([bay.serial for bay in before.slots[:4]], [f"SANITIZED-{n}" for n in (0, 1, 4, 5)])
+                bmc.fail = fail
+                bays, after = await self.read(service)
+                self.assertEqual((bays, {bay.serial for bay in after.slots}), ("??????", {None}))
+                self.assert_warns(after, reason, "order of the bays")
+
+    async def test_a_host_without_raid_controllers_still_draws_the_redfish_disks(self) -> None:
+        devices = [{"Name": f"Physical Drive {slot}", "Model": "SYN-DISK"} for slot in (4, 5)]
+        bays, _snapshot = await self.read(self.build("ipmi", FakeBMC([], redfish_devices=devices), profile=GENERIC))
+        self.assertEqual(bays, "DD????")
+
+    async def test_each_layout_is_judged_by_its_own_bay_numbers(self) -> None:
+        for name, platform, bmc, storcli, front, rear in (
+            ("fits the rear view only", "ipmi", [6, 8, 9, 10], None, "??????", "-D"),
+            ("same on esxi", "esxi", [6, 8, 9, 10], [6, 8, 9, 10], "??????", "-D"),
+            ("fits the front only", "ipmi", [0, 1, 8], None, "DD----", "??"),
+            ("every disk has a bay", "ipmi", [6], None, "------", "-D"),
+            ("BMC fits, RAID card doesn't", "esxi", [0, 1], [8, 9], "DD????", "??"),
+        ):
+            with self.subTest(name):
+                service = self.build(platform, FakeBMC([bmc]), storcli=storcli)
+                bays, _snapshot = await self.read(service)
+                view = next(view for view in (await service.get_storage_view_runtime()).views if view.id == "fat-twin-rear")
+                shown = sorted({"present": "D", "empty": "-", "unknown": "?"}[slot_occupancy(slot)] for slot in view.slots)
+                self.assertEqual((bays, "".join(shown)), (front, rear))
+
+    async def test_a_bay_of_a_list_with_a_gap_is_not_assignable_even_if_the_listed_disks_fit_nowhere(self) -> None:
+        bmc = FakeBMC([[8, 9, 10], [0]])
         bmc.fail = {f"{DRIVES} (1,0)": 500}
-        bays, after = await self.read(service)
-        self.assertEqual((bays, {bay.serial for bay in after.slots}), ("??????", {None}))
-        self.assert_warns(after, "RAID controller 1", "order of the bays")
+        service = self.build("ipmi", bmc)
+        bays, snapshot = await self.read(service)
+        self.assertEqual(bays, "??????")
+        self.assert_warns(snapshot, "3 disks listed by the BMC fit no bay", "Check the enclosure layout in Admin.")
+        with self.assertRaises(MappingSlotDiskUnverifiable):
+            await service.save_mapping(0, {"serial": "SANITIZED-8"}, FATTWIN)
 
     @unittest.skipUnless(os.name == "posix", "persisting a mapping requires POSIX descriptor modes")
     async def test_disks_that_fit_no_bay_are_named_and_can_be_assigned_by_hand(self) -> None:
@@ -219,6 +259,12 @@ class BmcHistoryTests(BmcHost):
                 self.assertEqual(recorded["broken"], recorded["good"])
                 self.assertEqual(events, [])
                 self.assertEqual(scope_skip_reason(snapshot), skipped)
+
+    async def test_disks_that_answer_with_other_numbers_are_not_recorded_as_removed(self) -> None:
+        bmc = FakeBMC([[0, 1, 2, 6]])
+        recorded, events, _snapshot = await self.history(
+            self.build("ipmi", bmc), lambda: setattr(bmc, "controllers", [[6, 8, 9, 10]]))
+        self.assertEqual((recorded["broken"], events), (recorded["good"], []))
 
     async def test_bays_that_the_raid_card_lists_are_recorded_without_the_bmc(self) -> None:
         bmc = FakeBMC([[0]])
