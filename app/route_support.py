@@ -77,6 +77,7 @@ from app.services.snapshot_export import (
     SnapshotExportBusyError,
     SnapshotExportService,
 )
+from app.services.storage_views import storage_view_is_shown
 from app.services.storage_writability import (
     KnownHostsFile,
     check_known_hosts_files,
@@ -486,8 +487,7 @@ def _filter_storage_view_runtime(
     views = [
         view
         for view in runtime.views
-        if view.enabled is not False
-        and view.render.show_in_main_ui is not False
+        if storage_view_is_shown(view)
         and (not selected_ids or view.id in selected_ids)
     ]
     exported_view_ids = {view.id for view in views}

@@ -284,7 +284,6 @@ OCCUPANCY_READ_ALLOWLIST = {
     ("app/services/inventory.py", "InventoryService._slot_detail_entry_matches"): (1, "cache admission; an unread bay admits no cached disk"),
     ("app/services/inventory.py", "InventoryService._smart_disk_identity"): (1, "SMART cache key; an unread bay has no disk identity"),
     ("app/static/app.js", "candidateSlotsForSmartPrefetch"): (1, "SMART prefetch admission"),
-    ("app/static/app.js", "ensureHeatmapData"): (1, "SMART prefetch admission for storage-view tiles"),
     ("app/static/app.js", "heatmapEntryOccupied"): (1, "heatmap scoring admission; declines an unread bay, draws no label"),
     ("app/static/app.js", "sendLedAction"): (1, "repairs an old saved state from raw evidence; raw unknown stays unknown"),
     ("app/static/app.js", "smartDiskIdentity"): (2, "SMART cache identity"),
