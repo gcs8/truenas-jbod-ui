@@ -1607,7 +1607,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                 payload = {**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."}
         # The scheduler knows the backups. Without it, the mark in the database still shows a lost History (#2059).
         loss = payload.get("lost_history") or await asyncio.to_thread(known_loss, get_history_store(), get_history_settings())
-        return JSONResponse({**payload, "lost_history": describe(loss) if loss is not None else None})
+        problems = [*(payload.get("problems") or []), *([describe(loss)] if loss is not None else [])]
+        return JSONResponse({**payload, "problems": problems, "lost_history": loss is not None})
 
     @router.post("/api/admin/backups/run")
     async def run_backup(payload: dict[str, Any]) -> JSONResponse:

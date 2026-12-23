@@ -2236,7 +2236,7 @@ test("a lost History is shown until someone decides, and starting over asks firs
   for (const available of [true, false]) {
     lost = text;
     const { elements, library } = mount({ api: fakeApi({
-      "GET /api/admin/backups": () => ({ ...syntheticLibrary(), available, lost_history: lost }),
+      "GET /api/admin/backups": () => ({ ...syntheticLibrary(), available, problems: lost ? [lost] : [], lost_history: Boolean(lost) }),
       "POST /api/admin/history/start-over": ({ options }) => { calls.push(JSON.parse(options.body)); return answer(); },
     }) });
     await library.load();

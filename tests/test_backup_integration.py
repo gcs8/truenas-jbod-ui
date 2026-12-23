@@ -28,6 +28,8 @@ from history_service.backup_archive.cron import CronError, CronSchedule
 from history_service.backup_archive.journal import ChangeJournal
 from history_service.backup_archive.policy import load_backup_policy
 from history_service.backup_archive.transport import LocalDirectoryTarget
+from history_service.config import HistorySettings
+from history_service.store import HistoryStore
 from admin_service import route_support as admin_route_support
 from admin_service import routes as admin_routes
 
@@ -3314,6 +3316,14 @@ class AdminProxyTests(unittest.TestCase):
         from admin_service import main as admin_main
 
         self.admin_main = admin_main
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        # The library also looks at the live History, which must not be the checkout's own or stay cached.
+        history = HistorySettings(sqlite_path=str(Path(folder.name) / "history.db"))
+        self.enterContext(patch.object(admin_routes, "get_history_settings", return_value=history))
+        self.enterContext(patch.object(
+            admin_routes, "get_history_store", return_value=HistoryStore(history.sqlite_path, initialize=False)
+        ))
         admin_route_support.get_backup_scheduler_client.cache_clear()
         self.addCleanup(admin_route_support.get_backup_scheduler_client.cache_clear)
 

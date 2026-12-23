@@ -246,12 +246,12 @@
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
-          if (typeof payload.lost_history === "string" && els.status) {
-            // #2059: shown until someone restores the earlier History or starts over.
-            els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(payload.lost_history) }), " ",
-              button("Start over", { action: "start-over" }));
-          }
-          if (state.data.available && els.status) {
+          if (els.status) {
+            for (const problem of Array.isArray(payload.problems) ? payload.problems : []) {
+              els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(problem) }));
+            }
+            // #2059: the last problem is the lost History. Shown until someone restores it or starts over.
+            if (payload.lost_history === true) els.status.append(" ", button("Start over", { action: "start-over" }));
             // Why older copies stay (#1965). Not a problem, so no problem colour.
             for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
               els.status.append(" ", el("span", { text: scrubText(notice) }));

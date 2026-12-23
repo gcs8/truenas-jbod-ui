@@ -101,7 +101,7 @@
     {"service":"admin","method":"GET","path":"/api/admin/storage-views/live-enclosures","class":"appliance-load","query_classes":{"force":"appliance-load"},"why":"Builds a fresh inventory service per call, so it always reads the appliance.","fingerprint":"123af73410aff3236936be55"},
     {"service":"admin","method":"POST","path":"/api/admin/profiles","class":"forbidden","why":"Saves a custom enclosure profile.","fingerprint":"03e70e17203b305493c277f8"},
     {"service":"admin","method":"DELETE","path":"/api/admin/profiles/{profile_id}","class":"forbidden","why":"Deletes a custom enclosure profile.","fingerprint":"194167257acc3f182fbbd1a7"},
-    {"service":"admin","method":"GET","path":"/api/admin/backups","class":"read","why":"Backup library listing from the scheduler.","fingerprint":"68a25e7359baed90dc50e760"},
+    {"service":"admin","method":"GET","path":"/api/admin/backups","class":"read","why":"Backup library listing from the scheduler.","fingerprint":"b9b2ab357109fd62bd765421"},
     {"service":"admin","method":"POST","path":"/api/admin/backups/run","class":"forbidden","why":"Runs a backup.","fingerprint":"317b03df9dad14cb6cd86f8a"},
     {"service":"admin","method":"GET","path":"/api/admin/backups/policy","class":"read","why":"Backup policy view (secrets reported as present/missing only).","fingerprint":"cfada7f71825ae78c271a9c0"},
     {"service":"admin","method":"PUT","path":"/api/admin/backups/policy","class":"forbidden","why":"Saves the backup policy.","fingerprint":"4ffa15a7dd3bcf583fc5ec80"},

@@ -125,7 +125,7 @@ class LostHistoryTests(unittest.TestCase):
     def pages(self) -> dict[str, bool]:
         """Every place that has to say it, and whether it does."""
         _, library = self.admin("GET", "/api/admin/backups")
-        said = {"Backups page": library["lost_history"], "main health": " ".join(backup_archive_problems(self.archive))}
+        said = {"Backups page": " ".join(library["problems"]), "main health": " ".join(backup_archive_problems(self.archive))}
         if self.db.exists():
             collector = HistoryCollector(self.settings, self.store)
             with patch.multiple(
