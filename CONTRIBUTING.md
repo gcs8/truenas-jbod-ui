@@ -1121,8 +1121,12 @@ fragments. A pull request does not edit `CHANGELOG.md`. The rules:
   `docs` to `documentation`, `test` to `tests`, `ci` to `ci`,
   `refactor`/`chore`/`build` to `internal`, `security` (type or scope) to
   `security`, and a `!` after the type or scope (`feat!:`, `fix(api)!:`) adds
-  `breaking`. Changing the title swaps the type label; `security` and
-  `breaking` are only ever added automatically, so a hand-applied one stays.
+  `breaking`. It runs from `main` on every merge and once an hour, never in the
+  pull request, so a label can take up to an hour. Changing the title swaps the
+  type label. A type label somebody added or removed by hand after the last
+  title change stays as it is; `security` and `breaking` are only ever added
+  automatically, so a hand-applied one stays too. Run the workflow by hand from
+  `main` when a label is needed at once.
   `.github/release.yml` maps those labels to the categories Breaking changes,
   Security, Features, Fixes, Performance, Documentation, Dependencies, and
   Internal. Dependencies precedes Internal so a Dependabot pull request that

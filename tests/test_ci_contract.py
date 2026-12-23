@@ -1296,18 +1296,19 @@ class CIWorkflowContractTests(unittest.TestCase):
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "pr-labels.yml"))
         triggers = workflow.get("on", workflow.get(True, {}))
 
-        self.assertEqual(
-            triggers["pull_request_target"]["types"],
-            ["opened", "edited", "reopened"],
-        )
+        # The Actions policy blocks pull_request_target here (#1915).
+        self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(workflow["jobs"]["label"]["if"], "github.ref == 'refs/heads/main'")
         self.assertEqual(workflow["permissions"], {"pull-requests": "write"})
+        self.assertNotIn("permissions", workflow["jobs"]["label"])
         for job_name, job in workflow["jobs"].items():
             for step in job["steps"]:
                 with self.subTest(job=job_name, step=step.get("name")):
                     self.assertNotIn("uses", step)
                     self.assertNotIn("${{", str(step.get("run", "")))
         label_step = workflow["jobs"]["label"]["steps"][0]
-        self.assertEqual(label_step["env"]["PR_TITLE"], "${{ github.event.pull_request.title }}")
+        self.assertEqual(set(label_step["env"]), {"GH_TOKEN", "GH_REPO"})
         for mapping in (
             "feat) want+=(enhancement)",
             "fix) want+=(bug)",
@@ -1321,7 +1322,7 @@ class CIWorkflowContractTests(unittest.TestCase):
             self.assertIn(mapping, label_step["run"])
         self.assertRegex(
             label_step["run"],
-            r"\*\)\s+echo \"Unknown conventional type.*\n\s+exit 0\n\s+;;",
+            r"\*\) return 0 ;;",
         )
 
     def test_pr_label_workflow_uses_rest_without_graphql_pr_commands(self) -> None:
@@ -1330,10 +1331,10 @@ class CIWorkflowContractTests(unittest.TestCase):
         script = label_step["run"]
 
         self.assertNotIn("gh pr ", script)
-        self.assertIn('gh api "repos/$GH_REPO/issues/$PR_NUMBER/labels?per_page=100"', script)
-        self.assertIn('gh api --method POST "repos/$GH_REPO/issues/$PR_NUMBER/labels"', script)
+        self.assertIn('gh api "repos/$GH_REPO/pulls?state=all&sort=updated&direction=desc&per_page=100"', script)
+        self.assertIn('gh api --method POST "repos/$GH_REPO/issues/$number/labels"', script)
         self.assertIn(
-            'gh api --method DELETE "repos/$GH_REPO/issues/$PR_NUMBER/labels/$label"',
+            'gh api --method DELETE "repos/$GH_REPO/issues/$number/labels/$label"',
             script,
         )
 
@@ -1494,8 +1495,7 @@ class CIRunsOncePerPullRequestTests(unittest.TestCase):
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "pr-labels.yml"))
         triggers = workflow.get("on", workflow.get(True, {}))
 
-        self.assertNotIn("synchronize", triggers["pull_request_target"]["types"])
-        self.assertEqual(triggers["pull_request_target"]["types"], ["opened", "edited", "reopened"])
+        self.assertFalse({"pull_request", "pull_request_target"} & set(triggers))
         self.assertIs(workflow["concurrency"]["cancel-in-progress"], False)
 
     def test_changelog_gate_advises_outside_contributors_instead_of_blocking(self) -> None:
