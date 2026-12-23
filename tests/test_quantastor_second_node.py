@@ -439,6 +439,32 @@ class OneNodeRuleTests(PairCase):
                 self.assertEqual(slot.serial, serial(1))
                 self.assertEqual(pair.service._build_quantastor_preferred_hosts(slot), asked)
 
+    async def test_a_shared_address_that_is_the_only_way_in_has_to_name_the_disk(self) -> None:
+        shared = "192.0.2.30"
+        for identity, hours, message in (
+            (None, 101, ""),  # The fixture's own reply, with the serial number of the disk.
+            ({}, None, "SMART data not used"),
+            ({"serial_number": "SANITIZED-OTHER"}, None, "different disk"),
+        ):
+            with self.subTest(identity=identity):
+                pair = self.pair(extra_hosts=(shared,))
+                ssh = pair.service.system.ssh
+                ssh.host, ssh.extra_hosts, ssh.ha_enabled, ssh.ha_nodes = shared, [], False, []
+                pair.reaches[shared], pair.smart_identity = "node-a", identity
+                for row in pair.rows["storageSystemEnum"]:
+                    row["ipAddresses"] = [shared]
+                for request in ("physicalDiskEnum", "hwDiskEnum"):
+                    pair.rows[request] = [
+                        row for row in pair.rows[request]
+                        if (row["storageSystemId"], row["serialNumber"]) != ("node-b", serial(1))
+                    ]
+                await self.read(pair, "node-a")
+                pair.ssh_log.clear()
+                summary = await pair.service.get_slot_smart_summary(1, selected_enclosure_id="node-a")
+                self.assertEqual(pair.smart_hosts(), [shared])
+                self.assertEqual(summary.power_on_hours, hours)
+                self.assertIn(message, summary.message or "")
+
     async def test_nobody_is_asked_when_only_other_nodes_have_an_address(self) -> None:
         pair = self.pair()
         await self.read(pair)

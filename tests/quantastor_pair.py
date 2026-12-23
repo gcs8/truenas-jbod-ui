@@ -108,6 +108,9 @@ class Pair:
         # Per host: "ok", "down" (SSH refused), "no-ses" (no enclosure device),
         # "page-fails", or "gone" (a device it had no longer answers).
         self.node_state = {HOSTS[node]: "ok" for node in nodes} | {host: "ok" for host in extra_hosts}
+        # The node that each address reaches, and how smartctl names a disk (None: its serial number).
+        self.reaches = {host: node for node, host in HOSTS.items()}
+        self.smart_identity: dict[str, str] | None = None
         self.lit: set[str] = set()
         self.occupied: tuple[int, ...] = (0, 1, 2)
         self.ssh_log: list[tuple[str | None, str]] = []
@@ -180,14 +183,14 @@ class Pair:
         if command == self.service._build_sg_ses_discovery_command():
             return reply("skipped-not-enclosure 3\n" if state in {"no-ses", "gone"} else "/dev/sg5\n")
         if "smartctl" in command:
-            for node, node_host in HOSTS.items():
-                for disk in range(3):
-                    if node_host == host and f"/dev/{device(node, disk)}" in command and " -j " in command:
-                        return reply(json.dumps({
-                            "device": {"protocol": "SCSI"}, "serial_number": serial(disk),
-                            "smart_status": {"passed": True}, "power_on_time": {"hours": 100 + disk},
-                            "temperature": {"current": 30 + disk},
-                        }))
+            for disk in range(3) if host in self.reaches else ():
+                if f"/dev/{device(self.reaches[host], disk)}" in command and " -j " in command:
+                    identity = {"serial_number": serial(disk)} if self.smart_identity is None else self.smart_identity
+                    return reply(json.dumps({
+                        "device": {"protocol": "SCSI"}, **identity,
+                        "smart_status": {"passed": True}, "power_on_time": {"hours": 100 + disk},
+                        "temperature": {"current": 30 + disk},
+                    }))
             return reply(ok=False)
         if "--clear=ident" in command:
             self.lit.discard(host or "")

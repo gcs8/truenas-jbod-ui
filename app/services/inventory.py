@@ -206,10 +206,13 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
-from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
+from app.services.quantastor_smart import (
+    UNPROVEN_DISK, canonical_lun, is_placeholder_lun, quantastor_lun, reply_names_disk, reported_lun, smart_map_lookup,
+    smartctl_serial,
+)
 from app.services.quantastor_placement import merge_ses_candidate, quantastor_bay_claims
 from app.services.quantastor_reads import (
-    NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, note_unread_bays,
+    NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, hosts_to_prove, note_unread_bays,
 )
 from app.services.storage_view_bays import storage_view_history_bay, storage_view_live_bay
 from app.services.parsers import (
@@ -7483,6 +7486,8 @@ class InventoryService(
                     summary.unavailable_reason = smart_failure_reason(ssh_error)
                     if isinstance(ssh_error, SmartSshFailure) and ssh_error.public_message:
                         summary.message = ssh_error.public_message
+                elif ssh_error is UNPROVEN_DISK:
+                    summary.message = ssh_error.public_message
             if self._admit_smart_summary_to_saved_row(
                 slot_view,
                 summary,
@@ -7929,6 +7934,10 @@ class InventoryService(
         host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
         if not host_candidates:
             host_candidates = [None]
+        to_prove = hosts_to_prove(
+            host_candidates, slot_view.raw_status, self._quantastor_node_names(slot_view=slot_view),
+        ) if slot_view and self.system.truenas.platform == "quantastor" else set()
+        unproven: SmartSshFailure | None = None
 
         def parse_primary(result: SSHCommandResult | None) -> SmartSummaryView | None:
             if result is None or result.local_failure is not None or not result.stdout.strip():
@@ -8058,6 +8067,12 @@ class InventoryService(
                         summary = self._merge_missing_smart_fields(summary, nvme_summary)
                     if summary.transport_protocol is None and transport != "unknown":
                         summary.transport_protocol = transport
+                    if target_host in to_prove and not reply_names_disk(slot_view, summary.logical_unit_id, [
+                        smartctl_serial(result.stdout),
+                        smartctl_serial(text_result.stdout, text=True) if text_result is not None else None,
+                    ]):
+                        unproven, skipped_candidate = UNPROVEN_DISK, candidate
+                        continue
                     if summary.available or summary.message != "SMART JSON parsing failed.":
                         if self.system.truenas.platform == "quantastor" and target_host:
                             self._quantastor_preferred_ses_host = target_host
@@ -8076,7 +8091,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error
+        return None, unproven or last_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
@@ -17589,18 +17604,7 @@ class InventoryService(
         summary = SmartSummaryView.model_validate(parsed)
         if slot_view is None:
             return summary
-        serial = None
-        if text:
-            match = re.search(r"^\s*Serial [Nn]umber:\s*(.+)$", payload, re.MULTILINE)
-            serial = normalize_text(match.group(1)) if match else None
-        else:
-            try:
-                raw = json.loads(payload)
-            except (ValueError, RecursionError):
-                # The parser above reports the same payload as unavailable.
-                raw = None
-            if isinstance(raw, dict) and isinstance(raw.get("serial_number"), str):
-                serial = normalize_text(raw.get("serial_number"))
+        serial = smartctl_serial(payload, text=text)
         expected_serial = normalize_text(slot_view.serial)
         if (expected_serial and serial and expected_serial.lower() != serial.lower()) or (
             InventoryService._smart_summary_identity_conflicts(slot_view, summary)

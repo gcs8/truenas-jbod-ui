@@ -165,14 +165,25 @@ def hosts_that_reported(
 ) -> list[str] | None:
     """Leave out each host that may be a node that did not report this disk (#1434).
 
-    A host that fits no node may be any of them. It is still asked while no node
-    that reported the disk has its own address in the settings, because it may
-    then be the only way in. None means that no host is left to ask. Nothing is
-    left out where this read does not say who reported the disk, as in a saved
-    drive view.
+    A host that fits no node, or several, may be the right one. It is still asked
+    while no node that reported the disk has its own address in the settings,
+    because it may then be the only way in; see `hosts_to_prove`. None means that
+    no host is left to ask. Nothing is left out where this read does not say who
+    reported the disk, as in a saved drive view.
     """
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or not hosts:
         return hosts
     ask_unknown = names.nodes <= reported or not configured & reported
-    return [host for host in hosts if (nodes <= reported if (nodes := names.of(host)) else ask_unknown)] or None
+    return [
+        host for host in hosts
+        if ((nodes := names.of(host)) and nodes <= reported) or (ask_unknown and (not nodes or nodes & reported))
+    ] or None
+
+
+def hosts_to_prove(hosts: Iterable[str | None], raw_status: Mapping[str, Any], names: NodeNames) -> set[str | None]:
+    """The hosts that may be a node without this disk, so their reply has to name the disk."""
+    reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
+    if not reported or names.nodes <= reported:
+        return set()
+    return {host for host in hosts if not (nodes := names.of(host or "")) or not nodes <= reported}
