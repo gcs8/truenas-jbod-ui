@@ -205,6 +205,11 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
+      # A push to main repeats checks its pull request passed, and nothing
+      # waits for it. It runs all of them, but holds fewer of the account's
+      # concurrent jobs at a time so pull requests do not queue behind it
+      # (#1191). The browser legs and the mutation tests do the same.
+      max-parallel: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 4 || 8 }}
       matrix:
         python-version: ["3.12", "3.14"]
         # One shard per entry of SHARDS in scripts/run_test_shard.py. The
@@ -1134,8 +1139,8 @@ jobs:
         run: npx playwright test qa/admin-robot.spec.js --workers=1 --retries=0 --reporter=list
 
   # The fixture-only browser specs run as four parallel legs (#1191). Each leg
-  # runs an explicit spec list with one Playwright worker; the lists are
-  # balanced from measured per-spec times on ubuntu-latest (about 9.5 minutes
+  # runs an explicit spec list with two Playwright workers; the lists are
+  # balanced from measured per-spec times on ubuntu-latest (about 9 minutes
   # of serial browser work each). Every fixture spec under qa/ sits on exactly
   # one leg: tests/test_ci_browser_legs.py fails on a spec that is on no leg,
   # on two legs, or on a leg it does not belong to. The required check is the
@@ -1145,8 +1150,8 @@ jobs:
     if: needs.route.outputs.run == 'true'
     runs-on: ubuntu-latest
     # Leg 1 carries the primary UI coverage crawl
-    # (qa/ui-coverage-primary-crawl.spec.js, about 9 minutes, with its own
-    # 16-minute test timeout); keep headroom over that.
+    # (qa/ui-coverage-primary-crawl.spec.js, which has its own 16-minute test
+    # timeout); keep headroom over that.
     timeout-minutes: 25
     # The legs use nothing the source gates produce, so they start beside the
     # unit shards; the required aggregate below enforces both source gates.
@@ -1154,7 +1159,7 @@ jobs:
       - route
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 2 || 4 }}
       matrix:
         include:
           - leg: "1"
@@ -1166,6 +1171,7 @@ jobs:
             smoke: false
             specs: >-
               qa/ui-coverage.spec.js
+              qa/release-contract.spec.js
               qa/admin-robot.spec.js
               qa/ui-scope-safety.spec.js
               qa/connections-clear-selection.spec.js
@@ -1180,12 +1186,11 @@ jobs:
               qa/header-and-disk-path-layout.spec.js
           # Leg 4 also runs the once-only checks: the checked-in demo
           # integrity, the public docs and screenshots, and the current-source
-          # demo smoke with the artifact-aware JavaScript unit suite.
+          # demo smoke with the JavaScript unit tests that read that demo.
           - leg: "4"
             smoke: true
             specs: >-
               qa/admin-draft-target-ownership.spec.js
-              qa/release-contract.spec.js
               qa/offline-snapshot.spec.js
               qa/connections-overflow.spec.js
     env:
@@ -1278,9 +1283,13 @@ jobs:
           python scripts/build_public_demo.py --output "$PUBLIC_DEMO_ARTIFACT" --source-revision "$(git rev-parse HEAD)"
           python scripts/build_current_source_browser_fixture.py --output "$SLOT_FOCUS_ARTIFACT"
           npx playwright test qa/public-demo.spec.js --retries=0
-          # The JS tests that assert generated-demo behaviour skip without an
-          # artifact; run the whole unit suite once more with this build.
-          node --test tests/js/*.test.js
+          # The required `JavaScript syntax and npm lock` check runs the whole
+          # unit suite without a demo build, so the tests that read one skip
+          # there. Run every file that reads one here, where none may skip.
+          mapfile -t demo_tests < <(grep -lE 'current_source_demo|PUBLIC_DEMO_ARTIFACT|SLOT_FOCUS_ARTIFACT' tests/js/*.test.js)
+          test "${#demo_tests[@]}" -gt 0
+          node --test --test-reporter=tap "${demo_tests[@]}" | tee "$fixture_root/demo-tests.tap"
+          grep -Fxq '# skipped 0' "$fixture_root/demo-tests.tap"
           status="$(git status --short)"
           if [ -n "$status" ]; then
             printf '%s\n' "$status"
@@ -1307,7 +1316,7 @@ jobs:
           for spec in "${specs[@]}"; do
             test -f "$spec"
           done
-          npx playwright test "${specs[@]}" --workers=1 --retries=0
+          npx playwright test "${specs[@]}" --workers=2 --retries=0
           status="$(git status --short)"
           if [ -n "$status" ]; then
             printf '%s\n' "$status"
@@ -1395,6 +1404,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      max-parallel: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 2 || 5 }}
       matrix:
         part: ["frontend 1/4", "frontend 2/4", "frontend 3/4", "frontend 4/4", "backend"]
     env:
