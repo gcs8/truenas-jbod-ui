@@ -94,7 +94,8 @@ class RuntimeHealthTests(unittest.TestCase):
                 ):
                     payload = annotate_runtime_versions(service.status_payload(), {})
                     self.assertFalse(payload["available"])
-                    self.assertEqual([c["lifecycle_label"] for c in payload["containers"]], ["Unknown"] * 4)
+                    self.assertEqual([c["lifecycle_label"] for c in payload["containers"]], ["Unknown"] * 3 + ["Not running or not reachable"])
+                    self.assertEqual({c["lifecycle_state"] for c in payload["containers"]}, {"unknown"})
                     self.assertNotIn("stopped", json.dumps(payload).lower())
                     self.assertNotIn("private path", json.dumps(payload))
 

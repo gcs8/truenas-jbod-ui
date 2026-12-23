@@ -142,7 +142,7 @@ def admin_request_id() -> str:
 
 
 def admin_error_response(
-    detail: str,
+    detail: str | list[dict[str, Any]],
     status_code: int,
     *,
     headers: dict[str, str] | None = None,
@@ -790,6 +790,8 @@ def project_runtime_observation(runtime_payload: dict[str, Any] | None) -> dict[
     metadata = {}
     if mode in ("docker", "kubernetes", "unknown"):
         metadata["mode"] = mode
+    if "can_pause_writers" in payload:
+        metadata["can_pause_writers"] = payload["can_pause_writers"]
     if mode == "kubernetes":
         pod = payload.get("pod") or {}
         metadata["pod"] = {key: pod[key] for key in ("name", "namespace", "node") if pod.get(key)}
@@ -1081,7 +1083,7 @@ async def enrich_quantastor_nodes_from_ssh(
     raw_data: Any,
     nodes: list[dict[str, Any]],
     *,
-    known_hosts_path: str | None = None,
+    trust_file: Callable[[str], str | None] = lambda _host: None,
 ) -> dict[str, Any]:
     missing_hosts = [node for node in nodes if not normalize_text(node.get("host"))]
     if not missing_hosts:
@@ -1119,6 +1121,11 @@ async def enrich_quantastor_nodes_from_ssh(
     command, stdin_data = build_quantastor_network_port_list_invocation(payload)
     failures: list[str] = []
     for seed_host in seed_hosts:
+        try:
+            known_hosts_path = trust_file(seed_host)
+        except HTTPException as exc:
+            failures.append(f"{seed_host}: {exc.detail}")
+            continue
         ssh_config = SSHConfig(
             enabled=True,
             host=seed_host,

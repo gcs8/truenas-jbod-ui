@@ -40,7 +40,7 @@ def recovery_command(arguments: str, *, admin: bool = False) -> str:
     """Describe an offline check with the volumes needed for its role."""
     if kubernetes_runtime():
         role = "Admin mounts and APP_SERVICE_ROLE=admin" if admin else "History mounts"
-        return f"with all writers stopped, use a one-off Kubernetes Job with the {role} to run python {arguments}"
+        return f"a one-off Kubernetes Job with the {role}, started while all writers are stopped, that runs python {arguments}"
     if admin:
         return f"docker compose run --rm --no-deps -e APP_SERVICE_ROLE=admin --entrypoint python enclosure-admin {arguments}"
     return f"docker compose run --rm --entrypoint python enclosure-history {arguments}"

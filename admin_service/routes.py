@@ -91,7 +91,6 @@ from app import __version__
 from app.config import (
     Settings,
     TrueNASConfig,
-    known_hosts_path_for_target,
     restart_only_changes,
     save_runtime_behavior_overrides,
 )
@@ -220,7 +219,9 @@ class HistorySummaryScans:
         return entry.task.result(), 0
 
 
-def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -> tuple[str, str | None]:
+def bootstrap_ssh_target(
+    settings: Settings, host: str, system_id: str | None, new_system: bool = False,
+) -> tuple[str, str | None]:
     """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
     name = normalize_ssh_host(host)
     targets = [system.ssh for system in settings.systems if system_id is None or system.id == system_id]
@@ -236,13 +237,22 @@ def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -
     if system_id is not None:
         ssh = targets[0]
         return spelling(ssh) or host, ssh.known_hosts_path
-    # A draft (or older client) may omit the ID. Don't guess between trust files.
+    if new_system:
+        # Saving gives it the shared file. Never read or change another system's own file.
+        return spelling(settings.ssh) or host, settings.ssh.known_hosts_path
+    # An older client may omit the ID. Don't guess between trust files.
     matches = [(saved, ssh.known_hosts_path) for ssh in targets if (saved := spelling(ssh))]
     if len({path for _, path in matches}) > 1:
         raise HTTPException(status_code=409, detail=(
             "Save this system first. If it already exists, select the saved system before checking SSH trust."
         ))
     return matches[0] if matches else (spelling(settings.ssh) or host, settings.ssh.known_hosts_path)
+
+
+def setup_trust_file(settings: Settings, host: str, system_id: str | None, new_system: bool) -> str | None:
+    """The trust file for a setup step that also runs before the system is saved (#1848)."""
+    saved = system_id if any(system.id == system_id for system in settings.systems) else None
+    return bootstrap_ssh_target(settings, host, saved, new_system and saved is None)[1]
 
 
 async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
@@ -644,18 +654,28 @@ def build_router(admin_settings: Any) -> APIRouter:
                 maintenance_service = get_maintenance_service()
 
                 def admitted_import() -> Any:
-                    def consume_admission(archive_digest: str, observed_mode: str) -> None:
+                    checked_digest = ""
+
+                    def use_receipt(*, check_only: bool = False) -> None:
+                        receipt_store.consume_digest(
+                            receipt,
+                            checked_digest,
+                            expected_encryption_mode=expected_mode,
+                            admission=admission,
+                            now=admission_started_at,
+                            check_only=check_only,
+                        )
+
+                    # Check the receipt before anything stops, but use it up only
+                    # when data is about to change: a refusal keeps it (#1861).
+                    def check_admission(archive_digest: str, observed_mode: str) -> None:
+                        nonlocal checked_digest
                         if observed_mode != expected_mode:
                             raise ValueError(
                                 "Backup inspection receipt encryption mode does not match the import mode."
                             )
-                        receipt_store.consume_digest(
-                            receipt,
-                            archive_digest,
-                            expected_encryption_mode=expected_mode,
-                            admission=admission,
-                            now=admission_started_at,
-                        )
+                        checked_digest = archive_digest
+                        use_receipt(check_only=True)
 
                     return maintenance_service.import_bundle_from_file(
                         archive_path,
@@ -664,7 +684,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                         stop_services=stop_services,
                         restart_services=restart_services,
                         confirm_unpaused=confirm_unpaused,
-                        admission_callback=consume_admission,
+                        admission_callback=check_admission,
+                        starting_callback=use_receipt,
                     )
 
                 try:
@@ -829,11 +850,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             result = await asyncio.to_thread(
                 service.install_package,
                 payload,
-                known_hosts_path=known_hosts_path_for_target(
-                    settings,
-                    system_id=payload.system_id,
-                    target_host=payload.host,
-                ),
+                known_hosts_path=setup_trust_file(settings, payload.host, payload.system_id, payload.new_system),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -990,11 +1007,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             payload,
             raw_data,
             nodes,
-            known_hosts_path=known_hosts_path_for_target(
-                settings,
-                system_id=payload.system_id,
-                target_host=payload.ssh_host,
-            ),
+            trust_file=lambda host: setup_trust_file(settings, host, payload.system_id, payload.new_system),
         )
         return JSONResponse({"ok": True, "nodes": nodes, "host_discovery": host_discovery})
 
@@ -1334,7 +1347,7 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
-        host, path = bootstrap_ssh_target(settings, payload.host, payload.system_id)
+        host, path = bootstrap_ssh_target(settings, payload.host, payload.system_id, payload.new_system)
         payload = payload.model_copy(update={"host": host})
         bootstrap_service = ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:

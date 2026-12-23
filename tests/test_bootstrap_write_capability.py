@@ -57,7 +57,8 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
 
         host = "shared.example.test"
         first, second = (Path(self.root) / name for name in ("first", "second"))
-        settings = Settings(config_file=self.config, systems=[
+        shared = Path(self.root) / "shared"
+        settings = Settings(config_file=self.config, ssh=SSHConfig(known_hosts_path=str(shared)), systems=[
             SystemConfig(id=name, ssh=SSHConfig(host=host, known_hosts_path=str(path)))
             for name, path in (("a", first), ("b", second))
         ])
@@ -98,6 +99,17 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                     status, error = await post("ssh-keys/trust-host", system_id=system_id, **trust)
                     self.assertEqual(status, 409)
                     self.assertIn("saved system", error["detail"])
+            self.assertFalse(first.exists())
+            # A system that isn't saved yet gets the shared file, so its setup must
+            # neither read nor change the files of the saved ones (#2077).
+            before = projected.read_bytes()
+            draft = dict(system_id=None, new_system=True)
+            _, report = await post("system-setup/preflight", platform="linux", bootstrap_user="root",
+                                   bootstrap_password="fixture", service_public_key=SYNTHETIC_PUBLIC_KEY, **draft)
+            self.assertIsNone(report["results"][0]["previous_fingerprint"])
+            self.assertEqual((await post("ssh-keys/trust-host", **draft, **trust))[0], 200)
+            self.assertTrue(paramiko.HostKeys(str(shared)).check(host, key))
+            self.assertEqual(projected.read_bytes(), before)
             self.assertFalse(first.exists())
 
     async def capability(self, service):

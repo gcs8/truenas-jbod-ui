@@ -1252,8 +1252,6 @@ class SystemSetupRequest(BaseModel):
         "api_key",
         "api_user",
         "enclosure_filter",
-        "tls_ca_bundle_path",
-        "tls_server_name",
         "ssh_host",
         "ssh_user",
         "ssh_key_path",
@@ -1266,6 +1264,12 @@ class SystemSetupRequest(BaseModel):
     @classmethod
     def sanitize_text_fields(cls, value: str | None) -> str | None:
         return trim_optional_text(value, max_length=1024)
+
+    @field_validator("tls_ca_bundle_path", "tls_server_name")
+    @classmethod
+    def sanitize_tls_fields(cls, value: str | None) -> str | None:
+        # None keeps the saved value; an empty string clears it (#2077).
+        return None if value is None else trim_optional_text(value, max_length=1024) or ""
 
     @field_validator("api_password", "ssh_password", "ssh_sudo_password", "bmc_password")
     @classmethod
@@ -1447,6 +1451,8 @@ class TLSRemoteCertificateTrustRequest(BaseModel):
 
 class QuantastorNodeDiscoveryRequest(BaseModel):
     system_id: str | None = None
+    # True for a system that isn't saved yet: it uses the shared SSH trust file.
+    new_system: bool = False
     truenas_host: str
     api_user: str
     api_password: str
@@ -1509,6 +1515,8 @@ class SSHHostKeyTrustRequest(BaseModel, extra="forbid"):
     target_host: str = Field(alias="host", min_length=1, max_length=255)
     port: int = Field(strict=True, ge=1, le=65535)
     system_id: str | None = Field(default=None, max_length=128)
+    # True for a system that isn't saved yet: it uses the shared SSH trust file.
+    new_system: bool = False
     action: Literal["trust", "replace"]
     fingerprint: str = Field(pattern=r"^SHA256:[a-zA-Z0-9+/]{43}$")
     previous_fingerprint: str | None = Field(default=None, pattern=r"^SHA256:[a-zA-Z0-9+/]{43}$")
@@ -1539,6 +1547,8 @@ class SSHKeyGenerateRequest(BaseModel):
 class SystemSetupBootstrapRequest(BaseModel):
     # Trust follows the saved system, not the optional source of sudo commands.
     system_id: str | None = Field(default=None, max_length=128)
+    # True for a system that isn't saved yet: it uses the shared SSH trust file.
+    new_system: bool = False
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
     host: str
     port: int = 22
@@ -1631,6 +1641,8 @@ class SystemSetupBootstrapRequest(BaseModel):
 
 class ESXiHostPrepInstallRequest(BaseModel):
     system_id: str | None = None
+    # True for a system that isn't saved yet: it uses the shared SSH trust file.
+    new_system: bool = False
     host: str
     port: int = 22
     user: str

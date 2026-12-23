@@ -3047,7 +3047,7 @@ class UpgradeScenarioContractTests(unittest.TestCase):
             with mock.patch.object(smoke, "clean_host_post", side_effect=post):
                 smoke.clean_host_import(archive, "synthetic recovery input")
             self.assertEqual(len(calls), 2)
-            self.assertIn("stop_services=true&restart_services=false", calls[1][0])
+            self.assertIn("stop_services=false&restart_services=false&confirm_unpaused=true", calls[1][0])
             self.assertEqual(calls[1][2]["X-Backup-Inspection-Receipt"], "single-use")
             self.assertEqual(calls[1][2]["X-Backup-Expected-Encryption"], "encrypted")
             self.assertEqual(calls[0][1], calls[1][1])

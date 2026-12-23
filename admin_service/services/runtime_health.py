@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import socket
 import threading
 import time
 from contextlib import closing
@@ -118,12 +119,28 @@ def _probe(url: str, timeout: float) -> dict[str, Any]:
     return result
 
 
+def port_answers(url: str, timeout: float) -> bool:
+    """Whether anything accepts a connection there. A hung service still does."""
+    try:
+        endpoint = urlsplit(url.strip())
+        if not endpoint.hostname:
+            return False
+        port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+        with socket.create_connection((endpoint.hostname, port), timeout=timeout):
+            return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
 def _probe_scheduler(deadline: float) -> dict[str, Any]:
     started = time.monotonic()
     try:
         response = BackupSchedulerClient().request("GET", "/internal/healthz", deadline=deadline)
     except (SchedulerUnavailableError, RecursionError):
-        return {"status_text": "Could not verify the backup scheduler over its socket."}
+        return {
+            "label": "Not running or not reachable",
+            "status_text": "Could not verify the backup scheduler over its socket.",
+        }
     result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
     if response.status == 200 and isinstance(response.payload, dict) and response.payload.get("status") == "ok":
         result.update(status="up", status_text="Health check passed.")
@@ -183,7 +200,7 @@ def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[s
         status = observation.get("status", "unknown")
         cards.append({
             "key": key, "label": meta["label"], "description": meta["description"],
-            "status": status, "lifecycle_state": status, "lifecycle_label": status.title(),
+            "status": status, "lifecycle_state": status, "lifecycle_label": observation.get("label") or status.title(),
             "status_text": observation.get("status_text", "Could not verify service health."),
             "running": None, "running_version": observation.get("running_version"),
             "response_ms": observation.get("response_ms"),

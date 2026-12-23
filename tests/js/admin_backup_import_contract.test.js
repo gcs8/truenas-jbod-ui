@@ -378,7 +378,14 @@ for (const runtime of [
 }
 
 test("admin.js treats any unavailable runtime as unpaused restore and never hides restore controls", () => {
-  assert.match(SOURCE, /get restoreWithoutDocker\(\)\s*\{\s*return !this\.runtime\?\.available;\s*\}/);
+  const getter = SOURCE.match(/get restoreWithoutDocker\(\)\s*\{([^}]*)\}/)[1];
+  const unpaused = (runtime) => new Function(getter).call({ runtime });
+  assert.equal(unpaused(undefined), true);
+  assert.equal(unpaused({ available: false }), true);
+  assert.equal(unpaused({ available: true }), false);
+  assert.equal(unpaused({ available: true, can_pause_writers: true }), false);
+  // Docker answers, but neither the main UI nor History is there under its known name (#1861).
+  assert.equal(unpaused({ available: true, can_pause_writers: false }), true);
   assert.doesNotMatch(SOURCE, /restoreUnavailable/);
   assert.doesNotMatch(TEMPLATE, /backup-import-controls|backup-import-unavailable/);
   assert.match(TEMPLATE, /id="backup-import-note"/);

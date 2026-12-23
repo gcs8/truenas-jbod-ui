@@ -1537,7 +1537,8 @@ def clean_host_import(archive: Path, passphrase: str) -> None:
            and set(inspection.get("selected_groups", [])) == set(CLEAN_HOST_GROUPS)
            and set(inspection.get("present_groups", [])) == set(CLEAN_HOST_GROUPS)
            and inspection.get("absent_groups") == [], "clean-host encrypted inspection is incomplete")
-    result = clean_host_post("/api/admin/backup/import?stop_services=true&restart_services=false", body, {
+    # Only Admin runs on the clean host, so there is nothing it could pause.
+    result = clean_host_post("/api/admin/backup/import?stop_services=false&restart_services=false&confirm_unpaused=true", body, {
         **headers, "X-Backup-Expected-Encryption": "encrypted",
         "X-Backup-Inspection-Receipt": inspection["inspection_receipt"],
     })
