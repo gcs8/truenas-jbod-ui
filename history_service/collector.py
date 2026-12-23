@@ -483,7 +483,7 @@ class HistoryCollector:
             enumerate_kwargs["cached_root_only"] = True
         self._scope_enumeration_complete = True
         root_only = bool(enumerate_kwargs.get("cached_root_only"))
-        reading = self._failed_disks.begin_pass(full=(collect_fast or collect_slow) and not root_only)
+        reading = self._failed_disks.begin_pass(observed_at, full=(collect_fast or collect_slow) and not root_only)
         self._enter_failure_stage("inventory_read")
         scopes = await self._enumerate_scopes(**enumerate_kwargs)
         self._enter_failure_stage("scope_enumeration")
@@ -560,7 +560,7 @@ class HistoryCollector:
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
             self._record_slot_changes(slot_records, observed_at)
-            reading.add_bays(scope, slot_records)
+            reading.add_bays(slot_records)
             self._record_collection_stage(
                 "db.slot_state",
                 time.perf_counter() - slot_state_started,
@@ -676,7 +676,7 @@ class HistoryCollector:
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.
                     summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}
-                reading.add_smart(record, summary, observed_at)
+                reading.add_smart(record, summary)
                 evidence_key = self._smart_evidence_disk_key(record)
                 if self._smart_summary_has_failure_health_evidence(summary):
                     smart_failure_health_observed.add(evidence_key)
