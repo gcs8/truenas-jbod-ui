@@ -124,6 +124,10 @@ def quiesced_import(
     )
 
 
+# Without it a restore asks the default addresses of UI and History.
+nothing_answers = patch("admin_service.services.runtime_control.port_answers", new=lambda *_: False)
+
+
 class MaintenanceQuiesceTests(unittest.TestCase):
     def test_empty_target_list_still_serializes_maintenance(self) -> None:
         entered = threading.Event()
@@ -284,6 +288,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
 
         self.assertIs(observed.get("writable"), True)
 
+    @nothing_answers
     def test_restore_rechecks_inventory_after_stop_and_recovers_on_ambiguous_state(self):
         runtime = DockerRuntimeService(AdminSettings())
         ui = runtime.settings.container_ui_name
@@ -309,6 +314,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     backup.import_bundle_from_file.assert_not_called()
                     start.assert_called_once_with("ui")
 
+    @nothing_answers
     def test_restore_without_docker_requires_confirmation_and_keeps_docker_strict(self):
         runtime = DockerRuntimeService(AdminSettings(docker_socket_path="/nonexistent/docker.sock"))
         ui = runtime.settings.container_ui_name
@@ -361,6 +367,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
                 backup.import_bundle_from_file.assert_not_called()
 
+    @nothing_answers
     def test_restore_stops_restarting_ui_and_ignores_missing_ui_container(self):
         runtime = DockerRuntimeService(AdminSettings())
         ui = runtime.settings.container_ui_name
@@ -544,6 +551,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already used"):
                 restore()
 
+    @nothing_answers
     def test_dead_or_removing_containers_count_as_stopped_for_a_restore(self):
         runtime = DockerRuntimeService(AdminSettings())
         backup = MagicMock()
@@ -675,6 +683,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     self.assertEqual(left, [])
                     self.assertEqual(_metric_rows(live)[0][0], late if hold_early else before_import)
 
+    @nothing_answers
     def test_restore_requires_stopped_writers_even_without_automatic_pause(self):
         import asyncio
         from types import SimpleNamespace

@@ -149,6 +149,10 @@ class AdminManagedConfigTests(unittest.TestCase):
         })
         environment.start()
         self.addCleanup(environment.stop)
+        # The page asks UI and History for their health.
+        health = patch("admin_service.services.runtime_health._probe", return_value={"status_text": "Not reachable."})
+        health.start()
+        self.addCleanup(health.stop)
         self.addCleanup(app_config.get_settings.cache_clear)
 
     def make_app(self, **settings: Any):
