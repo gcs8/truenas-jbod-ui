@@ -529,7 +529,7 @@ def restore_configuration_folders(settings: Settings | None = None) -> tuple[Pat
     config_path = Path(
         settings.config_file
         if settings is not None
-        else os.getenv("APP_CONFIG_PATH", Settings().config_file)
+        else os.getenv("APP_CONFIG_PATH") or Settings().config_file
     )
     candidates: list[Path] = []
     if settings is not None:

@@ -111,6 +111,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_debug_bundle_identifiers",
         "test_dev_check",
         "test_disk_retention_accounting",
+        "test_env_settings",
         "test_heap_probe",
         "test_history_backup_coupling",
         "test_history_config_contract",
