@@ -62,6 +62,7 @@ from app.models.domain import (
     SystemLocatorRequest,
     SystemLocatorStatusView,
 )
+from app.error_replies import error_reply
 from app.metrics import observe_led_retired_generation_filter_saturation
 from app.perf import (
     add_perf_metadata,
@@ -195,10 +196,8 @@ def live_write_policy(request: Request) -> dict[str, Any]:
 
 
 def _history_read_busy_response() -> JSONResponse:
-    return JSONResponse(
-        {"detail": HISTORY_READ_BUSY_DETAIL},
-        status_code=503,
-        headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)},
+    return error_reply(
+        HISTORY_READ_BUSY_DETAIL, 503, headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)}
     )
 
 
