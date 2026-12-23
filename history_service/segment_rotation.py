@@ -1248,6 +1248,7 @@ def recover_pending_rotation(
     apply: bool = False,
 ) -> dict[str, Any]:
     with history_write_lock(source, blocking=False):
+        settled = restore_marker.journal_id(source)
         try:
             receipt = _recover_pending_rotation_locked(
                 source=source,
@@ -1267,7 +1268,12 @@ def recover_pending_rotation(
     if receipt.get("recovery_state") == CONFIGURATION_RECOVERY_INCOMPLETE:
         return receipt
     if apply and receipt.get("recovery_state") in {"candidate-finalized", "prior-generation-restored"}:
-        restore_marker.recovered(source, undone=receipt["recovery_state"] == "prior-generation-restored")
+        from history_service.system_backup import restore_configuration_folders
+
+        restore_marker.recovered(
+            source, settled, undone=receipt["recovery_state"] == "prior-generation-restored",
+            trusted=restore_configuration_folders(),
+        )
     if os.environ.get("APP_SERVICE_ROLE", "").strip() != "admin":
         # Only the admin service mounts the configuration volume, and an older
         # Compose file sets no role, so any other role (or none) must not read

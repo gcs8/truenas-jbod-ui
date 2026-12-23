@@ -531,7 +531,7 @@ def interrupted_restore_reason() -> str | None:
     if interrupted := restore_marker.notice("history", _configured_history_directory()):
         return interrupted
     if str(startup_failure_reason).startswith(restore_marker.SUMMARY):
-        return "The interrupted restore is repaired. Restart History."
+        return restore_marker.REPAIRED
     return None
 
 

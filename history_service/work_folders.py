@@ -112,7 +112,10 @@ def discard(path: Path) -> bool:
     try:
         if not (locked and path.name.endswith(_SUFFIX)) and time.time() - metadata.st_mtime < UNLOCKED_KEEP_SECONDS:
             return False
-        os.chmod(path, 0o700)  # The admitted copy of an upload is read-only.
+        if not _is_open_folder(path, descriptor):
+            return False
+        for folder, _, _ in os.walk(path):
+            os.chmod(folder, 0o700)  # The admitted copy of an upload is read-only.
         shutil.rmtree(path)
         return True
     except OSError as error:

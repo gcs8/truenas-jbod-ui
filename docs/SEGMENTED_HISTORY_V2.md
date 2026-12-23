@@ -928,6 +928,9 @@ an installation that kept an older Compose file with no role entries. Add
 `--apply` only after reviewing the reported state. A history-only restore keeps
 the version 1 journal and the history-container command unchanged; only a
 recovery run through the admin service also checks the configuration folders.
+Use the admin service also for a history-only restore that Admin or the main
+page still calls interrupted: only it can remove the note next to `config.yaml`
+(#1967).
 
 Clean up restore records left after an interrupted restore. A crash after the
 restore, or its recovery, removed the journal and before it removed the folder

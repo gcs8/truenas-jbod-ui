@@ -9,6 +9,10 @@ marker without one means that the restore never finished.
 A segmented restore also has its own journal and recovery command. While that
 journal exists, only the command can repair the mix; otherwise restoring the
 backup again does.
+
+On a file system without locks a running restore can't be told from an
+interrupted one: it is reported as interrupted until it ends, and a second
+Admin is not kept from restoring at the same time.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from history_service import restore_remainders, work_folders
+from history_service.config import get_history_settings
 from history_service.segment_catalog import activation_pending_path, path_entry_exists
 from history_service.startup import recovery_command
 
@@ -44,10 +49,20 @@ logger = logging.getLogger(__name__)
 
 NAME = ".truenas-jbod-ui-restore-interrupted"
 SUMMARY = "A restore was interrupted"
+REPAIRED = "The interrupted restore is repaired. Restart History."
 MAX_BYTES = 1024 * 1024
 MAX_LISTED_FILES = 12
 _ID = re.compile(r"[0-9a-f]{32}")
 _held: dict[Path, int] = {}
+
+
+class RestoreRunning(ValueError):
+    """Another process holds the marker, so its restore has not ended."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Another restore is still running. Wait until it has finished, then try again. Nothing was changed."
+        )
 
 
 @dataclass(frozen=True)
@@ -98,6 +113,13 @@ def _open(path: Path) -> int:
                    | getattr(os, "O_CLOEXEC", 0))
 
 
+def _load(descriptor: int) -> Any:
+    content = bytearray()
+    while len(content) <= MAX_BYTES and (chunk := os.read(descriptor, MAX_BYTES + 1 - len(content))):
+        content += chunk
+    return json.loads(content[:MAX_BYTES])
+
+
 def _is_running(path: Path, descriptor: int) -> bool:
     if path in _held:
         return True
@@ -115,9 +137,17 @@ def _is_running(path: Path, descriptor: int) -> bool:
 def read(folder: Path) -> tuple[Attempt, ...] | None:
     """The interrupted restores the marker in ``folder`` lists, oldest first.
 
-    None without a marker, or while its restore still runs. The name alone
-    counts, so an unreadable marker gives an empty tuple.
+    None without a marker, or while its restore still runs: that is no alarm.
+    The name alone counts, so an unreadable marker gives an empty tuple.
     """
+    try:
+        return _examine(folder)
+    except RestoreRunning:
+        return None
+
+
+def _examine(folder: Path) -> tuple[Attempt, ...] | None:
+    """Like ``read``, but raises ``RestoreRunning`` while the restore runs."""
     path = Path(os.path.abspath(folder)) / NAME
     try:
         descriptor = _open(path)
@@ -127,11 +157,10 @@ def read(folder: Path) -> tuple[Attempt, ...] | None:
         return None if error.errno == errno.ENOTDIR else ()
     try:
         if _is_running(path, descriptor):
-            return None
-        content = bytearray()
-        while len(content) <= MAX_BYTES and (chunk := os.read(descriptor, MAX_BYTES + 1 - len(content))):
-            content += chunk
-        return tuple(Attempt.parse(item) for item in json.loads(content[:MAX_BYTES])["attempts"])
+            raise RestoreRunning
+        return tuple(Attempt.parse(item) for item in _load(descriptor)["attempts"])
+    except RestoreRunning:
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         logger.warning("The restore marker %s cannot be read.", path)
         return ()
@@ -165,47 +194,63 @@ def earlier_files(attempts: Iterable[Attempt]) -> list[Path]:
     return [path for paths in kept.values() for path in paths]
 
 
-def _steps(attempts: Sequence[Attempt], role: Literal["admin", "ui", "history"]) -> str:
-    last = attempts[-1] if attempts else None
-    if last is not None and last.segments is not None and last.history in last.targets:
-        if role == "ui":
-            return "Open Admin and follow the steps it shows."
-        if path_entry_exists(activation_pending_path(last.history)):
-            command = recovery_command(
-                f"scripts/rotate_segmented_history.py --source {shlex.quote(str(last.history))} "
-                f"--segments-dir {shlex.quote(str(last.segments))} --recover --apply", admin=True,
-            )
-            return f"Stop the main UI and History, then finish or undo it: {command}. Then start both again."
-    if role == "admin":
-        return "Restore the same backup again."
-    return "Open Admin and restore the same backup again." + (" Then restart History." if role == "history" else "")
+def recovery_steps(history: Path, segments: Path | None) -> str | None:
+    """What works while a segmented journal exists: a new restore would be refused."""
+    if not path_entry_exists(activation_pending_path(history)):
+        return None
+    folder = shlex.quote(str(segments)) if segments else "<the segments folder>"
+    command = recovery_command(
+        f"scripts/rotate_segmented_history.py --source {shlex.quote(str(history))} "
+        f"--segments-dir {folder} --recover --apply", admin=True,
+    )
+    return ("Admin can't repair this by itself. Stop the main UI and History, then finish or undo it on the server: "
+            f"{command}. Then start both again.")
 
 
-def describe(attempts: Sequence[Attempt], role: Literal["admin", "ui", "history"]) -> str:
+def describe(
+    attempts: Sequence[Attempt], role: Literal["admin", "ui", "history"],
+    history: Path | None = None, segments: Path | None = None,
+) -> str:
+    if role == "ui":
+        steps = "Open Admin and follow the steps it shows."  # Only Admin sees History's journal.
+    else:
+        steps = (recovery_steps(history, segments) if history else None) or (
+            "Restore the same backup again." if role == "admin" else "Open Admin and restore the same backup again."
+        )
     when = f" ({attempts[0].started_at})" if attempts else ""
     kept = earlier_files(attempts)
     listed = ", ".join(map(str, kept[:MAX_LISTED_FILES]))
     if len(kept) > MAX_LISTED_FILES:
         listed += f" and {len(kept) - MAX_LISTED_FILES} more"
-    if role == "admin":
-        files = f"Earlier files are kept until then: {listed}." if kept else "No earlier file had been set aside."
-    else:
+    if role != "admin":
         files = f"Earlier files are kept: {listed}. Admin lists all of them." if kept else "Admin lists the earlier files."
-    return (f"{SUMMARY}{when}. Settings and history can be a mix of old and new. "
-            f"{_steps(attempts, role)} {files}")
+    elif kept:
+        files = f"Earlier files are kept until then: {listed}."
+    else:
+        files = "No earlier file had been set aside." if attempts else "Which earlier files were kept is not known."
+    return f"{SUMMARY}{when}. Settings and history can be a mix of old and new. {steps} {files}"
 
 
 def notice(role: Literal["admin", "ui", "history"], *folders: Path) -> str | None:
     """What to tell a person, or None if no restore was interrupted."""
     found = [attempts for folder in folders if (attempts := read(folder)) is not None]
-    return describe(max(found, key=len), role) if found else None
+    if not found:
+        return None
+    attempts = max(found, key=len)
+    if role == "ui":
+        return describe(attempts, role)
+    # The configured paths, not the marker's: that can be damaged or about something else.
+    settings = get_history_settings()
+    catalog = settings.segment_catalog_path
+    return describe(attempts, role, Path(settings.sqlite_path), Path(catalog).parent if catalog else None)
 
 
 def page(text: str) -> str:
-    """The notice on its own, for a page that cannot show more."""
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Restore interrupted</title></head>"
+    """The reason on its own, for a page that cannot show more."""
+    title = "Restore interrupted" if text.startswith((SUMMARY, REPAIRED)) else "History is not available"
+    return (f"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title></head>"
             "<body style=\"font:16px/1.5 sans-serif;max-width:48rem;margin:3rem auto;padding:0 1rem;"
-            f"overflow-wrap:anywhere\"><h1>Restore interrupted</h1><p>{html.escape(text)}</p></body></html>")
+            f"overflow-wrap:anywhere\"><h1>{title}</h1><p>{html.escape(text)}</p></body></html>")
 
 
 def config_folder() -> Path:
@@ -218,31 +263,75 @@ def remove_abandoned_work_folders(*folders: Path) -> int:
     """At start-up: remove leftover work folders, except those a marker names."""
     found = [attempts for folder in folders if (attempts := read(folder)) is not None]
     keep = {attempt.work_folder for attempts in found for attempt in attempts}
+    for folder in folders:
+        if path_entry_exists(folder / f"{NAME}.new"):  # Of a restore killed before it had a marker.
+            with suppress(OSError, RestoreRunning):
+                _drop_claim(folder, _claim(folder))
     return work_folders.remove_abandoned(None if () in found else keep)
 
 
-def _write(folder: Path, attempts: Sequence[Attempt]) -> int:
-    """Put the marker in place. Whoever keeps the returned descriptor open is still restoring."""
-    path = folder / NAME
-    temporary = folder / f"{NAME}.new"
-    temporary.unlink(missing_ok=True)
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o644)
+def _is_same_file(path: Path, descriptor: int) -> bool:
+    with suppress(OSError):
+        return os.path.samestat(path.lstat(), os.fstat(descriptor))
+    return False
+
+
+def _claim(folder: Path, *, wait: bool = False) -> int:
+    """Open and lock the file that becomes the marker, so that no other restore can start.
+
+    The lock moves with the file: whoever keeps the descriptor open is still restoring.
+    """
+    path = folder / f"{NAME}.new"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for _ in range(100):
+        try:
+            descriptor = os.open(path, flags | getattr(os, "O_CLOEXEC", 0), 0o644)
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+                except BlockingIOError:
+                    raise RestoreRunning from None
+                except OSError:
+                    pass  # No locks here.
+            if _is_same_file(path, descriptor):
+                metadata = os.fstat(descriptor)
+                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+                    return descriptor
+                path.unlink()  # Not ours. Never write into it.
+        except BaseException:
+            os.close(descriptor)
+            raise
+        os.close(descriptor)
+    raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), str(path))
+
+
+def _drop_claim(folder: Path, descriptor: int) -> None:
+    path = folder / f"{NAME}.new"
+    if _is_same_file(path, descriptor):
+        with suppress(OSError):
+            path.unlink()
+    os.close(descriptor)
+
+
+def _write(folder: Path, descriptor: int, attempts: Sequence[Attempt]) -> None:
+    """Fill the claimed file and give it the marker's name."""
     try:
-        os.chmod(temporary, 0o644)  # The main UI and History can run as another user.
-        if fcntl is not None:
-            with suppress(OSError):
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.fchmod(descriptor, 0o644)  # The main UI and History can run as another user.
+        os.ftruncate(descriptor, 0)
         content = memoryview(json.dumps({"attempts": [attempt.payload() for attempt in attempts]}).encode())
         while content:
             content = content[os.write(descriptor, content):]
         os.fsync(descriptor)
-        os.replace(temporary, path)
+        os.replace(folder / f"{NAME}.new", folder / NAME)
     except BaseException:
-        os.close(descriptor)
-        temporary.unlink(missing_ok=True)
+        _drop_claim(folder, descriptor)
         raise
-    _fsync_directory(folder)
-    return descriptor
 
 
 def _separate(kept: Path, target: Path) -> None:
@@ -294,34 +383,54 @@ def _remove_named(
                 logger.warning("Could not remove %s, left by an interrupted restore: %s", path, error)
 
 
-def recovered(history: Path, *, undone: bool) -> None:
-    """The recovery command settled what its records name. Remove the copies they did not name yet.
+def journal_id(history: Path) -> str | None:
+    """The restore a segmented journal belongs to, if it can be read."""
+    with suppress(OSError, ValueError, AttributeError):
+        descriptor = _open(activation_pending_path(history))
+        try:
+            return _load(descriptor).get("transaction_id")
+        finally:
+            os.close(descriptor)
+    return None
 
-    If it undid the last restore, a mix that an earlier one left is still there.
+
+def recovered(history: Path, settled: str | None, *, undone: bool, trusted: Iterable[Path]) -> None:
+    """The recovery command settled the restore ``settled``, as far as its records name it.
+
+    Removes the copies they did not name yet, only from the ``trusted`` folders:
+    others can write to the marker. The marker stays if it is about anything
+    else, such as an earlier restore or one next to an interrupted rotation.
     """
     folders = (config_folder(), history.parent)
-    attempts = max((read(folder) or () for folder in folders), key=len)
-    for attempt in attempts:
-        _remove_named({target.parent for target in attempt.targets}, attempt.id, (".restore-", ".next-"))
+    try:
+        attempts = max((_examine(folder) or () for folder in folders), key=len)
+    except RestoreRunning:
+        return
+    if not attempts or attempts[-1].id != settled:
+        return
+    places = {*trusted, *folders}
+    _remove_named(places, attempts[-1].id, (".restore-", ".next-"))
     if undone and len(attempts) > 1:
         for folder in folders:
             if path_entry_exists(folder / NAME):
-                os.close(_write(folder, attempts[:-1]))
+                descriptor = _claim(folder, wait=True)
+                _write(folder, descriptor, attempts[:-1])
+                os.close(descriptor)
+                _fsync_directory(folder)
         return
-    clear(*folders)
-
-
-def clear(*folders: Path) -> None:
-    """Remove the marker once the files are one generation again."""
+    for attempt in attempts[:-1]:
+        _remove_named(places, attempt.id, (".previous-", ".restore-", ".next-"))
     for folder in folders:
-        path = Path(os.path.abspath(folder)) / NAME
         with suppress(FileNotFoundError, NotADirectoryError):
-            path.unlink()
-            _fsync_directory(path.parent)
+            (folder / NAME).unlink()
+            _fsync_directory(folder)
 
 
 class RestoreMarker:
-    """The marker of one restore. Leaving the block without a decision keeps it."""
+    """The marker of one restore, from the check that no other one runs until this one is decided.
+
+    Leaving the block without a decision keeps what was written.
+    """
 
     def __init__(
         self, *, config_folder: Path, history: Path, segments: Path | None, groups: Collection[str],
@@ -333,79 +442,106 @@ class RestoreMarker:
         self.history = Path(os.path.abspath(history))
         self.segments = Path(os.path.abspath(segments)) if segments else None
         self.folders = tuple(dict.fromkeys(Path(os.path.abspath(folder)) for folder in (config_folder, history.parent)))
-        self.written: list[Path] = []
-        found = [attempts for folder in self.folders if (attempts := read(folder)) is not None]
-        self.interrupted = bool(found)
-        self.earlier = max(found, key=len, default=())
-        if self.interrupted and self.segments is not None and path_entry_exists(activation_pending_path(self.history)):
-            raise ValueError(describe(self.earlier, "admin"))
-        missing = {group for attempt in self.earlier for group in attempt.groups} - set(groups)
+        self.labels = labels
+        self.interrupted = False
+        self.earlier: tuple[Attempt, ...] = ()
+        self._claims: dict[Path, int] = {}
+        self._unusable: dict[Path, OSError] = {}
+
+    def __enter__(self) -> RestoreMarker:
+        try:
+            for folder in self.folders:
+                if not folder.is_dir() or any(os.path.samefile(folder, known) for known in self._claims):
+                    continue  # Nothing there that could become a mix, or one folder with two names.
+                try:
+                    self._claims[folder] = _claim(folder)
+                except OSError as error:
+                    self._unusable[folder] = error
+            # Only now: another restore gives up its claim no earlier than its marker is there.
+            found = [attempts for folder in self.folders if (attempts := _examine(folder)) is not None]
+            self.interrupted = bool(found)
+            self.earlier = max(found, key=len, default=())
+            self._require_repairable()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def _require_repairable(self) -> None:
+        steps = recovery_steps(self.history, self.segments)
+        if steps and self.interrupted:
+            raise ValueError(describe(self.earlier, "admin", self.history, self.segments))
+        if steps and self.history in self.targets:
+            raise ValueError(f"A segmented history rotation or restore was interrupted. {steps} Nothing was changed.")
+        missing = {group for attempt in self.earlier for group in attempt.groups} - set(self.groups)
         if missing:
-            names = ", ".join(labels.get(group, group) for group in sorted(missing))
+            names = ", ".join(self.labels.get(group, group) for group in sorted(missing))
             raise ValueError(
                 f"An earlier restore was interrupted while it replaced {names} too, and this backup does not contain "
                 "that. Restore the same backup again, or one that also contains it. Nothing was changed."
             )
 
-    def __enter__(self) -> RestoreMarker:
-        return self
-
     def __exit__(self, *_: object) -> None:
         for folder in self.folders:
-            descriptor = _held.pop(folder / NAME, None)
-            if descriptor is not None:
-                os.close(descriptor)
+            if (claim := self._claims.pop(folder, None)) is not None:
+                _drop_claim(folder, claim)
+            if (held := _held.pop(folder / NAME, None)) is not None:
+                os.close(held)
 
     def write(self, work_folder: Path) -> None:
         """Before the first change. Refuses the restore if no marker can be left where it is needed."""
-        for attempt in self.earlier:
-            # Without a journal these only stand in the way of the next recovery.
-            _remove_named({target.parent for target in self.targets}, attempt.id, ("-import-seal-",))
         started_at = f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}"
         attempt = Attempt(self.id, started_at, work_folder, self.groups, self.targets, self.history, self.segments)
-        failed: tuple[Path, OSError] | None = None
-        for folder in self.folders:
-            if not folder.is_dir():
-                continue  # Nothing there that could become a mix.
+        written = False
+        for folder in list(self._claims):
             try:
                 self._put(folder, (*self.earlier, attempt))
-                self.written.append(folder)
+                written = True
             except OSError as error:
-                failed = (folder, error)
-                logger.warning("Could not save the restore marker in %s: %s", folder, error)
-                if any(target.is_relative_to(folder) for target in self.targets):
-                    break
-        else:
-            if self.written or failed is None:
-                for earlier in self.earlier:
-                    for target in self.targets:
-                        _separate(sibling(target, "previous", earlier.id), target)
-                return
-        folder, error = failed
-        raise ValueError(
-            f"Admin can't write to {folder} ({error.strerror}), so an interrupted restore would go unnoticed. "
-            "Check the folder's owner and free space. Nothing was changed."
-        ) from error
+                self._unusable[folder] = error
+        for folder, error in self._unusable.items():
+            logger.warning("Could not save the restore marker in %s: %s", folder, error)
+            if not written or any(target.is_relative_to(folder) for target in self.targets):
+                raise ValueError(
+                    f"Admin can't write to {folder} ({error.strerror}), so an interrupted restore would go unnoticed. "
+                    "Check the folder's owner and free space. Nothing was changed."
+                ) from error
+        for earlier in self.earlier:
+            # Without a journal these only stand in the way of the next recovery.
+            _remove_named({target.parent for target in self.targets}, earlier.id, ("-import-seal-",))
+            for target in self.targets:
+                _separate(sibling(target, "previous", earlier.id), target)
 
     def _put(self, folder: Path, attempts: Sequence[Attempt]) -> None:
-        earlier = _held.get(folder / NAME)
-        _held[folder / NAME] = _write(folder, attempts)
+        descriptor = self._claims.pop(folder) if folder in self._claims else _claim(folder, wait=True)
+        _write(folder, descriptor, attempts)
+        earlier, _held[folder / NAME] = _held.get(folder / NAME), descriptor
         if earlier is not None:
             os.close(earlier)
+        _fsync_directory(folder)
+
+    def _remove_own(self) -> None:
+        for folder in self.folders:
+            path = folder / NAME
+            # Without locks another restore can have put its own there meanwhile.
+            if path in _held and _is_same_file(path, _held[path]):
+                path.unlink()
+                _fsync_directory(folder)
 
     def undone(self) -> None:
         """The files are as they were before this restore, so an earlier interruption is too."""
         if not self.interrupted:
-            clear(*self.folders)
+            self._remove_own()
             return
-        for folder in self.written:
-            self._put(folder, self.earlier)
+        for folder in self.folders:
+            if folder / NAME in _held:
+                self._put(folder, self.earlier)
 
     def finished(self) -> None:
         """Every file is in place, also for the earlier interrupted restores."""
         for attempt in self.earlier:
             self._discard_leftovers(attempt)
-        clear(*self.folders)
+        self._remove_own()
 
     def _discard_leftovers(self, attempt: Attempt) -> None:
         # The marker lies where others can write too. Only its ID is used, and

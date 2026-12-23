@@ -8,6 +8,7 @@ made up and lives in a temporary folder.
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import re
 import shlex
@@ -20,21 +21,24 @@ import tempfile
 import time
 import traceback
 import unittest
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.config import Settings
 from history_service import restore_marker, work_folders
-from history_service.config import HistorySettings
+from history_service.config import HistorySettings, get_history_settings
 from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
+from history_service.segment_catalog import activation_pending_path
 from history_service.segment_migration import migrate_segmented_history
 from history_service.startup import HistoryStartupError
 from history_service.store import HistoryStore
 from history_service.system_backup import (
+    HISTORY_DB_KEY,
     SSH_KEYS_KEY,
     TLS_TRUST_KEY,
     SystemBackupService,
@@ -107,6 +111,7 @@ class Deployment:
         return {
             "APP_CONFIG_PATH": str(self.config / "config.yaml"), "TMPDIR": str(self.temp),
             "HISTORY_SQLITE_PATH": str(self.database), "APP_SERVICE_ROLE": "admin",
+            "HISTORY_SEGMENT_CATALOG_PATH": str(self.segments / "catalog.json") if self.segments else "",
         }
 
     def store(self, *, initialize: bool = False) -> HistoryStore:
@@ -180,6 +185,10 @@ class KilledRestoreTests(unittest.TestCase):
                 )
                 cls.archives[f"{kind} settings"] = Path(shutil.copy(artifact.path, cls.base / f"{kind}-settings.archive"))
                 artifact.cleanup()
+                artifact = source.service().export_bundle_to_file(
+                    packaging="tar.zst", encrypt=True, passphrase=PASSPHRASE, included_paths=[HISTORY_DB_KEY])
+                cls.archives[f"{kind} history"] = Path(shutil.copy(artifact.path, cls.base / f"{kind}-history.archive"))
+                artifact.cleanup()
             shutil.rmtree(source.root)
 
     def install(self, kind: str) -> Deployment:
@@ -188,6 +197,8 @@ class KilledRestoreTests(unittest.TestCase):
         target = Deployment(self.base / "app", segmented=kind == "segmented")
         self.enterContext(patch.dict(os.environ, target.environment()))
         self.enterContext(patch.object(tempfile, "tempdir", str(target.temp)))
+        get_history_settings.cache_clear()
+        self.addCleanup(get_history_settings.cache_clear)
         return target
 
     def restore(self, target: Deployment, kind: str) -> dict[str, Any]:
@@ -436,6 +447,187 @@ class KilledRestoreTests(unittest.TestCase):
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
         self.assertEqual(set(self.notices(target).values()), {None})
 
+    def test_a_target_that_cannot_be_replaced_leaves_everything_as_it_was(self) -> None:
+        # A file or folder that is itself a mount can be neither renamed nor replaced.
+        names = ["config/config.yaml", "config/runtime-overrides.yaml", "data/own/bays.json", "config/ssh", "config/tls",
+                 "history/history.db", "history/segments"]
+        codes = (errno.EBUSY, errno.EXDEV, errno.EACCES, errno.EROFS)
+        cases = [(kind, name, code, links) for kind in ("ordinary", "segmented") for name in names
+                 for code in (codes if name == names[0] else codes[:1]) for links in (True, False)
+                 if (kind, name) != ("ordinary", names[-1])]
+        for kind, name, code, links in cases:
+            with self.subTest(kind=kind, target=name, error=errno.errorcode[code], links=links):
+                target = self.install(kind)
+                before = contents(target.config), contents(target.data)
+
+                def fixed(change: Callable[..., Any]) -> Callable[..., Any]:
+                    def call(source: Any, new: Any, *args: Any, **kwargs: Any) -> Any:
+                        if str(target.root / name) in (str(source), str(new)):
+                            raise OSError(code, os.strerror(code), str(source))
+                        return change(source, new, *args, **kwargs)
+                    return call
+
+                link = os.link if links else Mock(side_effect=OSError(errno.EXDEV, "made up"))
+                with (patch.object(os, "replace", fixed(os.replace)), patch.object(os, "link", link),
+                      patch.object(HistoryStore, "_rename_at2", staticmethod(fixed(HistoryStore._rename_at2))),
+                      self.assertRaises(OSError)):
+                    self.restore(target, kind)
+                self.assertEqual((contents(target.config), contents(target.data)), before)
+                self.assertEqual(target.history_label(), "old")
+                self.assertEqual(target.leftovers(), [])
+                self.assertEqual(set(self.notices(target).values()), {None})
+
+    @contextmanager
+    def running(self, target: Deployment, kind: str) -> Iterator[None]:
+        """Another process is in the middle of this restore, and is killed at the end."""
+        ready, stop = os.pipe(), os.pipe()
+        child = os.fork()
+        if child == 0:  # pragma: no cover - runs only in the child
+            try:
+                def halt(*_: Any, **__: Any) -> None:
+                    os.write(ready[1], b"x")
+                    os.read(stop[0], 1)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                name = "activate_history" if kind == "ordinary" else "activate_segmented_history"
+                with patch.object(_ImportActivationTransaction, name, halt):
+                    self.restore(target, kind)
+            except Exception:
+                traceback.print_exc()
+            finally:
+                os._exit(REFUSED)
+        os.close(ready[1])
+        try:
+            self.assertEqual(os.read(ready[0], 1), b"x", "The restore ended early.")
+            yield
+        finally:
+            os.write(stop[1], b"x")
+            os.waitpid(child, 0)
+            for end in (ready[0], *stop):
+                os.close(end)
+
+    def test_a_second_restore_waits_for_the_running_one(self) -> None:
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(kind=kind):
+                target = self.install(kind)
+                with self.running(target, kind):
+                    self.assertIsNone(restore_marker.notice("admin", target.config, target.history))
+                    before = {name: data for name, data in contents(target.root).items() if not name.startswith("work/")}
+                    with self.assertRaisesRegex(ValueError, "Another restore is still running. Wait until it has finished"):
+                        self.restore(target, kind)
+                    after = {name: data for name, data in contents(target.root).items() if not name.startswith("work/")}
+                    self.assertEqual(after, before)
+                self.check_next_start(target, kind, "the first one was killed")
+
+    def test_without_file_locks_the_first_restore_keeps_the_marker_of_the_second(self) -> None:
+        # Nothing can tell the two apart there, but ending one must not hide the other.
+        target = self.install("ordinary")
+
+        def marker() -> restore_marker.RestoreMarker:
+            return restore_marker.RestoreMarker(
+                config_folder=target.config, history=target.database, segments=None, groups=(), targets=(), labels={})
+
+        with patch.object(restore_marker, "fcntl", None):
+            first, second = marker(), marker()
+            with first:
+                first.write(target.temp)
+                mine = dict(restore_marker._held)
+                restore_marker._held.clear()  # The second one is another process.
+                self.assertIn("A restore was interrupted", restore_marker.notice("ui", target.config) or "")
+                with second:
+                    second.write(target.temp)
+                    theirs = dict(restore_marker._held)
+                    restore_marker._held.update(mine)
+                    first.finished()
+                    self.assertEqual(len(restore_marker._held), 2)
+                    self.assertTrue((target.config / restore_marker.NAME).exists())
+                    restore_marker._held.update(theirs)
+                    second.finished()
+                restore_marker._held.update(mine)
+        self.assertEqual(target.leftovers(), [])
+
+    def test_advice_with_a_segmented_journal_is_never_refused(self) -> None:
+        for marker in ("empty", "cut off", "cannot be read", "about other settings"):
+            with self.subTest(marker=marker):
+                target = self.install("segmented")
+                self.assertIsNotNone(self.killed(target, "segmented history", "/history/segments"))
+                markers = [folder / restore_marker.NAME for folder in (target.config, target.history)]
+                if marker == "about other settings":
+                    # The journal is all that an older version leaves. Then a settings restore is interrupted too.
+                    for path in markers:
+                        path.unlink()
+                    self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                for path in markers:
+                    content = path.read_bytes()
+                    if marker == "cannot be read":
+                        path.unlink()
+                        path.mkdir()
+                    elif marker != "about other settings":
+                        path.write_bytes(b"" if marker == "empty" else content[:40])
+                advice = []
+                for _ in range(3):
+                    said = self.notices(target)
+                    if said["admin"] is None:
+                        break
+                    self.assertIn("finish or undo it on the server" if not advice else "Restore the same backup again",
+                                  said["admin"])
+                    if not advice:
+                        self.assertIn("finish or undo it on the server", said["history"] or "")
+                        self.assertRaisesRegex(ValueError, "on the server", self.restore, target, "segmented")
+                    if marker == "cannot be read" and advice:
+                        for path in markers:
+                            path.rmdir()
+                        break
+                    advice.append(self.follow(target, "segmented", said["admin"]))
+                self.assertEqual(advice[0], "command")
+                if marker != "cannot be read":
+                    self.assertEqual(advice, ["command", "restored again"])
+                    self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                    restore_marker.remove_abandoned_work_folders(target.config, target.history)
+                    self.assertEqual(target.leftovers(), [])
+
+    def test_history_that_is_already_open_closes_and_opens_again(self) -> None:
+        reads = ("counts", "estimated_counts", "list_scopes")
+        for kind in ("ordinary", "segmented"):
+            target = self.install(kind)
+            store = target.store(initialize=True)
+            for read in reads:
+                getattr(store, read)()
+            self.assertIsNotNone(self.killed(target, f"{kind} settings", ".runtime-overrides.yaml.restore-"))
+            for read in reads:
+                with self.subTest(kind=kind, read=read), self.assertRaisesRegex(
+                        HistoryStartupError, "Open Admin and restore the same backup again"):
+                    getattr(store, read)()
+            self.restore(target, f"{kind} settings")
+            for read in reads:
+                getattr(store, read)()
+
+    def test_the_restore_that_repairs_also_ends_the_pause_after_damage(self) -> None:
+        for first in ("pause", "interruption"):
+            with self.subTest(first=first):
+                target = self.install("ordinary")
+                store = target.store()
+                paused = datetime(2025, 1, 3, tzinfo=timezone.utc)
+                if first == "pause":
+                    store.record_collection_pause(paused)
+                self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+                if first == "interruption":
+                    store.record_collection_pause(paused)
+                self.assertTrue(store.read_collection_pause()[0])
+                self.check_next_start(target, "ordinary", first)
+                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                self.assertFalse(store.read_collection_pause()[0])
+
+    def test_a_second_restore_that_cannot_leave_its_marker_removes_no_record(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",)))
+        self.assertFalse(activation_pending_path(target.database).exists())
+        records = [name for name in target.leftovers() if "import-seal" in name]
+        self.assertTrue(records)
+        with patch.object(restore_marker, "_write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.assertRaisesRegex(ValueError, "Nothing was changed", self.restore, target, "segmented")
+        self.assertEqual([name for name in target.leftovers() if "import-seal" in name], records)
+
     def test_a_running_restore_is_not_an_interrupted_one(self) -> None:
         target = self.install("ordinary")
         said = []
@@ -493,11 +685,12 @@ class RepositoryConfigFolderTests(unittest.TestCase):
             for config, refused in ((REPOSITORY / "config", True), (root, False)):
                 marker = restore_marker.RestoreMarker(
                     config_folder=config, history=root / "history.db", segments=None, groups=(), targets=(), labels={})
-                with self.subTest(config=config), run_test_shard.own_config_folder_required(), marker:
+                with self.subTest(config=config), run_test_shard.own_config_folder_required():
                     if refused:
-                        self.assertRaisesRegex(AssertionError, "APP_CONFIG_PATH", marker.write, root)
+                        self.assertRaisesRegex(AssertionError, "APP_CONFIG_PATH", marker.__enter__)
                     else:
-                        marker.write(root)
+                        with marker:
+                            marker.write(root)
                     self.assertEqual((root / restore_marker.NAME).exists(), not refused)
             self.assertFalse((REPOSITORY / "config" / restore_marker.NAME).exists())
 
@@ -519,6 +712,10 @@ class AbandonedWorkFolderTests(unittest.TestCase):
                 (folder / "history.sqlite3").write_text("made up")
             old = time.time() - work_folders.UNLOCKED_KEEP_SECONDS - 60
             os.utime(go[-1], (old, old))
+            nested = go[3] / "extracted"
+            nested.mkdir()
+            (nested / "key").write_text("made up")
+            nested.chmod(0o500)
             go[3].chmod(0o500)
             (root / "truenas-jbod-ui-export-link.job").symlink_to(root / "someone-elses")
             self.assertEqual(work_folders.remove_abandoned({named}), len(go))

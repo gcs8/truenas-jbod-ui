@@ -653,14 +653,14 @@ def own_config_folder_required():
 
     from history_service.restore_marker import RestoreMarker
 
-    write = RestoreMarker.write
+    enter = RestoreMarker.__enter__
 
-    def checked(marker, work_folder):
+    def checked(marker):
         if ROOT / "config" in marker.folders:
             raise AssertionError("Set APP_CONFIG_PATH to a temporary folder before restoring a backup in a test.")
-        write(marker, work_folder)
+        return enter(marker)
 
-    with patch.object(RestoreMarker, "write", checked):
+    with patch.object(RestoreMarker, "__enter__", checked):
         yield
 
 

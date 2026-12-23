@@ -1109,11 +1109,10 @@ class HistoryStore:
 
     def _load_segmented_reader(self) -> SegmentedHistoryReader:
         assert self.segment_catalog_path is not None
+        restore_damaged_history.check_restore_intent(self.file_path, restore_damaged_history.restore_marker.NAME)
         if path_entry_exists(activation_pending_path(self.file_path)):
             raise ValueError("Segmented history activation is pending.")
         pending_path = self.segment_catalog_path.parent / MIGRATION_PENDING_MARKER
-        if path_entry_exists(pending_path):
-            raise ValueError("Segmented history migration recovery is pending.")
         with self._segment_reader_lock:
             if path_entry_exists(pending_path):
                 raise ValueError("Segmented history migration recovery is pending.")

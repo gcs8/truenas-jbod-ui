@@ -1688,11 +1688,16 @@ class _ImportActivationTransaction:
     def activate_history(self, store: HistoryStore, member_key: str) -> None:
         entry = self._record_history(store)
         self._ensure_parent_hierarchy(entry.target_path.parent)
+        before = entry.target_path.lstat() if entry.backup_path is not None else None
         entry.mutated = True
         try:
             self._install_history(store, entry, member_key)
-        except HistoryWriteLockBusy:
-            entry.mutated = False  # Refused before anything was replaced (#1861).
+        except Exception as error:
+            # Refused before anything was replaced: History was busy (#1861), or the
+            # database is still the same file, for example because it is a mount (#1967).
+            entry.mutated = not isinstance(error, HistoryWriteLockBusy) and (
+                before is None or not os.path.samestat(before, entry.target_path.lstat())
+            )
             raise
 
     def _install_history(self, store: HistoryStore, entry: _ImportRollbackEntry, member_key: str) -> None:
@@ -1941,8 +1946,8 @@ class _ImportActivationTransaction:
             self._keep_file(entry.target_path, previous_path)
         else:
             os.replace(entry.target_path, previous_path)
+            entry.mutated = True
         entry.backup_path = previous_path
-        entry.mutated = True
         self._sibling_artifacts[previous_path] = entry.expected_kind
         self._fsync_directory(entry.target_path.parent)
 
@@ -3571,7 +3576,7 @@ class SystemBackupService:
             )
             marker: tuple[Path, dict[str, Any]] | None = None
             try:
-                with lock_context, self._restore_marker(manifest, group_entries, restore_destinations) as notice:
+                with self._restore_marker(manifest, group_entries, restore_destinations) as notice, lock_context:
                     transaction = _ImportActivationTransaction(
                         extracted,
                         history_store=self.store,
