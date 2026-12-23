@@ -30,7 +30,9 @@ For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   place contain everything in it, so more can stay than your limit says. Check
   the free space, and check on the **Backups** page that the newest full backup
   contains History. The one-shot job never deletes `.7z` archives from before the
-  update. A missing, empty or damaged History database now makes a backup fail.
+  update. A missing or damaged History database now makes a backup fail. The
+  scheduler still counts a new, empty one as History, so keep a full backup in a
+  place that the app doesn't clean up.
 - **Monitoring:** `/healthz` reports `degraded` (HTTP 200) when an automatic
   refresh fails.
 - **Going back:** start the old image and restore the backup from before the
@@ -281,7 +283,8 @@ Segmented history is an advanced opt-in. Ignore its tools unless you set
 Existing installations stay unpinned after upgrading; upgrading never turns
 certificate pinning on by itself. To opt in for a self-signed appliance
 certificate, open Admin, choose **Show certificate**, compare its SHA-256
-fingerprint on the box itself, choose **Pin this certificate**, and save. For
+fingerprint on the box itself, choose **Pin this certificate**, enter the API
+key or password again, and save. For
 HA pairs, use **Add for other controller** after inspecting the second node.
 
 Reload any admin page that was open before the upgrade: an older page can show

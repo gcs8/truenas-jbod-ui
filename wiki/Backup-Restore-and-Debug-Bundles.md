@@ -279,7 +279,9 @@ that have it.
   count either. So the new backup always stays, also after the clock was wrong.
 - **A History without a single reading or event does not count as History.** An
   installation that never used History rotates as usual, and an empty database
-  that replaced a lost one does not push out the good backups.
+  that replaced a lost one does not push out the good backups. The backup
+  scheduler doesn't make this difference yet; see
+  [Retention and preserve](#retention-and-preserve).
 - Links and files with other names are never touched.
 
 If other archives stay besides the newest readable ones, the log and
@@ -307,7 +309,7 @@ run fail. It is in the log and under `problem` in `scheduled-backup-files.json`.
 A backup or export reads the History database as it is. It never creates,
 upgrades, sets aside or replaces it.
 
-- If the database is missing, empty or damaged, or segments are left without
+- If the database is missing, damaged or an empty file, or segments are left without
   their database or catalog, the backup fails, no older backup is removed, and
   the reason appears under `Backups` in Admin and in the backup's log. Restore a
   backup in Admin. If you have none, restart History in Admin: it keeps a damaged
@@ -606,6 +608,12 @@ that each hold half of the old one do not replace it.
   from the selection. History counts only if the copy inside the archive did
   not need recovery. Only such a FULL can replace History's own daily and
   weekly copies.
+- **A new, empty History database counts as History.** If the History folder was
+  empty at a start, for example because a drive wasn't mounted, later FULL
+  backups replace the good ones
+  ([#2059](https://github.com/gcs8/truenas-jbod-ui/issues/2059)). Keep a FULL in
+  a place that the app doesn't clean up, and look at the History page after a
+  restart.
 - **Unknown contents never replace anything.** To remove a copy with unknown
   contents, each replacement must hold every group seen in that class and
   place, and at least Config, plus History for a FULL. Backups from before this

@@ -40,7 +40,7 @@ With a Supermicro BMC on CORE, SCALE or QuantaStor, the light used to follow the
 
 You can now lock a CORE, SCALE or QuantaStor system to its exact certificate. The update does not turn this on. Refs #1949.
 
-- **To turn it on:** in Admin choose **Show certificate**, compare the SHA-256 fingerprint on the storage box itself, choose **Pin this certificate** and save.
+- **To turn it on:** in Admin choose **Show certificate**, compare the SHA-256 fingerprint on the storage box itself, choose **Pin this certificate**, enter the API key or password again and save.
 - **After a renewal** a pinned system refuses to connect until you choose **Show certificate** and **Replace saved certificate**. For the second controller of an HA pair use **Add for other controller**.
 - **Don't pin** a certificate from a public CA. It works without that and renews by itself.
 
@@ -50,7 +50,7 @@ An old backup is only deleted when enough newer ones in the same place contain e
 
 - **More backups can stay than your limit says.** Check the free space. The Backups page or the log of the one-shot job says why they stay.
 - **One-shot job (`enclosure-backup`):** it reads up to three older archives per run to learn what is in them, so the first runs take longer. It can't read `.7z` archives from before the update, and never deletes them. Move them away by hand when you don't need them.
-- **A missing, empty or damaged History database now makes the backup fail.** Before, the job started an empty database and saved that. Your older backups stay. Restore a backup in Admin. If you have none, restart History to start a new database. Segmented History can only be restored. Refs #2032.
+- **A missing or damaged History database now makes the backup fail.** Before, the job started an empty database and saved that. Your older backups stay. Restore a backup in Admin. If you have none, restart History to start a new database. Segmented History can only be restored. One gap is left: a new, empty History still counts as History for the scheduler, see #2059 under [Known problems](#known-problems). Refs #2032.
 - **After the update,** open **Backups** in Admin once and check that the newest full backup contains History.
 
 ### Also check
@@ -75,7 +75,7 @@ These are still open. All of them except #2077 are also in v0.24.7.
 
 - A failed disk is forgotten when its bay can't be read and History restarts. Health then says OK. [#2063](https://github.com/gcs8/truenas-jbod-ui/issues/2063)
 - A disk is not counted as failed if smartctl reports it only as text, such as `FAILED!`. The disk's own page shows the text. [#2072](https://github.com/gcs8/truenas-jbod-ui/issues/2072)
-- An empty History folder, for example a drive that isn't mounted, is taken for a first start. Once History runs again, new backups with little in them can replace the good ones. [#2059](https://github.com/gcs8/truenas-jbod-ui/issues/2059)
+- If the History folder is empty at a start, for example because its drive isn't mounted, the app starts a new History and doesn't say so. After a few nights the backup scheduler has replaced the good backups; the one-shot job keeps them. **Keep a full backup in a place that the app doesn't clean up, and look at the History page after every restart.** If the old readings are gone, turn off the backup scheduler first, then restore. [#2059](https://github.com/gcs8/truenas-jbod-ui/issues/2059)
 - A Proxmox node that can't be read says "No disks are reported in this view." in green. [#2070](https://github.com/gcs8/truenas-jbod-ui/issues/2070)
 - A recent full backup that turns out to be damaged doesn't show in health. Check the Backups page. [#2076](https://github.com/gcs8/truenas-jbod-ui/issues/2076)
 - Emptying the certificate file in Admin doesn't turn pinning off, and a system saved as `wss://` can't be pinned. [#2077](https://github.com/gcs8/truenas-jbod-ui/issues/2077)
