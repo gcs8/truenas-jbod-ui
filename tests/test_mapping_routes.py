@@ -11,7 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
@@ -67,9 +67,9 @@ class MappingImportRouteTests(unittest.TestCase):
         response = asyncio.run(handler(Mock(), error))
 
         self.assertEqual(response.status_code, 503)
-        self.assertEqual({**json.loads(response.body), "request_id": None}, {
+        self.assertEqual(json.loads(response.body), {
             "ok": False,
-            "request_id": None,
+            "request_id": ANY,
             "error": "mapping_durability_indeterminate",
             "detail": MappingDurabilityError.public_detail,
         })
@@ -83,9 +83,9 @@ class MappingImportRouteTests(unittest.TestCase):
         response = asyncio.run(handler(Mock(), MappingScopeConflict()))
 
         self.assertEqual(response.status_code, 409)
-        self.assertEqual({**json.loads(response.body), "request_id": None}, {
+        self.assertEqual(json.loads(response.body), {
             "ok": False,
-            "request_id": None,
+            "request_id": ANY,
             "error": "mapping_scope_conflict",
             "detail": MappingScopeConflict.public_detail,
         })

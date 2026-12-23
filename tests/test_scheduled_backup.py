@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from history_service.config import load_scheduled_backup_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
@@ -1301,11 +1302,7 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
 
         with (
             patch.object(scheduled_backup_main, "configure_service_logging"),
-            patch.object(
-                scheduled_backup_main.ScheduledBackupSettings,
-                "from_environment",
-                return_value=settings,
-            ),
+            patch.object(scheduled_backup_main, "load_scheduled_backup_settings", return_value=settings),
             patch.object(
                 scheduled_backup_main,
                 "get_history_settings",
@@ -1334,12 +1331,12 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
     def test_one_shot_archive_format_defaults_to_tar_zst_and_reads_the_env_switch(self) -> None:
         self.assertEqual(ScheduledBackupSettings().archive_format, "tar.zst")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": ""}, clear=False):
-            self.assertEqual(ScheduledBackupSettings.from_environment().archive_format, "tar.zst")
+            self.assertEqual(load_scheduled_backup_settings(ScheduledBackupSettings).archive_format, "tar.zst")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": " 7Z "}, clear=False):
-            self.assertEqual(ScheduledBackupSettings.from_environment().archive_format, "7z")
+            self.assertEqual(load_scheduled_backup_settings(ScheduledBackupSettings).archive_format, "7z")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": "zip"}, clear=False):
             with self.assertRaisesRegex(ValueError, "BACKUP_FULL_ARCHIVE_FORMAT in .env must be one of 7z, tar.zst"):
-                ScheduledBackupSettings.from_environment()
+                load_scheduled_backup_settings(ScheduledBackupSettings)
 
     def test_runner_module_has_no_network_server_or_docker_control_dependency(self) -> None:
         source = (Path(__file__).resolve().parents[1] / "history_service/scheduled_backup_main.py").read_text(

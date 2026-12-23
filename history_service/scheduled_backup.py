@@ -213,13 +213,6 @@ class ScheduledBackupSettings(BaseModel):
         self.passphrase_file = str(self.passphrase_file).strip()
         return self
 
-    @classmethod
-    def from_environment(cls) -> ScheduledBackupSettings:
-        from history_service.config import load_scheduled_backup_settings
-
-        return load_scheduled_backup_settings(cls)
-
-
 class ScheduledBackupRunner:
     def __init__(
         self,

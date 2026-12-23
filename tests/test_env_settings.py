@@ -27,7 +27,7 @@ from app.read_ui_auth_config import AUTH_ENV_OVERRIDES, load_read_ui_auth_settin
 from app.services.config_change_journal import config_backups_enabled
 from history_service.backup_archive.policy import ENV_POLICY_OVERRIDES, load_backup_policy
 from history_service.config import ENV_OVERRIDES as HISTORY_ENV
-from history_service.config import get_history_settings
+from history_service.config import get_history_settings, load_scheduled_backup_settings
 from history_service.scheduled_backup import ScheduledBackupSettings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,7 +118,7 @@ class EnvSettingsTests(unittest.TestCase):
             with self.subTest(value=value), self.env(BACKUP_FULL_ARCHIVE_FORMAT=value):
                 self.assertEqual(
                     self.read(lambda: load_backup_policy().full.archive_format),
-                    self.read(lambda: ScheduledBackupSettings.from_environment().archive_format),
+                    self.read(lambda: load_scheduled_backup_settings(ScheduledBackupSettings).archive_format),
                 )
 
     def test_spaces_never_turn_a_remote_age_limit_back_on(self) -> None:
@@ -141,6 +141,27 @@ class EnvSettingsTests(unittest.TestCase):
             with self.subTest(values=values), self.env(**values), self.assertLogs(level="WARNING") as logs:
                 scheduled_backup_main.main()
             self.assertIn(message, "\n".join(logs.output))
+
+    def test_the_scheduler_watches_and_saves_a_bay_assignment_file_that_env_moved(self) -> None:
+        from history_service.backup_scheduler import service
+        from history_service.backup_scheduler.main import build_scheduler
+
+        moved = self.root / "elsewhere" / "bays.json"
+        moved.parent.mkdir()
+        moved.write_text("{}", encoding="utf-8")
+        seen: dict = {}
+        with self.env(PATH_MAPPING_FILE=str(moved)), patch.object(
+            service, "BackupScheduler", side_effect=lambda _policy, backup, _paths, **options: seen.update(
+                backup=backup, **options)
+        ):
+            build_scheduler(load_backup_policy())
+            snapshot = seen["snapshot_config"]()
+            artifact = seen["backup"].with_captured_config_files(snapshot.files).export_scheduled_bundle_to_file(
+                passphrase="synthetic-passphrase", included_paths=["mapping_file"], archive_format="tar.zst")
+            self.addCleanup(artifact.cleanup)
+        self.assertEqual(snapshot.files[moved], b"{}")
+        present = {group["key"]: group["present"] for group in artifact.manifest["groups"]}
+        self.assertTrue(present["mapping_file"])
 
     def test_blank_values_that_are_not_the_default(self) -> None:
         with self.env(HISTORY_LONG_TERM_BACKUP_DIR="", HISTORY_SOURCE_BASE_URL=""):

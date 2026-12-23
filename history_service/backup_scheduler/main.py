@@ -73,7 +73,7 @@ def _local_tz() -> ZoneInfo | None:
 
 
 def build_scheduler(policy: BackupPolicy) -> Any:
-    from app.config import _derive_runtime_layout_paths
+    from app.config import ENV_OVERRIDES, _derive_runtime_layout_paths
     from app.services.json_state_budget import read_json_state
     from history_service.backup_scheduler.service import (
         JSON_STATE_SNAPSHOT_FILES,
@@ -109,6 +109,10 @@ def build_scheduler(policy: BackupPolicy) -> Any:
     )
     config_path = env_text("APP_CONFIG_PATH", "/app/config/config.yaml")
     layout = _derive_runtime_layout_paths(config_path)
+    # A file that .env moves is also watched where it is, or its changes make no backup.
+    for name, target in ENV_OVERRIDES.items():
+        if target[0] == "paths":
+            layout[target[1]] = env_text(name, layout[target[1]])
     # The slot-detail cache changes on every inventory poll; it is backed up but not
     # hashed, or every poll would look like a config change.
     hashed = {

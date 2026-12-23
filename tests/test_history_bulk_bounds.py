@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 from starlette.requests import Request
@@ -129,7 +129,7 @@ class HistoryBulkRouteBoundsTests(unittest.TestCase):
                                 response = client.request(method, url, **kwargs)
                                 self.assertEqual(response.status_code, expected, response.text)
                                 if expected == 503:
-                                    self.assertEqual({**response.json(), "request_id": None}, {"ok": False, "detail": history_main.HISTORY_UNAVAILABLE_DETAIL, "request_id": None})
+                                    self.assertEqual(response.json(), {"ok": False, "detail": history_main.HISTORY_UNAVAILABLE_DETAIL, "request_id": ANY})
                                     self.assertNotIn(str(root), response.text)
                         with self.subTest(state=state, invalid=True):
                             invalid = client.request("POST", "/api/history/scopes/bundle", json={**document, "metrics": ["unknown"]})
@@ -211,7 +211,7 @@ class HistoryBulkRouteBoundsTests(unittest.TestCase):
                             response = self._http_request(method, url, **kwargs)
                             self.assertEqual(response.status_code, expected, response.text)
                             if expected == 503:
-                                self.assertEqual({**response.json(), "request_id": None}, {"ok": False, "detail": history_main.HISTORY_UNAVAILABLE_DETAIL, "request_id": None})
+                                self.assertEqual(response.json(), {"ok": False, "detail": history_main.HISTORY_UNAVAILABLE_DETAIL, "request_id": ANY})
                                 self.assertNotIn(str(root), response.text)
                                 self.assertNotIn("segment limit", response.text)
                     if cap == 1:
@@ -489,8 +489,8 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rejected.status_code, 503)
             self.assertEqual(rejected.headers["retry-after"], "1")
             self.assertEqual(
-                {**json.loads(rejected.body), "request_id": None},
-                {"ok": False, "detail": "History read capacity is temporarily busy; retry later.", "request_id": None},
+                json.loads(rejected.body),
+                {"ok": False, "detail": "History read capacity is temporarily busy; retry later.", "request_id": ANY},
             )
             self.assertEqual(execute.await_count, 2)
             release.set()

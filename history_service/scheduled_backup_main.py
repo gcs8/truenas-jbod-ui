@@ -7,7 +7,7 @@ from app.config_errors import ConfigurationError
 from app.env_values import env_log_level
 from app.logging_config import configure_service_logging
 from history_service.backup_archive.errors import describe_error
-from history_service.config import get_history_settings
+from history_service.config import get_history_settings, load_scheduled_backup_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
@@ -26,7 +26,7 @@ def main() -> int:
         service_name="enclosure-backup",
     )
     try:
-        settings = ScheduledBackupSettings.from_environment()
+        settings = load_scheduled_backup_settings(ScheduledBackupSettings)
         if not settings.enabled:
             logger.info("Scheduled state backup is disabled.")
             return 0

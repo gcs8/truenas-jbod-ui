@@ -15,7 +15,7 @@ import unittest
 import urllib.error
 import urllib.parse
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -307,7 +307,7 @@ class ComposeRuntimeReadinessIntegrationTests(unittest.TestCase):
         self.assertFalse(any(r["actor"] == "matrix" and r["method"] == "DELETE" for r in observed["requests"]))
         clear = next(r for r in observed["requests"] if r["method"] == "DELETE" and r["actor"] == "negative-control")
         self.assertEqual(clear["status"], 503)
-        self.assertEqual(clear["body"], {"ok": False, "detail": "Unable to resolve selected enclosure layout."})
+        self.assertEqual(clear["body"], {"ok": False, "detail": "Unable to resolve selected enclosure layout.", "request_id": ANY})
         self.assertEqual(len(observed["store"]["slot_mappings"]), 1)
         self.assertEqual(next(iter(observed["store"]["slot_mappings"].values()))["notes"], "Matrix ui-history")
 
