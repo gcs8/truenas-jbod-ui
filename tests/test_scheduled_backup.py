@@ -1556,6 +1556,14 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 query = "SELECT count(*) FROM history_maintenance_state WHERE name = 'synthetic'"
                 return history.execute(query).fetchone() == (1,)
 
+        def archived_rows(archive: Path) -> set[tuple]:
+            service = SystemBackupService(get_history_settings(), HistoryStore(str(self.db), initialize=False))
+            _, files, _, meta = service._read_archive_file(archive, passphrase="synthetic-passphrase")
+            self.addCleanup(service._cleanup_extracted_archive, meta["_cleanup_root"])
+            with closing(sqlite3.connect(files["history_db"].as_uri() + "?immutable=1", uri=True)) as history:
+                tables = [name for (name,) in history.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+                return {(name, *row) for name in tables for row in history.execute(f'SELECT * FROM "{name}"')}
+
         activate = SystemBackupService._activate_import_bundle
 
         def fail_late(*args, **options):
@@ -1571,6 +1579,7 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             ("only the copy an earlier restore set aside", None, aside, False, False),
             ("restore interrupted", healthy, f"{aside}.pending", False, False),
             ("set aside by History", damaged, None, True, False),
+            ("set aside by History, then a backup of the new one restored", damaged, None, True, False),
         ):
             with self.subTest(label):
                 for path in self.db.parent.glob("history.db*"):
@@ -1585,7 +1594,7 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                     self.db.write_bytes(content)
                 if extra is not None:
                     Path(extra).write_bytes(damaged)
-                if label == "set aside by History":
+                if label.startswith("set aside by History"):
                     HistoryStore(str(self.db))
 
                 def check_jobs() -> None:
@@ -1597,16 +1606,27 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                     self.assertEqual(any("does not contain History" in n for n in notices), success and not contains)
 
                 check_jobs()
+                own_notice = label.endswith("restored")
+                if own_notice:
+                    [newer] = [name for name in copies()[0] if name != good]
+                    shutil.copy(self.db.parents[1] / "local" / newer, source)
                 with patch.object(SystemBackupService, "_activate_import_bundle", fail_late):
                     with self.assertRaisesRegex(RuntimeError, "synthetic late failure"):
                         restore(source)
                 # The undone restore leaves the jobs exactly where they were.
                 check_jobs()
                 restore(source)
-                self.assertTrue(marked())
+                self.assertEqual(marked(), not own_notice)
                 self._both_jobs(success=True)
-                # History that was set aside counts again once someone acknowledges it.
-                self.assertEqual(list(copies()[0].values()), [True, False] if success and content is damaged else [True])
+                kept, _ = copies()
+                if own_notice:
+                    # The restored History itself lacks what was set aside, so the older FULL stays.
+                    self.assertEqual((good in kept, list(kept.values())), (True, [True, False]))
+                    continue
+                # A restore ends the notice about the History it replaced (#2096). The next FULL
+                # counts again and replaces the older one, because it holds all of it.
+                self.assertEqual((good in kept, list(kept.values())), (False, [True]))
+                self.assertLessEqual(archived_rows(source), archived_rows(self.db.parents[1] / "local" / next(iter(kept))))
 
     def _one_shot(self, days: int, nights: int = 1) -> set[str]:
         """Run the real one-shot job on ``nights`` nights; the names that are left."""
