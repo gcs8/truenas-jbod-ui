@@ -552,7 +552,7 @@ class MissingSegmentCatalogDashboardTests(unittest.TestCase):
             with self.subTest(path=path):
                 status, body = _asgi_get(path)
                 self.assertEqual(status, 503, body)
-                self.assertEqual(json.loads(body), {"detail": history_main.HISTORY_UNAVAILABLE_DETAIL})
+                self.assertEqual({**json.loads(body), "request_id": None}, {"ok": False, "detail": history_main.HISTORY_UNAVAILABLE_DETAIL, "request_id": None})
 
     def test_a_refresh_reply_keeps_its_storage_unavailable_answer(self) -> None:
         # Only the page and GET /api/history/overview degrade (#833); the
@@ -569,7 +569,7 @@ class MissingSegmentCatalogDashboardTests(unittest.TestCase):
 
         run_once.assert_awaited_once()
         self.assertEqual(status, 503, body)
-        self.assertEqual(json.loads(body), {"detail": history_main.HISTORY_UNAVAILABLE_DETAIL})
+        self.assertEqual({**json.loads(body), "request_id": None}, {"ok": False, "detail": history_main.HISTORY_UNAVAILABLE_DETAIL, "request_id": None})
 
     def test_a_readable_store_reports_no_degraded_reason(self) -> None:
         with patch.object(history_main, "store", HistoryStore(str(self.root / "plain.db"))):

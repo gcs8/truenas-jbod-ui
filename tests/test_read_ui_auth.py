@@ -476,16 +476,22 @@ class ReadUIAuthorizationTests(unittest.TestCase):
             anonymous_headers.get("www-authenticate"),
             'Basic realm="truenas-jbod-ui"',
         )
-        self.assertEqual(json.loads(anonymous_body), {"ok": False, "detail": "Main UI authentication required."})
+        self.assertEqual(
+            {**json.loads(anonymous_body), "request_id": None},
+            {"ok": False, "detail": "Main UI authentication required.", "request_id": None},
+        )
         self.assertEqual(invalid_status, 401)
-        self.assertEqual(json.loads(invalid_body), {"ok": False, "detail": "Main UI authentication required."})
+        self.assertEqual(
+            {**json.loads(invalid_body), "request_id": None},
+            {"ok": False, "detail": "Main UI authentication required.", "request_id": None},
+        )
         self.assertEqual(valid_status, 200)
         self.assertEqual(json.loads(valid_body), {"ok": True})
         self.assertEqual(valid_headers.get("cache-control"), "no-store")
         self.assertEqual(unavailable_status, 403)
         self.assertEqual(
-            json.loads(unavailable_body),
-            {"ok": False, "detail": "Sign-in is not enabled on this server."},
+            {**json.loads(unavailable_body), "request_id": None},
+            {"ok": False, "detail": "Sign-in is not enabled on this server.", "request_id": None},
         )
 
     def test_basic_mode_requires_explicit_main_ui_public_origin(self) -> None:

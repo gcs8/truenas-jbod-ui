@@ -27,6 +27,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.config_errors import ConfigurationError
+from app.env_values import env_log_level, env_text, env_whole_number
 from app.logging_config import configure_service_logging
 from history_service.backup_archive.policy import (
     DEFAULT_LOCAL_ARCHIVE_ROOT,
@@ -50,10 +51,10 @@ def _env(name: str) -> str:
 
 
 def _app_gid() -> int:
-    raw = (os.getenv("APP_GID") or "").strip()
-    if not raw.isdigit() or int(raw) <= 0:
-        raise ConfigurationError(["APP_GID in the environment must be a positive whole number."])
-    return int(raw)
+    gid = env_whole_number("APP_GID")
+    if gid is None or gid <= 0:
+        raise ConfigurationError(["APP_GID in .env must be a positive whole number."])
+    return gid
 
 
 def _local_tz() -> ZoneInfo | None:
@@ -92,7 +93,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
     passphrase = (os.getenv("BACKUP_ARCHIVE_PASSPHRASE_FILE") or os.getenv("SCHEDULED_BACKUP_PASSPHRASE_FILE") or "").strip()
     if not passphrase and policy.any_enabled:
         raise ConfigurationError(
-            ["BACKUP_ARCHIVE_PASSPHRASE_FILE in the environment is required when a backup class is enabled."]
+            ["BACKUP_ARCHIVE_PASSPHRASE_FILE in .env must be set when a backup class is enabled."]
         )
     status_file = Path(_env("BACKUP_ARCHIVE_STATUS_FILE"))
     full_status = (os.getenv("SCHEDULED_BACKUP_STATUS_FILE") or "").strip()
@@ -106,7 +107,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
             initialize=False,
         ),
     )
-    config_path = os.getenv("APP_CONFIG_PATH") or "/app/config/config.yaml"
+    config_path = env_text("APP_CONFIG_PATH", "/app/config/config.yaml")
     layout = _derive_runtime_layout_paths(config_path)
     # The slot-detail cache changes on every inventory poll; it is backed up but not
     # hashed, or every poll would look like a config change.
@@ -192,7 +193,7 @@ def serve(scheduler: Any, socket_path: Path, stop: threading.Event) -> None:
 
 def main() -> int:
     configure_service_logging(
-        log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+        log_level=env_log_level(),
         log_format=os.getenv("LOG_FORMAT", "text"),
         service_name="enclosure-backup-scheduler",
     )

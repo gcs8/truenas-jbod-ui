@@ -158,24 +158,24 @@ class ScheduledBackupSettingsTests(unittest.TestCase):
         self.assertNotIn("ScheduledBackup", admin_main)
 
     def test_enabled_schedule_requires_explicit_one_shot_configuration(self) -> None:
-        with self.assertRaisesRegex(ValueError, "destination"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_DIR in .env must be set"):
             ScheduledBackupSettings(enabled=True)
-        with self.assertRaisesRegex(ValueError, "status"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_STATUS_FILE in .env must be set"):
             ScheduledBackupSettings(enabled=True, destination_dir="/var/backups/jbod")
-        with self.assertRaisesRegex(ValueError, "retention"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_RETENTION_COUNT in .env must be 1 or more"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
                 status_file="/var/lib/jbod-backup/status.json",
             )
-        with self.assertRaisesRegex(ValueError, "included groups"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must name at least one"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
                 status_file="/var/lib/jbod-backup/status.json",
                 retention_count=7,
             )
-        with self.assertRaisesRegex(ValueError, "passphrase file"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_PASSPHRASE_FILE in .env must be set"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
@@ -183,7 +183,7 @@ class ScheduledBackupSettingsTests(unittest.TestCase):
                 retention_count=7,
                 included_groups=["config_file", "mapping_file"],
             )
-        with self.assertRaisesRegex(ValueError, "unique"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must name each group once"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
@@ -192,7 +192,7 @@ class ScheduledBackupSettingsTests(unittest.TestCase):
                 included_groups=["mapping_file", "mapping_file"],
                 passphrase_file="/run/backup-secrets/passphrase",
             )
-        with self.assertRaisesRegex(ValueError, "application group"):
+        with self.assertRaisesRegex(ValueError, "APP_GID in .env must be a positive whole number"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
@@ -1338,7 +1338,7 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": " 7Z "}, clear=False):
             self.assertEqual(ScheduledBackupSettings.from_environment().archive_format, "7z")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": "zip"}, clear=False):
-            with self.assertRaisesRegex(ValueError, "BACKUP_FULL_ARCHIVE_FORMAT must be 7z or tar.zst"):
+            with self.assertRaisesRegex(ValueError, "BACKUP_FULL_ARCHIVE_FORMAT in .env must be one of 7z, tar.zst"):
                 ScheduledBackupSettings.from_environment()
 
     def test_runner_module_has_no_network_server_or_docker_control_dependency(self) -> None:

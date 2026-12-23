@@ -223,6 +223,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_esxi_storcli_capability",
             "tests.test_enclosure_aliases",
             "tests.test_enclosure_option_labels",
+            "tests.test_env_settings",
             "tests.test_history_routes",
             "tests.test_app_history_body_bound",
             "tests.test_app_history_bounds",

@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import os
 
+from app.config_errors import ConfigurationError
+from app.env_values import env_log_level
 from app.logging_config import configure_service_logging
 from history_service.backup_archive.errors import describe_error
 from history_service.config import get_history_settings
@@ -19,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 def main() -> int:
     configure_service_logging(
-        log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+        log_level=env_log_level(),
         log_format=os.getenv("LOG_FORMAT", "text"),
         service_name="enclosure-backup",
     )
@@ -60,6 +62,10 @@ def main() -> int:
             int(result.get("last_retention_removed") or 0),
         )
         return 0
+    except ConfigurationError as exc:
+        for problem in exc.problems:
+            logger.error("Configuration error: %s", problem)
+        return 1
     except Exception as exc:  # noqa: BLE001 - CLI must return a bounded failure status
         logger.error("Scheduled state backup failed: %s", describe_error(exc))
         return 1

@@ -21,6 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app import __version__
+from app.env_values import env_log_level
+from app.error_replies import error_reply, install_error_replies
 from app.http_compression import SmartGZipMiddleware
 from app.logging_config import configure_service_logging
 from app.metrics import install_metrics
@@ -74,7 +76,7 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 register_script_json_filters(templates.env)
 
 configure_service_logging(
-    log_level=os.getenv("APP_LOG_LEVEL", "INFO"),
+    log_level=env_log_level(),
     log_format=os.getenv("LOG_FORMAT", "text"),
     service_name="enclosure-history",
 )
@@ -228,14 +230,8 @@ def _duplicate_key_rejector(pairs: list[tuple[str, object]]) -> dict[str, object
 
 def _history_error_response(exc: Exception) -> JSONResponse:
     if isinstance(exc, HistoryBudgetExceeded):
-        return JSONResponse(
-            {
-                "detail": f"History request exceeds {exc.limit_name} limit.",
-                "limit": exc.limit,
-            },
-            status_code=413,
-        )
-    return JSONResponse({"detail": "History request shape is invalid."}, status_code=422)
+        return error_reply(f"History request exceeds {exc.limit_name} limit.", 413, limit=exc.limit)
+    return error_reply("History request shape is invalid.", 422)
 
 
 def _normalized_optional_since(since: str | None) -> str | None:
@@ -318,13 +314,7 @@ def bounded_history_json_response(
 ) -> Response:
     encoded, response_bytes = _encode_bounded_history_payload(payload)
     if len(encoded) > max_bytes:
-        return JSONResponse(
-            {
-                "detail": "History response exceeds serialized byte limit.",
-                "limit": max_bytes,
-            },
-            status_code=413,
-        )
+        return error_reply("History response exceeds serialized byte limit.", 413, limit=max_bytes)
     if len(encoded) != response_bytes:
         raise RuntimeError("History response byte accounting mismatch.")
     return Response(content=encoded, media_type="application/json")
@@ -385,10 +375,8 @@ def _finish_bulk_history_operation(operation: asyncio.Task[Response]) -> None:
 
 
 def _history_read_busy_response() -> JSONResponse:
-    return JSONResponse(
-        {"detail": HISTORY_READ_BUSY_DETAIL},
-        status_code=503,
-        headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)},
+    return error_reply(
+        HISTORY_READ_BUSY_DETAIL, 503, headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)}
     )
 
 
@@ -523,13 +511,14 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
+install_error_replies(app)
 
 
 @app.exception_handler(HistoryStorageUnavailableError)
 @app.exception_handler(sqlite3.Error)
 async def history_storage_unavailable(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("History storage read failed: %s", type(exc).__name__)
-    return JSONResponse({"detail": HISTORY_UNAVAILABLE_DETAIL}, status_code=503)
+    return error_reply(HISTORY_UNAVAILABLE_DETAIL, 503)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
 install_metrics(app, service_name="enclosure-history", version=__version__)
@@ -539,10 +528,7 @@ install_metrics(app, service_name="enclosure-history", version=__version__)
 async def _refuse_while_storage_is_unavailable(request: Request, call_next):
     """Answer 503 everywhere but the probes while the store could not open."""
     if store is None and request.url.path not in {"/healthz", "/livez", "/metrics"}:
-        return JSONResponse(
-            {"detail": HISTORY_UNAVAILABLE_DETAIL},
-            status_code=503,
-        )
+        return error_reply(HISTORY_UNAVAILABLE_DETAIL, 503)
     return await call_next(request)
 
 
