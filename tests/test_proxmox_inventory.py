@@ -526,6 +526,23 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([member.name for member in cluster.members], ["paper-moon", "velvet-kite"])
         self.assertEqual([member.cached_status for member in cluster.members], ["offline", "online"])
 
+    def test_an_offline_member_says_that_its_disks_were_not_read(self):
+        self.responses["/cluster/resources"][0]["status"] = "offline"
+
+        cluster = self.client.collect()
+
+        self.assertEqual([member.disk_census for member in cluster.members], ["offline", "observed"])
+        self.assertEqual(cluster.warnings, ["paper-moon: offline, disks not read."])
+
+    def test_a_member_that_refuses_its_status_is_not_asked_for_disks(self):
+        self.responses["/nodes/paper-moon/status"] = 403
+
+        cluster = self.client.collect()
+
+        self.assertEqual([route for route in self.sent if "paper-moon" in route], ["/nodes/paper-moon/status"])
+        self.assertEqual([member.disk_census for member in cluster.members], ["denied", "observed"])
+        self.assertEqual(cluster.warnings, ["paper-moon: node status denied."])
+
     def test_a_healthy_member_with_many_disks_keeps_the_time_it_needs(self):
         self.client.config.timeout_seconds = 15
         counts = {"alpha": 36, "bravo": 4, "charlie": 4}
