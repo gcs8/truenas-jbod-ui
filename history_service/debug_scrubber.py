@@ -94,9 +94,10 @@ _WRAPPER = (
     r"|(?:scsi|wwn|nvme)-|(?:naa|eui|uuid)\.|0x|\{\$?[a-z_]+\}\$?|(?P<luks>crypt-luks[12]-)|(?P<vml>vml\.[0-9a-f]{10})"
 )
 # Only after a wrapper: the type digit of scsi_id (3 for a WWN, 2 for an EUI-64) and the ending of a partition or path.
-# An ending is lower case, as the systems write it. LUKS adds the name, "vml." the start of the model.
+# The digit goes only if the rest is a whole ID: "naa.2...:1" keeps its 2. An ending is lower case, as the systems
+# write it. LUKS adds the name, "vml." the start of the model.
 _WRAPPED_ID = re.compile(
-    rf"(?P<wrapper>(?:{_WRAPPER})+)?(?(wrapper)[23]?)(?P<id>{'|'.join(_GROUPED)})(?(vml)(?:[0-9a-f]{{12}})?)"
+    rf"(?P<wrapper>(?:{_WRAPPER})+)?(?(wrapper)[23]??)(?P<id>{'|'.join(_GROUPED)})(?(vml)(?:[0-9a-f]{{12}})?)"
     r"(?(luks)(?:-.+)?|(?(wrapper)(?-i:(?:[-_]part|p|s|:)\d+)?))", re.IGNORECASE,
 )
 # What follows these is a serial number. Only GEOM adds the partition or slice.

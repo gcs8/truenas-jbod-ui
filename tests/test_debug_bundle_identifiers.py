@@ -465,32 +465,41 @@ class DebugBundleIdentifierTests(unittest.TestCase):
 
     def test_one_disk_has_one_alias_and_two_disks_have_two(self) -> None:
         """For random values in the names that udev, multipath, LUKS, GEOM, ESXi and the TrueNAS API give a disk."""
-        hexes = ("{}", "0x{}", "/dev/disk/by-id/{}-part1", "/dev/mapper/{}p1", "{{uuid}}{}")
+        hexes = ("0x{}", "/dev/disk/by-id/{}", "/dev/mapper/{}", "{{uuid}}{}")
         wrappers = {
-            "wwn": (*hexes, "naa.{}", "naa.{}:1", "wwn-0x{}-part1", "scsi-3{}", "/dev/disk/by-id/scsi-3{}-part12",
-                    "/dev/disk/by-id/dm-uuid-mpath-3{}", "disk/by-id/dm-uuid-part1-mpath-3{}", "/dev/mapper/3{}p1",
+            "wwn": (*hexes, "naa.{}", "wwn-0x{}", "scsi-3{}", "/dev/disk/by-id/scsi-3{}", "/dev/mapper/3{}",
+                    "/dev/disk/by-id/dm-uuid-mpath-3{}", "disk/by-id/dm-uuid-part1-mpath-3{}", "multipath/{}",
                     "dm-name-enc-dm-uuid-mpath-3{}", "/dev/disk/by-dmuuid/mpath-3{}", "disk/by-dmuuid/dm-uuid-mpath-{}",
-                    "/vmfs/devices/disks/naa.{}", "vml.0200000000{}", "vml.0200000000{}483732343041", "multipath/{}"),
-            "eui": (*hexes, "eui.{}", "/dev/disk/by-id/nvme-eui.{}-part1", "/vmfs/devices/disks/eui.{}", "scsi-2{}"),
-            "uuid": (*hexes, "uuid.{}", "/dev/disk/by-id/nvme-uuid.{}-part2", "gptid/{}", "/dev/gptid/{}p2", "luks-{}",
-                     "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-{}-luks-data", "dm-uuid-CRYPT-LUKS1-{}-x", "dm-name-luks-{}"),
+                    "/vmfs/devices/disks/naa.{}", "vml.0200000000{}", "vml.0200000000{}483732343041"),
+            "eui": (*hexes, "eui.{}", "/dev/disk/by-id/nvme-eui.{}", "/vmfs/devices/disks/eui.{}", "scsi-2{}"),
+            "uuid": (*hexes, "uuid.{}", "/dev/disk/by-id/nvme-uuid.{}", "gptid/{}", "/dev/gptid/{}", "luks-{}", "dm-name-luks-{}"),
             "serial": ("{}", "{{serial}}{}", "diskid/DISK-{}", "diskid/DISK-{}p2", "diskid/DISK-{}s1",
                        "/dev/diskid/DISK-{}p3"),
         }
+        endings = ("", "-part1", "-part12", "p1", "p2", "s1", *(f":{number}" for number in range(1, 10)))
+        luks = ("-luks-data", "-x", "-1-data", "-a", "-3", "-f-x", "-2b-data")
         rng = random.Random(2063)
-        for _ in range(60):
+        for turn in range(48):  # Each ending with each wrapper and a leading 2 and 3, and each other first digit.
             disks: list[tuple[str, str]] = []
             letters = "SY" + "".join(rng.choices("ABCDEFGHJKLMNPRTUVWXYZ0123456789", k=rng.randint(3, 14))) + "7"
             digits, wwn = str(rng.randrange(10**15, 10**16)), f"5000c5{rng.getrandbits(40):010x}"
             for base in (letters, digits, wwn.upper()):  # Serial numbers that look like a wrapped other one.
                 disks += [("serial", form.format(base)) for form in (
                     "{}", "{}S1", "{}S2", "{}P1", "{}P2", "2{}", "3{}", "DISK-{}", "ATA-{}", "ENC-{}", "{}-PART1")]
-            uuid = f"{rng.getrandbits(128):032x}"
-            disks += [("wwn", f"5{rng.getrandbits(60):015x}"), ("wwn", f"6{rng.getrandbits(124):031x}"),
-                      ("eui", f"0025{rng.getrandbits(48):012x}"),
-                      ("uuid", "-".join((uuid[:8], uuid[8:12], uuid[12:16], uuid[16:20], uuid[20:])))]
-            names = [(disk, wrapper.format(disk[1])) for disk in disks for wrapper in wrappers[disk[0]]]
-            names += [(disk, ":".join(re.findall("..", disk[1]))) for disk in disks if disk[0] in {"wwn", "eui"}]
+            names = [(disk, wrapper.format(disk[1])) for disk in disks for wrapper in wrappers["serial"]]
+            for first_digit in sorted({"2", "3", f"{turn % 16:x}"}):
+                wwn, naa, eui, uuid = (first_digit + "".join(rng.choices("0123456789abcdef", k=size)) for size in (15, 31, 15, 31))
+                shifted = f"{wwn[1:]}{turn % 9 + 1}"  # Another disk, if the first digit went and ":1" came in.
+                ids = [("wwn", wwn), ("wwn", shifted), ("wwn", naa), ("eui", eui),
+                       ("uuid", "-".join((uuid[:8], uuid[8:12], uuid[12:16], uuid[16:20], uuid[20:])))]
+                disks += ids
+                for disk in ids:
+                    grouped = ":".join(re.findall("..", disk[1].replace("-", "")))
+                    names += [(disk, disk[1]), (disk, grouped)]
+                    names += [(disk, wrapper.format(disk[1]) + endings[(turn + number) % len(endings)])
+                              for number, wrapper in enumerate((*wrappers[disk[0]], f"naa.{grouped}"))]
+                names += [(ids[-1], f"/dev/disk/by-id/dm-uuid-CRYPT-LUKS{version}-{uuid}{luks[(turn + version) % len(luks)]}")
+                          for version in (1, 2)]
             rows = [(disk, {rng.choice(("gptid", "device_name", "identifiers", "logical_unit_id")): name})
                     for disk, name in names]
             rows += [(disk, {"serial": disk[1]}) for disk in disks if disk[0] == "serial"]
@@ -517,6 +526,24 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 note = scrubber.sweep(f"bay 3: {name}, ok")
                 self.assertIn(alias[disk], note, name)
                 self.assertNotIn(disk[1].lower(), note.lower())
+
+    def test_an_id_that_starts_with_2_or_3_keeps_that_digit(self) -> None:
+        vmfs, luks = "/vmfs/devices/disks/", "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-"
+        rows = (
+            ("2000c50011223344", f"{vmfs}naa.2000c50011223344:1"),
+            ("3000c50011223344", f"{vmfs}naa.3000c50011223344:1"),
+            ("2000c50055667788", f"{vmfs}naa.2000c50055667788:1"),
+            ("2000253889010000", f"{vmfs}eui.2000253889010000:1"),
+            ("2000c50099887766", "vml.02000000002000c50099887766:1"),
+            ("21223344-aaaa-4bbb-8ccc-112233445566", "uuid.21223344-aaaa-4bbb-8ccc-112233445566:1"),
+            ("21223344-aaaa-4bbb-8ccc-112233445566", f"{luks}21223344aaaa4bbb8ccc112233445566-1-data"),
+            ("31223344-aaaa-4bbb-8ccc-112233445566", f"{luks}31223344aaaa4bbb8ccc112233445566-1-data"),
+        )
+        fields, notes, bare = scrubbed(DebugScrubber(), [{"gptid": name} for _, name in rows],
+                                       [f"see {value}" for value, _ in rows], [{"logical_unit_id": rows[2][0]}])
+        self.assertEqual(notes, [f"see {field['gptid']}" for field in fields])
+        self.assertEqual(len(set(notes)), len({value for value, _ in rows}))
+        self.assertEqual(bare[0]["logical_unit_id"], fields[2]["gptid"])
 
     def test_a_serial_number_inside_a_longer_name(self) -> None:
         serial, wwn = "SYNZL20ABCD", "5000c5" + "0a" * 5
