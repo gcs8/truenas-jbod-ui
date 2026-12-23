@@ -83,6 +83,7 @@ from history_service.backup_archive.policy import (
     validate_filesystem_target_roots,
 )
 from history_service.backup_archive.settings import PROVIDERS
+from history_service.backup_archive.target_disk import TargetDisks
 from history_service.backup_archive.transport import (
     ArchiveDownloadTooLargeError,
     ArchivePublicationUncertainError,
@@ -1175,6 +1176,9 @@ class BackupScheduler:
 
     # -- shipping ----------------------------------------------------------------------
 
+    def _target_disks(self) -> TargetDisks:
+        return TargetDisks(self.paths.state_dir)
+
     @contextlib.contextmanager
     def _open_configured_target(self, target: ArchiveTarget) -> Iterator[Any]:
         # Recheck immediately before every operation. This catches a symlink or
@@ -1265,6 +1269,7 @@ class BackupScheduler:
         for target in self.policy.enabled_targets():
             at = _iso(self._clock()) or ""
             try:
+                self._target_disks().require(target)
                 with self._open_configured_target(target) as remote:
                     stored = remote.put(local_path, record.name)
                     if not stored.verified:
@@ -1472,6 +1477,7 @@ class BackupScheduler:
                     target = self.policy.target(location)
                     if target is None:
                         raise LookupError(f"No archive target is configured for location {location!r}.")
+                    self._target_disks().require(target)
                     opened[location] = stack.enter_context(self._open_configured_target(target))
                 return opened[location]
 
@@ -1980,6 +1986,7 @@ class BackupScheduler:
         if target is None:
             raise ArtifactNotFoundError("Target not found.")
         try:
+            self._target_disks().require(target)
             with self._open_configured_target(target) as remote:
                 return remote.test()
         except Exception as exc:  # noqa: BLE001 - connection failures are results, not errors

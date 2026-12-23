@@ -1,0 +1,410 @@
+"""A target that goes away stops the work there, and nowhere else (#1990, #1964).
+
+Synthetic files only. FTP and SFTP talk to real servers on 127.0.0.1 that hang
+up during the delete. SMB uses smbprotocol's own socket and errors behind a
+stand-in client. The other disk is /dev/shm.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import types
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+import paramiko
+from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError
+from smbprotocol.transport import Tcp
+
+from history_service.backup_archive import transport
+from history_service.backup_archive.settings import ArchiveTargetSettings
+from history_service.backup_scheduler import service
+from tests import sftp_stall_server
+from tests import test_backup_archive_transport as transport_fixtures
+from tests import test_backup_retention_keeper_budget as retention_fixtures
+from tests.test_backup_integration import TARGET, SchedulerTestBase
+
+
+class _SftpFolder(sftp_stall_server._StallingSftp):
+    """A folder over SFTP. ``refuse_delete`` answers a delete with an error, ``hang_up`` with silence."""
+
+    root: Path
+    refuse_delete = False
+    hang_up = None
+
+    def _path(self, path: str) -> Path:
+        return self.root / path.lstrip("/")
+
+    def _try(self, action, *args):
+        try:
+            result = action(*args)
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        return paramiko.SFTP_OK if result is None or isinstance(result, Path) else result
+
+    def lstat(self, path):
+        return self._try(lambda: paramiko.SFTPAttributes.from_stat(self._path(path).lstat()))
+
+    stat = lstat
+
+    def mkdir(self, path, attr):
+        return self._try(self._path(path).mkdir)
+
+    def open(self, path, flags, attr):
+        try:
+            stream = os.fdopen(os.open(self._path(path), flags, 0o600), "wb" if flags & os.O_WRONLY else "rb")
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        handle = paramiko.SFTPHandle(flags)
+        handle.readfile = handle.writefile = stream
+        handle.stat = lambda: paramiko.SFTPAttributes.from_stat(os.fstat(stream.fileno()))
+        return handle
+
+    def posix_rename(self, old, new):
+        return self._try(self._path(old).replace, self._path(new))
+
+    def remove(self, path):
+        if self.hang_up is not None:
+            type(self).hang_up()
+        if self.hang_up is not None or self.refuse_delete:
+            return paramiko.SFTP_FAILURE
+        return self._try(self._path(path).unlink)
+
+
+class _SmbClient(transport_fixtures.FakeSmbClient):
+    """The stand-in client, but its session has smbprotocol's real socket."""
+
+    failure = None
+
+    def register_session(self, server, **kwargs):
+        super().register_session(server, **kwargs)
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.socket = Tcp("127.0.0.1", self.listener.getsockname()[1], 5)
+        self.socket.connect()
+        return types.SimpleNamespace(connection=types.SimpleNamespace(transport=self.socket))
+
+    def hang_up(self):
+        self.listener.accept()[0].close()
+        self.socket.recv(5)  # what smbprotocol's reader thread does
+
+    def delete_session(self, *args, **kwargs):
+        super().delete_session(*args, **kwargs)
+        self.socket.close()
+        self.listener.close()
+
+    def remove(self, path, **kwargs):
+        if self.failure is not None:
+            raise self.failure(self, path)
+        super().remove(path, **kwargs)
+
+
+class DroppedDuringDeleteTests(SchedulerTestBase):
+    """One target goes away during the clean-up; local copies and the other target still rotate."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.opener = super().open_target
+        # Items of one night go by id. Number them backwards, so that the target
+        # that goes away comes first and everything else would be cut off.
+        numbers = iter(range(10_000, 0, -1))
+        self.enterContext(mock.patch.object(service, "new_artifact_id", lambda: f"{next(numbers):032x}"))
+        self.away = self.root / "away"
+        self.away.mkdir()
+
+    def open_target(self, settings):
+        if settings.target_id == "away":
+            return self.opener(settings)
+        return super().open_target(settings)
+
+    def check(self, target, fail, recover, files, message) -> None:
+        scheduler = self.make({
+            "full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
+            "targets": [TARGET, {"target_id": "away", "label": "Away", **target}],
+        })
+        names = []
+
+        def night() -> dict:
+            self.now += timedelta(days=1)
+            names.append(scheduler.run_now("full").name)
+            return scheduler.library()["grooming"]
+
+        def copies(location):
+            return [record.name for record in scheduler.catalog.list(location=location)]
+
+        self.assertTrue(night()["ok"])
+        fail()
+        grooming = night()
+        self.assertEqual((copies("local"), copies("nas")), ([names[1]], [names[1]]), grooming)
+        self.assertEqual((sorted(copies("away")), sorted(files())), (names, names))
+        self.assertEqual(list(grooming["failed_locations"]), ["away"])
+        self.assertIn(message, grooming["failed_locations"]["away"])
+        recover()
+        self.assertTrue(night()["ok"])
+        for location in ("local", "nas", "away"):
+            self.assertEqual(copies(location), [names[2]])
+        self.assertEqual(files(), [names[2]])
+
+    def folder_files(self, root: Path):
+        return lambda: [path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()]
+
+    def test_ftp(self) -> None:
+        for last_words in (b"", b"421 Timeout, closing control connection.\r\n"):
+            with self.subTest(last_words=last_words), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                server = retention_fixtures._MiniFtpServer(self.away)
+                self.addCleanup(server.close)
+                self.opener = transport.open_target
+                self.check(
+                    {"provider": "ftp", "hostname": "127.0.0.1", "port": server.port, "username": "u", "root": "/b"},
+                    lambda: server.end_session_on.update(DELE=last_words), server.end_session_on.clear,
+                    self.folder_files(self.away / "b"), "FTP archive connection was lost.",
+                )
+
+    def reset(self, case: str) -> None:
+        """Fresh folders for one subtest."""
+        import dataclasses
+
+        root = Path(case)
+        self._paths = dataclasses.replace(self._paths, local_dir=root / "local", state_dir=root / "state")
+        self.remote_root, self.away = root / "remote", root / "away"
+
+    def test_sftp(self) -> None:
+        folder = type("Folder", (_SftpFolder,), {"root": self.away})
+        server = self.enterContext(sftp_stall_server.StallingSftpServer(stall="request", interface=folder))
+        known_hosts, password = self.root / "known_hosts", self.root / "password"
+        server.write_known_hosts(known_hosts)
+        password.write_text(sftp_stall_server.PASSWORD)
+        password.chmod(0o600)
+        self.opener = transport.open_target
+
+        def hang_up() -> None:
+            for peer in server._transports:
+                peer.close()
+
+        self.check(
+            {"provider": "sftp", "hostname": "127.0.0.1", "port": server.port, "root": "/b",
+             "username": sftp_stall_server.USERNAME, "password_file": str(password), "known_hosts_path": str(known_hosts)},
+            lambda: setattr(folder, "hang_up", staticmethod(hang_up)), lambda: setattr(folder, "hang_up", None),
+            self.folder_files(self.away / "b"), "SFTP archive connection was lost.",
+        )
+
+    def test_smb(self) -> None:
+        def closed(client, _path):
+            client.hang_up()
+            return SMBConnectionClosed("SMB socket was closed, cannot send or receive any more data")
+
+        def signed_in_again_without_the_password(client, path):
+            client.hang_up()
+            return SMBOSError(0xC0000022, path)  # STATUS_ACCESS_DENIED
+
+        def session_deleted(_client, path):
+            return SMBOSError(0xC0000203, path)
+
+        for failure in (closed, signed_in_again_without_the_password, session_deleted):
+            with self.subTest(failure=failure.__name__), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                client = _SmbClient()
+                self.opener = transport.open_target
+                with mock.patch.dict(sys.modules, {"smbclient": client}):
+                    self.check(
+                        {"provider": "smb", "hostname": "nas.example.test", "share": "s", "root": "b"},
+                        lambda: setattr(client, "failure", failure), lambda: setattr(client, "failure", None),
+                        lambda: [path.split("\\b\\")[1].replace("\\", "/") for path in client.files],
+                        "SMB archive connection was lost.",
+                    )
+
+    def test_s3_account(self) -> None:
+        for code, message in (("NoSuchBucket", "account or bucket"), ("ExpiredToken", "sign-in failed")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                client = retention_fixtures._StubS3Client()
+                self.opener = lambda settings: contextlib.nullcontext(transport.S3Target(
+                    client, "bkt", "b", transfer_config=object(), encrypted=True, connection_errors=(),
+                ))
+                refusal = mock.patch.object(client, "delete_object", side_effect=retention_fixtures._FakeS3NoSuchKey(code))
+                self.check(
+                    {"provider": "s3", "bucket": "bkt", "region": "us-east-1", "root": "b",
+                     "access_key_id_file": "/unused/id", "secret_access_key_file": "/unused/key"},
+                    refusal.start, refusal.stop, lambda: [key.removeprefix("b/") for key in client.objects], message,
+                )
+
+    def test_mounted_share(self) -> None:
+        target = transport.LocalDirectoryTarget(self.away, provider="nfs")
+        self.opener = lambda settings: contextlib.nullcontext(target)
+        stale = mock.patch.object(target, "_delete", side_effect=OSError(errno.ESTALE, "Stale file handle"))
+        self.check(
+            {"provider": "nfs", "hostname": "nas.example.test", "export_path": "/export", "root": "b"},
+            stale.start, stale.stop, self.folder_files(self.away), "nfs archive location is unavailable.",
+        )
+
+
+class DeleteAnswerTests(transport_fixtures._TempCase):
+    """An answer about one file is still no lost connection."""
+
+    def test_sftp_refusal(self) -> None:
+        folder = type("Folder", (_SftpFolder,), {"root": self.tmp / "away", "refuse_delete": True})
+        folder.root.mkdir()
+        with sftp_stall_server.StallingSftpServer(stall="request", interface=folder) as server:
+            server.write_known_hosts(self.tmp / "known_hosts")
+            settings = ArchiveTargetSettings(
+                target_id="away", provider="sftp", root="/b", hostname="127.0.0.1", port=server.port,
+                username=sftp_stall_server.USERNAME, password_file=self.secret("pw", sftp_stall_server.PASSWORD),
+                known_hosts_path=str(self.tmp / "known_hosts"),
+            )
+            with transport.open_target(settings) as target:
+                target.put(self.source(b"x"), "a.bin")
+                with self.assertRaises(OSError) as caught:
+                    target.delete("a.bin")
+                self.assertNotIsInstance(caught.exception, ConnectionError)
+                folder.refuse_delete = False
+                target.delete("a.bin")
+                target.delete("a.bin")  # already gone
+
+    def test_smb_refusal(self) -> None:
+        client = _SmbClient()
+        client.failure = lambda _client, path: SMBOSError(0xC0000022, path)
+        with mock.patch.dict(sys.modules, {"smbclient": client}):
+            settings = ArchiveTargetSettings(
+                target_id="away", provider="smb", root="b", hostname="nas.example.test", share="s"
+            )
+            with transport.open_target(settings) as target:
+                with self.assertRaises(SMBOSError):
+                    target.delete("a.bin")
+                client.failure = None
+                target.delete("a.bin")  # already gone
+
+    def test_ftp_signs_in_again_after_421(self) -> None:
+        root = self.tmp / "away"
+        server = retention_fixtures._MiniFtpServer(root)
+        self.addCleanup(server.close)
+        settings = ArchiveTargetSettings(
+            target_id="away", provider="ftp", root="/b", hostname="127.0.0.1", port=server.port, username="u"
+        )
+        with transport.open_target(settings) as target:
+            target.put(self.source(b"x"), "a.bin")
+            server.end_session_on["RETR"] = b"421 Timeout.\r\n"
+            with self.assertRaises(transport.ftplib.error_temp):
+                target.get("a.bin", self.tmp / "out")
+            server.end_session_on.clear()
+            self.assertEqual(target.get("a.bin", self.tmp / "out")[0], 1)
+            target.delete("a.bin")
+        self.assertEqual(list((root / "b").iterdir()), [])
+
+
+def _other_disk() -> bool:
+    return os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) and len(
+        {os.stat(path).st_dev for path in ("/dev/shm", "/")}
+    ) == 2 and os.stat("/dev/shm").st_dev != os.stat(tempfile.gettempdir()).st_dev
+
+
+@unittest.skipUnless(_other_disk(), "needs /dev/shm on a filesystem of its own")
+class UnmountedDiskTests(SchedulerTestBase):
+    """A link to /dev/shm stands for the mounted disk, a plain folder for what is left without it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.folder = self.root / "usb"
+        self.disk = self.new_disk()
+
+    def new_disk(self) -> Path:
+        disk = Path(tempfile.mkdtemp(prefix="jbod-target-", dir="/dev/shm"))
+        self.addCleanup(shutil.rmtree, disk, True)
+        return disk
+
+    def mount(self, disk: Path | None) -> None:
+        if self.folder.is_symlink():
+            self.folder.unlink()
+        elif self.folder.exists():
+            shutil.rmtree(self.folder)
+        if disk is None:
+            self.folder.mkdir()
+        else:
+            self.folder.symlink_to(disk, target_is_directory=True)
+
+    def open_target(self, settings):
+        return contextlib.nullcontext(transport.LocalDirectoryTarget(Path(settings.root)))
+
+    def night(self, scheduler) -> str:
+        self.now += timedelta(days=1)
+        return scheduler.run_now("full").name
+
+    def start(self, folder: str = "jbod"):
+        return self.make({
+            "full": {"enabled": True, "local_keep": 2, "remote_keep": 2},
+            "targets": [{**TARGET, "root": str(self.folder / folder)}],
+        })
+
+    def files(self, root: Path) -> list[str]:
+        return sorted(path.name for path in root.rglob("jbod-*"))
+
+    def test_copying_and_clean_up_stop_until_the_disk_is_back(self) -> None:
+        self.mount(self.disk)
+        scheduler = self.start()
+        for _ in range(3):
+            self.night(scheduler)
+        kept = self.files(self.disk)
+        self.assertEqual(len(kept), 2)
+
+        self.mount(None)
+        for _ in range(3):
+            self.night(scheduler)
+        self.assertEqual(self.files(self.folder), [], "a copy went to the app's own disk")
+        library = scheduler.library()
+        self.assertIn("isn't mounted", library["targets"][0]["last_run"]["detail"])
+        self.assertLess(len(library["targets"][0]["last_run"]["detail"]), 300)
+        self.assertEqual([r.verified for r in scheduler.catalog.list(location="nas")], [True, True])
+        self.assertEqual(len(scheduler.catalog.list(location="local")), 2)
+        self.assertFalse(scheduler.test_target("nas")["ok"])
+
+        scheduler.close()
+        self.mount(self.disk)
+        scheduler = self.start()  # the record outlives a restart
+        self.night(scheduler)
+        self.assertEqual(self.files(self.disk)[0], kept[1])
+        self.assertEqual(len(self.files(self.disk)), 2)
+        self.assertTrue(scheduler.library()["targets"][0]["last_run"]["ok"])
+
+    def test_a_new_empty_disk_and_another_folder_go_on_working(self) -> None:
+        self.mount(self.disk)
+        self.night(self.start())
+        replacement = self.new_disk()
+        self.mount(replacement)
+        scheduler = self.start()
+        name = self.night(scheduler)
+        self.assertEqual(self.files(replacement), [Path(name).name])
+        self.mount(None)
+        name = self.night(self.start("on-purpose"))
+        self.assertEqual(self.files(self.folder), [Path(name).name])
+
+    def test_a_folder_that_was_always_on_the_apps_disk_works_as_before(self) -> None:
+        self.mount(None)
+        scheduler = self.start()
+        for _ in range(3):
+            self.night(scheduler)
+        self.assertEqual(len(self.files(self.folder)), 2)
+        self.assertFalse((self._paths.state_dir / "target-disks.json").exists())
+
+    def test_a_damaged_record_never_stops_a_backup(self) -> None:
+        self.mount(self.disk)
+        self.night(self.start())
+        record = self._paths.state_dir / "target-disks.json"
+        self.assertEqual(json.loads(record.read_text()), {"nas": str(self.folder / "jbod")})
+        for damage in ("{", "[]"):
+            record.write_text(damage)
+            scheduler = self.start()
+            self.night(scheduler)
+            self.assertTrue(scheduler.library()["targets"][0]["last_run"]["ok"])
+            self.assertEqual(json.loads(record.read_text()), {"nas": str(self.folder / "jbod")})
+
+
+if __name__ == "__main__":
+    unittest.main()

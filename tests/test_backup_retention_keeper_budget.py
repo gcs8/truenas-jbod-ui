@@ -1768,6 +1768,7 @@ class _MiniFtpServer:
 
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        self.end_session_on: dict[str, bytes] = {}  # command -> last words before hanging up
         server_ref = self
 
         class Handler(socketserver.StreamRequestHandler):
@@ -1790,6 +1791,9 @@ class _MiniFtpServer:
                 while line := self.rfile.readline():
                     cmd, _, arg = line.decode("utf-8", "replace").strip().partition(" ")
                     cmd = cmd.upper()
+                    if cmd in server_ref.end_session_on:
+                        self.wfile.write(server_ref.end_session_on[cmd])
+                        break
                     if cmd in ("USER", "PASS", "TYPE", "SYST", "NOOP"):
                         reply = "331 ok" if cmd == "USER" else ("230 ok" if cmd == "PASS" else "200 ok")
                     elif cmd == "PWD":
