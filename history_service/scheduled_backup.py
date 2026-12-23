@@ -156,6 +156,8 @@ def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
             content = stream.read(limit + 1)
         if len(content) > limit:
             return None
+    except OSError:
+        return None  # A read can fail even after the file opened.
     finally:
         os.close(descriptor)
     try:

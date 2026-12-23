@@ -6875,7 +6875,7 @@ def _collector_store() -> MagicMock:
     def read_anchor() -> datetime | None:
         return recorded.get("anchor")
 
-    def start_wait(anchor: datetime) -> datetime:
+    def start_wait(anchor: datetime, *, segmented: bool = False) -> datetime:
         return recorded.setdefault("anchor", anchor.astimezone(timezone.utc))
 
     def clear_wait() -> None:

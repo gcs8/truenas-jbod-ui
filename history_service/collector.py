@@ -18,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from history_service import store_retention_pass
+from history_service.collection_schedule import interval_due, seconds_until_next_pass
 from history_service.config import HistorySettings
 from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
@@ -229,6 +231,8 @@ class HistoryCollector:
         self.last_slow_metrics_at: str | None = None
         self.last_success_at: str | None = None
         self._startup_collection_attempted = False
+        # perf_counter() where the last scheduled pass took its start time.
+        self._background_pass_started = 0.0
         self.last_backup_at: str | None = None
         self.last_retention_at: str | None = None
         self.last_retention_backup_at: str | None = None
@@ -444,6 +448,7 @@ class HistoryCollector:
             # Spend the startup shortcut only on an admitted background attempt.
             # Failure must not trap healthy siblings behind an untrusted root.
             self._startup_collection_attempted = True
+            self._background_pass_started = time.perf_counter()
         run_started = utcnow()
         observed_at = isoformat_utc(run_started)
         collect_fast = force_fast or (
@@ -1377,8 +1382,11 @@ class HistoryCollector:
             if self.background_backoff_seconds_remaining > 0:
                 sleep_for = min(max(1.0, self.background_backoff_seconds_remaining), 30.0)
             else:
+                # Count from where the pass took its start time, not from this
+                # tick. Otherwise a next pass that starts a little faster finds
+                # its readings not due yet and skips them all (#2044).
                 sleep_for = self._schedule_next_background_collection(
-                    started_monotonic=started_monotonic,
+                    started_monotonic=max(started_monotonic, self._background_pass_started),
                     target_interval=self._poll_interval(),
                 )
             await self._wait_stopping(sleep_for)
@@ -1436,21 +1444,12 @@ class HistoryCollector:
         target_interval: float,
     ) -> float:
         elapsed = max(0.0, time.perf_counter() - started_monotonic)
-        overrun = max(0.0, elapsed - target_interval)
+        sleep_for, overrun = seconds_until_next_pass(elapsed, target_interval)
         self.last_background_overrun_seconds = round(overrun, 3)
         set_history_collection_schedule_overrun(
             HISTORY_METRICS_SERVICE_NAME,
             self.last_background_overrun_seconds,
         )
-        if overrun <= 0:
-            sleep_for = max(0.0, target_interval - elapsed)
-        else:
-            interval_remainder = elapsed % target_interval
-            sleep_for = (
-                target_interval
-                if interval_remainder < 1e-9
-                else target_interval - interval_remainder
-            )
         self.next_collection_at = utcnow() + timedelta(seconds=sleep_for)
         if overrun > 0:
             logger.warning(
@@ -1545,14 +1544,10 @@ class HistoryCollector:
             # reported there; on a v1 install an untrusted file simply does not
             # count as a backup and the ordinary bounded wait applies.
             self._report_unsafe_backup_status_mode(status_path)
-        try:
-            return self._scheduled_full_backup_at(
-                now,
-                max_age=timedelta(seconds=self.settings.segmented_backup_max_age_seconds),
-            )
-        except OSError:
-            # A read can fail even after the status file opened successfully.
-            return None
+        return self._scheduled_full_backup_at(
+            now,
+            max_age=timedelta(seconds=self.settings.segmented_backup_max_age_seconds),
+        )
 
     def _verified_scheduler_full_backup_at(
         self,
@@ -1664,17 +1659,24 @@ class HistoryCollector:
                     if self.settings.scheduled_backup_status_file
                     else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
                 )
-                if self.last_retention_skip_until is None:
-                    deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
-                    self.last_retention_skip_until = isoformat_utc(deadline)
+                first_skip = self.last_retention_skip_until is None
+                self.last_retention_skip_until = store_retention_pass.segmented_wait_deadline(
+                    self.store,
+                    now,
+                    current=self.last_retention_skip_until,
+                    window=timedelta(seconds=2 * self.settings.retention_interval_seconds),
+                )
+                if first_skip:
                     logger.warning(
                         "%s Health degrades at %s.", self.last_retention_skip_reason, self.last_retention_skip_until
                     )
                 self._record_collection_stage("db.retention.skipped", 0.0, reason="waiting_for_full_backup")
                 return
+            # The deadline goes first: health reads both from another thread, and
+            # a passed deadline without its reason would look healthy.
             prior_deadline = self.last_retention_skip_until
-            self.last_retention_skip_reason = None
             self.last_retention_skip_until = None
+            self.last_retention_skip_reason = None
             self.last_retention_ran_without_backup = False
         elif not self._retention_backup_guard_allows(now, backup_succeeded=backup_succeeded):
             return
@@ -1837,8 +1839,8 @@ class HistoryCollector:
                 logger.exception("History retention wait record could not be cleared.")
                 return self._refuse_retention_without_anchor()
             self._retention_skip_warned_at = None
-            self.last_retention_skip_reason = None
             self.last_retention_skip_until = None
+            self.last_retention_skip_reason = None
             self.last_retention_ran_without_backup = False
             return True
 
@@ -1938,18 +1940,7 @@ class HistoryCollector:
     def _retention_due(self, now: datetime) -> bool:
         if self.last_retention_has_more:
             return True
-        if not self.last_retention_attempt_at:
-            return True
-        try:
-            attempted_at = datetime.fromisoformat(self.last_retention_attempt_at)
-        except ValueError:
-            return True
-        if attempted_at.tzinfo is None:
-            attempted_at = attempted_at.replace(tzinfo=timezone.utc)
-        interval = max(1, int(self.settings.retention_interval_seconds))
-        return now.astimezone(timezone.utc) - attempted_at.astimezone(timezone.utc) >= timedelta(
-            seconds=interval
-        )
+        return interval_due(self.last_retention_attempt_at, self.settings.retention_interval_seconds, now)
 
     def _latest_backup_at(self) -> datetime | None:
         if self.last_backup_at:
@@ -1970,11 +1961,7 @@ class HistoryCollector:
         if interval_seconds <= 0:
             return True
         latest = latest_backup_at or self._latest_backup_at()
-        if latest is None:
-            return True
-        if latest.tzinfo is None:
-            latest = latest.replace(tzinfo=timezone.utc)
-        return now.astimezone(timezone.utc) - latest.astimezone(timezone.utc) >= timedelta(seconds=interval_seconds)
+        return interval_due(latest.isoformat() if latest else None, interval_seconds, now)
 
     @staticmethod
     def _elapsed_seconds_since(value: str | None) -> int | None:
@@ -2803,6 +2790,10 @@ class HistoryCollector:
     def _smart_request_timeout_seconds(self, *, force_fresh: bool) -> int:
         if force_fresh:
             return self._fresh_request_timeout_seconds()
+        if self.current_collection_kind == "background" and self.last_success_at is None:
+            # After a restart the main UI may have no SMART readings saved yet
+            # and must ask the disks. The short limit then failed the first pass.
+            return self.settings.request_timeout_seconds
         return min(self.settings.request_timeout_seconds, CACHED_SMART_REQUEST_TIMEOUT_SECONDS)
 
     def _fresh_request_timeout_seconds(self) -> int:
@@ -2936,14 +2927,4 @@ class HistoryCollector:
             raise HistorySourceError.bad_payload(f"{method} {url} returned a non-object JSON payload.")
         return payload
 
-    @staticmethod
-    def _interval_due(last_run_at: str | None, interval_seconds: int, now: datetime) -> bool:
-        if last_run_at is None:
-            return True
-        try:
-            previous = datetime.fromisoformat(last_run_at)
-        except ValueError:
-            return True
-        if previous.tzinfo is None:
-            previous = previous.replace(tzinfo=timezone.utc)
-        return now - previous >= timedelta(seconds=max(1, interval_seconds))
+    _interval_due = staticmethod(interval_due)
