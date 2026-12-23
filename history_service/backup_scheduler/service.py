@@ -125,6 +125,8 @@ _FETCH_WORKSPACE_FILE = "archive"
 # it: an empty directory proves nothing about who made it, this file does.
 _FETCH_WORKSPACE_MARKER = "fetch-workspace"
 _FETCH_WORKSPACE_QUARANTINE_PREFIX = f"{FETCH_WORKSPACE_PREFIX}quarantine-"
+# Left in place, but it holds no copy, so it doesn't count towards the limit.
+_EMPTY_WORKSPACE = "empty"
 # Every process sharing the state folder holds this file lock while it makes
 # and locks a fetch workspace, and while it removes one, so a scan never sees a
 # workspace its creator has not locked yet and nothing is swapped mid-removal.
@@ -1880,6 +1882,7 @@ class BackupScheduler:
                         "Backup fetch workspaces: reclaimed %d, left %d in place (%s), %d in use.",
                         found.reclaimed, left, reasons, found.in_use,
                     )
+                left -= found.left.get(_EMPTY_WORKSPACE, 0)
                 if left >= MAX_ABANDONED_FETCH_WORKSPACES:
                     raise FetchWorkspaceLimitError(
                         f"Backup fetch refused: {left} abandoned fetch workspaces could not be reclaimed "
@@ -2224,19 +2227,20 @@ def _remove_fetch_workspace(root: int, name: str, descriptor: int) -> None:
     without replacement to an unpredictable quarantine name under ``root``.
     The quarantine entry must still be the opened directory before its final
     ``rmdir``. A swapped-in directory is retained under that name, never removed.
+    The marker goes last: if anything before it fails, a later fetch can still
+    tell whose directory this is and reclaim it (#1991).
     """
 
     checked = os.fstat(descriptor)
-    for child in (_FETCH_WORKSPACE_FILE, _FETCH_WORKSPACE_MARKER):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(child, dir_fd=descriptor)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(_FETCH_WORKSPACE_FILE, dir_fd=descriptor)
     current = os.stat(name, dir_fd=root, follow_symlinks=False)
     if (current.st_dev, current.st_ino) != (checked.st_dev, checked.st_ino):
         raise _WorkspaceMoved(errno.ESTALE, "The workspace name no longer names the checked directory.")
     for _ in range(100):
         quarantine = f"{_FETCH_WORKSPACE_QUARANTINE_PREFIX}{secrets.token_hex(8)}"
         try:
-            _rename_noreplace_in(root, name, quarantine)
+            _detach_fetch_workspace(root, name, quarantine)
         except FileExistsError:
             continue
         break
@@ -2245,7 +2249,27 @@ def _remove_fetch_workspace(root: int, name: str, descriptor: int) -> None:
     detached = os.stat(quarantine, dir_fd=root, follow_symlinks=False)
     if (detached.st_dev, detached.st_ino) != (checked.st_dev, checked.st_ino):
         raise _WorkspaceMoved(errno.ESTALE, "The detached workspace is not the checked directory.")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(_FETCH_WORKSPACE_MARKER, dir_fd=descriptor)
     os.rmdir(quarantine, dir_fd=root)
+
+
+def _detach_fetch_workspace(root: int, name: str, quarantine: str) -> None:
+    """Rename without replacement, also where the storage can't promise that (NFS, older ZFS)."""
+
+    try:
+        _rename_noreplace_in(root, name, quarantine)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise
+        # A plain rename could only replace an empty directory of that name. The
+        # name is random and nothing has it, so there is none to lose.
+        try:
+            os.stat(quarantine, dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            os.rename(name, quarantine, src_dir_fd=root, dst_dir_fd=root)
+        else:
+            raise FileExistsError(errno.EEXIST, "The quarantine name is in use.") from exc
 
 
 def _reclaim_fetch_workspaces(state_dir: Path, *, owner: int | None) -> _FetchReclaim:
@@ -2304,7 +2328,9 @@ def _reclaim_fetch_workspace(root: int, name: str, owner: int | None) -> str | N
         try:
             names = os.listdir(descriptor)
             # An empty directory proves nothing about who made it (#1290).
-            if not names or any(
+            if not names:
+                return _EMPTY_WORKSPACE
+            if any(
                 child not in (_FETCH_WORKSPACE_FILE, _FETCH_WORKSPACE_MARKER)
                 or not stat.S_ISREG(os.stat(child, dir_fd=descriptor, follow_symlinks=False).st_mode)
                 for child in names
