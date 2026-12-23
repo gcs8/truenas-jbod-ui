@@ -117,6 +117,8 @@ The UI, history sidecar, and Admin service create a new 32-character lowercase h
 
 A caller-provided value never becomes the service's request ID. When valid, it can appear as `parent_request_id`, which lets you follow internal calls across services. Internal clients forward the server-issued ID in `X-Request-ID`.
 
+An API error reply of any service is `{"ok": false, "detail": "...", "request_id": "..."}`, sometimes with extra fields such as `limit`. Quote its `request_id`, which is also in the `X-Request-ID` header, to find the request in the log.
+
 Completion records contain:
 
 - component and release
@@ -136,6 +138,8 @@ For an unhandled exception, the service writes an `http_request_error` record at
 ## Inventory refresh waits
 
 Pressing Refresh while a background refresh is running uses its result, even if the appliance read started before the press. Refresh allows the longer of five seconds and the worker's remaining time, but never more than 300 seconds from the first join. This does not extend the worker's publication deadline.
+
+Refreshes of the same enclosure that arrive while a refresh is reading the appliance share that read, also from other tabs and from History. If the read fails, each of them shows the failure. A refresh asked for after a bay assignment, a Locate light press or a disk inventory sync waits for a read that started after the change.
 
 When a refresh fails, the main page keeps the last known bays. The status line says when they were read, in the browser's time zone:
 

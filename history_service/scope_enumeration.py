@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from history_service.domain import normalize_text
+from history_service.domain import normalize_text, slot_occupancy
 
 STORAGE_VIEW_SCOPE_PREFIX = "storage-view:"
 
@@ -77,13 +77,26 @@ def fresh_read_key(path: str, params: dict[str, Any]) -> tuple[Any, ...]:
     return (path, scope)
 
 
+def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
+    """Whether a bay that the BMC numbers went unread. Bays the RAID card lists don't need the BMC (#1979)."""
+    for slot in snapshot.get("slots") or []:
+        if not isinstance(slot, dict) or slot_occupancy(slot) != "unknown":
+            continue
+        raw_status = slot.get("raw_status")
+        names = raw_status.get("device_names") if isinstance(raw_status, dict) else None
+        if snapshot.get("storage_view_id") or any(str(name).startswith("bmc-slot:") for name in names or []):
+            return True
+    return False
+
+
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     """The SCOPE_SKIP_REASONS code that keeps this snapshot out of history, or None to record it."""
     sources = snapshot.get("sources")
     if not isinstance(sources, dict):
         sources = {}
     api_source = sources.get("api")
-    if isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok"):
+    if (isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok")
+            and api_source.get("required_ok") is not True):
         return "api_untrusted"
     platform = normalize_text(snapshot.get("selected_system_platform"))
     bmc_source = sources.get("bmc")
@@ -104,11 +117,13 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
                     and ssh_source.get("unavailable_reason") == "storcli_missing"):
                 return "bmc_untrusted" if bmc_failed else "storcli_missing"
             return "ssh_required_failed"
-    if platform == "ipmi" and bmc_failed:
+    if bmc_failed and (platform == "ipmi" or (platform == "esxi" and _bays_need_bmc(snapshot))):
         return "bmc_untrusted"
     if platform == "quantastor":
         platform_context = snapshot.get("platform_context")
-        if isinstance(platform_context, dict) and platform_context.get("topology_complete") is False:
+        if isinstance(platform_context, dict) and (
+            platform_context.get("topology_complete") is False or platform_context.get("bays_unread") is True
+        ):
             return "topology_incomplete"
     return None
 

@@ -756,7 +756,7 @@ class CIWorkflowContractTests(unittest.TestCase):
             ci_text,
         )
         self.assertNotIn("PUBLIC_DEMO_ARTIFACT: public-demo/index.html", ci_text)
-        self.assertIn("node --test tests/js/*.test.js", ci_text)
+        self.assertIn('node --test --test-reporter=tap "${demo_tests[@]}"', ci_text)
 
         # Publication validates the exact checked-in bytes; current-source pull
         # request behavior stays in the required CI check above.

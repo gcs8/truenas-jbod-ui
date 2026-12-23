@@ -789,7 +789,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                         pass
         except HostPrepStagingLeftoverError as exc:
             raise HTTPException(status_code=507, detail=(
-                f"Something in {service.staging_root} is not a complete ESXi package, so Admin accepts no new upload. "
+                f"Something in {service.packages_path} is not a complete ESXi package, so Admin accepts no new upload. "
                 "Look in that folder in the Admin container, move or remove what doesn't belong there, then upload again."
             )) from exc
         except HostPrepStagingQuotaError as exc:

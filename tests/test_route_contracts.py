@@ -10,8 +10,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
 from fastapi.routing import APIRoute
 
 # Must precede admin_service.main, which builds its app at import time.
@@ -1250,7 +1251,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertEqual(start["status"], 404)
         self.assertEqual(
             json.loads(body),
-            {"ok": False, "detail": "Requested enclosure is not available for this system."},
+            {"ok": False, "detail": "Requested enclosure is not available for this system.", "request_id": ANY},
         )
         self.assertNotIn(b"caller-controlled-value", body)
 
@@ -1591,7 +1592,7 @@ class RouteContractTests(unittest.TestCase):
 
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.headers["retry-after"], retry_after)
-                self.assertEqual(json.loads(response.body), {"ok": False, "detail": detail})
+                self.assertEqual(json.loads(response.body), {"ok": False, "detail": detail, "request_id": ANY})
 
     def test_system_retention_refusals_map_to_bounded_503s(self) -> None:
         from app.services.inventory import SystemRetentionBusyError
@@ -1602,7 +1603,7 @@ class RouteContractTests(unittest.TestCase):
                 response = asyncio.run(app_main.mapped_exception_handler(MagicMock(), error))
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.headers.get("retry-after"), retry_after)
-                self.assertEqual(json.loads(response.body), {"ok": False, "detail": str(error)})
+                self.assertEqual(json.loads(response.body), {"ok": False, "detail": str(error), "request_id": ANY})
 
     def test_retention_scope_too_large_has_typed_bounded_count_contract(self) -> None:
         from app.services.inventory import SYSTEM_RETENTION_MAX_ENCLOSURES, SystemRetentionTooLargeError
@@ -1613,6 +1614,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertNotIn("retry-after", response.headers)
         self.assertEqual(json.loads(response.body), {
             "ok": False,
+            "request_id": ANY,
             "error": "retention_scope_too_large",
             "detail": "This system has too many enclosures for a system-wide disk check.",
             # The exception does not carry the exact size, only proof it exceeds the cap.
@@ -1627,7 +1629,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertNotIn("retry-after", response.headers)
         self.assertEqual(
             json.loads(response.body),
-            {"ok": False, "detail": "Requested enclosure is not available for this system."},
+            {"ok": False, "detail": "Requested enclosure is not available for this system.", "request_id": ANY},
         )
 
     def test_slot_bounds_reuse_the_exception_response_table(self) -> None:
@@ -1637,7 +1639,7 @@ class RouteContractTests(unittest.TestCase):
         ):
             with self.subTest(error=type(error).__name__):
                 service = SimpleNamespace(get_snapshot=AsyncMock(side_effect=error))
-                with self.assertRaises(app_main.HTTPException) as raised:
+                with self.assertRaises(HTTPException) as raised:
                     asyncio.run(app_route_support.resolve_layout_slots(service, None))
 
                 self.assertEqual(raised.exception.status_code, status_code)
@@ -1652,7 +1654,7 @@ class RouteContractTests(unittest.TestCase):
         for snapshot, status_code in ((unreachable, 503), (wrong_shelf, 404)):
             with self.subTest(selected=snapshot.selected_enclosure_id):
                 service = SimpleNamespace(get_snapshot=AsyncMock(return_value=snapshot))
-                with self.assertRaises(app_main.HTTPException) as raised:
+                with self.assertRaises(HTTPException) as raised:
                     asyncio.run(app_route_support.resolve_layout_slots(service, "enc-a"))
                 self.assertEqual(raised.exception.status_code, status_code)
 
@@ -1726,7 +1728,7 @@ class RouteContractTests(unittest.TestCase):
         )
         self.assertEqual(
             {node.name for node in nested},
-            {"lifespan", "http_exception_handler", "unhandled_exception_handler"},
+            {"lifespan", "unhandled_exception_handler"},
         )
 
     def test_admin_create_app_delegates_routes_to_apirouter(self) -> None:

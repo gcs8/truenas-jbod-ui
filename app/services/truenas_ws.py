@@ -519,6 +519,8 @@ class MiddlewareCallLimiter:
 
     base_delay_seconds = 2.0
     max_delay_seconds = 60.0
+    # Enough to reach any delay limit; a longer streak must not overflow (#2041).
+    max_doublings = 30
 
     def __init__(self, limit: int, *, budget: int | None = None, role: str | None = None) -> None:
         self.limit = limit
@@ -550,7 +552,8 @@ class MiddlewareCallLimiter:
 
     def note_busy(self) -> None:
         self._failures += 1
-        delay = min(self.max_delay_seconds, self.base_delay_seconds * 2 ** (self._failures - 1))
+        doublings = min(self._failures - 1, self.max_doublings)
+        delay = min(self.max_delay_seconds, self.base_delay_seconds * 2**doublings)
         delay *= 0.5 + 0.5 * self.random()
         self._cooldown_until = max(self._cooldown_until, self.clock() + delay)
 
@@ -839,26 +842,32 @@ class _MiddlewareCallDispatcher:
         limiter = self._limiter
         if limiter is not None:
             await limiter.admit()
-        sent: list[Any] = []
+        unanswered: list[Any] = []
+        keeps_slot = False
         try:
             if timeout is None:
-                result = await self._call(method, params, sent)
+                result = await self._call(method, params, unanswered)
             else:
                 async with asyncio.timeout(timeout()):
-                    result = await self._call(method, params, sent)
+                    result = await self._call(method, params, unanswered)
         except BaseException as exc:
+            # Sent but unanswered: still running on the appliance.
+            keeps_slot = bool(unanswered) and isinstance(exc, (TimeoutError, asyncio.CancelledError))
             if limiter is not None:
                 limiter.note_outcome(exc)
-                if sent and isinstance(exc, (TimeoutError, asyncio.CancelledError)):
-                    # Sent but unanswered: still running on the appliance.
-                    self._orphaned.add(sent[0])
+            raise
+        else:
+            if limiter is not None:
+                limiter.note_outcome(None)
+            return result
+        finally:
+            # Whatever failed above, the slot is given back here or, for a
+            # call still running, once by `_release_orphan` (#2041).
+            if limiter is not None:
+                if keeps_slot:
+                    self._orphaned.add(unanswered[0])
                 else:
                     limiter._release()
-            raise
-        if limiter is not None:
-            limiter.note_outcome(None)
-            limiter._release()
-        return result
 
     def _release_orphan(self, request_id: Any) -> None:
         if request_id in self._orphaned:
@@ -866,7 +875,7 @@ class _MiddlewareCallDispatcher:
             assert self._limiter is not None
             self._limiter._release()
 
-    async def _call(self, method: str, params: list[Any], sent: list[Any] | None = None) -> Any:
+    async def _call(self, method: str, params: list[Any], unanswered: list[Any] | None = None) -> Any:
         request_id = self._next_request_id()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
@@ -874,10 +883,10 @@ class _MiddlewareCallDispatcher:
         payload = self._build_payload(request_id, method, params)
         logger.debug("Calling TrueNAS websocket method %s", method)
         try:
-            if sent is not None:
+            if unanswered is not None:
                 # Counted as sent from the first byte: a cancelled send may
                 # still have delivered the request.
-                sent.append(request_id)
+                unanswered.append(request_id)
             await self.ws.send(json.dumps(payload))
             return await future
         finally:
@@ -888,6 +897,10 @@ class _MiddlewareCallDispatcher:
                 # A reader failure can settle this future while send() is still
                 # blocked. Observe it even if cancellation prevents awaiting it.
                 future.exception()
+                if unanswered:
+                    # Settled just as the caller gave up: no further reply
+                    # will come to give the slot back (#2006).
+                    unanswered.clear()
 
     async def close(self) -> None:
         # Once the connection closes no orphaned reply can arrive here.
@@ -917,6 +930,7 @@ class _MiddlewareCallDispatcher:
         request_id = message.get("id")
         if not isinstance(request_id, str):
             return
+        self._release_orphan(request_id)
         if message.get("msg") != "result":
             # A reply that answers a pending call with any other message kind
             # is unusable; settle the call now, as the single-call reader
@@ -925,7 +939,6 @@ class _MiddlewareCallDispatcher:
             if pending is not None and not pending[1].done():
                 pending[1].set_exception(unusable_reply_error(pending[0]))
             return
-        self._release_orphan(request_id)
         pending = self._pending.get(request_id)
         if pending is None:
             return
@@ -1058,6 +1071,8 @@ class TrueNASRawData:
     cli_hw_disks: list[dict[str, Any]] = field(default_factory=list)
     cli_hw_enclosures: list[dict[str, Any]] = field(default_factory=list)
     cli_network_ports: list[dict[str, Any]] = field(default_factory=list)
+    # QuantaStor requests that failed. Their lists above are unread, not empty (#1962).
+    failed_requests: tuple[str, ...] = ()
 
 
 # #1072: a connection that closes while its login is still running leaves an

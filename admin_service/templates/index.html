@@ -42,9 +42,7 @@
 
   <div id="admin-session-banner" class="status-banner hidden" role="alert" aria-live="assertive"></div>
 
-  <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">
-    Ready.
-  </div>
+  <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">Ready.</div>
 
   <section id="admin-configuration-warnings" class="status-banner is-error hidden" role="alert" aria-live="polite">
     <strong>Configuration warnings</strong>
@@ -713,9 +711,7 @@
               <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
               <button id="setup-trust-host-key" class="button secondary hidden" type="button">Trust this host key</button>
               <button id="setup-replace-host-key" class="button danger hidden" type="button">Replace the saved host key</button>
-              <p id="setup-bootstrap-result" class="subtle action-note">
-                Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.
-              </p>
+              <p id="setup-bootstrap-result" class="subtle action-note">Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.</p>
               <div id="setup-bootstrap-sudoers-panel" class="sudoers-preview-panel">
                 <div class="preview-card-header">
                   <h4>Permission preview</h4>
@@ -803,7 +799,7 @@
                 </div>
                 <button id="setup-view-order-reset-button" class="button secondary small" type="button" disabled>Reset to automatic</button>
               </div>
-              <div id="setup-view-order-list" class="view-order-list" aria-label="Opening view order"></div>
+              <div id="setup-view-order-list" class="view-order-list" role="group" aria-label="Opening view order"></div>
             </div>
             <div class="inline-grid">
               <label class="field">
@@ -932,7 +928,7 @@
                     <p id="setup-storage-view-preview-summary" class="subtle">
                       Layout preview.
                     </p>
-                    <div id="setup-storage-view-preview-grid" class="profile-preview-grid storage-view-preview-grid" aria-label="Selected storage view preview"></div>
+                    <div id="setup-storage-view-preview-grid" class="profile-preview-grid storage-view-preview-grid" role="group" aria-label="Selected storage view preview"></div>
                     <div id="setup-storage-view-preview-meta" class="profile-preview-meta"></div>
                   </div>
                 </div>
@@ -957,7 +953,7 @@
             <p id="profile-preview-summary" class="subtle">
               Preview of the chassis layout.
             </p>
-            <div id="profile-preview-grid" class="profile-preview-grid" aria-label="Selected enclosure profile preview"></div>
+            <div id="profile-preview-grid" class="profile-preview-grid" role="group" aria-label="Selected enclosure profile preview"></div>
             <div id="profile-preview-meta" class="profile-preview-meta"></div>
           </section>
 
@@ -1190,7 +1186,7 @@
         <p id="profile-builder-preview-summary" class="subtle">
           Pick a layout to preview it.
         </p>
-        <div id="profile-builder-preview-grid" class="profile-preview-grid" aria-label="Custom profile builder preview"></div>
+        <div id="profile-builder-preview-grid" class="profile-preview-grid" role="group" aria-label="Custom profile builder preview"></div>
         <div id="profile-builder-preview-meta" class="profile-preview-meta"></div>
       </section>
     </section>
