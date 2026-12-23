@@ -293,6 +293,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_disk_inventory_sync",
         "test_disk_inventory_sync_grants",
         "test_disk_sync_status",
+        "test_esxi_bay_numbers",
         "test_esxi_host_prep",
         "test_esxi_storcli_capability",
         "test_esxi_topology_alias_scope",

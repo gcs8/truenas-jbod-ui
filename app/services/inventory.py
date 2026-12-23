@@ -90,6 +90,7 @@ from app.services.disk_sync_status import (
     _parse_disk_inventory_sync_job as _parse_disk_inventory_sync_job,
     _parse_disk_inventory_sync_job_id,
 )
+from app.services.esxi_bays import bay_of_card_drive, note_card_drive, storcli_virtual_drive_metadata
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
 from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
 from app.services.inventory_ssh_failures import (
@@ -9144,6 +9145,8 @@ class InventoryService(
                 )
                 pool_member = self._lookup_zpool_member(disk, disk.device_name, gptid, ssh_data, api_topology_members)
             serialized = self._serialize_storage_view_candidate(disk, pool_member=pool_member)
+            if disk.raw.get("platform") == "esxi":
+                serialized["snapshot_slot"] = bay_of_card_drive(snapshot.slots, disk)
             if snapshot.selected_enclosure_label:
                 serialized["storage_system_label"] = snapshot.selected_enclosure_label
             candidate_key = self._candidate_identity_key(serialized)
@@ -9581,7 +9584,8 @@ class InventoryService(
             if disk is None and not bmc_enclosure_mismatch and isinstance(bmc_slot_number, int):
                 disk = disks_by_bmc_slot.get(bmc_slot_number)
 
-            if disk is None and not bmc_enclosure_mismatch:
+            # The layout's own number is not the card's where the layout names BMC numbers (#1981).
+            if bmc_slot_number is None and slot not in bmc_slot_hints.values():
                 disk = disks_by_slot.get((selected_option.id, slot)) or disks_by_slot.get((None, slot))
             if manual_only:
                 # A layout with an unvalidated bay order (#1068) takes no disk
@@ -9644,12 +9648,12 @@ class InventoryService(
                     selected_option.id,
                     mapping,
                     disks_by_key,
-                    {} if bmc_enclosure_mismatch else disks_by_slot,
+                    {},
                     {},
                     raw_slot_status,
                     ssh_data,
                     manual_only=_profile_is_manual_only(frame.selected_profile),
-                    allow_slot_fallback=not bmc_enclosure_mismatch,
+                    allow_slot_fallback=bmc_slot_number is None,
                 )
                 disk = resolution.disk
             if bmc_disk is not None:
@@ -9697,6 +9701,7 @@ class InventoryService(
                 api_topology_members=esxi_topology_members,
                 api_enclosure_ids=set(),
             )
+            note_card_drive(slot_view, disk)
             _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member")
             if bmc_disk is not None:
                 note_other_disk(slot_view, "bmc", [bmc_disk], disk)
@@ -14552,43 +14557,13 @@ class InventoryService(
             return "FAULT"
         return text.upper()
 
-    @staticmethod
-    def _storcli_virtual_drive_metadata_for_slots(
-        virtual_drives: list[dict[str, Any]],
-    ) -> dict[tuple[str | None, str], dict[str, list[str]]]:
-        metadata_by_slot: dict[tuple[str | None, str], dict[str, list[str]]] = {}
-        for virtual_drive in virtual_drives:
-            name = normalize_text(virtual_drive.get("name")) or (
-                f"VD{virtual_drive.get('vd_id')}" if virtual_drive.get("vd_id") is not None else "Virtual Drive"
-            )
-            raid_level = normalize_text(virtual_drive.get("raid"))
-            controller_id = normalize_text(virtual_drive.get("controller_id"))
-            for physical_drive in virtual_drive.get("physical_drives") or []:
-                if not isinstance(physical_drive, dict):
-                    continue
-                slot_key = normalize_text(physical_drive.get("slot_key"))
-                if not slot_key:
-                    continue
-                physical_controller_id = (
-                    normalize_text(physical_drive.get("controller_id")) or controller_id
-                )
-                metadata = metadata_by_slot.setdefault(
-                    (physical_controller_id, slot_key),
-                    {"names": [], "raid_levels": []},
-                )
-                if name not in metadata["names"]:
-                    metadata["names"].append(name)
-                if raid_level and raid_level not in metadata["raid_levels"]:
-                    metadata["raid_levels"].append(raid_level)
-        return metadata_by_slot
-
     def _build_esxi_disk_records(
         self,
         ssh_data: ParsedSSHData,
         *,
         enclosure_id: str | None = None,
     ) -> list[DiskRecord]:
-        vd_metadata_by_slot = self._storcli_virtual_drive_metadata_for_slots(
+        vd_metadata_by_slot = storcli_virtual_drive_metadata(
             ssh_data.esxi_storcli_virtual_drives
         )
         storage_devices_by_key = self._build_esxi_storage_device_index(ssh_data)
