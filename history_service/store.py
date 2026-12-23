@@ -141,6 +141,9 @@ SEGMENTED_RETENTION_STATES = frozenset({"ready", "claimed", "consumed"})
 # The no-backup retention wait anchor shares the maintenance-state table so it
 # survives a restart; it is a marker, so it only ever holds the 'ready' state.
 RETENTION_WAIT_STATE_NAME = "retention_backup_wait"
+# Segmented history waits under its own name: it never prunes without a backup,
+# so its wait must not let an unsegmented database prune early.
+SEGMENTED_RETENTION_WAIT_STATE_NAME = "segmented_retention_wait"
 RETENTION_WAIT_STATE = "ready"
 # Quarantining an unreadable database creates a fresh empty one, which otherwise
 # looks exactly like a first installation. The marker shares the maintenance-state
@@ -296,11 +299,19 @@ def validated_import_counts(connection: sqlite3.Connection) -> tuple[tuple[str, 
         return tuple(counts.items())  # Startup creates the table for pre-counter releases.
     if not definition[0]:
         raise ImportCountError(mismatch)
-    stored = connection.execute(
-        "SELECT CASE WHEN octet_length(table_name) <= 64 AND table_name IN (?, ?, ?) THEN table_name END, "
-        "CASE WHEN typeof(row_count) = 'integer' THEN row_count END "
-        "FROM history_table_counts NOT INDEXED LIMIT ?", (*counts, len(counts) + 1),
-    ).fetchall()
+    # Refuse an over-long name without reading it into memory. SQLite before
+    # 3.43 has no octet_length(), so its own size limit does that (#2102).
+    previous_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 32_768)
+    try:
+        stored = connection.execute(
+            "SELECT CASE WHEN table_name IN (?, ?, ?) THEN table_name END, "
+            "CASE WHEN typeof(row_count) = 'integer' THEN row_count END "
+            "FROM history_table_counts NOT INDEXED LIMIT ?", (*counts, len(counts) + 1),
+        ).fetchall()
+    except sqlite3.DataError as exc:
+        raise ImportCountError(mismatch) from exc
+    finally:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
     if not stored:
         # A snapshot taken before startup seeded the counters has no claims
         # to contradict. Only seed the canonical table and its primary key;
@@ -1291,66 +1302,16 @@ class HistoryStore:
         rather than guess a wait that was never really served (#455).
         """
 
-        with self._read_connection() as connection:
-            row = connection.execute(
-                """
-                SELECT backup_at, state
-                FROM history_maintenance_state
-                WHERE name = ?
-                """,
-                (RETENTION_WAIT_STATE_NAME,),
-            ).fetchone()
-        if row is None:
-            return None
-        if str(row["state"]) != RETENTION_WAIT_STATE:
-            raise ValueError("History retention wait anchor state is invalid.")
-        anchor, _ = self._normalize_retention_backup_at(str(row["backup_at"]))
-        return anchor
+        return store_retention_pass.read_retention_wait_anchor(_STORE_MODULE, self)
 
     def start_retention_wait(
-        self,
-        anchor: datetime | str,
-        *,
-        migration_lock_held: bool = False,
+        self, anchor: datetime | str, *, segmented: bool = False, migration_lock_held: bool = False,
     ) -> datetime:
-        """Record `anchor` as the start of the wait, and return the effective one.
+        """Record `anchor` as the start of the wait, and return the effective one."""
 
-        First writer wins: a restart inside the window reads back the anchor it
-        already stored instead of restarting the wait.
-        """
-
-        candidate, serialized = self._normalize_retention_backup_at(anchor)
-        with self._locked_write_connection(
-            migration_lock_held=migration_lock_held
-        ) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    """
-                    SELECT backup_at, state
-                    FROM history_maintenance_state
-                    WHERE name = ?
-                    """,
-                    (RETENTION_WAIT_STATE_NAME,),
-                ).fetchone()
-                if row is not None:
-                    if str(row["state"]) != RETENTION_WAIT_STATE:
-                        raise ValueError("History retention wait anchor state is invalid.")
-                    existing, _ = self._normalize_retention_backup_at(str(row["backup_at"]))
-                    connection.rollback()
-                    return existing
-                connection.execute(
-                    """
-                    INSERT INTO history_maintenance_state (name, backup_at, state)
-                    VALUES (?, ?, ?)
-                    """,
-                    (RETENTION_WAIT_STATE_NAME, serialized, RETENTION_WAIT_STATE),
-                )
-                connection.commit()
-                return candidate
-            except BaseException:
-                connection.rollback()
-                raise
+        return store_retention_pass.start_retention_wait(
+            _STORE_MODULE, self, anchor, segmented=segmented, migration_lock_held=migration_lock_held,
+        )
 
     def _quarantine_evidence_timestamps(self) -> list[datetime]:
         """Return quarantine times encoded by retained broken database names.
@@ -1865,22 +1826,12 @@ class HistoryStore:
                 connection.rollback()
                 raise
 
-    def clear_retention_wait(self, *, migration_lock_held: bool = False) -> None:
+    def clear_retention_wait(self, *, segmented: bool = False, migration_lock_held: bool = False) -> None:
         """Forget the wait anchor, so the next missing backup starts a fresh window."""
 
-        with self._locked_write_connection(
-            migration_lock_held=migration_lock_held
-        ) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                connection.execute(
-                    "DELETE FROM history_maintenance_state WHERE name = ?",
-                    (RETENTION_WAIT_STATE_NAME,),
-                )
-                connection.commit()
-            except BaseException:
-                connection.rollback()
-                raise
+        store_retention_pass.clear_retention_wait(
+            _STORE_MODULE, self, segmented=segmented, migration_lock_held=migration_lock_held,
+        )
 
     def run_segmented_retention(
         self,
@@ -5276,11 +5227,14 @@ class HistoryStore:
 
     @staticmethod
     def _open_private_cleanup_directory(path: Path) -> int:
+        def require_private(metadata: os.stat_result) -> None:
+            if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) not in (0o700, 0o2700):
+                raise ValueError(f"History replacement refuses non-private cleanup directory {path}.")
+            if metadata.st_uid != os.geteuid():
+                raise ValueError(f"History replacement refuses foreign cleanup directory {path}.")
+
         initial_metadata = path.lstat()
-        if not stat.S_ISDIR(initial_metadata.st_mode) or stat.S_IMODE(initial_metadata.st_mode) not in (0o700, 0o2700):
-            raise ValueError(f"History replacement refuses non-private cleanup directory {path}.")
-        if initial_metadata.st_uid != os.geteuid():
-            raise ValueError(f"History replacement refuses foreign cleanup directory {path}.")
+        require_private(initial_metadata)
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | os.O_DIRECTORY
         descriptor = os.open(path, flags)
         try:
@@ -5290,6 +5244,7 @@ class HistoryStore:
                 initial_metadata.st_ino,
             ):
                 raise ValueError(f"History replacement refuses changed cleanup directory {path}.")
+            require_private(opened_metadata)  # Its mode or owner can change after lstat().
             return descriptor
         except Exception:
             os.close(descriptor)

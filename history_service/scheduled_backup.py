@@ -140,6 +140,8 @@ def validate_scheduled_backup_status(
 
 def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # Do not wait for a writer before fstat can reject a nonregular file.
+    flags |= getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(Path(path), flags)
     except OSError:
@@ -156,6 +158,8 @@ def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
             content = stream.read(limit + 1)
         if len(content) > limit:
             return None
+    except OSError:
+        return None  # A read can fail even after the file opened.
     finally:
         os.close(descriptor)
     try:

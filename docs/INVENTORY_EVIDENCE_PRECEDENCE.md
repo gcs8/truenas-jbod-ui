@@ -81,4 +81,6 @@ The platform correlation layer stops at the first usable match in this order:
 
 Platform builders can supply a more specific direct source when they resolve a disk before this shared sequence. Current values include `storcli-slot`, `bmc-slot`, and `ubntstorage`.
 
+On ESXi, a bay whose layout names a BMC number (`bmc-slot:N`) takes only drive N of the RAID card or the BMC, or the disk of a saved assignment. The layout's own bay number is used only for a bay without a BMC number, and only if no other bay names that number.
+
 The resolver does not use newest-wins behavior. Input ordering only has meaning for duplicate path descriptors within one AES report, as described above.

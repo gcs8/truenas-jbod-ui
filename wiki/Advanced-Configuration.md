@@ -581,8 +581,8 @@ When cleanup is due and a slow collection finds no usable FULL status, the
 History dashboard and `/healthz` report why cleanup is waiting. Check file
 access and the age of the last successful FULL against
 `HISTORY_SEGMENTED_BACKUP_MAX_AGE_SECONDS`. After two
-`HISTORY_RETENTION_INTERVAL_SECONDS` intervals from the first such check in
-this process, `/healthz` reports `degraded` (HTTP 200). This deadline never
+`HISTORY_RETENTION_INTERVAL_SECONDS` intervals from the first such check, also
+across restarts, `/healthz` reports `degraded` (HTTP 200). This deadline never
 authorizes pruning. Cleanup still requires a recent, unconsumed FULL backup.
 
 SQLite reuses pages released by pruning. The database file therefore plateaus

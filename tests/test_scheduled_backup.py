@@ -236,6 +236,16 @@ class ScheduledBackupStatusReaderTests(unittest.TestCase):
             "last_error_code": None,
         }
 
+    @unittest.skipUnless(hasattr(os, "O_NONBLOCK"), "requires nonblocking open")
+    def test_reader_requests_nonblocking_open_before_inspecting_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "scheduled-backup.json"
+            path.write_text(json.dumps(self._status()), encoding="utf-8")
+            path.chmod(0o600)
+            with patch("os.open", wraps=os.open) as opened:
+                self.assertEqual(read_scheduled_backup_status(path), self._status())
+            self.assertTrue(opened.call_args.args[1] & os.O_NONBLOCK)
+
     def test_reader_accepts_private_valid_status(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "scheduled-backup.json"
