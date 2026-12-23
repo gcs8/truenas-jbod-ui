@@ -9786,8 +9786,8 @@ class InventoryService(
         gap = bmc_list_gap(bmc_inventory)
         discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
         bays, listed = frame.actual_slot_ids(), disk_records
-        if bmc_inventory.unread_controllers and not bmc_slot_hints.keys() >= set(bays):
-            # A counted controller wasn't read: counting bays in reported order would move every disk after its own.
+        if bmc_inventory.controller_read_failed and not bmc_slot_hints.keys() >= set(bays):
+            # A counted controller's read failed: counting bays in reported order would move every disk after its own.
             discovered_slot_numbers, gap = [], f"{gap}, so the order of the bays isn't known"
             undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
             warnings.extend([undrawn] if undrawn else [])
@@ -9799,6 +9799,8 @@ class InventoryService(
         drive_list = self._drive_list_check(frame, listed, bay_numbers, gap)
         if not bmc_slot_hints and discovered_slot_numbers:
             warnings.append(
+                f"Bays are numbered in the order the BMC reported them, but that order isn't certain: {gap}. Verify against the chassis."
+                if bmc_inventory.unread_controllers else
                 "Bays are numbered in the order the BMC reported them; verify against the chassis."
             )
 
@@ -13892,7 +13894,7 @@ class InventoryService(
             "drive_count": len(bmc_inventory.drives),
             # A redacted export masks the serials it finds here, also in the warning that names these disks.
             **({"listed_drives": [{"slot_number": drive.slot_number, "serial": drive.serial} for drive in bmc_inventory.drives]}
-               if bmc_inventory.unread_controllers else {}),
+               if bmc_inventory.controller_read_failed else {}),
             "controllers": [
                 {
                     "controller_id": controller.controller_id,

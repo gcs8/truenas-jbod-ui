@@ -129,6 +129,22 @@ class UnreadBmcBayTests(BmcHost):
                 self.assertEqual((bays, {bay.serial for bay in after.slots}), ("??????", {None}))
                 self.assert_warns(after, reason, "order of the bays")
 
+    async def test_a_controller_that_answers_without_a_list_holds_back_no_disk_but_proves_no_bay_empty(self) -> None:
+        for name, controllers, numbered, by_order in (
+            ("first", [None, [0, 1], [4]], "DD??D?", "DDD???"),
+            ("middle", [[0, 1], None, [4]], "DD??D?", "DDD???"),
+            ("last", [[0, 1], [4], None], "DD??D?", "DDD???"),
+            ("all", [None, None, None], "??????", "??????"),
+        ):
+            for platform, profile, expected in (("ipmi", FATTWIN, numbered), ("ipmi", GENERIC, by_order), ("esxi", FATTWIN, numbered)):
+                with self.subTest(name, platform=platform, profile=profile):
+                    bays, snapshot = await self.read(self.build(platform, FakeBMC(controllers), profile=profile))
+                    self.assertEqual(bays, expected)
+                    self.assert_warns(snapshot, "unknown, not empty", "did not return the disks of RAID controller")
+                    if expected == "DDD???":
+                        self.assertEqual([bay.serial for bay in snapshot.slots[:3]], [f"SANITIZED-{n}" for n in (0, 1, 4)])
+                        self.assert_warns(snapshot, "order isn't certain", "RAID controller")
+
     async def test_each_layout_is_judged_by_its_own_bay_numbers(self) -> None:
         for name, platform, bmc, storcli, front, rear in (
             ("fits the rear view only", "ipmi", [6, 8, 9, 10], None, "??????", "-D"),

@@ -105,7 +105,7 @@ and a warning says what is missing:
   the disk by its serial number at the chassis and assign the bay by hand.
 - **Disks listed by the BMC are not drawn:** the layout has no BMC bay numbers,
   so the bays are filled in the order of the BMC's list, and a RAID controller
-  is missing from it. Check the BMC's storage page, or choose a layout with BMC
+  could not be read. Check the BMC's storage page, or choose a layout with BMC
   bay numbers.
 
 If the BMC gives no list of RAID controllers, the app uses the disks from its

@@ -132,6 +132,11 @@ class BMCInventory:
         return self.source_details.get("web_xml_ok") is False and self.unread_controllers == []
 
     @property
+    def controller_read_failed(self) -> bool:
+        """A counted controller's read failed. One that answers without a drive list only leaves its bays unknown."""
+        return bool(self.unread_controllers) and self.source_details.get("web_xml_ok") is False
+
+    @property
     def drive_list_gap(self) -> str | None:
         """What is missing from the drive list, or None when all of it was read.
 
