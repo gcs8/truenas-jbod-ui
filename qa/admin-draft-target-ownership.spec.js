@@ -1293,7 +1293,6 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
         await expect(page.locator("#admin-status-banner")).toContainText("SSH key list refreshed");
         await page.locator("#setup-ssh-existing-key").selectOption("synthetic-old");
       }
-      if (operation === "key generation") await page.locator("#setup-ssh-key-mode").selectOption("generate");
       if (operation === "bootstrap") {
         await page.locator("#setup-ssh-user").fill("synthetic-before");
         await page.locator("#setup-bootstrap-enabled").check();
@@ -1323,6 +1322,10 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
         await page.locator("#profile-builder-id").fill("synthetic-custom");
         await page.locator("#profile-builder-label").fill("Synthetic custom");
         await page.locator("#profile-builder-save-button").click();
+      } else if (operation === "key generation") {
+        // Save is refused while "Create a new key" is selected, and picking it
+        // after the save is an edit of its own. Press its button without that.
+        await page.locator("#setup-generate-key-button").dispatchEvent("click");
       } else await page.locator(`#${buttons[operation]}`).click();
       await expect.poll(() => p.edits.length).toBe(count + 1);
       const edit = p.edits[count];
