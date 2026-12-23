@@ -1640,7 +1640,8 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertEqual(observed_metric["outcome"], "success")
         self.assertGreaterEqual(observed_metric["duration_seconds"], 0)
 
-    def test_admin_backup_import_checks_receipt_before_stop_and_consumes_it_at_the_start(self) -> None:
+    def test_admin_backup_import_consumes_receipt_after_preflight_before_stop(self) -> None:
+        """The receipt is checked before the stop and used up when the restore starts (#1861)."""
         request, _receive_probe = make_streaming_request([b"archive-bytes"])
         request.scope["headers"].extend(
             [
