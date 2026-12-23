@@ -266,7 +266,7 @@ class SecondSourceTests(unittest.TestCase):
         service = _service("esxi")
         service.system.ssh.enabled = True
         for volumes, status in (([], "FAILED"), (["VD0"], None)):
-            drive = {"state": "Onln", "esxi_device_id": "naa.5000c500a1b2c3d4", "virtual_drive_names": volumes}
+            drive = {"state": "Onln", "esxi_device_id": "naa.synthetic", "virtual_drive_names": volumes}
             slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
                             raw_status={"storcli_physical_drive": drive})
 
