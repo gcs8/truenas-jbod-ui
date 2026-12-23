@@ -1401,8 +1401,39 @@ class CIWorkflowContractTests(unittest.TestCase):
             "Changelog entry",
         ):
             self.assertIn(required_check, contributing)
-        self.assertIn("Coverage is report-only", contributing)
+        self.assertIn("The per-shard\ncollection itself is report-only", contributing)
         self.assertIn("CodeQL is report-only", contributing)
+
+
+class CoverageFloorTests(unittest.TestCase):
+    """#1514: the required 3.14 gate fails when a package loses coverage."""
+
+    def run_floor(self, totals: dict[str, str]) -> tuple[int, str]:
+        gate = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["python-source"]
+        step, = (step for step in gate["steps"] if "--format=total" in str(step.get("run", "")))
+        self.assertEqual(step["if"], "matrix.python-version == '3.14'")
+        self.assertNotIn("continue-on-error", step)
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "coverage"
+            cases = "".join(f"  *--include={package}/\\**) echo '{total}' ;;\n" for package, total in totals.items())
+            fake.write_text(f'#!/bin/sh\ncase "$*" in\n{cases}  *) exit 1 ;;\nesac\n', encoding="utf-8")
+            fake.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-e"], input=step["run"], text=True, capture_output=True, check=False,
+                env={**os.environ, "PATH": f"{raw}{os.pathsep}{os.environ['PATH']}"},
+            )
+        return result.returncode, result.stdout
+
+    def test_each_package_has_its_own_floor(self) -> None:
+        measured = {"app": "93.20", "admin_service": "88.98", "history_service": "89.10", "scripts": "73.28"}
+        self.assertEqual(self.run_floor(measured)[0], 0)
+        for package in measured:
+            for low in ("60.00", ""):
+                with self.subTest(package=package, total=low):
+                    code, output = self.run_floor({**measured, package: low})
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"::error::Coverage of {package} is", output)
+                    self.assertEqual(output.count("::error::"), 1)
 
 
 class CIRunsOncePerPullRequestTests(unittest.TestCase):

@@ -485,7 +485,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Combine report-only coverage
+      - name: Combine coverage
         if: matrix.python-version == '3.14'
         run: |
           coverage combine shard-results/*/.coverage.shard-*
@@ -499,6 +499,27 @@ jobs:
           name: python-coverage-xml-attempt-${{ github.run_attempt }}
           path: coverage.xml
           if-no-files-found: error
+
+      # Line and branch coverage per package on main on 2026-12-23: app 93.2,
+      # admin_service 89.0, history_service 89.1, scripts 73.4. Repeated runs
+      # differ by less than 0.1. Raise a floor when its package has gained;
+      # lowering one needs a reason in the pull request (#1514).
+      - name: Keep coverage above the floor of each package
+        if: matrix.python-version == '3.14'
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in app=92 admin_service=87 history_service=88 scripts=71; do
+            package="${entry%=*}"
+            floor="${entry#*=}"
+            total="$(coverage report --format=total --precision=2 --include="${package}/*")"
+            echo "${package}: ${total}% (floor ${floor}%)"
+            if ! awk -v total="$total" -v floor="$floor" 'BEGIN { exit !(total != "" && total + 0 >= floor + 0) }'; then
+              echo "::error::Coverage of ${package} is ${total}%, below its floor of ${floor}%. Add tests for the new code."
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   ruff-check:
     name: Bounded Ruff

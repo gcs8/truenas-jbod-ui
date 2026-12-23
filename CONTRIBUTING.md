@@ -707,7 +707,11 @@ Review such an edit with the same attention as a test removal. Every
 `tests/test_*.py` module must sit in exactly one shard; `run` refuses to start
 otherwise and `tests.test_unittest_shards` asserts the same partition. Report-only
 coverage runs on the 3.14 shards with coverage's `sys.monitoring` core and is
-combined in the 3.14 gate. Coverage is report-only. CodeQL is report-only until
+combined in the 3.14 gate. The gate fails when line and branch coverage of
+`app`, `admin_service`, `history_service` or `scripts` drops below the floor in
+its `Keep coverage above the floor of each package` step. The floors sit one to
+two points under the measured value and are raised by hand. The per-shard
+collection itself is report-only. CodeQL is report-only until
 repository branch protection explicitly makes it required. `Image-only upgrade smoke` (the previous public release upgraded by
 `JBOD_UI_IMAGE` only, then rolled back, by `scripts/run_image_upgrade_smoke.py`)
 is required on `main`. `Hardened, interrupted and segmented upgrade smoke` runs
@@ -741,6 +745,11 @@ misses), and pushes to `main` run in their own uncancelled concurrency group so
 back-to-back pushes cannot cancel an in-progress or queued run and drop the
 mutation check. On manual dispatch it always runs; otherwise it reports that it
 does not apply.
+The frontend runner first tries the one test file that
+`tests/mutation/topology_frontend_killers.json` names for a mutant and runs all
+stages when that file does not catch it, so a missing or outdated entry only
+costs time. The log names the file that caught each mutant; refresh the list
+with `--write-killers` when many mutants or tests change.
 On Linux, pass `--trace-opens` to the frontend runner to use the same `strace`
 child-process coverage as CI, including children that clear their environment.
 A selected backend module with only skipped tests is not an exercised baseline.
@@ -774,7 +783,10 @@ label unless an ID disappears. The Python 3.12 reader requires regular source
 blobs no larger than 2,000,000 bytes. Unreadable or ambiguous declarations
 fail the check; a label does not waive that error. Test generation and application code
 run during imports can change what unittest discovers without changing a
-static ID. The dynamic comparison and the reviewer guidance above still apply.
+static ID: `del Class.test_x`, a test reassigned to `None`, `setattr` on a test
+class, a `load_tests` hook or a skip decorator inside `tests/` all pass this
+check. Reviewers look for those. The dynamic comparison catches the ones that
+remove an identity, and it stays required.
 
 For a deliberate removal, apply `tests-removed-ok` after the latest push. A
 label left on from an earlier head does not count: remove it and reapply it.
@@ -787,7 +799,10 @@ the label as before.
 After the base workflow lands, verify a fresh `pull_request_target` run from
 `test-removal.yml` for the current head before adding `Test removal admission`
 to branch protection. A matching check name alone does not establish its
-source. The dynamic comparison remains required before and after activation.
+source: branch protection can bind a required check to the GitHub Actions app,
+not to a workflow file, and a pull request can add a job with any name.
+Workflow runs of outside contributors wait for a maintainer's approval; before
+approving one, read its changes under `.github/`. The dynamic comparison remains required before and after activation.
 
 ## High-Risk File Rules
 
