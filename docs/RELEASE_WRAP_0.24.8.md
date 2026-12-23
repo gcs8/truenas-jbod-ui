@@ -7,9 +7,11 @@ Previous release tag: `v0.24.7`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-**Do not tag from this page.** The maintainer has not decided yet about the tag, the publication, the rollout, or whether the debug bundles ([release notes](RELEASE_NOTES_0.24.8.md)) are fixed first. If they are, the gates and this page are redone on the new commit.
+Published on December 23, 2026, at 1:43 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.8), tag `v0.24.8` on `f2078c3650e14d1ecfbaf2df403c982a9a9d612e`. Production is not updated yet, and its update is not approved.
 
-Source freeze: [#2087](https://github.com/gcs8/truenas-jbod-ui/pull/2087) at `8dcb7869742fe5d36638292575955a69a04a5b1b` on `main`. Its tree `b488ff5ba4e03c2f39c08b00f42759ba0888a911` matches the reviewed PR head `0901d419`. The artifact PR after it changes only docs, wiki, pictures and the demo, all outside the Docker build context. The image ID below belongs to a local QA build and is not a registry digest. Rerun coverage and the strict pre-tag check on the merged artifact commit before tagging.
+**Owner decision,** December 23, 2026, 12:52 AM ET: publish with the warning about debug bundles ([release notes](RELEASE_NOTES_0.24.8.md)) and fix them in the next release.
+
+Source freeze: [#2087](https://github.com/gcs8/truenas-jbod-ui/pull/2087) at `8dcb7869742fe5d36638292575955a69a04a5b1b` on `main`. Its tree `b488ff5ba4e03c2f39c08b00f42759ba0888a911` matches the reviewed PR head `0901d419`. The artifact PR after it, [#2109](https://github.com/gcs8/truenas-jbod-ui/pull/2109), changed only docs, wiki, pictures, the changelog and the demo, all outside the Docker build context. Its merge is the tagged commit. The image ID in the Docker build row belongs to a local QA build and is not the published image.
 
 Changelog coverage: pass (50 PRs)
 
@@ -39,9 +41,9 @@ At the freeze, the other six of the 56 changes since v0.24.7 carry `dependencies
 | Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v0247). | Pass | |
 | Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.7 to the wiki, `README.md`, the example config, the profile, setup and SSH guides, the changelog and the release notes. Upgrade notes were checked against both versions with made-up data. Demo rebuilt from the freeze, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.8 --public-demo-only` passed. | Pass | |
-| Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Follows the tag: digest, source revision, package versions, and the version tags and `latest` on the same digest. | Blocked | |
-| Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
+| Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: f2078c3650e14d1ecfbaf2df403c982a9a9d612e; External wiki commit: c0389db1e5b174adc0f61a1ec784c592bb911781; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51268853774) succeeded on the tagged commit. The [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file (SHA-256 `dbfc7e2ebdfd418b50bfc4d7f093c85c6d5d2579ff583c81c35a8197ad1b994f`). | Pass | |
+| GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51268579498) succeeded on the tagged commit. `v0.24.8`, `0.24.8` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:217b5b8368b230535b08a90620f135d7e49ae3c9afbc98939f59fea9ed799bc0`. Its `linux/amd64` image has OCI revision `f2078c3650e14d1ecfbaf2df403c982a9a9d612e` and version `0.24.8`. | Pass | |
+| Deployment refresh/sniff tests | yes | Not done. Production still runs v0.24.7 and its update is not approved. Before it, take and check a fresh encrypted FULL and keep the previous digest. Compare the time of the History passes. | Blocked | |
 | Post-release reopen | yes | Follows the deployments. | Blocked | |
 
 ## Version
