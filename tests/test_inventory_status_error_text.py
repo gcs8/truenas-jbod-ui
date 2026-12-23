@@ -930,7 +930,7 @@ class FailureOriginTests(_InventoryFixture):
         self.assertTrue(
             logs.matching(
                 "SMART API collection failed (category=remote_error, code=5, method=disk.smartctl, "
-                "exception=TrueNASAPIError)"
+                "exception=TrueNASAPIError, system=synthetic-status)"
             ),
             logs.text(),
         )

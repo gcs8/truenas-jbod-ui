@@ -1972,6 +1972,14 @@ class InventoryService(
         self._smart_operation_limit = max(1, self.settings.app.smart_batch_max_concurrency)
         self._smart_operation_semaphore = asyncio.Semaphore(self._smart_operation_limit)
         self._core_grid_reservation_lock = asyncio.Lock()
+        # CORE background reads run no wider than the appliance's request slots:
+        # the time a read waits for a slot counts against its own time limit.
+        self._smart_background_semaphore = asyncio.Semaphore(
+            min(self._smart_operation_limit, role_max_concurrent_calls(system.truenas))
+            if system.truenas.platform == "core" else self._smart_operation_limit
+        )
+        # Bays with a failed disk.smartctl call since the last summary line.
+        self._smart_failed_bays: set[tuple] = set()
         self._source_bundle: InventorySourceBundle | None = None
         self._failed_discovery: FailedDiscovery | None = None
         self._source_bundle_generation = 0
@@ -5699,6 +5707,7 @@ class InventoryService(
         def _cleanup(completed: asyncio.Task[None], *, key: SmartCacheKey = cache_key) -> None:
             if self._smart_refresh_tasks.get(key) is completed:
                 self._smart_refresh_tasks.pop(key, None)
+            self._log_failed_smart_bays()
             if completed.cancelled():
                 return
             exc = completed.exception()
@@ -5715,15 +5724,30 @@ class InventoryService(
     ) -> None:
         token = _smart_detail_batch.set(None)
         try:
-            await self._get_slot_smart_summary_for_slot_view(
-                slot_view,
-                allow_stale_cache=False,
-                expected_generation=generation_token,
-            )
+            # The request that found this reading old usually found the inventory
+            # old too. That read asks for the state of every disk and can hold
+            # all request slots longer than one SMART call may take.
+            if running := [task for task in self._snapshot_refresh_tasks.values() if not task.done()]:
+                await asyncio.wait(running)
+            async with self._smart_background_semaphore:
+                await self._get_slot_smart_summary_for_slot_view(
+                    slot_view,
+                    allow_stale_cache=False,
+                    expected_generation=generation_token,
+                )
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
             log_failure(logger, "Background SMART refresh", exc, level=logging.ERROR)
         finally:
             _smart_detail_batch.reset(token)
+
+    def _log_failed_smart_bays(self) -> None:
+        """One line when the last SMART read of a round has ended: which system, how many disks."""
+        if self._smart_failed_bays and not self._smart_load_tasks and not self._smart_refresh_tasks:
+            logger.warning(
+                "Disks with a failed disk.smartctl call: %d (system=%s).",
+                len(self._smart_failed_bays), log_identifier(self.system.id),
+            )
+            self._smart_failed_bays.clear()
 
     async def _apply_and_persist_snapshot_slot_details(self, slots: list[SlotView]) -> None:
         store = self.slot_detail_store
@@ -7317,6 +7341,7 @@ class InventoryService(
     ) -> None:
         if self._smart_load_tasks.get(cache_key) is completed:
             self._smart_load_tasks.pop(cache_key, None)
+        self._log_failed_smart_bays()
         self._smart_load_batches.pop(completed, None)
         if completed.cancelled():
             return
@@ -7539,7 +7564,8 @@ class InventoryService(
                     else:
                         payload = await self._fetch_disk_smartctl_bounded(candidate, ["-a", "-j"])
             except TrueNASAPIError as exc:
-                log_failure(logger, "SMART API collection", exc)
+                self._smart_failed_bays.add(cache_key[:4])
+                log_failure(logger, "SMART API collection", exc, identifiers={"system": self.system.id})
                 last_error = public_smart_failure_message(exc)
                 reason = smart_failure_reason(exc)
                 continue
@@ -7562,7 +7588,8 @@ class InventoryService(
                             enrichment_payload = await self._fetch_disk_smartctl_bounded(api_candidate, ["-x"])
                 except TrueNASAPIError as exc:
                     # The JSON summary stands; only its enrichment is missing.
-                    log_failure(logger, "SMART API enrichment", exc)
+                    self._smart_failed_bays.add(cache_key[:4])
+                    log_failure(logger, "SMART API enrichment", exc, identifiers={"system": self.system.id})
                 else:
                     api_summary = self._merge_missing_smart_fields(
                         api_summary,
@@ -7695,6 +7722,7 @@ class InventoryService(
                             for item, payload in zip(selected, json_payloads):
                                 slot, candidates, future = item
                                 if isinstance(payload, BaseException):
+                                    self._smart_failed_bays.add(self._smart_cache_key(slot)[:4])
                                     # One disk's failure is one slot's fallback.
                                     # Discarding the batch here sent every slot
                                     # back through the per-slot path, so a shelf
@@ -7723,6 +7751,7 @@ class InventoryService(
                                 else:
                                     for item, text in zip(text_selected, text_payloads):
                                         if isinstance(text, BaseException):
+                                            self._smart_failed_bays.add(self._smart_cache_key(item[0])[:4])
                                             # The JSON half of this slot stands;
                                             # only its enrichment is missing.
                                             continue
