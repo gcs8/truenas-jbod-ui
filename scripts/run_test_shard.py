@@ -65,7 +65,9 @@ import subprocess
 import sys
 import unittest
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -641,6 +643,27 @@ class IdentityRecordingResult(unittest.TextTestResult):
         self.completed_ids.append(test.id())
 
 
+@contextmanager
+def own_config_folder_required():
+    """Fail a test that restores a backup into this checkout's own ``config/``.
+
+    A simulated crash would leave the note of an interrupted restore there, and
+    later tests and a developer's app would believe it (#1967).
+    """
+
+    from history_service.restore_marker import RestoreMarker
+
+    write = RestoreMarker.write
+
+    def checked(marker, work_folder):
+        if ROOT / "config" in marker.folders:
+            raise AssertionError("Set APP_CONFIG_PATH to a temporary folder before restoring a backup in a test.")
+        write(marker, work_folder)
+
+    with patch.object(RestoreMarker, "write", checked):
+        yield
+
+
 def run_shard(
     shard_id: str,
     *,
@@ -677,7 +700,8 @@ def run_shard(
         stream=stream, verbosity=2, warnings=warnings, resultclass=IdentityRecordingResult
     )
     suite, collected_ids = build_suite_and_ids(modules, tests_dir)
-    result = runner.run(suite)
+    with own_config_folder_required():
+        result = runner.run(suite)
 
     if results_dir is not None:
         payload = {

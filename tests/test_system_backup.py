@@ -106,6 +106,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         self.log_path = self.temp_dir / "app.log"
         self.history_db_path = self.temp_dir / "history.db"
         self.history_backup_dir = self.temp_dir / "history-backups"
+        self.enterContext(patch.dict(os.environ, APP_CONFIG_PATH=str(self.config_path)))
         self.ssh_dir = self.temp_dir / "ssh"
         self.tls_dir = self.temp_dir / "tls"
         self.known_hosts_path = self.temp_dir / "known_hosts"

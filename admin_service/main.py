@@ -64,10 +64,7 @@ def create_app() -> FastAPI:
     async def lifespan(_: FastAPI):
         shutdown_task: asyncio.Task[None] | None = None
         release_task: asyncio.Task[None] | None = None
-        try:
-            await asyncio.to_thread(clean_up_after_killed_jobs)
-        except Exception as exc:
-            logger.warning("Clean-up after killed backups and restores failed: %s", exc)
+        await asyncio.to_thread(clean_up_after_killed_jobs)
         try:
             cleanup_summary = await asyncio.to_thread(
                 get_esxi_host_prep_service().prune_stale_packages

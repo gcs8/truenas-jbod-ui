@@ -643,9 +643,12 @@ def _restore_marker_folders() -> tuple[Path, Path]:
 
 def clean_up_after_killed_jobs() -> None:
     """At start-up: name an interrupted restore, and remove work folders nobody uses (#1967)."""
-    if line := interrupted_restore_notice():
-        logger.error("%s", line)
-    restore_marker.remove_abandoned_work_folders(*_restore_marker_folders())
+    try:
+        if line := interrupted_restore_notice():
+            logger.error("%s", line)
+        restore_marker.remove_abandoned_work_folders(*_restore_marker_folders())
+    except Exception as exc:
+        logger.warning("Clean-up after killed backups and restores failed: %s", exc)
 
 
 def build_combined_shelf_history_warnings(history_settings: Any) -> list[dict[str, str]]:

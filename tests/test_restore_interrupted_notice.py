@@ -445,6 +445,24 @@ class KilledRestoreTests(unittest.TestCase):
         self.assertRegex(page, r"\.config\.yaml\.previous-[0-9a-f]{32}")
 
 
+class RepositoryConfigFolderTests(unittest.TestCase):
+    def test_the_test_runner_refuses_a_restore_into_the_checkout(self) -> None:
+        from scripts import run_test_shard
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for config, refused in ((REPOSITORY / "config", True), (root, False)):
+                marker = restore_marker.RestoreMarker(
+                    config_folder=config, history=root / "history.db", segments=None, groups=(), targets=(), labels={})
+                with self.subTest(config=config), run_test_shard.own_config_folder_required(), marker:
+                    if refused:
+                        self.assertRaisesRegex(AssertionError, "APP_CONFIG_PATH", marker.write, root)
+                    else:
+                        marker.write(root)
+                    self.assertEqual((root / restore_marker.NAME).exists(), not refused)
+            self.assertFalse((REPOSITORY / "config" / restore_marker.NAME).exists())
+
+
 class AbandonedWorkFolderTests(unittest.TestCase):
     def test_only_folders_without_a_job_go(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.object(tempfile, "tempdir", directory):
