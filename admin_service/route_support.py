@@ -149,6 +149,7 @@ def admin_error_response(
     log_level: int = logging.WARNING,
     exc_info: Any = None,
     state: str | None = None,
+    code: str | None = None,
 ) -> JSONResponse:
     """One admin error surface: the correlation id in the body, header and log.
 
@@ -170,6 +171,8 @@ def admin_error_response(
     body = {"ok": False, "detail": detail, "request_id": request_id}
     if state:
         body["state"] = state
+    if code:
+        body["code"] = code
     return JSONResponse(
         body,
         status_code=status_code,
@@ -676,6 +679,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "release_status": release_status,
         "admin": {
             "title": admin_settings.app_name,
+            "config_managed": admin_settings.config_managed,
             "started_at": SERVICE_STARTED_AT.isoformat(),
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,

@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from starlette.concurrency import iterate_in_threadpool
 
 from admin_service.config import get_admin_settings
+from admin_service.managed_config import unwritable_settings_folder
 from admin_service.route_support import (
     SERVICE_STARTED_AT,
     TemporaryFileResponse,
@@ -383,6 +384,8 @@ def build_router(admin_settings: Any) -> APIRouter:
             {
                 "request": request,
                 "admin_bootstrap_json": json.dumps(bootstrap),
+                "config_managed": admin_settings.config_managed,
+                "unwritable_settings_folder": unwritable_settings_folder(bootstrap["paths"]["config_file"]),
             },
         )
 

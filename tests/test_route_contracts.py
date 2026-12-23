@@ -17,6 +17,7 @@ from fastapi.routing import APIRoute
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN  # must precede admin_service.main
 from admin_service import main as admin_main
+from admin_service import managed_config
 from admin_service import routes as admin_routes
 from app import main as app_main
 from app import route_support as app_route_support
@@ -1664,6 +1665,21 @@ class RouteContractTests(unittest.TestCase):
 
     def test_admin_route_matrix_is_frozen(self) -> None:
         self.assertEqual(_route_matrix(admin_main.create_app()), [row[:5] for row in ADMIN_ROUTE_MATRIX])
+        # A new action must say whether it changes the settings (#1863). These do not.
+        independent = {
+            "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
+            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes",
+            "purge_orphaned_history", "adopt_removed_system_history", "preflight_service_account",
+            "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",
+            "verify_backup", "preserve_backup", "unpreserve_backup", "inspect_catalog_backup",
+        }
+        self.assertCountEqual(
+            [name for _, methods, name, *_ in ADMIN_ROUTE_MATRIX if set(methods) - {"GET", "HEAD"} and name != "static"],
+            [
+                *managed_config.SETTINGS_ACTIONS, *managed_config.RECORDING_ACTIONS,
+                *managed_config.CONTAINER_ACTIONS, *managed_config.EXPORT_ACTIONS, *independent,
+            ],
+        )
 
     def test_critical_openapi_request_and_response_contracts_are_frozen(self) -> None:
         app_schema = app_main.create_app().openapi()

@@ -1083,7 +1083,8 @@
     }
     const runtime = state.runtime || {};
     const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
-    const canControl = runtime.available === true && runtime.mode !== "kubernetes";
+    const managed = state.admin?.config_managed === true;
+    const canControl = runtime.available === true && runtime.mode !== "kubernetes" && !managed;
     for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
       toggle?.closest(".toggle-group")?.classList.toggle("hidden", !canControl);
     }
@@ -1097,6 +1098,8 @@
       ].filter(Boolean).join(" · ");
       detail = "Managed by Kubernetes. Restart or update services through your deployment.";
       if (identity) detail += ` ${identity}`;
+    } else if (managed) {
+      detail = "This installation is managed outside Admin. Start, stop and restart services where it is managed.";
     } else if (canControl) {
       detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
@@ -6201,9 +6204,14 @@
   }
 
   async function readJsonResponse(response, signal) {
+    // A proxy in front of Admin can refuse a request in its own words (#1863).
+    const refused = response.status >= 400;
+    const plainText = refused && /^text\/plain\b/i.test(response.headers?.get?.("Content-Type") || "");
+    let refusal = "";
     let payload;
     try {
-      payload = await response.json();
+      if (plainText) refusal = (await response.text()).replace(/\s+/g, " ").trim().slice(0, 300);
+      else payload = await response.json();
     } catch (_) {
       payload = null;
     }
@@ -6213,7 +6221,9 @@
     if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Object.keys(payload).length) {
       const rawId = validatedRequestId(response.headers?.get?.("X-Request-ID"));
       const requestId = rawId ? ` (request id ${rawId})` : "";
-      const error = new Error(`Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
+      const error = new Error(refused
+        ? `HTTP ${response.status}${refusal ? ` (${refusal})` : " without a readable reason"}. If a proxy in front of Admin sent this, ask the person who runs it.${requestId}`
+        : `Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
       error.requestId = requestId;
       throw error;
     }
