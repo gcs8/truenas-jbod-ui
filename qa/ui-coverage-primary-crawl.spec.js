@@ -38,7 +38,7 @@ async function openLane(browser, { origins, stats, fixture, outDir }) {
   const routes = await installRoutes(context, { guard, origins, stats, fixture: fixtureHandler(fixture) });
   const crawler = new Crawler({
     context, cdpFactory: (page) => context.newCDPSession(page), guard, inventory, outDir, widths: inventory.widths.ci,
-    axeSource: fs.readFileSync(require.resolve("axe-core/axe.min.js"), "utf8"), fixtureMode: true, settleMs: 400, renderAudit: true,
+    axeSource: fs.readFileSync(require.resolve("axe-core/axe.min.js"), "utf8"), fixtureMode: true, settleMs: 400, renderAudit: true, awaitRequests: true,
     log: (line) => process.stdout.write(`${line}\n`),
   });
   return { guard, crawler, async close() { await routes.drain(); await context.close(); } };

@@ -19,6 +19,7 @@ const png = require("./png");
 
 const REQUEST_SETTLE_MS = 30_000;
 const REQUEST_QUIET_MS = 150;
+const FRAME_WAIT_MS = 30_000;
 
 const READY = {
   async main(page, timeout = 240_000) {
@@ -102,9 +103,9 @@ class Crawler {
     context, cdpFactory, guard, inventory, outDir, widths, allow = [], confirmPreview = false, axeSource = null,
     axeWidths = null, tileSize = [1280, 720], baselineDir = null, budgets = {}, checkOptions = {}, fixtureMode = false,
     downloads = false, cache = null, log = console.log, settleMs = 700, paceMs = 0, ledger = null, writeSystem = null, writeRecovery = null,
-    renderAudit = false, signal = null,
+    renderAudit = false, awaitRequests = false, signal = null,
   }) {
-    Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs, ledger, writeSystem, writeRecovery });
+    Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs, ledger, writeSystem, writeRecovery, awaitRequests });
     this.aborted = null;
     this.signal = signal;
     const keys = new Set();
@@ -202,6 +203,38 @@ class Crawler {
     await this.cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     await this.page.waitForFunction(([w, h]) => window.innerWidth === w && window.innerHeight === h, [width, height], { timeout: 20_000, polling: 200 });
     await this.page.waitForTimeout(this.settleMs);
+    await this.painted();
+  }
+
+  // Pages put off rendering to the next animation frame (Admin's storage
+  // views, the heat map), and a busy machine can hold frames back for
+  // seconds. After two frames, whatever was asked for before has been drawn.
+  async painted() {
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`the page drew no frame within ${FRAME_WAIT_MS} ms`)), FRAME_WAIT_MS);
+    });
+    const frames = this.page.evaluate(() => new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+    }));
+    try {
+      await Promise.race([frames, late]);
+    } finally {
+      clearTimeout(timer);
+      frames.catch(() => {}); // the page may close after a late frame was reported
+    }
+  }
+
+  // Before a state is read or checked: what it asked for is drawn. With
+  // `awaitRequests` (synthetic pages) its requests are answered first; drawing
+  // can send the next one, so look again after it. A live page can hold a slow
+  // appliance read open for minutes, so there the state is taken as it is.
+  async settled() {
+    const owner = this.document;
+    do {
+      if (this.awaitRequests) await this.waitForRequests(owner);
+      await this.painted();
+    } while (this.awaitRequests && owner?.needsQuiet && !owner.timedOut);
   }
 
   async capture(dir) {
@@ -551,6 +584,7 @@ class Crawler {
       await this.setWidth(this.widths[0]);
       this.debug("ready");
       if (READY[target.ready]) await READY[target.ready](this.page, this.readyTimeoutMs);
+      await this.painted();
     });
     this.debug("loaded");
     return Date.now() - started;
@@ -618,7 +652,10 @@ class Crawler {
         Object.assign(record, { outcome });
         if (state.safety !== "read" && state.safety !== "forbidden" || outcome.status === "previewed" || outcome.status === "preview-failed") this.actuations.push({ target: target.label, ...outcome, dialogs: driver.dialogTexts });
         // Only the out-of-band settled readback may release an identify lease.
-        if (this.auditSpecs && outcome.status === "done") record.rendered = await this.page.evaluate(renderedKeys, this.auditSpecs).catch(() => []);
+        if (this.auditSpecs && outcome.status === "done") {
+          await this.settled();
+          record.rendered = await this.page.evaluate(renderedKeys, this.auditSpecs).catch(() => []);
+        }
         if (outcome.status === "revert-failed") record.findings.push({ type: "revert-failed", severity: "error", text: outcome.error });
         if (driver.downloads.length) record.downloads = driver.downloads.map((file) => path.relative(this.outDir, file));
       }
@@ -637,6 +674,7 @@ class Crawler {
         const entry = { width, findings: [] };
         try {
           await this.setWidth(width);
+          await this.settled();
           const checks = await this.runChecks(width, state);
           Object.assign(entry, { heat: checks.heat, document: checks.document, scanned: checks.scanned });
           entry.findings = checks.findings;
