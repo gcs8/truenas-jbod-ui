@@ -26,27 +26,16 @@ from typing import Any, Literal
 from history_service.domain import (
     SlotStateRecord,
     build_disk_identity_key,
+    ends_smart_failure,
     history_utc_instant,
     normalize_text,
     slot_occupancy,
+    smart_health_result,
 )
 from history_service.scope_enumeration import STORAGE_VIEW_SCOPE_PREFIX, ScopeSnapshot
 
 logger = logging.getLogger(__name__)
 
-SMART_FAILURE_STATUSES = {
-    "BAD",
-    "CRITICAL",
-    "FAIL",
-    "FAILED",
-    "FAILING",
-    "FAULT",
-    "OFFLINE",
-}
-# The healthy words of the main page (app.js), and StorCLI's for a disk that its
-# controller calls good. Every other word is no clear result and ends no failure.
-SMART_HEALTHY_STATUSES = {"PASSED", "PASS", "OK", "HEALTHY"}
-SMART_ENDING_STATUSES = SMART_HEALTHY_STATUSES | {"UGOOD", "GHS", "DHS"}
 _STATE_PREFIX = "failed_disk:"
 _STATE_RANGE = (_STATE_PREFIX, "failed_disk;")  # ";" follows ":", so this is every name with the prefix.
 _ID_FIELDS = ("serial", "model", "persistent_id_label", "gptid", "logical_unit_id", "sas_address")
@@ -83,14 +72,14 @@ def smart_summary_has_failure_health_evidence(summary: dict[str, Any]) -> bool:
 
 
 def smart_summary_indicates_failure(summary: dict[str, Any]) -> bool:
-    health_status = (normalize_text(summary.get("smart_health_status")) or "").upper()
+    health_status = normalize_text(summary.get("smart_health_status"))
     predictive_errors = summary.get("predictive_errors")
     has_predictive_errors = (
         isinstance(predictive_errors, int | float)
         and not isinstance(predictive_errors, bool)
         and predictive_errors > 0
     )
-    return health_status in SMART_FAILURE_STATUSES or has_predictive_errors
+    return smart_health_result(health_status) == "failed" or has_predictive_errors
 
 
 def old_failures_notice(count: object, read_at: object) -> str | None:
@@ -114,8 +103,8 @@ class FailedDisk:
     gptid: str | None = None
     logical_unit_id: str | None = None
     sas_address: str | None = None
-    # Only the predictive error count said so; then a count of 0 ends it, too.
-    predictive_only: bool = True
+    # A health word said so. A failure from the predictive error count alone also ends with a count of 0.
+    by_word: bool = False
 
     system_id = property(lambda self: self.places[0][0])
     enclosure_key = property(lambda self: self.places[0][1])
@@ -144,7 +133,7 @@ def _ids(disk: FailedDisk | SlotStateRecord) -> dict[str, str]:
     if label and not (label == "Disk ID" and serial in value):  # ``ata-MODEL_SERIAL`` only repeats the serial number.
         ids[label] = value
     if serial and _text(disk.sas_address):  # A SATA disk shows its bay's address, and the next disk there the same one.
-        ids["SAS"] = f"{serial} {_text(disk.sas_address)}"
+        ids["SAS"] = _text(disk.sas_address)
     return {kind: value for kind, value in ids.items() if value}
 
 
@@ -176,7 +165,7 @@ def _sources_answered(scope: ScopeSnapshot) -> bool:
 
 def _two_places(one: Bay, two: Bay) -> bool:
     """Whether they can't be one disk. A bay and a view's entry can, and so can the entries of two views."""
-    return one != two and (not _in_view(one) and not _in_view(two) or one[:2] == two[:2])
+    return not _in_view(one) and not _in_view(two) or one[:2] == two[:2]
 
 
 @dataclass(slots=True)
@@ -187,7 +176,7 @@ class PassReading:
     recorded: dict[tuple[str, str], set[Bay]]  # The bays of a system and serial number before this pass.
     listed: set[tuple[str, str]] = field(default_factory=set)  # The enclosures and views that exist now.
     bays: dict[Bay, SlotStateRecord] = field(default_factory=dict)
-    # True: only the predictive error count said so, and no health word.
+    # True: a health word said so. False: only the predictive error count did.
     failed: dict[Bay, bool] = field(default_factory=dict)
     healthy: dict[Bay, bool] = field(default_factory=dict)
     whole_systems: set[str] = field(default_factory=set)  # Everything in them was read.
@@ -200,12 +189,11 @@ class PassReading:
 
     def add_smart(self, record: SlotStateRecord, summary: dict[str, Any]) -> None:
         bay = (record.system_id, record.enclosure_key, record.slot)
-        status = (normalize_text(summary.get("smart_health_status")) or "").upper()
-        errors = summary.get("predictive_errors")
+        status, errors = normalize_text(summary.get("smart_health_status")), summary.get("predictive_errors")
         if smart_summary_indicates_failure(summary):
-            self.failed[bay] = status not in SMART_FAILURE_STATUSES
-        elif status in SMART_ENDING_STATUSES or errors == 0 and not isinstance(errors, bool):
-            self.healthy[bay] = status not in SMART_ENDING_STATUSES
+            self.failed[bay] = smart_health_result(status) == "failed"
+        elif ends_smart_failure(status) or errors == 0 and not isinstance(errors, bool):
+            self.healthy[bay] = ends_smart_failure(status)
 
     def apply(self, known: list[FailedDisk], unnamed: list[FailedDisk]) -> tuple[list[FailedDisk], list[FailedDisk]]:
         """Both lists after this pass. ``unnamed``: only a view shows the disk, and nothing tells which one it is."""
@@ -216,10 +204,10 @@ class PassReading:
                 self.by_serial.setdefault((bay[0], _text(record.serial)), []).append(bay)
         left = [self._reread(disk) for disk in sorted(known, key=lambda disk: not disk.has_a_name)]
         unnamed_now = []
-        for bay in sorted(self.failed, key=_in_view):
+        for bay in self.failed:
             if bay not in self.claimed:
                 disk = FailedDisk((bay,), self.observed_at, *(getattr(self.bays[bay], name) for name in _ID_FIELDS),
-                                  predictive_only=self.failed[bay])
+                                  by_word=self.failed[bay])
                 usable = _ids(disk) or disk.serial and not self._has_a_twin(disk, bay[0])
                 if usable or not _in_view(bay):
                     left.append(self._reread(disk))
@@ -237,11 +225,9 @@ class PassReading:
 
     def _reread(self, disk: FailedDisk) -> FailedDisk | None:
         """One failed disk after this pass, or None if its failure ended."""
-        serial, systems = _text(disk.serial), {bay[0] for bay in disk.places}
         candidates = [bay for key in _ids(disk).items() for bay in self.by_id.get(key, ())]
-        if serial:
-            candidates += [bay for system in systems if not self._has_a_twin(disk, system)
-                           for bay in self.by_serial.get((system, serial), ())]
+        candidates += [bay for system in {bay[0] for bay in disk.places} if not self._has_a_twin(disk, system)
+                       for bay in self.by_serial.get((system, _text(disk.serial)), ())]
         seen = [bay for bay in dict.fromkeys(candidates) if _compare(disk, self.bays[bay]) in ("same", "serial")]
         if not seen:
             # A failed disk that could be this one, in its bay or anywhere in the views of its system, is this one.
@@ -249,14 +235,14 @@ class PassReading:
                                                    and _in_view(disk.places[0]))
                     and bay not in self.claimed and _compare(disk, self.bays[bay]) != "other"][:1]
             if seen and not disk.has_a_name and disk.read_at != self.observed_at:
-                self.failed[seen[0]] = self.failed[seen[0]] and disk.predictive_only
+                self.failed[seen[0]] |= disk.by_word
                 return None  # The new reading takes its place. It can have a name.
         left = tuple(bay for bay in disk.places if not self._gone(disk, bay))
         if not seen:
             return replace(disk, places=left) if left else None
         self.claimed.update(seen)
         if failed := [self.failed[bay] for bay in seen if bay in self.failed]:
-            disk = replace(disk, read_at=self.observed_at, predictive_only=disk.predictive_only and all(failed))
+            disk = replace(disk, read_at=self.observed_at, by_word=disk.by_word or any(failed))
         elif any(self._ends(disk, bay) for bay in seen):
             return None
         # A disk that only a view shows can still be in its unread bay.
@@ -288,7 +274,7 @@ class PassReading:
             self._ends(disk, bay) or _compare(disk, self.bays[bay]) == "other")
 
     def _ends(self, disk: FailedDisk, bay: Bay) -> bool:
-        return bay in self.healthy and (disk.predictive_only or not self.healthy[bay])
+        return bay in self.healthy and (self.healthy[bay] or not disk.by_word)
 
 
 def _age(disk: FailedDisk) -> tuple[datetime, tuple[Bay, ...]]:
@@ -350,25 +336,17 @@ class FailedDiskMemory:
                 recorded.setdefault((system_id, _text(serial)), set()).add((system_id, enclosure_key, slot))
         return PassReading(observed_at, recorded)
 
-    def end_pass(
-        self,
-        reading: PassReading,
-        scopes: list[ScopeSnapshot],
-        skip_reasons: list[str | None],
-        unreadable: list[dict[str, Any]],
-        *,
-        configured: set[str | None] | None,
-        root_only: bool,
-    ) -> None:
+    def end_pass(self, reading: PassReading, scopes: list[ScopeSnapshot], skip_reasons: list[str | None],
+                 unreadable: list[dict[str, Any]], *, configured: set[str | None] | None, root_only: bool) -> None:
         """Apply what the pass read, and end the failures it answers."""
         self.load()  # A pass can take minutes, and a restore does not wait for it.
         self._current.add(reading.observed_at)
         if not self.disks and not reading.failed:
             return
-        reading.listed = {(scope.system_id, scope.enclosure_id or "") for scope in scopes} | {
-            (entry["system_id"], entry["enclosure_id"] or "") for entry in unreadable}
+        unread = [(entry["system_id"], entry["enclosure_id"] or "") for entry in unreadable]
+        reading.listed = {(scope.system_id, scope.enclosure_id or "") for scope in scopes}.union(unread)
         if not root_only:
-            reading.whole_systems = {scope.system_id for scope in scopes} - {entry["system_id"] for entry in unreadable} - {
+            reading.whole_systems = {scope.system_id for scope in scopes} - {system_id for system_id, _ in unread} - {
                 scope.system_id for scope, reason in zip(scopes, skip_reasons, strict=True)
                 if reason or not _sources_answered(scope)
             }

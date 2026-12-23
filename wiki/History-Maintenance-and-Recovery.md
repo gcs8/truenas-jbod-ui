@@ -92,22 +92,24 @@ host.
 
 ### Failed disks that cannot be read
 
-A disk that SMART last reported as failed keeps counting as failed, also after
-History restarts, until one of these happens:
+History remembers each disk that SMART last reported as failed: its
+identifiers, when it was read and where it was seen last. The disk keeps
+counting as failed, also after History restarts, until one of these happens:
 
-- its bay gives a healthy result (`PASSED`, `PASS`, `OK` or `HEALTHY`); if only
-  predictive errors made it a failed disk, a count of 0 is enough
-- the same disk is read healthy in another bay, enclosure, system or storage
-  view of this installation, and its LUN ID, its persistent ID, or its SAS
-  address together with its serial number proves that it is the same one
-- its bay is read and is empty or holds another disk; if the disk was read as
-  failed in more than one place, each place has to be read
-- its system, or the only storage view that shows it, is removed from the
-  configuration
+- the disk is read healthy (`PASSED`, `PASS`, `OK` or `HEALTHY`), in whatever
+  bay, enclosure, system or storage view; `UGOOD`, `GHS` and `DHS` from StorCLI
+  count, too, and if only predictive errors made it a failed disk, a count of 0
+  is enough
+- the bay where it was seen last is read and is empty or holds another disk, and
+  the disk is not seen anywhere else
+- only storage views showed it, and its whole system is read without it: every
+  source answers, no bay is unknown, and every disk has a name or is healthy
+- its system is removed from the configuration
 
 A bay, enclosure or host that does not answer changes nothing, and neither does
-an answer without a clear result, such as `UNKNOWN` or `STANDBY`. `/healthz` is
-then `degraded`, and its `detail` and the `Failed disks` cell say:
+a word without a clear result, such as `UNKNOWN`, `N/A`, `SMART Disabled` or
+`STANDBY`. `/healthz` is then `degraded`, and its `detail` and the
+`Failed disks` cell say:
 
 ```text
 1 failed disk has not been read again. This view keeps the result read at 2030-01-01 00:05:00 UTC.
@@ -116,23 +118,24 @@ then `degraded`, and its `detail` and the `Failed disks` cell say:
 The same text can appear for a few minutes after a restart, until the first
 collection from every system has read the disk again.
 
+It is the same disk if its LUN ID, WWN or other persistent ID matches, or its
+SAS address together with its serial number. Within one system, the same serial
+number and model are enough, unless two disks there have that serial number. A
+different serial number is always another disk.
+
 In these cases the data cannot tell what happened, and the failure stays, with
 its date:
 
-- An enclosure is missing from the list. It can be switched off or removed. If
-  it is gone for good, the failure ends when the disk is read healthy
-  elsewhere or the system is removed from the configuration.
-- A disk is in the bay, but no identifier of it can be read.
-- A disk with the same serial number and model is healthy in another bay, but no
-  LUN ID, persistent ID or SAS address matches, or they contradict each other.
-  Serial numbers can repeat. A disk that was moved then counts as failed until
-  its old bay is read. This is common on Linux and IPMI systems, and for ESXi
-  disks behind a RAID controller, because these often give only the serial number
-  and model.
-- Two systems share an enclosure, and a failed disk is pulled while one of them
-  does not answer. The disk counts as failed until that system answers, too.
-- An enclosure has a new ID, and fewer than two of its other disks, or not most
-  of them, can be recognized by such an identifier.
+- An enclosure is missing from the list. It can be switched off, removed or have
+  a new ID. If it is gone for good, the failure ends when the disk is read
+  healthy elsewhere or the system is removed from the configuration.
+- A disk is in the bay, but it has no name and gives no result.
+- A disk with only a serial number and model was moved to another system. It
+  counts as failed until its old bay is read.
+- Two disks have the same serial number and no other identifier. Each one then
+  belongs to its bay. If only a storage view shows them, the failure is
+  forgotten when History restarts. The same holds for a disk without any
+  identifier.
 
 If History cannot look up the failed disks when it starts, health is `degraded`
 and `Failed disks` says `not read` until the next collection.

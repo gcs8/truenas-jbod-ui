@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import sqlite3
 import tempfile
 import time
@@ -18,33 +17,28 @@ from unittest.mock import patch
 from prometheus_client import REGISTRY
 
 from app.metrics import set_history_collection_status
+from app.models.smart_health import FAILED_WORDS
 from history_service import main as history_main
 from history_service.collector import HistoryCollector
 from history_service.config import HistorySettings
 from history_service.diagnostics import HistorySourceError
-from history_service.failed_disks import SMART_FAILURE_STATUSES, SMART_HEALTHY_STATUSES, FailedDiskMemory, old_failures_notice
+from history_service.failed_disks import FailedDiskMemory, old_failures_notice
 from history_service.store import HistoryStore
 
-PLATFORMS = ("core", "scale", "linux", "quantastor", "esxi", "ipmi")
+PLATFORMS = ("core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox")
 START = datetime(2030, 1, 1, tzinfo=timezone.utc)
 FIRST_READ = "2030-01-01 00:05:00 UTC"
 OLD = f"1 failed disk has not been read again. This view keeps the result read at {FIRST_READ}."
 
-A = {"serial": "SANITIZED-A", "model": "SYN-1", "gptid": "syn-a", "persistent_id_label": "GPTID", "logical_unit_id": "syn-lun-a"}
-B = {"serial": "SANITIZED-B", "model": "SYN-1", "gptid": "syn-b", "persistent_id_label": "GPTID", "logical_unit_id": "syn-lun-b"}
-C = {"serial": "SANITIZED-C", "model": "SYN-1", "gptid": "syn-c", "persistent_id_label": "GPTID", "logical_unit_id": "syn-lun-c"}
-D = {"serial": "SANITIZED-D", "model": "SYN-1", "gptid": "syn-d", "persistent_id_label": "GPTID", "logical_unit_id": "syn-lun-d"}
+A, B, C, D = ({
+    "serial": f"SANITIZED-{name}", "model": "SYN-1", "gptid": f"syn-{name}", "persistent_id_label": "GPTID",
+    "logical_unit_id": f"syn-lun-{name}",
+} for name in "ABCD")
 UNREAD = {"present": False, "presence_known": False, "state": "unknown"}
 EMPTY = {"present": False, "state": "empty"}
 NO_NAME = {"present": True, "state": "unknown"}
 Disk = dict[str, Any]
 Shelves = dict[str, dict[int, Disk] | None]
-
-
-def view(*disks: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """One storage view of the system ``s``, with a place for each disk."""
-    slots = [{"slot_index": place, "occupied": disk.get("present", True), **disk} for place, disk in enumerate(disks)]
-    return {"s": [{"id": "v", "label": "View", "source": "inventory_binding", "slots": slots}]}
 
 
 # How a disk answers SMART: a health word and the predictive error count, or None for no answer.
@@ -74,12 +68,15 @@ WEAK = {"serial": "SANITIZED-B", "model": "SYN-1"}
 ATA = {**WEAK, "gptid": "ata-SYN-1_SANITIZED-B", "persistent_id_label": "Disk ID"}
 WWN = {**WEAK, "gptid": "0x50000000000000b1"}  # Linux, without a label.
 SERIAL_LUN = {**WEAK, "gptid": "SANITIZED-B_syn", "persistent_id_label": "Serial/LUN ID"}
+LUN_SERIAL = {**WEAK, "logical_unit_id": "syn-SANITIZED-B"}  # The LUN ID contains the serial number.
 P1, P2 = {"serial": "SYNTH-BAD-01"}, {"serial": "SYNTH-GOOD-02"}
 PORT_1, PORT_2 = {"serial": "SYN-P", "sas_address": "syn-port-1"}, {"serial": "SYN-P", "sas_address": "syn-port-2"}
 DUP = {"serial": "DUP-0000", "model": "SYN-1"}
 DUP_ATA = {**DUP, "gptid": "ata-SYN-1_DUP-0000", "persistent_id_label": "Disk ID"}
 DUP_1 = {**DUP, "logical_unit_id": "syn-lun-1", "gptid": "syn-1", "persistent_id_label": "GPTID"}
 DUP_2 = {**DUP, "logical_unit_id": "syn-lun-2", "gptid": "syn-2", "persistent_id_label": "GPTID"}
+DUP_BARE = {**DUP, "gptid": "DUP-0000"}
+DUP_HEX = {"serial": "0123456789ABCDEF", "gptid": "0123456789ABCDEF"}  # A placeholder of USB adapters.
 NONAME: Disk = {}
 OFF = None
 gA, bB, gC, gD = good(A), bad(B), good(C), good(D)
@@ -87,213 +84,137 @@ gA, bB, gC, gD = good(A), bad(B), good(C), good(D)
 # Name, and each pass with the number of failed disks and how many of them are old. A third
 # item is the answer of the last pass after a restart, if that is another one.
 TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tuple[int, int], ...]], ...] = (
-    ("dup, own LUNs", [
-        (s1(bad(DUP_1), bad(DUP_2)), (2, 0)),
-        (s1(UNREAD, good(DUP_2)), (1, 1)),
-        (s1(EMPTY, good(DUP_2)), (0, 0)),
+    ("shared serial, own LUNs", [
+        (s1(bad(DUP_1), bad(DUP_2)), (2, 0)), (s1(UNREAD, good(DUP_2)), (1, 1)), (s1(EMPTY, good(DUP_2)), (0, 0)),
     ]),
-    ("dup, serial+model", [
-        (s1(bad(DUP), bad(DUP)), (2, 0)),
-        (s1(UNREAD, good(DUP)), (1, 1)),
-        (s1(EMPTY, good(DUP)), (0, 0)),
+    ("shared serial, serial+model", [
+        (s1(bad(DUP), bad(DUP)), (2, 0)), (s1(UNREAD, good(DUP)), (1, 1)), (s1(EMPTY, good(DUP)), (0, 0)),
     ]),
     ("new shelf ID, serial only", [
-        (s1(gA, bad(SERIAL_B), gC), (1, 0)),
-        ({"s": {"s2": [gA, bad(SERIAL_B), gC]}}, (1, 0)),
+        (s1(gA, bad(SERIAL_B), gC), (1, 0)), ({"s": {"s2": [gA, bad(SERIAL_B), gC]}}, (1, 0)),
         ({"s": {"s3": [gA, bad(SERIAL_B), gC]}}, (1, 0)),
     ]),
     ("new shelf ID, all IDs, often", [
-        (s1(gA, bB, gC), (1, 0)),
-        ({"s": {"s2": [gA, bB, gC]}}, (1, 0)),
-        ({"s": {"s3": [gA, bB, gC]}}, (1, 0)),
-        ({"s": {"s4": [gA, bB, gC]}}, (1, 0)),
-        (s1(gA, bB, gC), (1, 0)),
+        (s1(gA, bB, gC), (1, 0)), ({"s": {"s2": [gA, bB, gC]}}, (1, 0)), ({"s": {"s3": [gA, bB, gC]}}, (1, 0)),
+        ({"s": {"s4": [gA, bB, gC]}}, (1, 0)), (s1(gA, bB, gC), (1, 0)),
     ]),
-    ("two ports, serial+SAS", [
-        (s1(bad(PORT_1), bad(PORT_2)), (2, 0)),
-        (s1(UNREAD, good(PORT_2)), (1, 1)),
-    ]),
-    ("two bays, one empty", [
-        (s1(gA, bB, s2=[gC, bB]), (1, 0)),
-        (s1(gA, EMPTY, s2=[gC, UNREAD]), (1, 1)),
-    ]),
-    ("two bays, one replaced", [
-        (s1(gA, bB, s2=[gC, bB]), (1, 0)),
-        (s1(gA, gD, s2=[gC, UNREAD]), (1, 1)),
-    ]),
+    ("two ports, serial+SAS", [(s1(bad(PORT_1), bad(PORT_2)), (2, 0)), (s1(UNREAD, good(PORT_2)), (1, 1))]),
+    ("two bays, one empty", [(s1(gA, bB, s2=[gC, bB]), (1, 0)), (s1(gA, EMPTY, s2=[gC, UNREAD]), (1, 1))]),
+    ("two bays, one replaced", [(s1(gA, bB, s2=[gC, bB]), (1, 0)), (s1(gA, gD, s2=[gC, UNREAD]), (1, 1))]),
     ("two systems, one empty", [
-        ({**s1(gA, bB), "t": {"t1": [gC, bB]}}, (1, 0)),
-        ({**s1(gA, EMPTY), "t": {"t1": [gC, UNREAD]}}, (1, 1)),
+        ({**s1(gA, bB), "t": {"t1": [gC, bB]}}, (1, 0)), ({**s1(gA, EMPTY), "t": {"t1": [gC, UNREAD]}}, (1, 1)),
     ]),
     ("two systems, one replaced", [
-        ({**s1(gA, bB), "t": {"t1": [gC, bB]}}, (1, 0)),
-        ({**s1(gA, gD), "t": {"t1": [gC, UNREAD]}}, (1, 1)),
+        ({**s1(gA, bB), "t": {"t1": [gC, bB]}}, (1, 0)), ({**s1(gA, gD), "t": {"t1": [gC, UNREAD]}}, (1, 1)),
     ]),
-    ("bay and view, bay empty, view unread", [
-        (s1(gA, bB, view=[bB]), (1, 0)),
-        (s1(gA, EMPTY, view=[UNREAD]), (0, 0)),
-    ]),
-    ("bay and view, bay replaced, view unread", [
-        (s1(gA, bB, view=[bB]), (1, 0)),
-        (s1(gA, gD, view=[UNREAD]), (0, 0)),
-    ]),
+    ("bay and view, bay empty, view unread", [(s1(gA, bB, view=[bB]), (1, 0)), (s1(gA, EMPTY, view=[UNREAD]), (0, 0))]),
+    ("bay and view, bay replaced, view unread", [(s1(gA, bB, view=[bB]), (1, 0)), (s1(gA, gD, view=[UNREAD]), (0, 0))]),
     ("moved, then only predictive", [
-        (s1(gA, bB, s2=[gC, EMPTY]), (1, 0)),
-        (s1(gA, UNREAD, s2=[gC, says(B, None, 3)]), (1, 0)),
-        (s1(gA, EMPTY, s2=[gC, UNREAD]), (1, 1)),
-        (s1(gA, EMPTY, s2=[gC, says(B, None, 0)]), (1, 1)),
+        (s1(gA, bB, s2=[gC, EMPTY]), (1, 0)), (s1(gA, UNREAD, s2=[gC, says(B, None, 3)]), (1, 0)),
+        (s1(gA, EMPTY, s2=[gC, UNREAD]), (1, 1)), (s1(gA, EMPTY, s2=[gC, says(B, None, 0)]), (1, 1)),
         (s1(gA, EMPTY, s2=[gC, good(B)]), (0, 0)),
     ]),
     ("count 0 here, FAILED there", [
-        ({**s1(gA, says(B, None, 3)), "t": {"t1": [bB]}}, (1, 0)),
-        ({**s1(gA, says(B, None, 0)), "t": OFF}, (1, 1)),
+        ({**s1(gA, says(B, None, 3)), "t": {"t1": [bB]}}, (1, 0)), ({**s1(gA, says(B, None, 0)), "t": OFF}, (1, 1)),
     ]),
     ("bay not listed here, other system silent", [
-        ({**s1(gA, bB), "t": {"t1": [bB]}}, (1, 0)),
-        ({**s1(gA), "t": OFF}, (1, 1)),
+        ({**s1(gA, bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(gA), "t": OFF}, (1, 1)),
         ({**s1(gA), "t": {"t1": [EMPTY]}}, (0, 0)),
     ]),
     ("bay and view, ata link", [
-        (s1(gA, bad(ATA), view=[bad(ATA)]), (1, 0)),
-        (s1(gA, UNREAD, view=[bad(ATA)]), (1, 0)),
-        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)),
-        (s1(gA, UNREAD, view=[good(ATA)]), (0, 0)),
+        (s1(gA, bad(ATA), view=[bad(ATA)]), (1, 0)), (s1(gA, UNREAD, view=[bad(ATA)]), (1, 0)),
+        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)), (s1(gA, UNREAD, view=[good(ATA)]), (0, 0)),
     ]),
     ("bay and view, bare WWN", [
-        (s1(gA, bad(WWN), view=[bad(WWN)]), (1, 0)),
-        (s1(gA, UNREAD, view=[bad(WWN)]), (1, 0)),
-        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)),
-        (s1(gA, UNREAD, view=[good(WWN)]), (0, 0)),
+        (s1(gA, bad(WWN), view=[bad(WWN)]), (1, 0)), (s1(gA, UNREAD, view=[bad(WWN)]), (1, 0)),
+        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)), (s1(gA, UNREAD, view=[good(WWN)]), (0, 0)),
     ]),
     ("bay and view, serial+model", [
-        (s1(gA, bad(WEAK), view=[bad(WEAK)]), (1, 0)),
-        (s1(gA, UNREAD, view=[bad(WEAK)]), (1, 0)),
-        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)),
-        (s1(gA, UNREAD, view=[good(WEAK)]), (0, 0)),
+        (s1(gA, bad(WEAK), view=[bad(WEAK)]), (1, 0)), (s1(gA, UNREAD, view=[bad(WEAK)]), (1, 0)),
+        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)), (s1(gA, UNREAD, view=[good(WEAK)]), (0, 0)),
     ]),
     ("bay and view, Serial/LUN ID", [
-        (s1(gA, bad(SERIAL_LUN), view=[bad(SERIAL_LUN)]), (1, 0)),
-        (s1(gA, UNREAD, view=[bad(SERIAL_LUN)]), (1, 0)),
-        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)),
-        (s1(gA, UNREAD, view=[good(SERIAL_LUN)]), (0, 0)),
+        (s1(gA, bad(SERIAL_LUN), view=[bad(SERIAL_LUN)]), (1, 0)), (s1(gA, UNREAD, view=[bad(SERIAL_LUN)]), (1, 0)),
+        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)), (s1(gA, UNREAD, view=[good(SERIAL_LUN)]), (0, 0)),
     ]),
     ("bay and view, serial in LUN", [
-        (s1(gA, bad({**WEAK, "logical_unit_id": "syn-SANITIZED-B"}), view=[bad({**WEAK, "logical_unit_id": "syn-SANITIZED-B"})]), (1, 0)),
-        (s1(gA, UNREAD, view=[bad({**WEAK, "logical_unit_id": "syn-SANITIZED-B"})]), (1, 0)),
-        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)),
-        (s1(gA, UNREAD, view=[good({**WEAK, "logical_unit_id": "syn-SANITIZED-B"})]), (0, 0)),
+        (s1(gA, bad(LUN_SERIAL), view=[bad(LUN_SERIAL)]), (1, 0)), (s1(gA, UNREAD, view=[bad(LUN_SERIAL)]), (1, 0)),
+        (s1(gA, UNREAD, view=[UNREAD]), (1, 1)), (s1(gA, UNREAD, view=[good(LUN_SERIAL)]), (0, 0)),
     ]),
-    ("view, dup ata, one unread", [
-        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)),
-        (s1(gC, view=[UNREAD, good(DUP_ATA)]), (1, 1)),
+    ("view, shared serial ata, one unread", [
+        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)), (s1(gC, view=[UNREAD, good(DUP_ATA)]), (1, 1)),
     ], (0, 0)),
-    ("view, dup ata, one unnamed", [
-        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)),
-        (s1(gC, view=[mute(NONAME), good(DUP_ATA)]), (1, 1)),
+    ("view, shared serial ata, one unnamed", [
+        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)), (s1(gC, view=[mute(NONAME), good(DUP_ATA)]), (1, 1)),
     ], (0, 0)),
-    ("view, dup bare, one unread", [
-        (s1(gC, view=[bad({"serial": "DUP-0000", "model": "SYN-1", "gptid": "DUP-0000"}), good({"serial": "DUP-0000", "model": "SYN-1", "gptid": "DUP-0000"})]), (1, 0)),
-        (s1(gC, view=[UNREAD, good({"serial": "DUP-0000", "model": "SYN-1", "gptid": "DUP-0000"})]), (1, 1)),
+    ("view, shared serial bare, one unread", [
+        (s1(gC, view=[bad(DUP_BARE), good(DUP_BARE)]), (1, 0)), (s1(gC, view=[UNREAD, good(DUP_BARE)]), (1, 1)),
     ], (0, 0)),
-    ("view, dup bare, one unnamed", [
-        (s1(gC, view=[bad({"serial": "DUP-0000", "model": "SYN-1", "gptid": "DUP-0000"}), good({"serial": "DUP-0000", "model": "SYN-1", "gptid": "DUP-0000"})]), (1, 0)),
-        (s1(gC, view=[mute(NONAME), good({"serial": "DUP-0000", "model": "SYN-1", "gptid": "DUP-0000"})]), (1, 1)),
+    ("view, shared serial bare, one unnamed", [
+        (s1(gC, view=[bad(DUP_BARE), good(DUP_BARE)]), (1, 0)),
+        (s1(gC, view=[mute(NONAME), good(DUP_BARE)]), (1, 1)),
     ], (0, 0)),
-    ("view, dup ata, swapped", [
-        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)),
-        (s1(gC, view=[good(DUP_ATA), mute(DUP_ATA)]), (1, 1)),
+    ("view, shared serial ata, swapped", [
+        (s1(gC, view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)), (s1(gC, view=[good(DUP_ATA), mute(DUP_ATA)]), (1, 1)),
     ], (0, 0)),
-    ("view, dup serial+model, swapped", [
-        (s1(gC, view=[bad(DUP), good(DUP)]), (1, 0)),
-        (s1(gC, view=[good(DUP), mute(DUP)]), (1, 1)),
+    ("view, shared serial serial+model, swapped", [
+        (s1(gC, view=[bad(DUP), good(DUP)]), (1, 0)), (s1(gC, view=[good(DUP), mute(DUP)]), (1, 1)),
     ], (0, 0)),
-    ("view, dup, both failed", [
-        (s1(gC, view=[bad(DUP_ATA), bad(DUP_ATA)]), (1, 0)),
-        (s1(gC, view=[UNREAD, bad(DUP_ATA)]), (1, 0)),
+    ("view, shared serial, both failed", [
+        (s1(gC, view=[bad(DUP_ATA), bad(DUP_ATA)]), (1, 0)), (s1(gC, view=[UNREAD, bad(DUP_ATA)]), (1, 0)),
         (s1(gC, view=[UNREAD, good(DUP_ATA)]), (1, 1)),
     ], (0, 0)),
     ("view, serial+model up", [
-        (s1(gC, view=[gA, bad(WEAK)]), (1, 0)),
-        (s1(gC, view=[mute(WEAK), EMPTY]), (1, 1)),
+        (s1(gC, view=[gA, bad(WEAK)]), (1, 0)), (s1(gC, view=[mute(WEAK), EMPTY]), (1, 1)),
         (s1(gC, view=[good(WEAK)]), (0, 0)),
     ]),
     ("view, serial+model down", [
-        (s1(gC, view=[bad(WEAK), EMPTY]), (1, 0)),
-        (s1(gC, view=[gA, mute(WEAK)]), (1, 1)),
+        (s1(gC, view=[bad(WEAK), EMPTY]), (1, 0)), (s1(gC, view=[gA, mute(WEAK)]), (1, 1)),
         (s1(gC, view=[good(WEAK)]), (0, 0)),
     ]),
     ("view, serial+model swap", [
-        (s1(gC, view=[gA, bad(WEAK)]), (1, 0)),
-        (s1(gC, view=[mute(WEAK), gA]), (1, 1)),
+        (s1(gC, view=[gA, bad(WEAK)]), (1, 0)), (s1(gC, view=[mute(WEAK), gA]), (1, 1)),
         (s1(gC, view=[good(WEAK)]), (0, 0)),
     ]),
     ("view, serial+model new layout", [
-        (s1(gC, view=[gA, bad(WEAK)]), (1, 0)),
-        (s1(gC, view={1: gA, 2: mute(WEAK)}), (1, 1)),
+        (s1(gC, view=[gA, bad(WEAK)]), (1, 0)), (s1(gC, view={1: gA, 2: mute(WEAK)}), (1, 1)),
         (s1(gC, view=[good(WEAK)]), (0, 0)),
     ]),
     ("view, no name, down", [
-        (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)),
-        (s1(gC, view=[gA, mute(NONAME)]), (1, 1)),
+        (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)), (s1(gC, view=[gA, mute(NONAME)]), (1, 1)),
     ], (0, 0)),
     ("view, no name, moved and failed", [
-        (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)),
-        (s1(gC, view=[gA, bad(NONAME)]), (1, 0)),
+        (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)), (s1(gC, view=[gA, bad(NONAME)]), (1, 0)),
         (s1(gC, view=[gA, good(NONAME)]), (0, 0)),
     ]),
     ("view, name lost, moved and failed", [
-        (s1(gC, view=[gA, bB]), (1, 0)),
-        (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)),
-        (s1(gC, view=[mute(NONAME), EMPTY]), (1, 1)),
-        (s1(gC, view=[good(B), EMPTY]), (0, 0)),
+        (s1(gC, view=[gA, bB]), (1, 0)), (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)),
+        (s1(gC, view=[mute(NONAME), EMPTY]), (1, 1)), (s1(gC, view=[good(B), EMPTY]), (0, 0)),
     ]),
-    ("view, LUN, unread+empty", [
-        (s1(gC, view=[gA, bB]), (1, 0)),
-        (s1(gC, view=[UNREAD, EMPTY]), (1, 1)),
-    ]),
-    ("view, LUN, unnamed+other", [
-        (s1(gC, view=[gA, bB]), (1, 0)),
-        (s1(gC, view=[mute(NONAME), gD]), (1, 1)),
-    ]),
+    ("view, LUN, unread+empty", [(s1(gC, view=[gA, bB]), (1, 0)), (s1(gC, view=[UNREAD, EMPTY]), (1, 1))]),
+    ("view, LUN, unnamed+other", [(s1(gC, view=[gA, bB]), (1, 0)), (s1(gC, view=[mute(NONAME), gD]), (1, 1))]),
     ("view, LUN, unnamed healthy+unread", [
-        (s1(gC, view=[bB, EMPTY]), (1, 0)),
-        (s1(gC, view=[good(NONAME), UNREAD]), (1, 1)),
+        (s1(gC, view=[bB, EMPTY]), (1, 0)), (s1(gC, view=[good(NONAME), UNREAD]), (1, 1)),
     ]),
     ("view with a new ID", [
-        (s1(gC, view=[bB]), (1, 0)),
-        (s1(gC, view2=[mute(B)]), (1, 1)),
-        (s1(gC, view2=[good(B)]), (0, 0)),
+        (s1(gC, view=[bB]), (1, 0)), (s1(gC, view2=[mute(B)]), (1, 1)), (s1(gC, view2=[good(B)]), (0, 0)),
     ]),
     ("two hosts, one shelf, bare WWN", [
-        ({**s1(bad(WWN)), "t": {"t1": [bad(WWN)]}}, (1, 0)),
-        ({**s1(UNREAD), "t": {"t1": [good(WWN)]}}, (0, 0)),
+        ({**s1(bad(WWN)), "t": {"t1": [bad(WWN)]}}, (1, 0)), ({**s1(UNREAD), "t": {"t1": [good(WWN)]}}, (0, 0)),
     ]),
-    ("swapped bays, LUN", [
-        (s1(gA, bB), (1, 0)),
-        (s1(mute(B), gA), (1, 1)),
-        (s1(good(B), gA), (0, 0)),
-    ]),
+    ("swapped bays, LUN", [(s1(gA, bB), (1, 0)), (s1(mute(B), gA), (1, 1)), (s1(good(B), gA), (0, 0))]),
     ("swapped bays, serial+model", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(mute(WEAK), gA), (1, 1)),
-        (s1(good(WEAK), gA), (0, 0)),
+        (s1(gA, bad(WEAK)), (1, 0)), (s1(mute(WEAK), gA), (1, 1)), (s1(good(WEAK), gA), (0, 0)),
     ]),
-    ("moved, LUN, old bay unread, healthy", [
-        (s1(gA, bB, EMPTY), (1, 0)),
-        (s1(gA, UNREAD, good(B)), (0, 0)),
-    ]),
+    ("moved, LUN, old bay unread, healthy", [(s1(gA, bB, EMPTY), (1, 0)), (s1(gA, UNREAD, good(B)), (0, 0))]),
     ("moved, serial+model, old bay unread, healthy", [
-        (s1(gA, bad(WEAK), EMPTY), (1, 0)),
-        (s1(gA, UNREAD, good(WEAK)), (0, 0)),
+        (s1(gA, bad(WEAK), EMPTY), (1, 0)), (s1(gA, UNREAD, good(WEAK)), (0, 0)),
     ]),
     ("moved, serial+model, no result, old bay unread", [
-        (s1(gA, bad(WEAK), EMPTY), (1, 0)),
-        (s1(gA, UNREAD, mute(WEAK)), (1, 1)),
-        (s1(gA, UNREAD, EMPTY), (0, 0)),
+        (s1(gA, bad(WEAK), EMPTY), (1, 0)), (s1(gA, UNREAD, mute(WEAK)), (1, 1)), (s1(gA, UNREAD, EMPTY), (0, 0)),
     ]),
     ("moved to another system, LUN", [
-        ({**s1(bB), "t": {"t1": [gC, EMPTY]}}, (1, 0)),
-        ({**s1(UNREAD), "t": {"t1": [gC, good(B)]}}, (0, 0)),
+        ({**s1(bB), "t": {"t1": [gC, EMPTY]}}, (1, 0)), ({**s1(UNREAD), "t": {"t1": [gC, good(B)]}}, (0, 0)),
     ]),
     ("moved to another system, serial+model", [
         ({**s1(bad(WEAK)), "t": {"t1": [gC, EMPTY]}}, (1, 0)),
@@ -305,221 +226,168 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
         ({**s1(UNREAD), "t": {"t1": [gC], "view": [mute(B)]}}, (1, 1)),
         ({**s1(EMPTY), "t": {"t1": [gC], "view": [UNREAD]}}, (1, 1)),
     ]),
-    ("replaced, no result", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, mute(D)), (0, 0)),
-    ]),
-    ("unnamed disk in the bay, no result", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, mute(NONAME)), (1, 1)),
-    ]),
-    ("unnamed disk in the bay, healthy", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, good(NONAME)), (0, 0)),
-    ]),
-    ("unnamed disk in the bay, failed", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, bad(NONAME)), (1, 0)),
-    ]),
+    ("replaced, no result", [(s1(gA, bB), (1, 0)), (s1(gA, mute(D)), (0, 0))]),
+    ("unnamed disk in the bay, no result", [(s1(gA, bB), (1, 0)), (s1(gA, mute(NONAME)), (1, 1))]),
+    ("unnamed disk in the bay, healthy", [(s1(gA, bB), (1, 0)), (s1(gA, good(NONAME)), (0, 0))]),
+    ("unnamed disk in the bay, failed", [(s1(gA, bB), (1, 0)), (s1(gA, bad(NONAME)), (1, 0))]),
     ("no name in a bay", [
-        (s1(gA, bad(NONAME)), (1, 0)),
-        (s1(gA, UNREAD), (1, 1)),
-        (s1(gA, mute(NONAME)), (1, 1)),
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, UNREAD, good(B)), (0, 0)),
+        (s1(gA, bad(NONAME)), (1, 0)), (s1(gA, UNREAD), (1, 1)), (s1(gA, mute(NONAME)), (1, 1)),
+        (s1(gA, bB), (1, 0)), (s1(gA, UNREAD, good(B)), (0, 0)),
     ]),
-    ("pulled", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, UNREAD), (1, 1)),
-        (s1(gA, EMPTY), (0, 0)),
-        (s1(gA, UNREAD), (0, 0)),
-    ]),
+    ("pulled", [(s1(gA, bB), (1, 0)), (s1(gA, UNREAD), (1, 1)), (s1(gA, EMPTY), (0, 0)), (s1(gA, UNREAD), (0, 0))]),
     ("twin arrives", [
-        (s1(bad(DUP), EMPTY), (1, 0)),
-        (s1(mute(DUP), good(DUP)), (1, 1)),
-        (s1(UNREAD, good(DUP)), (1, 1)),
+        (s1(bad(DUP), EMPTY), (1, 0)), (s1(mute(DUP), good(DUP)), (1, 1)), (s1(UNREAD, good(DUP)), (1, 1)),
         (s1(good(DUP), good(DUP)), (0, 0)),
     ]),
     ("twin unread when the disk fails", [
-        (s1(good(DUP), good(DUP)), (0, 0)),
-        (s1(bad(DUP), UNREAD), (1, 0)),
-        (s1(UNREAD, good(DUP)), (1, 1)),
+        (s1(good(DUP), good(DUP)), (0, 0)), (s1(bad(DUP), UNREAD), (1, 0)), (s1(UNREAD, good(DUP)), (1, 1)),
         (s1(EMPTY, good(DUP)), (0, 0)),
     ]),
     ("twin in a shelf that is silent when the disk fails", [
-        (s1(good(DUP), s2=[good(DUP)]), (0, 0)),
-        (s1(bad(DUP), s2=OFF), (1, 0)),
+        (s1(good(DUP), s2=[good(DUP)]), (0, 0)), (s1(bad(DUP), s2=OFF), (1, 0)),
         (s1(UNREAD, s2=[good(DUP)]), (1, 1)),
     ]),
-    ("dup in bays, listed in a view", [
+    ("shared serial in bays, listed in a view", [
         (s1(bad(DUP_ATA), good(DUP_ATA), view=[bad(DUP_ATA), good(DUP_ATA)]), (1, 0)),
         (s1(UNREAD, good(DUP_ATA), view=[good(DUP_ATA)]), (1, 1)),
     ]),
     ("shelf silent, back healthy", [
-        (s1(gA, bB, s0=[gC]), (1, 0)),
-        ({"s": {"s0": [gC], "s1": OFF}}, (1, 1)),
-        (s1(gA, good(B), s0=[gC]), (0, 0)),
+        (s1(gA, bB, s0=[gC]), (1, 0)), ({"s": {"s0": [gC], "s1": OFF}}, (1, 1)), (s1(gA, good(B), s0=[gC]), (0, 0)),
     ]),
-    ("shelf not listed", [
-        (s1(gA, bB, s0=[gC]), (1, 0)),
-        ({"s": {"s0": [gC]}}, (1, 1)),
-        ({"s": {"s0": [gC]}}, (1, 1)),
-    ]),
+    ("shelf not listed", [(s1(gA, bB, s0=[gC]), (1, 0)), ({"s": {"s0": [gC]}}, (1, 1)), ({"s": {"s0": [gC]}}, (1, 1))]),
     ("new shelf ID, unread, then failed", [
-        (s1(gA, bB, gC), (1, 0)),
-        ({"s": {"s2": [UNREAD, UNREAD, UNREAD]}}, (1, 1)),
+        (s1(gA, bB, gC), (1, 0)), ({"s": {"s2": [UNREAD, UNREAD, UNREAD]}}, (1, 1)),
         ({"s": {"s2": [gA, bB, gC]}}, (1, 0)),
     ]),
     ("new shelf ID, unread, then healthy", [
-        (s1(gA, bB, gC), (1, 0)),
-        ({"s": {"s2": [UNREAD, UNREAD, UNREAD]}}, (1, 1)),
+        (s1(gA, bB, gC), (1, 0)), ({"s": {"s2": [UNREAD, UNREAD, UNREAD]}}, (1, 1)),
         ({"s": {"s2": [gA, good(B), gC]}}, (0, 0)),
     ]),
     ("new shelf ID, unread, then pulled", [
-        (s1(gA, bB, gC), (1, 0)),
-        ({"s": {"s2": [UNREAD, UNREAD, UNREAD]}}, (1, 1)),
+        (s1(gA, bB, gC), (1, 0)), ({"s": {"s2": [UNREAD, UNREAD, UNREAD]}}, (1, 1)),
         ({"s": {"s2": [gA, EMPTY, gC]}}, (1, 1)),
     ]),
-    ("new shelf ID, no name", [
-        (s1(gA, bad(NONAME), gC), (1, 0)),
-        ({"s": {"s2": [gA, bad(NONAME), gC]}}, (2, 1)),
-    ]),
+    ("new shelf ID, no name", [(s1(gA, bad(NONAME), gC), (1, 0)), ({"s": {"s2": [gA, bad(NONAME), gC]}}, (2, 1))]),
     ("shared shelf, other silent and pulled at once", [
-        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)),
-        ({**s1(EMPTY), "t": OFF}, (1, 1)),
+        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(EMPTY), "t": OFF}, (1, 1)),
         ({**s1(EMPTY), "t": {"t1": [EMPTY]}}, (0, 0)),
     ]),
     ("shared shelf, other silent, later pulled", [
-        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)),
-        ({**s1(bB), "t": OFF}, (1, 0)),
-        ({**s1(EMPTY), "t": OFF}, (0, 0)),
+        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(bB), "t": OFF}, (1, 0)), ({**s1(EMPTY), "t": OFF}, (0, 0)),
     ]),
     ("shared shelf, healthy here, other silent", [
-        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)),
-        ({**s1(good(B)), "t": OFF}, (0, 0)),
+        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(good(B)), "t": OFF}, (0, 0)),
     ]),
     ("system silent, then removed", [
-        ({"o": {"o1": [gC]}, **s1(bB)}, (1, 0)),
-        ({"o": {"o1": [gC]}, "s": OFF}, (1, 1)),
+        ({"o": {"o1": [gC]}, **s1(bB)}, (1, 0)), ({"o": {"o1": [gC]}, "s": OFF}, (1, 1)),
         ({"o": {"o1": [gC]}}, (0, 0)),
     ]),
-    ("view only, pulled, all read", [
-        (s1(gC, view=[gA, bB]), (1, 0)),
-        (s1(gC, view=[gA, EMPTY]), (0, 0)),
-    ]),
+    ("view only, pulled, all read", [(s1(gC, view=[gA, bB]), (1, 0)), (s1(gC, view=[gA, EMPTY]), (0, 0))]),
     ("view only, pulled, one shelf silent", [
-        (s1(gC, s2=[gD], view=[gA, bB]), (1, 0)),
-        (s1(gC, s2=OFF, view=[gA, EMPTY]), (1, 1)),
+        (s1(gC, s2=[gD], view=[gA, bB]), (1, 0)), (s1(gC, s2=OFF, view=[gA, EMPTY]), (1, 1)),
         (s1(gC, s2=[gD], view=[gA, EMPTY]), (0, 0)),
     ]),
     ("view only, replaced", [
-        (s1(gC, view=[bB]), (1, 0)),
-        (s1(gC, view=[UNREAD]), (1, 1)),
-        (s1(gC, view=[gD]), (0, 0)),
+        (s1(gC, view=[bB]), (1, 0)), (s1(gC, view=[UNREAD]), (1, 1)), (s1(gC, view=[gD]), (0, 0)),
     ]),
-    ("view removed", [
-        (s1(gC, view=[bB]), (1, 0)),
-        (s1(gC), (0, 0)),
-    ]),
-    ("view place unnamed and failed", [
-        (s1(gC, view=[bB]), (1, 0)),
-        (s1(gC, view=[bad(NONAME)]), (1, 0)),
-    ]),
+    ("view removed", [(s1(gC, view=[bB]), (1, 0)), (s1(gC), (0, 0))]),
+    ("view place unnamed and failed", [(s1(gC, view=[bB]), (1, 0)), (s1(gC, view=[bad(NONAME)]), (1, 0))]),
     ("view of a disk whose bay is unread, then empty", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, UNREAD, view=[mute(B)]), (1, 1)),
-        (s1(gA, EMPTY, view=[UNREAD]), (0, 0)),
+        (s1(gA, bB), (1, 0)), (s1(gA, UNREAD, view=[mute(B)]), (1, 1)), (s1(gA, EMPTY, view=[UNREAD]), (0, 0)),
     ]),
     ("view still shows it, bay empty", [
-        (s1(gA, bB, view=[bB]), (1, 0)),
-        (s1(gA, EMPTY, view=[mute(B)]), (1, 1)),
+        (s1(gA, bB, view=[bB]), (1, 0)), (s1(gA, EMPTY, view=[mute(B)]), (1, 1)),
         (s1(gA, EMPTY, view=[EMPTY]), (0, 0)),
     ]),
     ("failed, then STANDBY", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "STANDBY")), (1, 1)),
-        (s1(gA, says(WEAK, "STANDBY")), (1, 1)),
-        (s1(gA, good(WEAK)), (0, 0)),
+        (s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "STANDBY")), (1, 1)),
+        (s1(gA, says(WEAK, "STANDBY")), (1, 1)), (s1(gA, good(WEAK)), (0, 0)),
         (s1(gA, says(WEAK, "STANDBY")), (0, 0)),
     ]),
     ("failed, then SMART Disabled", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "SMART Disabled")), (1, 1)),
-        (s1(gA, says(WEAK, "SMART Disabled")), (1, 1)),
-        (s1(gA, good(WEAK)), (0, 0)),
+        (s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "SMART Disabled")), (1, 1)),
+        (s1(gA, says(WEAK, "SMART Disabled")), (1, 1)), (s1(gA, good(WEAK)), (0, 0)),
         (s1(gA, says(WEAK, "SMART Disabled")), (0, 0)),
     ]),
     ("failed, then N/A", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "N/A")), (1, 1)),
-        (s1(gA, says(WEAK, "N/A")), (1, 1)),
-        (s1(gA, good(WEAK)), (0, 0)),
-        (s1(gA, says(WEAK, "N/A")), (0, 0)),
+        (s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "N/A")), (1, 1)), (s1(gA, says(WEAK, "N/A")), (1, 1)),
+        (s1(gA, good(WEAK)), (0, 0)), (s1(gA, says(WEAK, "N/A")), (0, 0)),
     ]),
     ("failed, then UNKNOWN!", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "UNKNOWN!")), (1, 1)),
-        (s1(gA, says(WEAK, "UNKNOWN!")), (1, 1)),
-        (s1(gA, good(WEAK)), (0, 0)),
+        (s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "UNKNOWN!")), (1, 1)),
+        (s1(gA, says(WEAK, "UNKNOWN!")), (1, 1)), (s1(gA, good(WEAK)), (0, 0)),
         (s1(gA, says(WEAK, "UNKNOWN!")), (0, 0)),
     ]),
     ("failed, then Uncorrected read errors detected.", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "Uncorrected read errors detected.")), (1, 1)),
-        (s1(gA, says(WEAK, "Uncorrected read errors detected.")), (1, 1)),
-        (s1(gA, good(WEAK)), (0, 0)),
+        (s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "Uncorrected read errors detected.")), (1, 1)),
+        (s1(gA, says(WEAK, "Uncorrected read errors detected.")), (1, 1)), (s1(gA, good(WEAK)), (0, 0)),
         (s1(gA, says(WEAK, "Uncorrected read errors detected.")), (0, 0)),
     ]),
-    ("failed, then UGood", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "UGood")), (0, 0)),
-    ]),
-    ("failed, then GHS", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "GHS")), (0, 0)),
-    ]),
-    ("failed, then DHS", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "DHS")), (0, 0)),
-    ]),
-    ("failed, then PASSED", [
-        (s1(gA, bad(WEAK)), (1, 0)),
-        (s1(gA, says(WEAK, "PASSED")), (0, 0)),
-    ]),
+    ("failed, then UGood", [(s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "UGood")), (0, 0))]),
+    ("failed, then GHS", [(s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "GHS")), (0, 0))]),
+    ("failed, then DHS", [(s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "DHS")), (0, 0))]),
+    ("failed, then PASSED", [(s1(gA, bad(WEAK)), (1, 0)), (s1(gA, says(WEAK, "PASSED")), (0, 0))]),
     ("always unclear", [
-        (s1(says(WEAK, "STANDBY"), says(C, "N/A")), (0, 0)),
-        (s1(says(WEAK, "STANDBY"), says(C, "N/A")), (0, 0)),
+        (s1(says(WEAK, "STANDBY"), says(C, "N/A")), (0, 0)), (s1(says(WEAK, "STANDBY"), says(C, "N/A")), (0, 0)),
     ]),
     ("failed disk removed, the next one takes its number", [
-        (s1(bad(P1), says(P2, "SMART Disabled")), (1, 0)),
-        (s1(says(P2, "SMART Disabled")), (0, 0)),
+        (s1(bad(P1), says(P2, "SMART Disabled")), (1, 0)), (s1(says(P2, "SMART Disabled")), (0, 0)),
         (s1(says(P2, "SMART Disabled")), (0, 0)),
     ]),
     ("disk before the failed one removed", [
-        (s1(gA, bad(P1), says(P2, "STANDBY")), (1, 0)),
-        (s1(says(P1, "STANDBY"), says(P2, "STANDBY")), (1, 1)),
+        (s1(gA, bad(P1), says(P2, "STANDBY")), (1, 0)), (s1(says(P1, "STANDBY"), says(P2, "STANDBY")), (1, 1)),
         (s1(good(P1), says(P2, "STANDBY")), (0, 0)),
     ]),
-    ("replaced, serial number only, unclear", [
-        (s1(bad(P1)), (1, 0)),
-        (s1(says(P2, "N/A")), (0, 0)),
-    ]),
+    ("replaced, serial number only, unclear", [(s1(bad(P1)), (1, 0)), (s1(says(P2, "N/A")), (0, 0))]),
     ("replaced, serial number starts the same", [
-        (s1(bad({"serial": "SN-1"})), (1, 0)),
-        (s1(says({"serial": "SN-10"}, "N/A")), (0, 0)),
+        (s1(bad({"serial": "SN-1"})), (1, 0)), (s1(says({"serial": "SN-10"}, "N/A")), (0, 0)),
     ]),
-    ("serial number cut, same LUN", [
-        (s1(gA, bB), (1, 0)),
-        (s1(gA, mute({**B, "serial": "SANITIZED-B00"})), (1, 1)),
-    ]),
+    ("serial number cut, same LUN", [(s1(gA, bB), (1, 0)), (s1(gA, mute({**B, "serial": "SANITIZED-B00"})), (1, 1))]),
     ("failed while another bay is unread, then unclear", [
-        (s1(good(P1), gC), (0, 0)),
-        (s1(bad(P1), UNREAD), (1, 0)),
-        (s1(says(P1, "STANDBY"), gC), (1, 1)),
+        (s1(good(P1), gC), (0, 0)), (s1(bad(P1), UNREAD), (1, 0)), (s1(says(P1, "STANDBY"), gC), (1, 1)),
     ]),
     ("failed while another shelf is silent, then unclear", [
-        (s1(bad(P1), s2=OFF), (1, 0)),
-        (s1(says(P1, "STANDBY"), s2=[gC]), (1, 1)),
+        (s1(bad(P1), s2=OFF), (1, 0)), (s1(says(P1, "STANDBY"), s2=[gC]), (1, 1)),
+    ]),
+    ("serial number missing, same LUN", [
+        (s1(gA, bB, EMPTY), (1, 0)), (s1(gA, UNREAD, good({"logical_unit_id": "syn-lun-B"})), (0, 0)),
+    ]),
+    ("same serial number, another model", [
+        (s1(gA, bad(WEAK), EMPTY), (1, 0)), (s1(gA, UNREAD, good({**WEAK, "model": "SYN-2"})), (1, 1)),
+    ]),
+    ("shared serial number that looks like a WWN", [
+        (s1(bad(DUP_HEX), good(DUP_HEX)), (1, 0)), (s1(UNREAD, good(DUP_HEX)), (1, 1)),
+    ]),
+    ("shared serial number, name lost, then unread", [
+        (s1(bad(DUP), good(DUP)), (1, 0)), (s1(mute(NONAME), mute(DUP)), (1, 1)), (s1(UNREAD, good(DUP)), (1, 1)),
+    ]),
+    ("shared serial number, serial+model, in bays and in a view", [
+        (s1(bad(DUP), good(DUP), view=[bad(DUP), good(DUP)]), (1, 0)),
+    ]),
+    ("a known failed disk moves to the bay of one without a name", [
+        (s1(bad(NONAME), s2=[bB]), (2, 0)), (s1(mute(B), s2=[UNREAD]), (1, 1)),
+    ]),
+    ("no name, FAILED, then only predictive", [
+        (s1(bad(NONAME)), (1, 0)), (s1(says(NONAME, None, 3)), (1, 0)), (s1(says(NONAME, None, 0)), (1, 1)),
+    ]),
+    ("replaced by another failed disk", [
+        (s1(gA, bB, EMPTY), (1, 0)), (s1(gA, bad(D), EMPTY), (1, 0)), (s1(gA, UNREAD, good(B)), (1, 1)),
+    ]),
+    ("view, another failed disk in its place", [
+        (s1(gC, view=[bB, EMPTY]), (1, 0)), (s1(gC, view=[bad(P1), UNREAD]), (2, 1)),
+        (s1(gC, view=[bad(WEAK), UNREAD]), (2, 1)), (s1(gC, view=[good(P1), good(B)]), (0, 0)),
+    ]),
+    ("view, serial+model, another failed disk in its place", [
+        (s1(gC, view=[bad(WEAK), EMPTY]), (1, 0)), (s1(gC, view=[bad(P1), UNREAD]), (2, 1)),
+    ]),
+    ("view, two failed, one name lost, one unread", [
+        (s1(gC, view=[bB, bad(D)]), (2, 0)), (s1(gC, view=[bad(NONAME), UNREAD]), (2, 1)),
+    ]),
+    ("view, no name, moved and failed beside a silent disk", [
+        (s1(gC, view=[bad(NONAME), EMPTY]), (1, 0)), (s1(gC, view=[mute(A), bad(NONAME)]), (1, 0)),
+    ]),
+    ("healthy while another bay is unread, then unclear", [
+        (s1(bad(P1), gC), (1, 0)), (s1(good(P1), UNREAD), (0, 0)), (s1(says(P1, "STANDBY"), gC), (0, 0)),
     ]),
 )
 
@@ -608,7 +476,8 @@ class Fleet:
                     continue
                 self.views.setdefault(system, []).append({
                     "id": name, "label": name, "source": "inventory_binding",
-                    "slots": [{"slot_index": place, "occupied": disk.get("present", True), **disk} for place, disk in bays.items()],
+                    "slots": [{"slot_index": place, "occupied": disk.get("present", True), **disk}
+                              for place, disk in bays.items()],
                 })
 
     def smart(self, serial: str | None) -> dict[str, Any]:
@@ -666,7 +535,7 @@ class FailedDiskTests(unittest.TestCase):
                             self.assertEqual((count, old), expected, f"pass {number}")
                             self.assertEqual("been read again" in (detail or ""), old > 0)
 
-    def test_not_reading_a_failed_disk_changes_nothing_on_any_platform(self) -> None:
+    def test_not_reading_a_failed_disk_changes_nothing(self) -> None:
         def bay(fleet: Fleet) -> None:
             fleet.systems["s"]["s1"][1] = UNREAD
 
@@ -689,7 +558,7 @@ class FailedDiskTests(unittest.TestCase):
         def default_host(fleet: Fleet) -> None:
             fleet.offline = {"s"}
 
-        for platform in PLATFORMS:
+        for platform in ("core", "linux"):  # The table covers all of them.
             for change in (bay, present_without_an_answer, present_without_its_serial, shelf, shelf_not_listed,
                            host, default_host):
                 for restart in (True, False) if platform == "core" else (True,):
@@ -728,7 +597,7 @@ class FailedDiskTests(unittest.TestCase):
         def system_removed(fleet: Fleet) -> None:
             fleet.systems = {"t": {"t1": {0: C}}}
 
-        for platform in PLATFORMS:
+        for platform in ("core", "linux"):
             for end in (healthy, pulled, replaced, healthy_in_another_bay, healthy_in_another_shelf,
                         healthy_in_another_system, system_removed):
                 for restart in (True, False) if platform == "core" else (True,):
@@ -743,52 +612,21 @@ class FailedDiskTests(unittest.TestCase):
                             fleet.systems["s"] = {"s0": {0: C}, "s1": {0: A, 1: UNREAD}}
                         self.assertEqual(fleet.step(restart=True), (0, None))
 
-    def test_the_failed_disk_moved_and_still_failing_counts_once_where_it_is(self) -> None:
-        fleet = self.fleet()
-        fleet.systems["s"]["s1"][1] = UNREAD
-        fleet.systems["t"] = {"t1": {5: {**B, "gptid": "other", "persistent_id_label": "WWN"}}}
-        self.assertEqual(fleet.step(restart=True), (1, None))
-        fleet.systems["t"]["t1"][5] = EMPTY
-        self.assert_old(fleet.step())  # Its old bay was not read yet.
-        fleet.systems["s"]["s1"][1] = EMPTY
-        self.assertEqual(fleet.step(), (0, None))
+    def test_a_disk_without_a_clear_word_degrades_nothing(self) -> None:
+        fleet = Fleet(self, "proxmox")
+        for _ in range(3):
+            fleet.show(s1(says(P2, "SMART Disabled"), says(C, "UNKNOWN!"), gA))
+            self.assertEqual(fleet.step(restart=True), (0, None))
+        self.assertEqual(fleet.history.last_smart_failure_evidence_at, fleet.now.isoformat())
 
-    def test_a_disk_that_two_systems_share_counts_once_until_both_answer(self) -> None:
-        for now_in_the_bay in (EMPTY, D, None):
-            for read_again in (False, True):
-                with self.subTest(now_in_the_bay, read_again=read_again):
-                    fleet = self.fleet(t={"t1": {1: B}})
-                    fleet.offline = {"t"}
-                    if read_again:  # Here only. That is no reading for the other system.
-                        self.assertEqual(fleet.step()[0], 1)
-                    if now_in_the_bay is None:
-                        del fleet.systems["s"]["s1"][1]
-                    else:
-                        fleet.systems["s"]["s1"][1] = now_in_the_bay
-                    self.assert_old(fleet.step(restart=True))
-                    fleet.offline = set()
-                    fleet.systems["t"]["t1"][1] = EMPTY
-                    self.assertEqual(fleet.step(), (0, None))
-
-    def test_a_bay_never_answers_for_the_same_disk_in_another_place(self) -> None:
-        """Failed in two places in one pass; then one bay is empty or replaced and the other place is unread."""
-        for place in ("shelf", "system", "view"):
-            for now_in_the_bay in (EMPTY, D):
-                with self.subTest(place, now_in_the_bay=now_in_the_bay):
-                    fleet = Fleet(self)
-                    fleet.systems = {"s": {"s1": {0: A, 1: B}, "s2": {0: C}}, "t": {"t1": {0: C}}}
-                    other = fleet.systems["s"]["s2"] if place == "shelf" else fleet.systems["t"]["t1"]
-                    if place == "view":
-                        fleet.views = view(B)
-                    else:
-                        other[5] = B
-                    self.assertEqual(fleet.step(), (1, None))
-                    fleet.systems["s"]["s1"][1] = now_in_the_bay
-                    if place == "view":
-                        fleet.views = view(UNREAD)
-                    else:
-                        other[5] = UNREAD
-                    self.assert_old(fleet.step(restart=True))
+    def test_a_failed_disk_has_one_row_however_often_its_shelf_changes_its_id(self) -> None:
+        fleet = Fleet(self)
+        for shelf in ("s1", "s2", "s3", "s1"):
+            fleet.show({"s": {shelf: [gA, bB, bad(WEAK | {"serial": "SANITIZED-E"})], "view": [bB]}})
+            self.assertEqual(fleet.step(), (2, None))
+            with closing(sqlite3.connect(fleet.path)) as connection:
+                rows = connection.execute("SELECT name FROM history_maintenance_state WHERE name LIKE 'failed_disk:%'")
+                self.assertEqual(len(rows.fetchall()), 2)
 
     def test_what_smart_said_stays_with_the_disk_when_only_predictive_errors_follow(self) -> None:
         def answers(status: str | None, errors: int) -> Any:
@@ -814,71 +652,6 @@ class FailedDiskTests(unittest.TestCase):
         with answers("PASSED", 0):
             self.assertEqual(fleet.step(), (0, None))
 
-    def test_a_predictive_count_of_0_ends_no_result_of_another_system(self) -> None:
-        """One system read only the count and the other one FAILED, on one shelf."""
-        fleet = Fleet(self)
-        padded = {**B, "serial": "SANITIZED-B0"}
-        fleet.systems = {"s": {"s1": {1: B}}, "t": {"t1": {1: padded}}}
-
-        def smart(serial: str | None) -> dict[str, Any]:
-            said = "FAILED" if serial == "SANITIZED-B0" else None
-            return {"available": True, "smart_health_status": said, "predictive_errors": errors}
-
-        with patch.object(fleet, "smart", side_effect=smart):
-            errors = 3
-            self.assertEqual(fleet.step(), (1, None))
-            fleet.offline, errors = {"t"}, 0
-            self.assertEqual(fleet.step(restart=True)[0], 1)
-
-    def test_a_bay_and_a_storage_view_of_one_system_count_one_disk_once(self) -> None:
-        for name, ids, two_bays in (
-            ("ata link", {"gptid": "ata-SYN-1_SANITIZED-B", "persistent_id_label": "Disk ID"}, 2),
-            ("WWN without a label", {"gptid": "wwn-syn"}, 2),
-            ("serial number only", {"gptid": "SANITIZED-B"}, 2),
-            ("Serial/LUN ID", {"gptid": "SANITIZED-B_syn", "persistent_id_label": "Serial/LUN ID"}, 1),
-            ("LUN with the serial number in it", {"logical_unit_id": "syn-SANITIZED-B"}, 1),
-        ):
-            with self.subTest(name):
-                disk = {"serial": "SANITIZED-B", "model": "SYN-1", **ids}
-                fleet = Fleet(self)
-                fleet.systems, fleet.views = {"s": {"s1": {0: A, 1: disk}}}, view(disk)
-                self.assertEqual(fleet.step(), (1, None))
-                # The newest reading of the two counts, whichever place it came from.
-                fleet.systems["s"]["s1"][1] = UNREAD
-                self.assertEqual(fleet.step(restart=True), (1, None))
-                fleet.systems["s"]["s1"][1], fleet.views = disk, view(UNREAD)
-                self.assertEqual(fleet.step(), (1, None))
-                # Two bays are two disks unless a strong identifier says they are one.
-                fleet = Fleet(self)
-                fleet.systems, fleet.views = {"s": {"s1": {0: disk, 1: disk}}}, view(disk, disk)
-                self.assertEqual(fleet.step(), (two_bays, None))
-        # A view of another system is another disk without that proof.
-        fleet = Fleet(self)
-        disk = {"serial": "SANITIZED-B", "gptid": "wwn-syn"}
-        fleet.systems, fleet.views = {"s": {"s1": {0: A}}, "t": {"t1": {1: disk}}}, view(disk)
-        self.assertEqual(fleet.step(), (2, None))
-
-    def test_a_disk_that_moves_up_in_a_storage_view_stays_failed(self) -> None:
-        """The places of a view follow the list of disks. Only the list says that a disk is gone."""
-        for disk in (B, {"serial": "SANITIZED-B", "gptid": "SANITIZED-B"}):
-            for after in (view(disk, EMPTY), view(disk, C)):
-                with self.subTest(disk=disk, after=after):
-                    fleet = Fleet(self)
-                    fleet.systems, fleet.views = {"s": {"s1": {0: C}}}, view(A, disk)
-                    self.assertEqual(fleet.step(), (1, None))
-                    fleet.views, fleet.silent = after, {"SANITIZED-B"}
-                    self.assert_old(fleet.step(restart=True))
-                    fleet.failed, fleet.silent = set(), set()
-                    self.assertEqual(fleet.step(), (0, None))
-        for answered in (True, False):
-            with self.subTest("not in the list any more", answered=answered):
-                fleet = Fleet(self, "core")
-                fleet.systems, fleet.views = {"s": {"s1": {0: C}}}, view(A, B)
-                self.assertEqual(fleet.step(), (1, None))
-                fleet.sources = {"s": {"api": {"enabled": True, "ok": True}, "ssh": {"enabled": True, "ok": answered}}}
-                fleet.views = view(A, EMPTY)
-                self.assertEqual(fleet.step(restart=True)[0], 0 if answered else 1)
-
     def test_a_sas_address_of_the_bay_says_nothing_about_the_disk(self) -> None:
         """A SATA disk shows its bay's address, so the next disk there has the same one."""
         for serial, count in ((None, 1), ("SANITIZED-B0", 1), ("SANITIZED-B", 0)):
@@ -892,18 +665,6 @@ class FailedDiskTests(unittest.TestCase):
                 healthy = {"available": True, "smart_health_status": "PASSED"}
                 with patch.object(fleet, "smart", return_value=healthy):
                     self.assertEqual(fleet.step(restart=True)[0], count)
-
-    def test_a_changed_enclosure_id_loses_nothing_until_the_bays_are_read(self) -> None:
-        for bays, count in (({0: A, 1: B, 2: C}, 1), ({0: A, 1: EMPTY, 2: C}, 0),
-                            ({0: A, 1: D, 2: C}, 0)):
-            for restart in (False, True):
-                with self.subTest(bays=bays, restart=restart):
-                    fleet = self.fleet()
-                    fleet.systems["s"] = {"new-id": dict.fromkeys(range(3), UNREAD)}
-                    self.assert_old(fleet.step(restart=restart))
-                    self.assert_old(fleet.step())
-                    fleet.systems["s"] = {"new-id": bays}
-                    self.assertEqual(fleet.step(restart=restart), (count, None))
 
     def test_an_esxi_default_system_without_storcli_is_not_ok_after_a_restart(self) -> None:
         missing = {"ssh": {"enabled": True, "ok": False, "required_ok": False, "unavailable_reason": "storcli_missing"}}
@@ -943,57 +704,11 @@ class FailedDiskTests(unittest.TestCase):
                 fleet.step()
         self.assertEqual(fleet.said()[0], 1)
 
-    def test_a_disk_moved_out_of_a_shelf_that_is_off_does_not_rename_the_shelf(self) -> None:
-        fleet = self.fleet({"s1": {0: A, 1: B}})
-        fleet.systems["s"] = {"s0": {0: A, 1: C}}
-        self.assert_old(fleet.step(restart=True))
-
-    def test_a_padded_serial_number_is_not_another_disk(self) -> None:
-        for lun, count in (("synthetic-lun-1", 1), ("synthetic-lun-2", 0)):
-            with self.subTest(lun):
-                fleet = self.fleet({"s1": {0: A, 1: {**B, "logical_unit_id": "synthetic-lun-1"}}})
-                fleet.systems["s"]["s1"][1] = {"serial": "SANITIZED-B000", "logical_unit_id": lun}
-                fleet.silent = {"SANITIZED-B000"}
-                self.assertEqual(fleet.step(restart=True)[0], count)
-
-    def test_a_storage_view_follows_the_configuration_and_never_ends_a_shelf_failure(self) -> None:
-        view = {"id": "v", "label": "View", "source": "inventory_binding",
-                "slots": [{"slot_index": 0, "occupied": True, **B}]}
-        fleet = Fleet(self)
-        fleet.systems, fleet.views = {"s": {"s1": {0: A, 1: B}}}, {"s": [view]}
-        self.assertEqual(fleet.step(), (1, None))
-        fleet.systems["s"]["s1"][1] = UNREAD
-        fleet.views = {"s": [{**view, "slots": [{"slot_index": 0, "occupied": True, **C}]}]}
-        self.assert_old(fleet.step(restart=True))
-        # The view reads the disk while its bay can't be read: the newest reading
-        # gives the date, and without the view the bay still has its failure.
-        fleet = self.fleet()
-        fleet.systems["s"]["s1"][1] = UNREAD
-        fleet.views = {"s": [view]}
-        self.assertEqual(fleet.step(), (1, None))
-        fleet.silent = {"SANITIZED-B"}
-        self.assertIn("read at 2030-01-01 00:10:00 UTC", fleet.step()[1] or "OK")
-        fleet.views = {}
-        self.assert_old(fleet.step(restart=True))
-        # A disk that only the view shows is gone with the view.
-        fleet = Fleet(self)
-        fleet.systems, fleet.views = {"s": {"s1": {0: A}}}, {"s": [view]}
-        self.assertEqual(fleet.step(), (1, None))
-        fleet.views = {}
-        self.assertEqual(fleet.step(restart=True), (0, None))
-
     def test_an_answer_without_a_result_does_not_end_the_failure(self) -> None:
         fleet = self.fleet()
         unknown = {"available": True, "smart_health_status": "UNKNOWN", "temperature_c": 30}
         with patch.object(fleet, "smart", return_value=unknown):
             self.assert_old(fleet.step(restart=True))
-
-    def test_a_healthy_reading_in_the_bay_ends_it_without_a_serial_number(self) -> None:
-        fleet = self.fleet()
-        fleet.systems["s"]["s1"][1] = NO_NAME
-        healthy = {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}
-        with patch.object(fleet, "smart", return_value=healthy):
-            self.assertEqual(fleet.step(restart=True), (0, None))
 
     def test_a_bay_missing_from_the_list_ends_it_only_when_every_source_answered(self) -> None:
         for answered in (True, False):
@@ -1065,16 +780,17 @@ class FailedDiskTests(unittest.TestCase):
         shared = {"serial": "DUP-0000", "model": "SYN-1"}
         ids = ("logical_unit_id", "sas_address", "gptid")
         kind = {"persistent_id_label": "GPTID"}
+        # The count is main's: one for the same serial number and persistent ID, even if that ID proves nothing.
         for name, first, second, count, left in (
             ("nothing else", {}, {}, 2, 1),
             *((field, {field: "syn-1", **kind}, {field: "syn-2", **kind}, 2, 1) for field in ids),
             *((field, {field: "syn-1", **kind}, {field: "syn-1", **kind}, 1, 0) for field in ids),
-            ("one contradicts", {"logical_unit_id": "syn-1", "gptid": "g1", **kind},
-             {"logical_unit_id": "syn-1", "gptid": "g2", **kind}, 2, 1),
+            ("another partition ID", {"logical_unit_id": "syn-1", "gptid": "g1", **kind},
+             {"logical_unit_id": "syn-1", "gptid": "g2", **kind}, 1, 0),
             ("other kind", {"gptid": "syn-1", **kind}, {"gptid": "syn-1", "persistent_id_label": "WWN"}, 2, 1),
-            ("no kind", {"gptid": "/dev/sdb"}, {"gptid": "/dev/sdb"}, 2, 1),
+            ("no kind", {"gptid": "/dev/sdb"}, {"gptid": "/dev/sdb"}, 1, 1),
             ("only the serial number again", {"gptid": "ata-SYN-1_DUP-0000", "persistent_id_label": "Disk ID"},
-             {"gptid": "ata-SYN-1_DUP-0000", "persistent_id_label": "Disk ID"}, 2, 1),
+             {"gptid": "ata-SYN-1_DUP-0000", "persistent_id_label": "Disk ID"}, 1, 1),
         ):
             with self.subTest(name, count=count):
                 fleet = Fleet(self)
@@ -1089,70 +805,25 @@ class FailedDiskTests(unittest.TestCase):
                 self.assertEqual(fleet.step(), (0, None))
 
     def test_a_disk_with_the_same_serial_number_and_another_lun_in_the_bay_ends_the_failure(self) -> None:
-        for lun, count in (("syn-lun-b", 1), ("syn-lun-other", 0)):
+        for lun, count in (("syn-lun-B", 1), ("syn-lun-other", 0)):
             with self.subTest(lun):
                 fleet = self.fleet()
                 fleet.systems["s"]["s1"][1] = {"serial": "SANITIZED-B", "logical_unit_id": lun}
                 fleet.silent = {"SANITIZED-B"}
                 self.assertEqual(fleet.step(restart=True)[0], count)
 
-    def test_the_other_port_of_a_sas_disk_is_not_another_disk(self) -> None:
-        disk = {"serial": "SANITIZED-B", "model": "SYN-1"}
-        fleet = self.fleet({"s1": {0: A, 1: {**disk, "sas_address": "syn-port-1"}}})
-        fleet.systems["s"]["s1"][1] = {**disk, "sas_address": "syn-port-2"}
-        fleet.silent = {"SANITIZED-B"}
-        self.assert_old(fleet.step(restart=True))
-
-    def test_a_moved_disk_with_only_serial_number_and_model_counts_until_its_old_bay_is_read(self) -> None:
-        plain = {"serial": "SANITIZED-B", "model": "SYN-1"}
-        fleet = self.fleet({"s1": {0: A, 1: plain}})
-        fleet.systems["s"]["s1"] = {0: A, 1: UNREAD, 2: plain}
-        fleet.failed = set()
-        self.assert_old(fleet.step(restart=True))
-        fleet.systems["s"]["s1"][1] = EMPTY
-        self.assertEqual(fleet.step(), (0, None))
-
-    def test_a_shelf_whose_id_changes_often_keeps_one_row_for_each_failed_disk(self) -> None:
-        for failed in (B, {"serial": "SANITIZED-B"}, {}):
-            with self.subTest(failed):
-                fleet = Fleet(self)
-                fleet.failed = {"SANITIZED-B", None}
-                bays = {0: A, 1: failed, 2: C}
-                for shelf in ("s1", "s2", "s3", "s1"):
-                    fleet.systems = {"s": {shelf: bays}}
-                    with patch.object(fleet, "smart", side_effect=lambda serial: {
-                        "available": True, "smart_health_status": "FAILED" if serial in fleet.failed else "PASSED",
-                    }):
-                        self.assertEqual(fleet.step(), (1, None))
-                    self.assertEqual(len(fleet.history._failed_disks.disks), 1)
-
-    def test_a_small_shelf_with_a_new_id_keeps_one_row_for_its_failed_disk(self) -> None:
-        """Too few other disks to recognize the shelf, but the disk itself was read in it."""
-        fleet = self.fleet({"s1": {0: A, 1: B}})
-        for shelf in ("s2", "s3", "s4"):
-            fleet.systems = {"s": {shelf: {0: A, 1: B}}}
-            self.assertEqual(fleet.step(), (1, None))
-            self.assertEqual(len(fleet.history._failed_disks.disks), 1)
-        fleet.systems["s"]["s4"][1] = D
-        self.assertEqual(fleet.step(restart=True), (0, None))
-        # The shelf of another system is another shelf.
-        fleet = self.fleet({"s1": {0: A, 1: B}}, t={"t1": {1: B}})
-        fleet.systems["s"] = {"s0": {0: C}}
-        self.assertEqual(fleet.step(), (1, None))
-        fleet.systems["t"]["t1"][1] = EMPTY
-        self.assert_old(fleet.step())
-
     def test_only_a_healthy_result_ends_a_failure(self) -> None:
         def answer(status: str | None, errors: int | None) -> dict[str, Any]:
             return {"available": True, "temperature_c": 30, "smart_health_status": status, "predictive_errors": errors}
 
-        no_result = (None, "UNKNOWN", "NOT SUPPORTED", "UNSUPPORTED", "STANDBY", "N/A (STANDBY)", "?", "-", "ERROR",
-                     "DEGRADED", "PRE-FAIL", "WARNING", "FAILED!", "FAILURE PREDICTION THRESHOLD EXCEEDED", "UGOOD")
+        no_result = (None, "UNKNOWN", "UNKNOWN!", "N/A", "SMART Disabled", "NOT SUPPORTED", "UNSUPPORTED", "STANDBY",
+                     "N/A (STANDBY)", "?", "-", "ERROR", "DEGRADED", "PRE-FAIL", "WARNING",
+                     "Uncorrected read errors detected.", "Warning - specified temperature exceeded [asc=b, ascq=1]")
         failed, predicted = answer("FAILED", 0), answer(None, 3)
         for first, then, count in (
             *(([failed], answer(word, 0), 1) for word in no_result),
-            *(([failed], answer(word, None), 0) for word in ("PASSED", "Pass", "ok", "Healthy")),
-            *(([failed], answer(word, None), 1) for word in sorted(SMART_FAILURE_STATUSES)),
+            *(([failed], answer(word, None), 0) for word in ("PASSED", "Pass", "ok", "Healthy", "UGood", "GHS", "dhs")),
+            *(([failed], answer(word, None), 1) for word in sorted(FAILED_WORDS)),
             ([predicted], answer(None, 0), 0),
             ([predicted], answer("UNKNOWN", 0), 0),
             ([predicted], answer(None, None), 1),
@@ -1168,12 +839,6 @@ class FailedDiskTests(unittest.TestCase):
                         self.assertEqual(fleet.step(), (1, None))
                 with patch.object(fleet, "smart", return_value=then):
                     self.assertEqual(fleet.step(restart=True)[0], count)
-
-    def test_the_healthy_words_are_the_ones_of_the_main_page(self) -> None:
-        script = (Path(__file__).parents[1] / "app/static/app.js").read_text(encoding="utf-8")
-        words = re.findall(r"if \(health && !\[(.*?)\]\.includes\(health\)\)", script)
-        self.assertEqual(len(words), 1)
-        self.assertEqual({word.upper() for word in re.findall(r'"(\w+)"', words[0])}, SMART_HEALTHY_STATUSES)
 
     def test_the_metric_has_the_number_right_after_the_start(self) -> None:
         def metric() -> float | None:

@@ -473,9 +473,6 @@ If a disk is read from two sources, for example QuantaStor and `smartctl` over
 SSH, a failure from either one counts. Otherwise the page shows what the first
 source said.
 
-On Proxmox VE, such a text appears in the Health row, and SMART Status shows
-`n/a`.
-
 ## The history button is missing
 
 The UI reports `History is off (not listed in COMPOSE_PROFILES)` when the
