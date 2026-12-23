@@ -9,7 +9,8 @@ const { loadInventory } = require("../../qa/ui-crawl/inventory");
 const decode = (text) => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 const texts = (body) => [...body.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map((match) => decode(match[1]));
 
-for (const [name, fabric] of Object.entries(H.producerCases()).map(([name, entry]) => [name, entry.fabric])) {
+// A QuantaStor shelf reports no lanes and draws no bundle: it has no link label.
+for (const [name, { fabric }] of Object.entries(H.producerCases()).filter(([name]) => name !== "quantastor_health")) {
   for (const pinned of [false, true]) {
     test(`${name}: Topology link names start with their visible words, ${pinned ? "pinned" : "unpinned"}`, () => {
       const T = H.loadTopology();

@@ -15,7 +15,6 @@ const T = H.loadTopology();
 const CASES = H.producerCases();
 const GENERALITY = JSON.parse(fs.readFileSync(path.join(H.ROOT, "tests/fixtures/sas_fabric/topology_generality.json"), "utf8")).fixtures;
 const VIEW = path.join(H.ROOT, "app/static/sas_fabric_view.js");
-const MEMBER_HEALTH = "member-health-not-transport";
 
 const checksOf = (model, id) => Array.from(model.checks).filter((check) => check.id === id || check.id.startsWith(`${id}:`));
 const textOf = (checks) => checks.map((check) => `${check.status}: ${[...check.lines, ...check.notes].join(" | ")}`).join("\n");
@@ -32,21 +31,12 @@ function core(states = {}) {
 }
 const build = (data) => T.buildTopologyModel(data.fabric, { inventory: data.snapshot });
 
-// The same shelf from a source that reports disk health in place of paths.
-function health(words) {
-  const data = core();
-  for (const trace of data.fabric.traces.filter((item) => item.kind === "bay")) {
-    trace.metrics.path_states = [{ controller: "mpr0", state: words[trace.slots[0]] ?? "online", state_basis: MEMBER_HEALTH }];
-  }
-  return build(data);
-}
-
-function page(fabric, snapshot = { slots: [] }) {
+function page(fabric, snapshot = { slots: [] }, offline = false) {
   const elements = new Map();
   const element = () => ({ innerHTML: "", textContent: "", dataset: {}, className: "", title: "", closest: () => null });
   const sandbox = vm.createContext({
     URLSearchParams, setTimeout: () => 0, clearTimeout: () => {},
-    window: { location: { search: "" }, clearTimeout: () => {}, setTimeout: () => 0, SAS_FABRIC_BOOTSTRAP: { snapshot, fabric } },
+    window: { location: { search: "" }, clearTimeout: () => {}, setTimeout: () => 0, SAS_FABRIC_BOOTSTRAP: { snapshot, fabric, offline } },
     document: { getElementById: (id) => elements.get(id) || elements.set(id, element()).get(id), querySelectorAll: () => [] },
   });
   for (const name of ["sas_fabric_transport.js", "sas_fabric_topology_layout.js", "sas_fabric_topology_ui.js", "sas_fabric_topology_evidence.js", "sas_fabric_topology.js"]) {
@@ -110,30 +100,61 @@ test("the critical line uses the number the chassis prints, and the shelf where 
   assert.match(textOf(checksOf(build(data), "path-states")), /Bay 17 \(Boot spare\)/);
 });
 
+test("bays are named in the order of their numbers", () => {
+  const data = core({ 3: ["active", "offline"], 6: ["active", "offline"] });
+  data.fabric.nodes.find((node) => node.id === "bay:3").label = "Bay 10";
+  data.fabric.nodes.find((node) => node.id === "bay:6").label = "Bay 9";
+  assert.match(textOf(checksOf(build(data), "path-states")), /2 offline \(Bays 9, 10\)/);
+});
+
 test("a source's disk health is no path evidence: a sick disk is a sick disk, not a path", () => {
-  const good = health({});
-  assert.deepEqual(statuses(checksOf(good, "path-states")), ["not_read"]);
-  assert.deepEqual(statuses(checksOf(good, "disk-health")), ["pass"]);
-  const sick = health({ 2: "1 fault", 5: "offline", 6: "degraded", 7: "noncritical" });
-  assert.deepEqual(statuses(checksOf(sick, "path-states")), ["not_read"]);
-  const found = checksOf(sick, "disk-health");
-  assert.deepEqual(statuses(found), ["critical", "warning", "not_read"], textOf(found));
-  assert.match(textOf(found.slice(0, 1)), /Bay 02: the source reports the disk as "1 fault" \| Bay 05: .*"offline"/);
-  assert.match(textOf(found.slice(1, 2)), /Bay 06: .*"degraded"/);
-  assert.match(textOf(found.slice(2)), /Bay 07: disk health "noncritical" is not graded/);
-  assert.match(T.renderTopology(sick), /Wiring and disk checks <span class="subtle">1 critical · 1 warning/);
-  assert.match(JSON.stringify(T.cardFor(sick, { kind: "bay", id: "bay:2" })), /not a path or cable fault/);
-  assert.equal(sick.flags.has("node:controller:mpr0"), false, "no HBA is blamed for a sick disk");
-  for (const word of ["mapped", "unknown", "", "identify"]) {
-    assert.deepEqual(statuses(checksOf(health(Object.fromEntries(H.range(0, 8).map((slot) => [slot, word]))), "disk-health")), ["not_read"], word);
-  }
-  // An empty bay has no disk to grade.
-  const data = core();
-  for (const trace of data.fabric.traces.filter((item) => item.kind === "bay")) trace.metrics.path_states = [{ controller: "mpr0", state: trace.slots[0] ? "online" : "empty", state_basis: MEMBER_HEALTH }];
-  data.fabric.nodes.find((node) => node.id === "bay:0").metrics.present = false;
-  assert.match(textOf(checksOf(build(data), "disk-health")), /^pass: 7 online$/);
+  // The builder's own shelf, graded by its producer; the empty bay is not graded.
+  const shelf = build(structuredClone(CASES.quantastor_health));
+  assert.deepEqual(statuses(checksOf(shelf, "path-states")), ["not_read"]);
+  const real = checksOf(shelf, "disk-health");
+  assert.deepEqual(statuses(real), ["critical", "warning", "not_read"], textOf(real));
+  assert.match(textOf(real.slice(0, 1)), /^critical: Bay 05: the source reports the disk as "1 fault"$/);
+  assert.match(textOf(real.slice(1, 2)), /^warning: Bay 04: the source reports the disk as "predicted failure"$/);
+  assert.match(textOf(real.slice(2)), /Bay 06: the source reports no health for the disk/);
+  assert.match(T.renderTopology(shelf), /Wiring and disk checks <span class="subtle">1 critical · 1 warning/);
+  assert.match(JSON.stringify(T.cardFor(shelf, { kind: "bay", id: "bay:4" })), /not a path or cable fault/);
+  assert.equal([...shelf.flags.keys()].some((key) => key.startsWith("node:")), false, "no source or shelf is blamed for a sick disk");
+  // Good, and nothing else, passes; a grade that is not in the payload is not guessed.
+  const regrade = (grade) => {
+    const data = structuredClone(CASES.quantastor_health);
+    for (const trace of data.fabric.traces) for (const state of trace.metrics.path_states || []) Object.assign(state, { state: "ok", health_grade: grade, health_text: "ok" });
+    return checksOf(build(data), "disk-health");
+  };
+  assert.equal(textOf(regrade("good")), "pass: 6 ok");
+  for (const grade of ["unknown", "not_read", undefined, "constructor"]) assert.deepEqual(statuses(regrade(grade)), ["not_read"], grade);
+  // An ungraded disk is not counted among the good ones.
+  const one = structuredClone(CASES.quantastor_health);
+  for (const trace of one.fabric.traces) for (const state of trace.metrics.path_states || []) Object.assign(state, { health_grade: trace.id === "bay:1" ? "unknown" : "good", health_text: "ok" });
+  assert.match(textOf(checksOf(build(one), "disk-health")), /Partial: 5 of 6 disks read and as expected/);
   // A platform that reports no health of this kind gets no such check.
   assert.deepEqual(checksOf(build(core()), "disk-health"), []);
+});
+
+test("a bay that holds a disk, or may hold one, without a health is a gap and never a pass", () => {
+  for (const [change, says] of [
+    [{ path_states: [] }, /Bay 02 \(holds a disk; its health is not in the payload\)/],
+    [{ path_states: [], not_read: ["path_states"] }, /Bay 02 \(past the producer's path limit\)/],
+    [{ path_states: [], unknown: true }, /Bay 02 \(whether it holds a disk is not read\)/],
+  ]) {
+    const data = structuredClone(CASES.quantastor_health);
+    for (const trace of data.fabric.traces) for (const state of trace.metrics.path_states || []) Object.assign(state, { health_grade: "good", health_text: "ok" });
+    const { unknown, ...metrics } = change;
+    Object.assign(data.fabric.traces.find((trace) => trace.id === "bay:1").metrics, metrics);
+    if (unknown) {
+      const bay = data.fabric.nodes.find((node) => node.id === "bay:1");
+      for (const record of [bay.metrics, bay.raw]) for (const key of Object.keys(record)) if (/present|occup|device|disk/.test(key)) delete record[key];
+      data.snapshot.slots = data.snapshot.slots.filter((slot) => slot.slot !== 1);
+    }
+    const found = checksOf(build(data), "disk-health");
+    assert.deepEqual(statuses(found), ["not_read"], textOf(found));
+    assert.match(textOf(found), /Partial: 5 disks read and as expected/);
+    assert.match(textOf(found), says);
+  }
 });
 
 // ---- #2038: a handle is named only with the HBA that reported it --------------
@@ -216,8 +237,8 @@ test("each of two branches names its own expander, and a CORE row that names non
 // ---- #2014: loaded data is not healthy storage --------------------------------
 
 test("the chip says data loaded, and says critical on every tab while a check is", () => {
-  const chip = (data, mode) => {
-    const api = page({ ...data.fabric, warnings: [] }, data.snapshot);
+  const chip = (data, mode, offline = false) => {
+    const api = page({ ...data.fabric, warnings: [] }, data.snapshot, offline);
     api.state.mode = mode;
     api.renderStatus();
     return { text: api.elements.apiChip.textContent, tone: api.elements.apiChip.className, status: api.elements.statusText.textContent };
@@ -232,4 +253,13 @@ test("the chip says data loaded, and says critical on every tab while a check is
     assert.equal(bad.tone, "status-chip error");
     assert.match(bad.status, /Critical: mpr1: 7 passive, 1 offline \(Bay 03\)\./);
   }
+  // A saved copy cannot refresh, but shows what it holds.
+  assert.deepEqual(chip(core(), "topology", true), { text: "Saved map", tone: "status-chip", status: "This offline copy shows a saved connection map. It cannot refresh." });
+  const saved = chip(core({ 3: ["active", "offline"] }), "topology", true);
+  assert.equal(saved.text, "Saved map · 1 CRITICAL");
+  assert.match(saved.status, /cannot refresh\. Critical: mpr1: 7 passive, 1 offline \(Bay 03\)\./);
+  // A long list is short on the status line and whole in the check.
+  const many = core(Object.fromEntries(H.range(0, 8).map((slot) => [slot, ["active", "offline"]])));
+  assert.match(chip(many, "topology").status, /Critical: mpr1: 8 offline \(Bays 00, 01, 02 and 5 more\)\./);
+  assert.match(textOf(checksOf(build(many), "path-states")), /8 offline \(Bays 00, 01, 02, 03, 04, 05, 06, 07\)/);
 });

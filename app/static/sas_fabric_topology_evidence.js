@@ -685,31 +685,39 @@ function pathGrade(state) {
     return ["active", "standby"].includes(tone) ? "good" : ["fault", "missing"].includes(tone) ? "bad" : "ungraded";
   }
 
-// A disk's health in its source's own words, by the words the inventory calls
-// a fault (_health_is_bad); a word that is neither good nor bad is not graded.
-function healthGrade(value) {
-    const word = String(value ?? "").trim().toLowerCase().replace(/non-?critical/g, "");
-    if (/fault|fail|unavail|offline|offln|ubad|removed|critical/.test(word)) return "critical";
-    if (word.includes("degrad")) return "warning";
-    return /^(online|onln|optimal|optl|healthy|good|jbod|normal|passed|ok(\b.*)?)$/.test(word) ? "good" : "ungraded";
+// Impact Map's order: a failed path first, then standby, then active.
+function comparePathSeverity(left, right) {
+    const rank = (state) => ({ fault: 0, missing: 0, standby: 1, active: 2 })[context.pathTone(state)] ?? 3;
+    return rank(left) - rank(right);
   }
 
-// Bays by the number the chassis prints, with the enclosure where two bays of
-// this view print the same one, and the operator's own name where one is saved.
+// Bays by the number the chassis prints, in number order, with the enclosure
+// where two bays of this view print the same one, and the operator's own name
+// where one is saved. A long list has a short form for the status line.
 function bayNames(model, bays) {
     const printed = (bay) => (bay.number ? `Bay ${bay.number}` : bay.label);
-    const shared = (bay) => model.bays.some((other) => other !== bay && printed(other) === printed(bay));
+    if (!model.printedBays) {
+      model.printedBays = new Map();
+      model.shortBays = new Map();
+      for (const bay of model.bays) model.printedBays.set(printed(bay), (model.printedBays.get(printed(bay)) || 0) + 1);
+    }
     const names = [...new Set(bays)].map((bay) => {
-      const enclosure = shared(bay) ? model.physical?.memberOf.get(bay.bayId) : null;
+      const enclosure = model.printedBays.get(printed(bay)) > 1 ? model.physical?.memberOf.get(bay.bayId) : null;
       return [enclosure ? `${context.enclosureName(enclosure)} ` : "", printed(bay), printed(bay) === bay.label ? "" : ` (${bay.label})`].join("");
-    });
-    return names.length > 1 && names.every((name) => /^Bay [0-9]+$/.test(name)) ? `Bays ${names.map((name) => name.slice(4)).join(", ")}` : names.join(", ");
+    }).sort(context.naturalCompare);
+    const plain = names.length > 1 && names.every((name) => /^Bay [0-9]+$/.test(name));
+    const say = (some) => (plain ? `Bays ${some.map((name) => name.slice(4)).join(", ")}` : some.join(", "));
+    if (names.length > 4) model.shortBays.set(say(names), `${say(names.slice(0, 3))} and ${names.length - 3} more`);
+    return say(names);
   }
 
 // Items by the word each reports, in the order the words come.
-function byState(items) {
+function byState(items, word = (item) => item.state.state) {
     const groups = new Map();
-    for (const item of items) groups.set(item.state.state, [...(groups.get(item.state.state) || []), item]);
+    for (const item of items) {
+      if (!groups.has(word(item))) groups.set(word(item), []);
+      groups.get(word(item)).push(item);
+    }
     return [...groups];
   }
 
@@ -719,18 +727,47 @@ function statesWithBays(model, items, named) {
   }
 
 // What each disk's own source says of its health, where that is what the
-// source reports in place of a path state.
+// source reports in place of a path state. The producer grades the words and
+// the enclosure's flags (disk_health.py); a grade not in the payload is not
+// guessed here. A bay that holds a disk, or may hold one, and has no health
+// in the payload is a gap.
 function diskHealth(model) {
-    const items = model.bays.filter((bay) => bay.occupancy !== "no").flatMap((bay) => bay.pathStates.filter((state) => state.basis === context.MEMBER_HEALTH)
-      .map((state, index) => ({ bay, state, key: `${bay.bayId}#${index}`, grade: context.isUnreadState(state) ? "ungraded" : healthGrade(state.state) })));
-    const graded = (grade) => byState(items.filter((item) => item.grade === grade)).map(([word, group]) => ({ word, bays: group.map((item) => item.bay) }));
+    const items = [];
+    const gaps = [];
+    for (const bay of model.bays.filter((entry) => entry.occupancy !== "no")) {
+      const states = bay.pathStates.filter((state) => state.basis === context.MEMBER_HEALTH);
+      if (bay.notRead.includes("path_states")) gaps.push(`${bay.label} (past the producer's path limit)`);
+      else if (!states.length) gaps.push(`${bay.label} (${bay.occupancy === "yes" ? "holds a disk; its health is not in the payload" : "whether it holds a disk is not read"})`);
+      states.forEach((state, index) => {
+        const grade = ["good", "warning", "critical", "unknown"].includes(state.raw?.health_grade) ? state.raw.health_grade : "not_read";
+        items.push({ bay, key: `${bay.bayId}#${index}`, grade, mark: { good: "ok", warning: "bad", critical: "bad" }[grade] || "unread", word: grade === "not_read" ? "not read" : String(state.raw.health_text) });
+      });
+    }
+    const graded = (grade) => byState(items.filter((item) => item.grade === grade), (item) => item.word).map(([word, group]) => ({ word, bays: group.map((item) => item.bay) }));
     const bad = ["critical", "warning"].flatMap((tier) => graded(tier).map((entry) => ({ ...entry, tier })));
     return {
       items,
+      gaps,
       lines: bad.map(({ word, bays, tier }) => ({ tier, text: `${bayNames(model, bays)}: the source reports the disk as "${word}"` })),
       flags: bad.flatMap(({ word, bays, tier }) => bays.map((bay) => ({ bay, tier, text: `${bay.label}: its source reports the disk as "${word}"; this is the disk's health, not a path or cable fault` }))),
-      unread: graded("ungraded").map(({ word, bays }) => `${bayNames(model, bays)}: disk health "${word}" is not graded`),
+      unread: [
+        ...graded("unknown").map(({ word, bays }) => `${bayNames(model, bays)}: disk health "${word}" is not graded`),
+        ...graded("not_read").map(({ bays }) => `${bayNames(model, bays)}: the source reports no health for the disk`),
+      ],
     };
+  }
+
+// A sick disk is named by its bay, and is never a failed path or cable.
+function checkDiskHealth(model, { coverage, check, flag, tiered }) {
+    const found = diskHealth(model);
+    const cover = coverage("disk");
+    for (const { bay, key, mark } of found.items) {
+      cover.expect(key, bay.label);
+      cover[mark](key);
+    }
+    for (const label of found.gaps) cover.gap(["disk", "disks"], label);
+    for (const { bay, text, tier } of found.flags) flag("bay", bay.bayId, text, tier);
+    check("disk-health", "Disk health as its source reports it (not a path or cable check)", found.lines.map(({ text, tier }) => tiered(text, tier)), found.unread, context.stateCounts(found.items.map((item) => item.word)), [], cover);
   }
 
 function unmatchedTargets(model) {
@@ -754,13 +791,18 @@ function targetCount(rows) {
   }
 
 // The critical checks of a payload, read once per payload: the page's status
-// chip shows them whichever tab is open.
+// line shows them whichever tab is open, with long bay lists cut short.
 let judged = null;
-function criticalChecks(fabric, inventory) {
+function criticalNote(fabric, inventory) {
+    if (!fabric || fabric.available === false) return null;
     if (judged?.fabric !== fabric || judged.inventory !== inventory) {
-      judged = { fabric, inventory, checks: context.buildTopologyModel(fabric, { inventory }).checks.filter((check) => check.status === "critical") };
+      const model = context.buildTopologyModel(fabric, { inventory });
+      const cut = (line) => [...(model.shortBays || [])].sort(([left], [right]) => right.length - left.length).reduce((text, [full, short]) => text.replaceAll(full, short), line);
+      const lines = model.checks.filter((check) => check.status === "critical").map((check) => cut(check.lines.join("; ")));
+      const note = lines.length ? { chip: ` · ${lines.length} CRITICAL`, text: lines.map((line) => ` Critical: ${line}.`).join("") } : null;
+      judged = { fabric, inventory, note };
     }
-    return judged.checks;
+    return judged.note;
   }
 
 function ownerIndex(model) {
@@ -985,9 +1027,10 @@ function portPhyOwner(model, port) {
     phyOwner: { configurable: true, get: () => phyOwner },
     ambiguousAddresses: { configurable: true, get: () => ambiguousAddresses },
     portPhyOwner: { configurable: true, get: () => portPhyOwner },
+    comparePathSeverity: { configurable: true, get: () => comparePathSeverity },
     pathGrade: { configurable: true, get: () => pathGrade },
-    criticalChecks: { configurable: true, get: () => criticalChecks },
-    diskHealth: { configurable: true, get: () => diskHealth },
+    criticalNote: { configurable: true, get: () => criticalNote },
+    checkDiskHealth: { configurable: true, get: () => checkDiskHealth },
     unmatchedTargets: { configurable: true, get: () => unmatchedTargets },
     targetCount: { configurable: true, get: () => targetCount },
     bayNames: { configurable: true, get: () => bayNames },

@@ -1346,7 +1346,7 @@
   "to": ""
  },
  "PATHBAYS": {
-  "from": "context.statesWithBays(model, known, (item) => bad.includes(item))",
+  "from": "context.statesWithBays(model, known, (item) => context.pathGrade(item.state) === \"bad\")",
   "to": "context.statesWithBays(model, known, () => false)"
  },
  "DISKNOTPATH": {
@@ -1354,15 +1354,23 @@
   "to": "          if (false) {"
  },
  "DISKGRADE": {
-  "from": "ok(\\b.*)?)$/.test(word) ? \"good\" : \"ungraded\";",
-  "to": "ok(\\b.*)?)$/.test(word) ? \"good\" : \"good\";"
+  "from": "warning: \"bad\", critical: \"bad\" }[grade] || \"unread\", word",
+  "to": "warning: \"bad\", critical: \"bad\" }[grade] || \"ok\", word"
  },
  "HANDLEOWNER": {
   "from": "held.handles = [...new Set([...list(held.handles), ...list(claimant.handles)])].sort();",
   "to": "held.handles = list(held.handles);"
  },
  "CHIPCRITICAL": {
-  "from": ".checks.filter((check) => check.status === \"critical\") };",
-  "to": ".checks.filter((check) => check.status === \"none\") };"
+  "from": "model.checks.filter((check) => check.status === \"critical\").map((check) => cut(",
+  "to": "model.checks.filter((check) => check.status === \"none\").map((check) => cut("
+ },
+ "DISKGAP": {
+  "from": "    for (const label of found.gaps) cover.gap([\"disk\", \"disks\"], label);\n",
+  "to": ""
+ },
+ "CHIPSHORT": {
+  "from": "cut(check.lines.join(\"; \"))",
+  "to": "check.lines.join(\"; \")"
  }
 }

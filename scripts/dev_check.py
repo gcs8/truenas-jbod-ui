@@ -139,6 +139,7 @@ WINDOWS_PORTABLE_TEST_MODULES = (
     "tests.test_core_reply_completeness",
     "tests.test_dev_check",
     "tests.test_disk_retention_accounting",
+    "tests.test_disk_health",
     "tests.test_esxi_topology_alias_scope",
     "tests.test_fabric_topology_fixture",
     "tests.test_heap_probe",

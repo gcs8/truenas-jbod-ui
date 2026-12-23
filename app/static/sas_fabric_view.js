@@ -2059,14 +2059,9 @@
     `;
   }
 
-  // Worst first, by the Topology view's own words for a path state.
-  function pathSeverity(path) {
-    return { fault: 0, missing: 0, standby: 1, active: 2 }[window.SasFabricTopology?.pathTone?.(path.state)] ?? 3;
-  }
-
   function renderImpactMode(fabric) {
     const paths = list(fabric.paths).slice().sort((left, right) => {
-      const severity = pathSeverity(left) - pathSeverity(right);
+      const severity = window.SasFabricTopology?.comparePathSeverity(left.state, right.state) || 0;
       if (severity !== 0) {
         return severity;
       }
@@ -4212,18 +4207,24 @@
       elements.statusText.dataset.tone = "error";
     } else if (fabric) {
       const trustStatus = fabricTrustStatus(fabric, copy.statusBase, fabricEvidenceContext());
-      // Loaded data is not healthy storage: a critical Topology check says so here on every tab.
-      const critical = window.SasFabricTopology?.criticalChecks?.(fabric, state.snapshot) || [];
-      className += ` ${critical.length ? "error" : trustStatus.chipTone}`;
-      text = `${copy.statusBase} ${trustStatus.suffix}${critical.length ? ` · ${critical.length} CRITICAL` : ""}`;
-      elements.statusText.textContent = `${trustStatus.message}${critical.map((check) => ` Critical: ${check.lines.join("; ")}.`).join("")}`;
-      elements.statusText.dataset.tone = critical.length ? "error" : trustStatus.statusTone;
+      className += ` ${trustStatus.chipTone}`;
+      text = `${copy.statusBase} ${trustStatus.suffix}`;
+      elements.statusText.textContent = trustStatus.message;
+      elements.statusText.dataset.tone = trustStatus.statusTone;
       if (trustStatus.refreshing) {
         scheduleStaleAgeCheck(trustStatus.refreshingForSeconds);
       }
     } else {
       elements.statusText.textContent = "Ready.";
       elements.statusText.dataset.tone = "info";
+    }
+    // Loaded or saved data is not healthy storage: a critical Topology check says so on every tab.
+    const settled = state.offline || !(state.loadError || state.error || state.loading);
+    const critical = settled && window.SasFabricTopology?.criticalNote?.(fabric, state.snapshot);
+    if (critical) {
+      [className, text] = ["status-chip error", text + critical.chip];
+      elements.statusText.textContent += critical.text;
+      elements.statusText.dataset.tone = "error";
     }
     if (state.loading && fabric) {
       const system = elements.systemSelect.title || fabric.system_label || "the previous system";

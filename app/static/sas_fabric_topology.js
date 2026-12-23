@@ -2962,7 +2962,8 @@ function modelParts(fabric, core) {
     boardLabel: context.boardLabel,
     composeInspector: context.composeInspector,
     render: context.render,
-    criticalChecks: context.criticalChecks,
+    criticalNote: context.criticalNote,
+    comparePathSeverity: context.comparePathSeverity,
     // After the drawing is in place: the band's height is held first, so
     // the page is as long as it stays when mount puts the view and the page
     // back; then the band is followed.

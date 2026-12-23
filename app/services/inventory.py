@@ -175,6 +175,7 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
+from app.services.disk_health import health_is_bad, without_denied_faults
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -15947,7 +15948,7 @@ class InventoryService(
             )
             if not identify_active and slot in ssh_data.unifi_led_states:
                 identify_active = ssh_data.unifi_led_states[slot]
-        faulty = self._haystack_contains(status_haystack, "fault") or self._health_is_bad(
+        faulty = self._haystack_contains(without_denied_faults(status_haystack), "fault") or self._health_is_bad(
             disk.health if disk else None,
             zpool.health if zpool else None,
             normalize_text(raw_slot_status.get("status")),
@@ -17901,17 +17902,7 @@ class InventoryService(
 
     @staticmethod
     def _health_is_bad(*values: str | None) -> bool:
-        bad_keywords = ("fault", "degrad", "fail", "unavail", "offline", "removed", "critical")
-        for value in values:
-            if not value:
-                continue
-            # SES reports "Noncritical" as a distinct informational code; the
-            # bare substring scan used to read it as critical (a Dell EN-8435A
-            # shelf reports Noncritical on every populated bay).
-            lowered = value.lower().replace("noncritical", "non-crit-code")
-            if any(keyword in lowered for keyword in bad_keywords):
-                return True
-        return False
+        return health_is_bad(*values)
 
 
 _inventory_sources.bind_facade(sys.modules[__name__])

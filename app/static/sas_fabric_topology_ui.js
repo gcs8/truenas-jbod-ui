@@ -301,7 +301,7 @@ function wiringChecks(model, fabric) {
       const byOwner = new Map(owners.map((id) => [id, []]));
       const mapped = new Map();
       // A source that reports each disk's own health says nothing of its path:
-      // memberHealth below shows it, and the path is not read.
+      // checkDiskHealth shows it, and the path is not read.
       const healthOnly = new Map();
       for (const bay of model.bays) {
         const states = bay.pathStates.filter((state) => {
@@ -370,9 +370,9 @@ function wiringChecks(model, fabric) {
         if (!known.length) continue;
         const bad = known.filter((item) => context.pathGrade(item.state) === "bad");
         const ungraded = known.filter((item) => context.pathGrade(item.state) === "ungraded");
-        for (const item of known) (bad.includes(item) ? cover.bad : ungraded.includes(item) ? cover.unread : cover.ok)(item.key);
+        for (const item of known) cover[{ good: "ok", bad: "bad" }[context.pathGrade(item.state)] || "unread"](item.key);
         if (ungraded.length) unread.push(`${label}: ${context.statesWithBays(model, ungraded, () => true)}: whether such a path works is not known, so it is not graded`);
-        const text = `${label}: ${context.statesWithBays(model, known, (item) => bad.includes(item))}`;
+        const text = `${label}: ${context.statesWithBays(model, known, (item) => context.pathGrade(item.state) === "bad")}`;
         lines.push(text);
         if (!bad.length) continue;
         flags.push(tiered(text, "critical"));
@@ -384,21 +384,8 @@ function wiringChecks(model, fabric) {
       if (!cover.total() && !unread.length && !cover.gaps().length) unread.push("no path state is in the payload");
       if ((unread.length || cover.gaps().length) && !flags.length && lines.length) unread.push(`Read: ${lines.join("; ")}`);
       check("path-states", title, flags, unread, lines.join("; "), notes, cover, { empty: true });
-      if (healthOnly.size) memberHealth();
-    };
-
-    // A disk its own source calls faulty is a sick disk: named by its bay,
-    // and never counted as a failed path or cable.
-    const memberHealth = () => {
       checking = "disk health";
-      const found = context.diskHealth(model);
-      const cover = coverage("disk");
-      for (const { bay, key, grade } of found.items) {
-        cover.expect(key, bay.label);
-        cover[{ good: "ok", ungraded: "unread" }[grade] || "bad"](key);
-      }
-      for (const { bay, text, tier } of found.flags) flag("bay", bay.bayId, text, tier);
-      check("disk-health", "Disk health as its source reports it (not a path or cable check)", found.lines.map(({ text, tier }) => tiered(text, tier)), found.unread, stateCounts(found.items.map((item) => item.state.state)), [], cover);
+      if (healthOnly.size) context.checkDiskHealth(model, { coverage, check, flag, tiered });
     };
 
     // Two head ends on one backplane: what the two say of each bay is checked
