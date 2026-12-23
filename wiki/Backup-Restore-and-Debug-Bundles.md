@@ -825,7 +825,7 @@ Use `Debug Bundle` to capture selected local state for support inspection. It cr
 Choose the scrubbing controls before capture:
 
 - `Scrub obvious secrets` removes recognized secret values and keeps locked secret paths disabled.
-- `Remove disk serial numbers` masks recognized disk identifiers: serial numbers, persistent and LUN IDs, SAS addresses and device names. That includes the failed disks that History remembers, the old and new disk of each replacement, and the serial numbers a saved view is bound to. Each disk keeps the same alias in every history table. Bay, enclosure and system names stay readable.
+- `Scrub disk identifiers` masks recognized disk identifiers.
 
 Scrubbing is bounded. Inspect the archive before sharing it. Do not include private keys, trust material, or unreviewed logs unless the recipient needs them and you intend to disclose them.
 

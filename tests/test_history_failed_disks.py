@@ -24,6 +24,7 @@ from history_service.config import HistorySettings
 from history_service.diagnostics import HistorySourceError
 from history_service.failed_disks import FailedDiskMemory, old_failures_notice
 from history_service.store import HistoryStore
+from history_service.system_backup import DebugScrubber, SystemBackupService
 
 PLATFORMS = ("core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox")
 START = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -35,6 +36,7 @@ A, B, C, D = ({
     "logical_unit_id": f"syn-lun-{name}",
 } for name in "ABCD")
 UNREAD = {"present": False, "presence_known": False, "state": "unknown"}
+LIT = {**UNREAD, "state": "identify", "identify_active": True}
 EMPTY = {"present": False, "state": "empty"}
 NO_NAME = {"present": True, "state": "unknown"}
 Disk = dict[str, Any]
@@ -72,6 +74,7 @@ LUN_SERIAL = {**WEAK, "logical_unit_id": "syn-SANITIZED-B"}  # The LUN ID contai
 ATA_ONLY = {**ATA, "serial": None}
 EUI = {**WEAK, "gptid": "nvme-eui.synthetic-1", "persistent_id_label": "Disk ID"}
 EUI_ONLY, OTHER_EUI = {**EUI, "serial": None}, {**EUI, "serial": None, "gptid": "nvme-eui.synthetic-2"}
+EUI_2 = {**EUI, "gptid": "nvme-eui.synthetic-2"}
 P1, P2 = {"serial": "SYNTH-BAD-01"}, {"serial": "SYNTH-GOOD-02"}
 PORT_1, PORT_2 = {"serial": "SYN-P", "sas_address": "syn-port-1"}, {"serial": "SYN-P", "sas_address": "syn-port-2"}
 DUP = {"serial": "DUP-0000", "model": "SYN-1"}
@@ -82,6 +85,7 @@ DUP_BARE = {**DUP, "gptid": "DUP-0000"}
 DUP_HEX = {"serial": "0A" * 8, "gptid": "0A" * 8}  # A placeholder of USB adapters.
 DUP_LOWER = {**DUP, "serial": "dup-0000 "}
 DUP_0X = {**DUP_HEX, "gptid": "0x" + "0A" * 8}
+DUP_WWN = {**DUP_0X, "persistent_id_label": "WWN"}
 NONAME: Disk = {}
 OFF = None
 gA, bB, gC, gD = good(A), bad(B), good(C), good(D)
@@ -446,9 +450,10 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("moved while its old bay was unread, also listed in a view", [
         (s1(good(WEAK), EMPTY, view=[good(WEAK)]), (0, 0)), (s1(UNREAD, bad(WEAK), view=[bad(WEAK)]), (1, 0)),
     ]),
-    ("new shelf ID before the failure, serial+model", [
+    ("new shelf ID before the failure, serial+model: can't be told", [
         (s1(good(WEAK), EMPTY), (0, 0)), ({"s": {"s2": [good(WEAK), EMPTY]}}, (0, 0)),
-        ({"s": {"s2": [bad(WEAK), EMPTY]}}, (1, 0)), ({"s": {"s2": [UNREAD, good(WEAK)]}}, (0, 0)),
+        ({"s": {"s2": [bad(WEAK), EMPTY]}}, (1, 0)), ({"s": {"s2": [UNREAD, good(WEAK)]}}, (1, 1)),
+        ({"s": {"s2": [EMPTY, good(WEAK)]}}, (0, 0)),
     ]),
     ("shared shelf, LUN not read any more, healthy", [
         ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)),
@@ -526,6 +531,73 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
         (s1(bad(DUP), good(DUP), view=[bad(DUP_LOWER), good(DUP_LOWER)]), (1, 0)),
     ]),
     ("shared serial number behind 0x", [(s1(bad(DUP_0X), good(DUP_0X)), (1, 0)), (s1(UNREAD, good(DUP_0X)), (1, 1))]),
+    # What the bay of the failed disk itself says comes first.
+    ("shared serial number, own bay healthy, the second one arrives unclear", [
+        (s1(bad(DUP), EMPTY), (1, 0)), (s1(good(DUP), says(DUP, "STANDBY")), (0, 0)),
+    ]),
+    ("shared serial number, own bay healthy, the second one moves unclear", [
+        (s1(bad(DUP), good(DUP), EMPTY), (1, 0)), (s1(good(DUP), EMPTY, says(DUP, "STANDBY")), (0, 0)),
+    ]),
+    ("LUN seen elsewhere, own bay healthy without a LUN", [
+        (s1(bB, EMPTY), (1, 0)), (s1(good(WEAK), mute(B)), (1, 1)),
+    ]),
+    ("a view shows a failed disk, a bay a healthy one with its serial number", [
+        (s1(bad(DUP), s2=[good(DUP)], view=[bad(DUP)]), (1, 0)),
+        (s1(UNREAD, s2=[good(DUP)], view=[UNREAD]), (1, 1)), (s1(UNREAD, s2=[good(DUP)], view=[bad(DUP)]), (1, 1)),
+    ]),
+    ("shared serial number, own bay healthy without its LUN, a view lists it unclear", [
+        (s1(bad(DUP_1), good(DUP_2), view=[bad(DUP_1)]), (1, 0)),
+        (s1(good(DUP), good(DUP_2), view=[mute(DUP_1)]), (0, 0)),
+    ]),
+    ("a view reads it as failed while its bay is unread, then healthy", [
+        (s1(good(WEAK), view=[good(WEAK)]), (0, 0)), (s1(UNREAD, view=[bad(WEAK)]), (1, 0)),
+        (s1(UNREAD, view=[good(WEAK)]), (0, 0)),
+    ]),
+    ("own bay holds a healthy disk with another LUN, the serial number is in a new bay", [
+        (s1(bad(DUP_1), EMPTY), (1, 0)), (s1(good(DUP_2), mute(DUP)), (1, 1)),
+    ]),
+    # Two readings of one disk in one pass: the failed one counts.
+    ("shared shelf, healthy through one system and failed through the other", [
+        ({**s1(good(B)), "t": {"t1": [bB]}}, (1, 0)), ({**s1(bB), "t": {"t1": [good(B)]}}, (1, 0)),
+        ({**s1(good(B)), "t": {"t1": [good(B)]}}, (0, 0)),
+    ]),
+    ("shared shelf, serial+model now, healthy through one system and failed through the other", [
+        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(good(WEAK)), "t": {"t1": [bad(WEAK)]}}, (1, 0)),
+    ]),
+    ("healthy in its bay and failed through a view", [(s1(good(B), view=[bB]), (1, 0))]),
+    ("shared shelf, LUN not read any more, healthy in another bay", [
+        ({**s1(bB, EMPTY), "t": {"t1": [bB, EMPTY]}}, (1, 0)),
+        ({**s1(mute(WEAK), EMPTY), "t": {"t1": [mute(WEAK), EMPTY]}}, (1, 1)),
+        ({**s1(UNREAD, good(WEAK)), "t": OFF}, (0, 0)),
+    ]),
+    # One pass that read both proves two disks.
+    ("same serial number, another link that belongs to the hardware, replaced", [
+        (s1(bad(EUI)), (1, 0)), (s1(says(EUI_2, "STANDBY")), (0, 0)),
+    ]),
+    ("same serial number, another link that belongs to the hardware, healthy", [
+        (s1(bad(EUI), EMPTY), (1, 0)), (s1(UNREAD, good(EUI_2)), (1, 1)),
+    ]),
+    ("shared serial number, one shelf not listed when the disk fails", [
+        (s1(good(DUP), s2=[good(DUP)]), (0, 0)), (s1(bad(DUP)), (1, 0)), (s1(UNREAD, s2=[good(DUP)]), (1, 1)),
+    ]),
+    ("shared serial number, one shelf not listed for a while before the disk fails", [
+        (s1(good(DUP), s2=[good(DUP)]), (0, 0)), (s1(good(DUP)), (0, 0)), (s1(bad(DUP)), (1, 0)),
+        (s1(UNREAD, s2=[good(DUP)]), (1, 1)), (s1(EMPTY, s2=[good(DUP)]), (0, 0)),
+    ]),
+    ("ata link twins, never a serial number, second one unread when the first fails", [
+        (s1(good(ATA_ONLY), good(ATA_ONLY)), (0, 0)), (s1(bad(ATA_ONLY), UNREAD), (1, 0)),
+        (s1(UNREAD, good(ATA_ONLY)), (1, 1)),
+    ]),
+    ("ata link twins, serial number missing later", [
+        (s1(good(ATA), good(ATA)), (0, 0)), (s1(bad(ATA_ONLY), UNREAD), (1, 0)), (s1(UNREAD, good(ATA_ONLY)), (1, 1)),
+    ]),
+    ("shared serial number labelled as a WWN", [
+        (s1(bad(DUP_WWN), good(DUP_WWN)), (1, 0)), (s1(UNREAD, good(DUP_WWN)), (1, 1)),
+    ]),
+    ("moved while its old bay was unread with the locate light on, healthy", [
+        (s1(good(WEAK), EMPTY, EMPTY), (0, 0)), (s1(LIT, good(WEAK), EMPTY), (0, 0)),
+        (s1(LIT, bad(WEAK), EMPTY), (1, 0)), (s1(EMPTY, UNREAD, good(WEAK)), (0, 0)),
+    ]),
     ("healthy while another bay is unread, then unclear", [
         (s1(bad(P1), gC), (1, 0)), (s1(good(P1), UNREAD), (0, 0)), (s1(says(P1, "STANDBY"), gC), (0, 0)),
     ]),
@@ -979,6 +1051,30 @@ class FailedDiskTests(unittest.TestCase):
                         self.assertEqual(fleet.step(), (1, None))
                 with patch.object(fleet, "smart", return_value=then):
                     self.assertEqual(fleet.step(restart=True)[0], count)
+
+    def test_a_debug_bundle_gives_a_failed_disk_the_aliases_of_the_other_tables(self) -> None:
+        """The snapshot in a bundle and each history segment go through this function."""
+        fleet = Fleet(self)
+        fleet.show(s1(bad(B), bad(ATA_ONLY), view=[bad({**EUI, "serial": "SANITIZED-E", "sas_address": "syn-sas-1"})]))
+        fleet.step()
+        target = fleet.root / "scrubbed.db"
+        for scrub in (True, False):
+            SystemBackupService._build_scrubbed_history_snapshot_file(
+                SystemBackupService.__new__(SystemBackupService), Path(fleet.path),
+                DebugScrubber(scrub_secrets=not scrub, scrub_disk_identifiers=scrub), target)
+            with closing(sqlite3.connect(target)) as connection:
+                names = [name for (name,) in connection.execute("SELECT name FROM history_maintenance_state")]
+                failed = [json.loads(name.partition(":")[2]) for name in names if name.startswith("failed_disk:")]
+                self.assertEqual(len(failed), 3)
+                self.assertGreater(len(names), 3)
+                columns = ("serial", "gptid", "logical_unit_id", "sas_address")
+                for disk in failed:
+                    row = connection.execute(f"SELECT {', '.join(columns)} FROM slot_state_current WHERE system_id = ? "
+                                             "AND enclosure_key = ? AND slot = ?", disk["places"][0]).fetchone()
+                    self.assertEqual(tuple(disk[column] for column in columns), row)
+            raw = [value for value in ("SANITIZED-B", "SANITIZED-E", "syn-lun-B", EUI["gptid"], "syn-sas-1")
+                   if any(value in name for name in names)]
+            self.assertEqual(len(raw), 0 if scrub else 5)
 
     def test_the_metric_has_the_number_right_after_the_start(self) -> None:
         def metric() -> float | None:

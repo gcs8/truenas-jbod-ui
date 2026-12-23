@@ -134,8 +134,9 @@ its date:
 - A disk with only a serial number and model was moved to another system. It
   counts as failed until its old bay is read.
 - A disk with only a serial number and model failed while an earlier bay with
-  the same number could not be read. Until that bay is read, it can hold a
-  second disk.
+  the same number could not be read, or was in an enclosure that is not in the
+  list. That bay can hold a second disk, so the failure stays until that bay or
+  the failed disk's own bay is read.
 - Two disks have the same serial number and no other identifier. Each one then
   belongs to its bay. If only a storage view shows them, the failure is
   forgotten when History restarts. The same holds for a disk without any

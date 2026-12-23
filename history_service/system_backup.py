@@ -2282,11 +2282,7 @@ class DebugScrubber:
         "runtime_private_path",
         "runtime_public_path",
     }
-    MULTIPATH_PATH_FIELD_NAMES = {
-        f"multipath_{kind}" for kind in (
-            "device", "primary_path", "alternate_path", "active_paths", "passive_paths", "failed_paths", "other_paths")
-    }
-    DEVICE_NAME_FIELD_NAMES = {"device_name", "primary_path", "alternate_path", *MULTIPATH_PATH_FIELD_NAMES}
+    DEVICE_NAME_FIELD_NAMES = {"device_name", "multipath_device"}
     DEVICE_IDENTIFIER_FIELD_NAMES = {
         "serial",
         "gptid",
@@ -2298,11 +2294,10 @@ class DebugScrubber:
         "persistent_id",
         "candidate_id",
         "multipath_lunid",
-        "lunid",
     }
     HOST_LIST_FIELD_NAMES = {"extra_hosts", "ssh_extra_hosts"}
-    DEVICE_NAME_LIST_FIELD_NAMES = {"smart_device_names", "device_names"}
-    IDENTIFIER_LIST_FIELD_NAMES = {"identifiers": "identifier", "serials": "serial"}
+    DEVICE_NAME_LIST_FIELD_NAMES = {"smart_device_names"}
+    IDENTIFIER_LIST_FIELD_NAMES = {"identifiers"}
 
     def __init__(
         self,
@@ -2331,9 +2326,7 @@ class DebugScrubber:
                     scrubbed[key_text] = self.alias_user(child)
                 elif self.scrub_secrets and normalized_key in self.PATH_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_path(child)
-                elif self.scrub_disk_identifiers and (
-                    normalized_key in self.DEVICE_NAME_FIELD_NAMES or (parent_key, normalized_key) == ("multipath", "name")
-                ):
+                elif self.scrub_disk_identifiers and normalized_key in self.DEVICE_NAME_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_device_name(child)
                 elif self.scrub_disk_identifiers and normalized_key in self.DEVICE_IDENTIFIER_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_identifier(normalized_key, child)
@@ -2349,8 +2342,7 @@ class DebugScrubber:
             if self.scrub_disk_identifiers and normalized_parent in self.DEVICE_NAME_LIST_FIELD_NAMES:
                 return [self.alias_device_name(item) for item in value]
             if self.scrub_disk_identifiers and normalized_parent in self.IDENTIFIER_LIST_FIELD_NAMES:
-                category = self.IDENTIFIER_LIST_FIELD_NAMES[normalized_parent]
-                return [self.alias_identifier(category, item) for item in value]
+                return [self.alias_identifier("identifier", item) for item in value]
             return [self.scrub_payload(item, parent_key=parent_key) for item in value]
         return value
 
@@ -7335,8 +7327,26 @@ class SystemBackupService:
         try:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA secure_delete=ON")
-            for table_name, rules in self._history_scrubbing_rules(scrubber):
-                self._scrub_history_table(connection, table_name, rules)
+            (
+                slot_state_rules,
+                slot_event_rules,
+                metric_sample_rules,
+                metric_rollup_rules,
+            ) = self._history_scrubbing_rules(scrubber)
+            if slot_state_rules:
+                self._scrub_history_table(connection, "slot_state_current", slot_state_rules)
+            if slot_event_rules:
+                self._scrub_history_table(connection, "slot_events", slot_event_rules)
+            if metric_sample_rules:
+                self._scrub_history_table(connection, "metric_samples", metric_sample_rules)
+            if metric_rollup_rules:
+                self._scrub_history_table(connection, "metric_rollups", metric_rollup_rules)
+            if scrubber.scrub_disk_identifiers and connection.execute(  # The oldest segments don't have this table.
+                "SELECT 1 FROM sqlite_master WHERE name = 'history_maintenance_state'"
+            ).fetchone():
+                # The name of a failed disk's row is JSON with its identifiers (#2063). Other names have no brace.
+                self._scrub_history_table(connection, "history_maintenance_state", {"name": lambda name: (
+                    name[:name.index("{")] + scrubber.scrub_json_text(name[name.index("{"):]) if "{" in name else name)})
             connection.commit()
             connection.execute("VACUUM")
         finally:
@@ -7344,36 +7354,36 @@ class SystemBackupService:
         return target_path
 
     @staticmethod
-    def _history_scrubbing_rules(scrubber: DebugScrubber) -> list[tuple[str, dict[str, Any]]]:
-        """Each table, or part of one, with the function that scrubs each of its columns."""
-        rules: list[tuple[str, dict[str, Any]]] = []
+    def _history_scrubbing_rules(
+        scrubber: DebugScrubber,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+        slot_state_rules: dict[str, Any] = {}
+        slot_event_rules: dict[str, Any] = {}
+        metric_sample_rules: dict[str, Any] = {}
+        metric_rollup_rules: dict[str, Any] = {}
         if scrubber.scrub_disk_identifiers:
-            def alias(category: str) -> Any:
-                return lambda value: scrubber.alias_identifier(category, value)
-
-            def scrub_failed_disk(name: str) -> str:
-                # A failed disk is one row whose name holds its identifiers (#2063). Other names have no JSON.
-                key, brace, fields = name.partition("{")
-                return key + scrubber.scrub_json_text(brace + fields) if brace else name
-
-            common = {
+            common_rules = {
                 "device_name": scrubber.alias_device_name,
-                "persistent_id_label": alias("persistent_id"),
-                **{key: alias(key) for key in ("serial", "gptid", "disk_identity_key", "logical_unit_id", "sas_address")},
+                "serial": lambda value: scrubber.alias_identifier("serial", value),
+                "gptid": lambda value: scrubber.alias_identifier("gptid", value),
+                "persistent_id_label": lambda value: scrubber.alias_identifier("persistent_id", value),
+                "disk_identity_key": lambda value: scrubber.alias_identifier("disk_identity_key", value),
+                "logical_unit_id": lambda value: scrubber.alias_identifier("logical_unit_id", value),
+                "sas_address": lambda value: scrubber.alias_identifier("sas_address", value),
             }
-            multipath = dict.fromkeys(scrubber.MULTIPATH_PATH_FIELD_NAMES, scrubber.alias_device_name)
-            rules += [
-                ("slot_state_current", {**common, **multipath, "multipath_lunid": alias("multipath_lunid")}),
-                ("slot_events", common), ("metric_samples", common), ("metric_rollups", common),
-                ("history_maintenance_state", {"name": scrub_failed_disk}),
-            ]
-            # What an event shows as old and new value: a serial number, or device names.
-            for event, rule in ("identity", alias("serial")), ("multipath", scrubber.alias_device_name):
-                rules.append((f"slot_events WHERE event_type = 'slot_{event}_changed'",
-                              {"previous_value": rule, "current_value": rule}))
+            slot_state_rules.update(
+                {
+                    **common_rules,
+                    "multipath_device": scrubber.alias_device_name,
+                    "multipath_lunid": lambda value: scrubber.alias_identifier("multipath_lunid", value),
+                }
+            )
+            slot_event_rules.update(common_rules)
+            metric_sample_rules.update(common_rules)
+            metric_rollup_rules.update(common_rules)
         if scrubber.scrub_secrets or scrubber.scrub_disk_identifiers:
-            rules.append(("slot_events", {"details_json": scrubber.scrub_json_text}))
-        return rules
+            slot_event_rules["details_json"] = scrubber.scrub_json_text
+        return slot_state_rules, slot_event_rules, metric_sample_rules, metric_rollup_rules
 
     @staticmethod
     def _scrub_history_table(
@@ -7381,10 +7391,7 @@ class SystemBackupService:
         table_name: str,
         scrubbing_rules: dict[str, Any],
     ) -> None:
-        selection, table_name = table_name, table_name.partition(" ")[0]
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table_name,)).fetchone():
-            return  # An older segment.
-        cursor = connection.execute(f"SELECT rowid AS _rowid_, * FROM {selection}")
+        cursor = connection.execute(f"SELECT rowid AS _rowid_, * FROM {table_name}")
         while rows := cursor.fetchmany(500):
             for row in rows:
                 updates: dict[str, Any] = {}

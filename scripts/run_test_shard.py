@@ -176,7 +176,6 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_compose_runtime_readiness",
         "test_config_example",
         "test_core_counter_markers",
-        "test_debug_bundle_disk_identifiers",
         "test_demo_create_durability",
         "test_enclosure_option_labels",
         "test_full_backup_benchmark",
