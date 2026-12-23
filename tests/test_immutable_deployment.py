@@ -2837,5 +2837,132 @@ class PublishedAddressTests(unittest.TestCase):
             self.assertNotIn("--allow-overlay-contract-change", document)
 
 
+class RollbackUntouchedContainerTests(unittest.TestCase):
+    """#2003: recover once when rollback reuses an untouched, restarted container."""
+
+    make_root = ImmutableDeploymentTests.make_root
+    make_spec = ImmutableDeploymentTests.make_spec
+
+    def make_runtime(
+        self,
+        root: Path,
+        *,
+        initial_restarts: dict[str, int] | None = None,
+        fail_pull: bool = True,
+        ignore_force_recreate: bool = False,
+        mutate_on_verify_restart: dict[str, int] | None = None,
+    ) -> tuple[FakeRuntime, dict[str, str], dict[str, int]]:
+        runtime = FakeRuntime(root)
+        base_run = runtime.run
+        container_ids = {"enclosure-ui": "c-ui-old", "enclosure-history": "c-hist-old"}
+        image_by_service = {"enclosure-ui": OLD_IMAGE_ID, "enclosure-history": OLD_IMAGE_ID}
+        runtime.restart_counts = dict(initial_restarts or {"enclosure-ui": 4, "enclosure-history": 0})
+        state = {"fail_pull": fail_pull, "seq": 0, "mutated": False}
+
+        def run(command: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> str:
+            runtime.commands.append(tuple(command))
+            if command[:2] == ["docker", "compose"]:
+                if "ps" in command and "-q" in command:
+                    return container_ids[command[-1]]
+                if "pull" in command and state["fail_pull"]:
+                    state["fail_pull"] = False
+                    raise deployment.DeploymentError("synthetic pull failure")
+                if "up" in command:
+                    img_ref = next(
+                        line.split("=", 1)[1]
+                        for line in (root / ".env").read_text(encoding="utf-8").splitlines()
+                        if line.startswith("JBOD_UI_IMAGE=")
+                    )
+                    target_id = NEW_IMAGE_ID if img_ref == NEW_DIGEST else OLD_IMAGE_ID
+                    force = "--force-recreate" in command
+                    for svc in (arg for arg in command if arg in container_ids):
+                        if (force and not ignore_force_recreate) or image_by_service[svc] != target_id:
+                            state["seq"] += 1
+                            image_by_service[svc] = target_id
+                            container_ids[svc] = f"c-{svc}-fresh-{state['seq']}"
+                            runtime.restart_counts[svc] = 0
+                    if mutate_on_verify_restart and not state["mutated"]:
+                        state["mutated"] = True
+                        runtime.restart_counts.update(mutate_on_verify_restart)
+                    return ""
+            if command[:2] == ["docker", "inspect"]:
+                container = command[-1]
+                svc = next(name for name, cid in container_ids.items() if cid == container)
+                if command[-2] == "{{.Image}}":
+                    return image_by_service[svc]
+                if command[-2] == "{{.RestartCount}}":
+                    return str(runtime.restart_counts[svc])
+                command = [*command[:-1], f"container-{svc}"]
+            return base_run(command, cwd=cwd, env=env)
+
+        runtime.run = run  # type: ignore[method-assign]
+        return runtime, container_ids, runtime.restart_counts
+
+    def force_recreate_commands(self, runtime: FakeRuntime) -> list[tuple[str, ...]]:
+        return [cmd for cmd in runtime.commands if "--force-recreate" in cmd]
+
+    def test_automatic_rollback_recreates_only_untouched_restarted_service(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = self.make_root(temp_dir)
+            runtime, cids, restarts = self.make_runtime(root)
+            with self.assertRaisesRegex(
+                deployment.DeploymentError,
+                r"^activation failed \(synthetic pull failure\); automatic rollback completed$",
+            ):
+                deployment.update_deployment(self.make_spec(root), run=runtime.run, probe=runtime.probe)
+            recreates = self.force_recreate_commands(runtime)
+            self.assertEqual(len(recreates), 1)
+            self.assertEqual(recreates[0][-2:], ("--no-deps", "enclosure-ui"))
+            self.assertNotEqual(cids["enclosure-ui"], "c-ui-old")
+            self.assertEqual(cids["enclosure-history"], "c-hist-old")
+            self.assertEqual(restarts, {"enclosure-ui": 0, "enclosure-history": 0})
+            self.assertEqual(deployment.validate_receipt(root)["status"], "rolled_back")
+
+    def test_manual_rollback_recovers_prepared_receipt_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = self.make_root(temp_dir)
+            runtime, cids, _ = self.make_runtime(root, ignore_force_recreate=True)
+            with self.assertRaisesRegex(
+                deployment.DeploymentError,
+                "did not obtain a fresh container instance: enclosure-ui",
+            ):
+                deployment.update_deployment(self.make_spec(root), run=runtime.run, probe=runtime.probe)
+            self.assertEqual(len(self.force_recreate_commands(runtime)), 1)
+            self.assertEqual(deployment.validate_receipt(root)["status"], "prepared")
+
+            fresh_runtime, fresh_cids, fresh_restarts = self.make_runtime(root, fail_pull=False)
+            result = deployment.rollback_deployment(root, run=fresh_runtime.run, probe=fresh_runtime.probe)
+            self.assertEqual(result["image"], OLD_DIGEST)
+            recreates = self.force_recreate_commands(fresh_runtime)
+            self.assertEqual(len(recreates), 1)
+            self.assertEqual(recreates[0][-2:], ("--no-deps", "enclosure-ui"))
+            self.assertNotEqual(fresh_cids["enclosure-ui"], "c-ui-old")
+            self.assertEqual(fresh_cids["enclosure-history"], "c-hist-old")
+            self.assertEqual(fresh_restarts, {"enclosure-ui": 0, "enclosure-history": 0})
+            self.assertEqual(deployment.validate_receipt(root)["status"], "rolled_back")
+            self.assertEqual(cids["enclosure-ui"], "c-ui-old")
+
+    def test_rollback_refuses_new_restart_without_force_recreate(self) -> None:
+        cases = (
+            ("untouched count increased", {"enclosure-ui": 4, "enclosure-history": 0}, {"enclosure-ui": 5}),
+            ("zero-restart service restarted", {"enclosure-ui": 0, "enclosure-history": 0}, {"enclosure-ui": 1}),
+        )
+        for label, initial, mutated in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp_dir:
+                root = self.make_root(temp_dir)
+                runtime, _, _ = self.make_runtime(
+                    root,
+                    initial_restarts=initial,
+                    mutate_on_verify_restart=mutated,
+                )
+                with self.assertRaisesRegex(
+                    deployment.DeploymentError,
+                    "service restart count is nonzero after activation: enclosure-ui",
+                ):
+                    deployment.update_deployment(self.make_spec(root), run=runtime.run, probe=runtime.probe)
+                self.assertEqual(self.force_recreate_commands(runtime), [])
+                self.assertEqual(deployment.validate_receipt(root)["status"], "prepared")
+
+
 if __name__ == "__main__":
     unittest.main()

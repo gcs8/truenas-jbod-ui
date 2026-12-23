@@ -222,6 +222,96 @@
     return "default";
   }
 
+  function inferProfilePreviewLayoutMode(profile, rows, slotCount, driveScale) {
+    const rowCount = normalizeProfilePreviewRows(rows).length;
+    const faceStyle = profile?.face_style || "generic";
+    if (faceStyle === "nvme-carrier") {
+      return "nvme-carrier";
+    }
+    if (faceStyle === "boot-devices") {
+      return "boot-devices";
+    }
+    if (faceStyle === "unifi-drive") {
+      return rowCount > 1 ? "unifi-2row" : "unifi-1row";
+    }
+    if (slotCount <= 2) {
+      return "compact";
+    }
+    if (faceStyle === "top-loader") {
+      return driveScale === "2.5" ? "top-loader-2.5" : "top-loader-3.5";
+    }
+    if (faceStyle === "front-drive" || faceStyle === "rear-drive") {
+      if (slotCount >= 20) {
+        return driveScale === "2.5" ? "dense-2.5" : "dense-3.5";
+      }
+      if (slotCount >= 8) {
+        return driveScale === "2.5" ? "standard-2.5" : "standard-3.5";
+      }
+    }
+    return driveScale === "2.5" ? "compact" : "standard-3.5";
+  }
+
+  function buildProfilePreviewGeometry(profile, previewRows, columnCount) {
+    const rows = normalizeProfilePreviewRows(previewRows);
+    const slotCount = Number(profile?.slot_count) || countSlots(rows);
+    const driveScale = inferProfilePreviewDriveScale(profile, slotCount);
+    return {
+      faceStyle: profile?.face_style || "generic",
+      latchEdge: profile?.latch_edge || "bottom",
+      baySize: profile?.bay_size || null,
+      rowGroups: normalizeProfilePreviewRowGroups(profile),
+      rows,
+      columnCount: Math.max(1, Number(columnCount) || 1),
+      slotCount,
+      driveScale,
+      layoutMode: inferProfilePreviewLayoutMode(profile, rows, slotCount, driveScale),
+    };
+  }
+
+  function splitProfilePreviewRowIntoGroups(row, geometry) {
+    const groups = Array.isArray(geometry?.rowGroups) ? geometry.rowGroups : [];
+    if (!groups.length) {
+      return [row];
+    }
+    const totalColumns = groups.reduce((sum, value) => sum + value, 0);
+    if (totalColumns !== row.length) {
+      return [row];
+    }
+    const groupedRows = [];
+    let offset = 0;
+    groups.forEach((groupSize) => {
+      groupedRows.push(row.slice(offset, offset + groupSize));
+      offset += groupSize;
+    });
+    return groupedRows.filter((group) => group.length > 0);
+  }
+
+  function profilePreviewBreakpoints(rowGroups) {
+    if (!Array.isArray(rowGroups) || rowGroups.length <= 1) {
+      return [];
+    }
+    const breakpoints = [];
+    let offset = 0;
+    rowGroups.forEach((group, index) => {
+      offset += group.length;
+      if (index < rowGroups.length - 1) {
+        breakpoints.push(offset);
+      }
+    });
+    return breakpoints;
+  }
+
+  function profilePreviewFlatGroupedTemplate(slotCount, breakpoints) {
+    const columns = [];
+    for (let index = 0; index < slotCount; index += 1) {
+      columns.push("minmax(0, 1fr)");
+      if (breakpoints.includes(index + 1)) {
+        columns.push("8px");
+      }
+    }
+    return columns.join(" ");
+  }
+
   function slugify(value, fallback = "item") {
     const normalized = String(value || "")
       .trim()
@@ -335,7 +425,9 @@
     firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
     countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
-    normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
+    normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
+    splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
+    slugify, splitDelimitedLines,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   };

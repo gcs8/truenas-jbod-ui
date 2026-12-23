@@ -178,7 +178,7 @@ class HistoryCollectionPaused(RuntimeError):
     """Collection refuses to write because the database was found damaged (#417)."""
 
 
-COLLECTION_PAUSED_REASON = "The history database is damaged; collection is paused to protect it."
+COLLECTION_PAUSED_REASON = "History found its database damaged and paused collection. Restore a backup with History in Admin."
 # A metric pass that read no SMART data is not a successful collection (#1205).
 SMART_METRICS_UNAVAILABLE_REASON = "No history SMART metrics could be collected; every SMART request failed."
 SMART_METRICS_PARTIAL_REASON = "Some history SMART metric requests failed; metric collection was partial."
@@ -1018,7 +1018,7 @@ class HistoryCollector:
         """Whether damage paused collection, and since when (#417).
 
         The marker file is the source of truth, so the pause survives a
-        restart and lifts as soon as `history_service.recovery acknowledge`
+        restart and lifts as soon as a restore or `recovery acknowledge`
         removes it. If writing the marker failed, this process stays paused
         in memory until it restarts.
         """
@@ -1052,8 +1052,8 @@ class HistoryCollector:
             self._paused_in_memory_at = now
         logger.error(
             "History database is damaged (%s); collection is paused and nothing more is "
-            "written until the database is recovered and `python -m history_service.recovery "
-            "acknowledge` is run. Reads stay available.",
+            "written until a backup with History is restored in Admin. After replacing it by hand, run "
+            "`python -m history_service.recovery acknowledge`. Reads stay available.",
             type(exc).__name__,
         )
 
