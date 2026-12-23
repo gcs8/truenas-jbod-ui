@@ -12,23 +12,31 @@ collection pause marker and acknowledges a pending quarantine. It never
 touches quarantined ``*.broken-*`` files and never deletes or rewrites history
 rows. This adds no network endpoint.
 
-Recover first: restore a full backup from the admin Backups page, or replace
-the database with a known-good copy, then acknowledge.
+A FULL restore in Admin does this by itself (``end_pause_after_restore``). The
+command is for a database that was replaced by hand with a known-good copy.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from collections.abc import Sequence
+from contextlib import closing
+from datetime import datetime
+from typing import Any
 
 from history_service.config import get_history_settings
 from history_service.startup import HistoryStartupError
-from history_service.store import HistoryStore
+from history_service.store import SCHEMA, HistoryStore
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
+
+_ACKNOWLEDGE = "run python -m history_service.recovery acknowledge in the History container"
+
+logger = logging.getLogger(__name__)
 
 
 def _open_store() -> HistoryStore:
@@ -61,6 +69,79 @@ def _status(store: HistoryStore) -> dict[str, object]:
     }
 
 
+def _acknowledge_all(store: HistoryStore, *, migration_lock_held: bool = False) -> bool:
+    """Acknowledge every pending quarantine: the store settles one kept file at a time."""
+    acknowledged = False
+    while store.acknowledge_quarantine_recovery(migration_lock_held=migration_lock_held):
+        acknowledged = True
+    return acknowledged
+
+
+def end_pause_after_restore(store: HistoryStore, result: dict[str, Any]) -> dict[str, Any]:
+    """The last step of a restore: do what ``acknowledge`` does for a database replaced by hand (#2096).
+
+    The restore is final by now, so nothing here fails it. What is left to do is
+    added as ``history_follow_up`` for Admin to show.
+    """
+    if not result.get("restored_history_database"):
+        return result
+    paused = store.read_collection_pause()[0]
+    follow_up = ""
+    try:
+        # Without either there is nothing to end, and the restored database is not opened again.
+        if paused or store._quarantine_evidence_timestamps():
+            follow_up = " ".join(_settle(store, result.get("exported_at"), paused))
+    except Exception as exc:  # noqa: BLE001 - a finished restore stays finished.
+        logger.exception("The pause or damage notice of the replaced History could not be ended.")
+        follow_up = _not_checked(paused, getattr(exc, "strerror", None) or str(exc))
+    return {**result, "history_follow_up": follow_up} if follow_up else result
+
+
+def _not_checked(paused: bool, reason: str) -> str:
+    left = "History stays paused" if paused else "the notice about an earlier damaged database stays"
+    return f"The restored History could not be checked ({reason}), so {left}. Restore the backup again, or {_ACKNOWLEDGE}."
+
+
+def _settle(store: HistoryStore, exported_at: Any, paused: bool) -> list[str]:
+    """End what belongs to the replaced database; return what is left to do."""
+    # Imported here so that the command still loads where fcntl does not exist.
+    from history_service.migration_lock import history_snapshot_lock
+
+    left: list[str] = []
+    with history_snapshot_lock(store.file_path):
+        with closing(store._connect(migration_lock_held=True)) as connection:
+            # A backup from before v0.22.2 has no place for a notice yet.
+            connection.execute(next(sql for sql in SCHEMA.split(";") if "EXISTS history_maintenance_state" in sql))
+            notice = store.read_quarantine_recovery(archived=connection)
+            # A notice that was there when the backup was made is about the restored
+            # readings and stays. A later one is about the database that was replaced.
+            carried = notice and store.read_quarantine_recovery(
+                archived=connection, archived_at=datetime.fromisoformat(str(exported_at)),
+            )
+            if paused or (notice and not carried):
+                if (check := store.quick_check()) != "ok":
+                    return [_not_checked(paused, check)]
+            if carried:
+                left.append(
+                    f"The restored History has a notice of its own: on {carried:%Y-%m-%d %H:%M} UTC an earlier "
+                    "database was damaged and set aside, so older readings can be missing. Restore a backup made "
+                    f"before that, or {_ACKNOWLEDGE}."
+                )
+            elif notice:
+                _acknowledge_all(store, migration_lock_held=True)
+        if paused:
+            try:
+                store.clear_collection_pause()
+            except OSError as exc:
+                logger.exception("The History pause marker could not be removed for good.")
+                if store.read_collection_pause()[0]:
+                    left.append(
+                        f"History stays paused, because Admin could not delete {store.collection_pause_marker_path} "
+                        f"({exc.strerror}). Delete it, and History records again without a restart."
+                    )
+    return left
+
+
 def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m history_service.recovery",
@@ -90,9 +171,7 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
         print(f"Refusing to acknowledge: {error}", file=sys.stderr)
         return EXIT_REFUSED
     cleared_pause = store.clear_collection_pause()
-    acknowledged_quarantine = (
-        store.acknowledge_quarantine_recovery() if before["recovery_required"] else False
-    )
+    acknowledged_quarantine = before["recovery_required"] and _acknowledge_all(store)
     after = _status(store)
     print(
         json.dumps(

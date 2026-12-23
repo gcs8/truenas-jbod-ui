@@ -1596,8 +1596,8 @@ class HistoryStore:
     def clear_collection_pause(self) -> bool:
         """Remove the pause marker; return whether one was there.
 
-        Only the recovery CLI calls this, after the database passes
-        `PRAGMA quick_check`.
+        Only `history_service.recovery` calls this, after the database passes
+        `PRAGMA quick_check`: for its command, and at the end of a restore.
         """
 
         marker = self.collection_pause_marker_path
