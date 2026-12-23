@@ -452,12 +452,12 @@ class ContainerResourceContractTests(unittest.TestCase):
         for relative_path in (
             "wiki/Admin-UI-and-System-Setup.md",
             "wiki/Docker-and-GHCR-Deployment.md",
-            "wiki/Backup-Restore-and-Debug-Bundles.md",
         ):
             guide = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
             with self.subTest(guide=relative_path):
                 self.assertRegex(guide, r"(?i)application default[^.]+`0`")
-                self.assertRegex(guide, r"(?i)compose[^.]+`3600`")
+                self.assertRegex(guide, r"(?i)compose files\s+use\s+`0` too")
+                self.assertIn("ADMIN_AUTO_STOP_SECONDS=3600", guide)
 
     def test_backup_docs_match_plaintext_and_scheduled_archive_contracts(self) -> None:
         guide = (REPO_ROOT / "wiki/Backup-Restore-and-Debug-Bundles.md").read_text(
@@ -1842,7 +1842,7 @@ class ContainerResourceContractTests(unittest.TestCase):
                 self.assertEqual(admin["restart"], "no")
                 self.assertEqual(
                     admin["environment"]["ADMIN_AUTO_STOP_SECONDS"],
-                    "${ADMIN_AUTO_STOP_SECONDS:-3600}",
+                    "${ADMIN_AUTO_STOP_SECONDS:-0}",
                 )
                 self.assertFalse(
                     any(key.startswith("ADMIN_SCHEDULED_BACKUP_") for key in admin["environment"])

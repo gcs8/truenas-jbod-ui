@@ -108,6 +108,8 @@ docker compose pull && docker compose up -d
 
 List `admin` only if you want each `up` to start it. For an occasional setup
 session, leave it out and run `docker compose up -d enclosure-admin` by name.
+Admin keeps running until you stop it and has no login by default. To make it
+stop by itself, set `ADMIN_AUTO_STOP_SECONDS` in `.env`, for example `3600`.
 Leave `backup` out for a host timer that runs the one-shot worker by name.
 
 The v0.24.7 Compose file and image include the backup scheduler and the admin
