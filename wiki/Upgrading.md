@@ -7,6 +7,10 @@ Use this page when a new release is out. The main UI header shows
 
 For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.8.md):
 
+- **Debug bundles:** don't share them for now. A bundle can still contain real
+  serial numbers, disk IDs and device names, even if **Remove disk serial
+  numbers** is on. Bundles you have already shared can contain them, too.
+  v0.24.7 has the same fault. Wait until this is fixed.
 - **Bay numbers:** on TrueNAS CORE, SCALE without SES data, QuantaStor, ESXi and
   BMC-only systems, the Dell MD1280 and UniFi layouts now print the numbers on
   the chassis, one more than before (01 to 84 instead of 00 to 83). No disk
