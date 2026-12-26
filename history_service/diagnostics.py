@@ -279,7 +279,6 @@ _SQLITE_MESSAGE_CLASSES = (
 _SAFE_SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 _SAFE_SQLITE_ERRORNAME = re.compile(r"SQLITE_[A-Z_]{1,48}")
 _SAFE_SOURCE_ERROR_KIND = re.compile(r"[a-z][a-z_]{0,47}")
-_SAFE_LOCK_HOLDER = re.compile(r"[a-z][a-z_]{0,31}")
 _FAILURE_CHAIN_LIMIT = 16
 
 
@@ -341,7 +340,4 @@ def collection_failure_log_fields(
         if isinstance(name, str) and _SAFE_SQLITE_ERRORNAME.fullmatch(name):
             fields["sqlite_errorname"] = name
         fields["sqlite_error_class"] = _sqlite_error_class(sqlite_error, code)
-        lock_holder = getattr(sqlite_error, "holder", None)
-        if isinstance(lock_holder, str) and _SAFE_LOCK_HOLDER.fullmatch(lock_holder):
-            fields["lock_holder"] = lock_holder
     return fields

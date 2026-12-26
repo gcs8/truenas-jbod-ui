@@ -55,7 +55,7 @@ def has_history(store: HistoryStore) -> bool:
 
     if complete():
         return True  # The copy takes the lock itself, with its own wait.
-    with history_write_lock(db, blocking=True, holder="backup"):
+    with history_write_lock(db, blocking=True):
         store._require_no_pending_quarantine_intent()
         store._require_no_pending_lifecycle_markers()
         if complete():
@@ -89,7 +89,7 @@ def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = 
     """Copy the live database to ``target``; return the identity of the file that was copied."""
     from history_service.migration_lock import history_write_lock
 
-    with nullcontext() if lock_held else history_write_lock(store.file_path, blocking=True, holder="backup"):
+    with nullcontext() if lock_held else history_write_lock(store.file_path, blocking=True):
         store._require_no_pending_quarantine_intent()
         store._require_no_pending_lifecycle_markers()
         identity = store._database_file_identity()

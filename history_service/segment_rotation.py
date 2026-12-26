@@ -830,7 +830,7 @@ def rotate_segmented_history(
     scheduled_backup_status_path: Path,
     apply: bool = False,
 ) -> dict[str, Any]:
-    with history_write_lock(source, blocking=False, holder="rotation"):
+    with history_write_lock(source, blocking=False):
         return _rotate_segmented_history_locked(
             source=source,
             segments_directory=segments_directory,
@@ -1247,7 +1247,7 @@ def recover_pending_rotation(
     segments_directory: Path,
     apply: bool = False,
 ) -> dict[str, Any]:
-    with history_write_lock(source, blocking=False, holder="rotation"):
+    with history_write_lock(source, blocking=False):
         try:
             receipt = _recover_pending_rotation_locked(
                 source=source,

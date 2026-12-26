@@ -3382,7 +3382,7 @@ class SystemBackupService:
                 else None
             )
             lock_context = (
-                history_write_lock(self.store.file_path, blocking=False, holder="restore")
+                history_write_lock(self.store.file_path, blocking=False)
                 if segmented_restore
                 else nullcontext()
             )

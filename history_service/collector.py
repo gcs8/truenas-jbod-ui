@@ -77,11 +77,7 @@ from history_service.domain import (
     utcnow,
 )
 from history_service.backup_scheduler.service import read_archive_status
-from history_service.migration_lock import (
-    HistoryWriteLockBusy,
-    WriteLockWaitBudget,
-    write_lock_wait_budget,
-)
+from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.storcli_unread import storcli_unread_text
 from history_service.store import (
@@ -198,10 +194,6 @@ SMART_METRICS_PARTIAL_REASON = "Some history SMART metric requests failed; metri
 # degraded, until one succeeds.
 INDEX_BUILD_RETRY_SECONDS = 60.0
 INDEX_BUILD_QUICK_RETRIES = 3
-# Bounded wait for transient lock holders (/healthz probes, readers) during a
-# collector pass; migration/restore/rotation still fail immediately.
-COLLECTOR_WRITE_LOCK_WAIT_SECONDS = 3.0
-COLLECTOR_PASS_WRITE_LOCK_BUDGET_SECONDS = 10.0
 INDEX_BUILD_SLOW_RETRY_SECONDS = 300.0
 INDEX_BUILD_DEGRADED_REASON = "History indexes could not be built yet; retrying before collecting."
 # Running out of disk space is not damage (#1093), whether the store's
@@ -414,20 +406,15 @@ class HistoryCollector:
         self.current_collection_stage_timings = []
         self._enter_failure_stage("pass_start")
         try:
-            budget = WriteLockWaitBudget(
-                COLLECTOR_WRITE_LOCK_WAIT_SECONDS,
-                min(COLLECTOR_PASS_WRITE_LOCK_BUDGET_SECONDS, max(1.0, float(self.settings.poll_interval_seconds))),
-                stop_event=self._index_build_stopping,
-                should_continue=lambda: not self._stopping.is_set(),
+            asyncio.run(
+                self._run_once_unlocked(
+                    force_fast=force_fast,
+                    force_slow=force_slow,
+                    include_due_intervals=include_due_intervals,
+                    cached_root_only=cached_root_only,
+                )
             )
-            with write_lock_wait_budget(budget):
-                asyncio.run(self._run_once_unlocked(
-                    force_fast=force_fast, force_slow=force_slow,
-                    include_due_intervals=include_due_intervals, cached_root_only=cached_root_only,
-                ))
         except Exception as exc:
-            if isinstance(exc, HistoryWriteLockBusy):
-                self._raise_if_stopping()
             self._attach_failure_context(exc)
             if is_database_corruption_error(exc):
                 self._pause_for_damage(exc)
@@ -579,7 +566,7 @@ class HistoryCollector:
             ]
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
-            await asyncio.to_thread(self._record_slot_changes, slot_records, observed_at)
+            self._record_slot_changes(slot_records, observed_at)
             reading.add_bays(slot_records)
             self._record_collection_stage(
                 "db.slot_state",
@@ -715,9 +702,7 @@ class HistoryCollector:
             if observation_updates:
                 metrics_started = time.perf_counter()
                 self._raise_if_stopping()
-                await asyncio.to_thread(
-                    self.store.insert_metric_samples, metric_samples, observation_updates=observation_updates
-                )
+                self.store.insert_metric_samples(metric_samples, observation_updates=observation_updates)
                 self._record_collection_stage(
                     "db.metrics",
                     time.perf_counter() - metrics_started,

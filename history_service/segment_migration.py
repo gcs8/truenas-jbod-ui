@@ -865,7 +865,7 @@ def migrate_segmented_history(
     key_id: str,
     apply: bool = False,
 ) -> dict[str, Any]:
-    with history_write_lock(source, blocking=False, holder="migration"):
+    with history_write_lock(source, blocking=False):
         return _migrate_segmented_history_locked(
             source=source,
             segments_directory=segments_directory,
@@ -1126,7 +1126,7 @@ def rollback_segmented_history(
     segments_directory: Path,
     apply: bool = False,
 ) -> dict[str, Any]:
-    with history_write_lock(source, blocking=False, holder="migration"):
+    with history_write_lock(source, blocking=False):
         return _rollback_segmented_history_locked(
             source=source,
             segments_directory=segments_directory,
@@ -1382,7 +1382,7 @@ def recover_pending_migration(
     segments_directory: Path,
     apply: bool = False,
 ) -> dict[str, Any]:
-    with history_write_lock(source, blocking=False, holder="migration"):
+    with history_write_lock(source, blocking=False):
         return _recover_pending_migration_locked(
             source=source,
             segments_directory=segments_directory,

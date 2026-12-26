@@ -201,7 +201,7 @@ class DamagedHistory:
 
         if store is not self.store:
             raise ValueError("History restore target changed.")
-        self.locks.enter_context(history_write_lock(self.main, blocking=False, holder="restore"))
+        self.locks.enter_context(history_write_lock(self.main, blocking=False))
         return nullcontext()
 
     def _aside(self, live: Path) -> Path:
