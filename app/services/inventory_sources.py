@@ -344,7 +344,8 @@ class InventorySourceCollectionMixin:
       and on the class ``_local_failure_sentence``;
     - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
       from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
-    - state, initialized by the host's constructor: ``_esxi_storcli_swapped``,
+    - state, initialized by the host's constructor: ``_core_api_inventory_tasks``,
+      ``_esxi_storcli_swapped``,
       ``_smp_counter_capability``, ``_smp_counter_checked_at``,
       ``_smp_counter_last_read``, ``_smp_counter_reads``,
       ``_smp_counter_silent_probes``; and reset here by
@@ -1680,6 +1681,9 @@ class InventorySourceCollectionMixin:
                 return await _drain_inventory_worker(worker)
 
         api_task = asyncio.create_task(load_api_data()) if api_enabled else None
+        if api_task is not None and self.system.truenas.platform == "core":
+            self._core_api_inventory_tasks.add(api_task)
+            api_task.add_done_callback(self._core_api_inventory_tasks.discard)
         ssh_task = asyncio.create_task(load_ssh_payload()) if self.system.ssh.enabled else None
         bmc_task = asyncio.create_task(load_bmc_inventory()) if bmc_enabled else None
 

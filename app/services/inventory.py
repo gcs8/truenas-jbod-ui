@@ -302,6 +302,7 @@ from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_hos
 from app.services.tls_context import TlsLeafChanged, certificate_verification_failure_reason  # noqa: F401
 from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
+    INVENTORY_DEADLINE_MULTIPLIER,
     LocalServiceError,
     TrueNASAPIBusyError,  # noqa: F401
     TrueNASAPIError,
@@ -322,6 +323,7 @@ from websockets.exceptions import ConnectionClosed
 # degrade one shelf to that path instead of failing every slot in it.
 # `TimeoutError` in particular is not a `TrueNASAPIError`.
 SMART_BATCH_TRANSPORT_ERRORS = (TrueNASAPIError, TimeoutError, OSError, ConnectionClosed)
+_CORE_TEXT_ENRICHMENT_TIMED_OUT = object()
 
 SmartCacheKey = tuple[str, str, str, int, tuple[str, ...], tuple[str, str]]
 SmartCacheGenerationToken = tuple[int, int, int]
@@ -1973,6 +1975,15 @@ class InventoryService(
         self._smart_operation_limit = max(1, self.settings.app.smart_batch_max_concurrency)
         self._smart_operation_semaphore = asyncio.Semaphore(self._smart_operation_limit)
         self._core_grid_reservation_lock = asyncio.Lock()
+        # CORE background reads run no wider than the appliance's request slots:
+        # the time a read waits for a slot counts against its own time limit.
+        self._smart_background_semaphore = (
+            asyncio.Semaphore(max(1, min(self._smart_operation_limit, role_max_concurrent_calls(system.truenas))))
+            if system.truenas.platform == "core" else None
+        )
+        self._core_api_inventory_tasks: set[asyncio.Task[Any]] = set()
+        # Bays with a failed disk.smartctl call since the last summary line.
+        self._smart_failed_bays: set[tuple] = set()
         self._source_bundle: InventorySourceBundle | None = None
         self._failed_discovery: FailedDiscovery | None = None
         self._source_bundle_generation = 0
@@ -5700,6 +5711,7 @@ class InventoryService(
         def _cleanup(completed: asyncio.Task[None], *, key: SmartCacheKey = cache_key) -> None:
             if self._smart_refresh_tasks.get(key) is completed:
                 self._smart_refresh_tasks.pop(key, None)
+            self._log_failed_smart_bays()
             if completed.cancelled():
                 return
             exc = completed.exception()
@@ -5707,6 +5719,25 @@ class InventoryService(
                 log_failure(logger, "Background SMART refresh", exc)
 
         task.add_done_callback(_cleanup)
+
+    async def _wait_for_core_inventory_read(self, deadline: float) -> None:
+        while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+            running = [t for t in (*self._core_api_inventory_tasks, *self._snapshot_refresh_tasks.values()) if not t.done()]
+            if self._source_bundle_refresh_task is not None and not self._source_bundle_refresh_task.done():
+                running.append(self._source_bundle_refresh_task)
+            if not running:
+                break
+            if (await asyncio.wait(running, timeout=remaining))[1]:
+                return
+        if isinstance(self.truenas_client, TrueNASWebsocketClient) and (
+            cooldown := self.truenas_client.call_limiter.cooldown_remaining()
+        ) > 0 and (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+            await asyncio.sleep(min(cooldown, remaining))
+
+    def _smart_background_refresh_needed(self, key: SmartCacheKey, token: SmartCacheGenerationToken) -> bool:
+        return self._smart_request_is_current(key, token) and not (
+            key in self._smart_cache and utcnow() < self._smart_cache_until.get(key, datetime.min.replace(tzinfo=timezone.utc))
+        )
 
     async def _background_refresh_smart_summary(
         self,
@@ -5716,6 +5747,19 @@ class InventoryService(
     ) -> None:
         token = _smart_detail_batch.set(None)
         try:
+            if (semaphore := self._smart_background_semaphore) is not None:
+                deadline = asyncio.get_running_loop().time() + INVENTORY_DEADLINE_MULTIPLIER * self._smart_call_timeout_seconds()
+                await self._wait_for_core_inventory_read(deadline)
+                if not self._smart_background_refresh_needed(cache_key, generation_token):
+                    return
+                async with semaphore:
+                    if not self._smart_background_refresh_needed(cache_key, generation_token):
+                        return
+                    await self._wait_for_core_inventory_read(deadline)
+                    await self._get_slot_smart_summary_for_slot_view(
+                        slot_view, allow_stale_cache=False, expected_generation=generation_token,
+                    )
+                return
             await self._get_slot_smart_summary_for_slot_view(
                 slot_view,
                 allow_stale_cache=False,
@@ -5725,6 +5769,15 @@ class InventoryService(
             log_failure(logger, "Background SMART refresh", exc, level=logging.ERROR)
         finally:
             _smart_detail_batch.reset(token)
+
+    def _log_failed_smart_bays(self) -> None:
+        """One line when the last SMART read of a round has ended: which system, how many disks."""
+        if self._smart_failed_bays and not self._smart_load_tasks and not self._smart_refresh_tasks:
+            logger.warning(
+                "Disks with a failed disk.smartctl call: %d (system=%s).",
+                len(self._smart_failed_bays), log_identifier(self.system.id),
+            )
+            self._smart_failed_bays.clear()
 
     async def _apply_and_persist_snapshot_slot_details(self, slots: list[SlotView]) -> None:
         store = self.slot_detail_store
@@ -7318,6 +7371,7 @@ class InventoryService(
     ) -> None:
         if self._smart_load_tasks.get(cache_key) is completed:
             self._smart_load_tasks.pop(cache_key, None)
+        self._log_failed_smart_bays()
         self._smart_load_batches.pop(completed, None)
         if completed.cancelled():
             return
@@ -7378,7 +7432,7 @@ class InventoryService(
         generation_token: SmartCacheGenerationToken,
         allow_stale_cache: bool,
         detail_batch: SmartDetailBatch | None = None,
-        core_payloads: tuple[str, str | None] | None = None,
+        core_payloads: tuple[str, Any] | None = None,
     ) -> SmartSummaryView:
         # Single-slot/background loaders also keep disk operations off the loop.
         batch = detail_batch or SmartDetailBatch(self.slot_detail_store)
@@ -7540,7 +7594,8 @@ class InventoryService(
                     else:
                         payload = await self._fetch_disk_smartctl_bounded(candidate, ["-a", "-j"])
             except TrueNASAPIError as exc:
-                log_failure(logger, "SMART API collection", exc)
+                self._smart_failed_bays.add(cache_key[:4])
+                log_failure(logger, "SMART API collection", exc, identifiers={"system": self.system.id})
                 last_error = public_smart_failure_message(exc)
                 reason = smart_failure_reason(exc)
                 continue
@@ -7554,7 +7609,9 @@ class InventoryService(
 
         if api_summary is not None:
             transport, groups = self._smart_enrichment_plan(api_summary, slot_view, candidates)
-            if api_candidate and "smartctl-text" in groups:
+            if api_candidate and "smartctl-text" in groups and not (
+                core_payloads is not None and core_payloads[1] is _CORE_TEXT_ENRICHMENT_TIMED_OUT
+            ):
                 try:
                     with perf_stage("smart.api.fetch_text_enrichment", candidate=api_candidate):
                         if core_payloads is not None and core_payloads[1] is not None:
@@ -7563,7 +7620,8 @@ class InventoryService(
                             enrichment_payload = await self._fetch_disk_smartctl_bounded(api_candidate, ["-x"])
                 except TrueNASAPIError as exc:
                     # The JSON summary stands; only its enrichment is missing.
-                    log_failure(logger, "SMART API enrichment", exc)
+                    self._smart_failed_bays.add(cache_key[:4])
+                    log_failure(logger, "SMART API enrichment", exc, identifiers={"system": self.system.id})
                 else:
                     api_summary = self._merge_missing_smart_fields(
                         api_summary,
@@ -7696,6 +7754,7 @@ class InventoryService(
                             for item, payload in zip(selected, json_payloads):
                                 slot, candidates, future = item
                                 if isinstance(payload, BaseException):
+                                    self._smart_failed_bays.add(self._smart_cache_key(slot)[:4])
                                     # One disk's failure is one slot's fallback.
                                     # Discarding the batch here sent every slot
                                     # back through the per-slot path, so a shelf
@@ -7724,6 +7783,19 @@ class InventoryService(
                                 else:
                                     for item, text in zip(text_selected, text_payloads):
                                         if isinstance(text, BaseException):
+                                            self._smart_failed_bays.add(self._smart_cache_key(item[0])[:4])
+                                            if isinstance(text, TimeoutError):
+                                                timeout = self._smart_call_timeout_seconds()
+                                                log_failure(
+                                                    logger, "SMART API enrichment",
+                                                    LocalServiceError(
+                                                        f"SMART lookup for {_public_device_path(item[1][0])} timed out "
+                                                        f"after {timeout:g}s; the disk did not answer.",
+                                                        category="timeout", method="disk.smartctl",
+                                                    ),
+                                                    identifiers={"system": self.system.id},
+                                                )
+                                                payloads[item[2]] = (payloads[item[2]][0], _CORE_TEXT_ENRICHMENT_TIMED_OUT)
                                             # The JSON half of this slot stands;
                                             # only its enrichment is missing.
                                             continue

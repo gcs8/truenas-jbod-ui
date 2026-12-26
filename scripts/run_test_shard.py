@@ -350,6 +350,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_shared_folder_coordination",
         "test_shared_refreshes",
         "test_slot_detail_store",
+        "test_smart_background_queue",
         "test_smart_grid_io",
         "test_smart_health_words",
         "test_smart_json_shapes",
