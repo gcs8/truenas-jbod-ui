@@ -1,21 +1,23 @@
 # Release wrap: v0.24.9
 
-Prepared: December 25, 2026 (draft)
+Prepared: December 26, 2026
 
 Release mode: full
 Previous release tag: `v0.24.8`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-Status: **Draft release preparation only.** Prepared on branch `release/v0.24.9-prep` from `main` at `bb88b70a1f858987e93699fde7589ba809754ced`. The version bump and the changelog collection are part of this freeze. Public demo rebuild, screenshots, QA host runs, tag, GHCR publication, and production deployment have not run yet.
+**Do not tag from this page.** The maintainer has not decided yet about the tag, the publication or the rollout.
 
-Changelog coverage: pass (31 PRs)
+Source freeze: `f6a98ba77184da806f291d7a0122a61ca87dba7f` on `main`. [#2127](https://github.com/gcs8/truenas-jbod-ui/pull/2127) set the version and collected the changelog. Two changes followed it: [#2132](https://github.com/gcs8/truenas-jbod-ui/pull/2132) (the History store loads on Windows again, found by the Windows gate) and [#2133](https://github.com/gcs8/truenas-jbod-ui/pull/2133) (Dark Reader). All gates below ran on that final commit. Its tree equals the reviewed head of #2133. The artifact PR after it changes only the changelog, docs, wiki, pictures and the demo, all outside the Docker build context. The image ID below belongs to a local QA build and is not a registry digest. Rerun coverage and the strict pre-tag check on the merged artifact commit before tagging.
 
-On `main` at `bb88b70a1f858987e93699fde7589ba809754ced`, 33 PRs have merged since tag `v0.24.8` (`f2078c3650e14d1ecfbaf2df403c982a9a9d612e`): 31 PRs with changelog fragments, 1 CI PR labelled `no-changelog` (#2118), and 1 v0.24.8 publication closeout PR labelled `no-changelog` (#2111). `check_release_changelog_coverage.py` passed against the `## v0.24.9 - 2026-12-26` section.
+Changelog coverage: pass (32 PRs)
 
-## Scope (32 v0.24.9 changes)
+36 PRs have merged since tag `v0.24.8`: 32 with changelog entries and four labelled `no-changelog` (#2111, #2118, #2127, #2132).
 
-All 32 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog`, which recorded v0.24.8 publication and production update):
+## Scope (34 changes)
+
+All 34 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog`, which recorded v0.24.8 publication and production update):
 
 - **Security:** #2110 (reliable `Remove disk serial numbers` scrubbing in debug bundles).
 - **Features and settings:** #1932 (`UI_READ_ONLY` display mode, `ADMIN_CONFIG_SOURCE=managed`, plain refused-save and proxy errors), #2119 (Admin keeps running by default with `ADMIN_AUTO_STOP_SECONDS=0`, turning certificate pinning off, unsaved-system SSH trust isolation, container-name restore checks, `confirm_unpaused=true`), #2117 (consistent `.env` parsing across services, shared API error shape `ok`/`detail`/`request_id`, `.env.example` cache defaults, backup job `PATH_*` Compose forwarding, `ADMIN_PUBLIC_ORIGIN` link), #2116 (`APP_SSH_CONNECT_WAIT_SECONDS`, safe shared-host SSH reads, clearer SMART and SCALE setup errors, loopback-only Python tests and privacy check).
@@ -24,11 +26,18 @@ All 32 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 - **History and SMART health:** #2086 (count SMART `FAILED!` and SAS failure predictions as failed disks, `no clear result` label), #2069 (remember failed disks across unread bays and History restarts, `Failed disks` line on History page), #2083 (segmented History newest-row ordering and slow/busy multi-enclosure exports), #2120 (due-reading cadence, 30 s startup lock wait, SQLite <3.43 FULL backups, restart-resilient segmented cleanup deadline, Admin History degraded detail), #2125 (3 s write-lock wait for health checks during collection).
 - **Platforms, inventory, and Storage Fabric:** #2079 (TrueNAS busy-slot leak fix and shared concurrent refreshes), #2126 (TrueNAS CORE background SMART waits for running inventory read, no immediate retry of timed-out detail calls), #2089 (QuantaStor partial API handling, unread HA node warnings, owning-node SMART for saved views), #2030 (Proxmox parallel node reads and offline node skipping), #2085 (BMC unread bays as `Unknown`, BMC disk totals, Supermicro BMC web sign-out), #2115 (ESXi BMC bay placement, manual-bay RAID SMART, `esxi-packages` host prep isolation/timeouts, missing StorCLI reporting), #2094 (saved-view isolation, no cached busy SMART answers, no green "No disks" on unreadable hosts), #2090 (Storage Fabric PHY counters, CORE kernel event severity, disk-scoped Fault Evidence, kernel HBA target numbers, second BMC controller), #2091 (Topology fault/path/expander checks, `STORAGE DATA LOADED` chip and red critical count).
 - **Admin, setup, scripts, and QA/CI:** #2081 (Admin per-system drive/shelf/layout/secret isolation and System ID copy), #2084 (**Check setup** preflight checks, partial setup rollback on Linux/QuantaStor, SCALE 23.10 keyless account setup), #2080 (`update_immutable_deployment.py` rollback recovery and `prepare_nonroot_bind_mounts.py` `0640` SSH modes and interrupt rollback), #2112 (screen-reader labels and CI browser leg speedup), #2113 (read-only live UI crawler and route-class validation), #2118 (`no-changelog`: Windows portable test list check, PR type labels, coverage floor).
+- **After the freeze PR:** #2132 (History store loads on Windows, CI check hides what Windows lacks, `no-changelog`), #2133 (Dark Reader no longer recolours the dark pages; browser-drawn parts of the main page are dark).
 
-## Open points and known problems
+## Open points
 
-- **No release gates or hardware checks have run on the final commit yet.** Nothing in v0.24.9 is claimed as tested on real hardware.
-- **User-facing open issues on GitHub** (verified not closed by the 32 PRs above):
+- **Nothing was tried by hand on real hardware.** Nobody pressed a locate light, pinned a certificate, pulled a failed disk or ran an account check on a real system. The restored stack only read. It read TrueNAS CORE, TrueNAS SCALE, one Linux server, UniFi UNVR and UNVR Pro, QuantaStor through its API, and one ESXi host without StorCLI. It did not read ESXi with StorCLI, any BMC or Proxmox.
+- **Lost History and interrupted restores** were played in real containers with made-up data, not with real data: update from v0.24.8 and back, 23 kills during a restore with the config folder mounted, a single mounted `config.yaml`, and a settings folder that Admin can only read. A power cut and network shares were not tried.
+- **QuantaStor can show `QuantaStor API: partial` after the update.** On the QA system `haGroupEnum` is refused. v0.24.8 only wrote that to its log. The bays are complete and History goes on, as the wiki says.
+- **ESXi without StorCLI now counts 0 disks** instead of 2. v0.24.8 counted bays it had not read. Both bays stay visible as unknown.
+- **The time of a full History pass swings a lot** with these systems: 207 s and 295 s in two runs of v0.24.9, 270 s in v0.24.8, with a limit of 300 s. Compare it after the update.
+- **The restored stack left four places out of History,** exactly as v0.24.8 did: both bay groups of the ESXi host (no StorCLI), UNVR and UNVR Pro. The production installation records both UNVRs.
+- **#2132 widened a test tool, not a product promise:** TNJ runs in Linux containers. The Windows run covers the portable tests only.
+- **User-facing open issues on GitHub** (verified not closed by the changes above):
   - Debug bundle scrubbing edge cases remaining after #2110 ([#2121](https://github.com/gcs8/truenas-jbod-ui/issues/2121)).
   - Interrupted segmented-History restore still requires a server command rather than an Admin button ([#2106](https://github.com/gcs8/truenas-jbod-ui/issues/2106)).
   - A file mounted on its own, such as `config.yaml`, still cannot be replaced by a restore; Admin refuses and names it (#2131) ([#2107](https://github.com/gcs8/truenas-jbod-ui/issues/2107)).
@@ -48,31 +57,50 @@ All 32 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | Draft prep only on `release/v0.24.9-prep` from `main` `bb88b70a1f858987e93699fde7589ba809754ced`. The freeze PR #2127 carries the version bump and the collected changelog; its final checks and merge are pending. | Blocked | |
-| Python unit and syntax gates | yes | Pending final freeze commit CI run on Python 3.12 and 3.14, CodeQL, and Windows QA portable test run. | Blocked | |
-| JavaScript syntax gates | yes | Pending final freeze commit CI run for JS syntax, npm lock, Node unit tests, and topology mutation suites. | Blocked | |
-| Docker build and health gates | yes | Pending final freeze commit candidate image build on Linux QA, OCI revision verification, package minimums, and container/upgrade smokes. | Blocked | |
-| Optional-sidecar runtime matrix | yes | Pending final freeze commit hosted fixture workflow and exact-image Linux QA eight-variant Compose matrix. | Blocked | |
-| Full Playwright/browser gates | yes | Pending final freeze commit CI fixture/Admin browser specs and full UI coverage crawl beside v0.24.8 with independent tile review. | Blocked | |
-| Feature-specific live API/UI gates | yes | Pending restored live-read-only Linux QA stack checks across configured systems and v0.24.9 user-facing behaviours. | Blocked | |
-| Local release perf harnesses | yes | Pending final freeze commit candidate image app and History perf harness runs (three iterations each). | Blocked | |
-| Linux QA restore gate | yes | Pending separate default `tar.zst` and explicit `7z` encrypted FULL restore receipts and live-read-only restore on Linux QA. | Blocked | |
-| Restored Linux QA perf harnesses | yes | Pending restored Linux QA app and History perf harness runs after live History collection settles. | Blocked | |
-| Snapshot/export/offline artifact gate | yes | Pending Auto and forced ZIP snapshot export estimate/download verification and offline Chromium smoke on restored Linux QA. | Blocked | |
-| Docs/wiki/public-demo gate | yes | Pending final freeze commit demo rebuild, pinned Linux screenshot capture, pixel review (`PASS`), privacy scan, and `validate_release_wrap.py 0.24.9 --public-demo-only`. | Blocked | |
+| Scope and branch | yes | [Freeze #2127](https://github.com/gcs8/truenas-jbod-ui/pull/2127) set the application and three npm version fields to 0.24.9 and collected all changelog fragments. The entry of #2133, which came later, was collected with this page. Only `changelog.d/README.md` is left. Coverage as above. See [release notes](RELEASE_NOTES_0.24.9.md). | Pass | |
+| Python unit and syntax gates | yes | On the final commit, [CI Preflight](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51930729804) ran 8,327 tests on Python 3.12 and again on 3.14, OK with two skips each, with compileall, Ruff and diff hygiene. [CodeQL](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51930729813) passed. Windows QA ran all 72 portable modules: 1,563 tests, OK, 35 skipped. `dev_check.py --full` was not run as one command; its source gates ran as these CI jobs. | Pass | |
+| JavaScript syntax gates | yes | The same CI run passed syntax and npm lock. Node ran 2,793 tests: 2,785 passed, 0 failed, 8 skipped. All five topology mutation jobs passed. | Pass | |
+| Docker build and health gates | yes | Linux QA built `sha256:14804d075554c59320aef89c60ce39bff36d4f6f9376938cd401410dbc5424e4` from the final commit with that full OCI revision. It runs as 10001:10001, answered `/livez` (0.24.9) and `/healthz` with HTTP 200 and `ok` without a network, and met all eight package minimums. The exact-image Compose smoke passed, and so did both CI upgrade smokes and the container smoke. | Pass | |
+| Optional-sidecar runtime matrix | yes | On that image and in the [hosted fixture run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/51928545021) on the identical tree: eight variants, five alias and five mapping cycles, one Admin setup, one disabled scheduler check, one backup cycle and two journal reads. Removal was verified. | Pass | |
+| Full Playwright/browser gates | yes | CI passed 711 fixture specs and 19 Admin specs. The offline browser specs passed in every restore, the live read-only specs in the live one. A crawl of the synthetic fixtures captured 552 pictures per version (138 states of 15 targets, 390 to 3840 pixels wide) and reported no unexplained error, v0.24.8 reported six. The pictures of both versions were compared pixel by pixel, and every kind of difference has a named cause. It ran in batches on a shared remote browser, because longer sessions were cut off. | Pass | |
+| Feature-specific live API/UI gates | yes | The restored live-read-only stack answered HTTP 200 for inventory, enclosures, storage views and Storage Fabric of eight systems, one of them a demo layout without a connection, and for the History and Admin health and status reads. Differences from v0.24.8 are the two under Open points. SSH of UNVR, UNVR Pro, QuantaStor and ESXi is marked as failed, as with v0.24.8: at least one command failed, not the connection. All 11 shelves print the numbers of their layout. No light notice appeared without pressing a light. Inventory used gzip and answered 304 on a conditional read. | Pass | |
+| Local release perf harnesses | yes | On the QA image with an invented source: nine app and four History workflows, three iterations each. The hosted fixture run passed both as well. | Pass | |
+| Linux QA restore gate | yes | Two separate restores without outside network, each from a fresh encrypted FULL exported by the candidate: default `tar.zst` and explicit `7z`, both from version 0.24.9 with all ten groups, eight systems, 141,461 events and 5,169,755 readings, equal to the source. Both passed inspection, import, count reconciliation, restart, edit cleanup, health and browser checks. A live-read-only restore of an older `7z` from 0.22.2 passed the same and a full History pass. See [Restores and deviations](#restores-and-deviations). | Pass | |
+| Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v0248). | Pass | |
+| Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
+| Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.8 to the wiki, the changelog and the release notes. Demo rebuilt from the final commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.9 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Pending release tag `v0.24.9`, GitHub release publication, `Publish GHCR Image` run, and digest readback for `v0.24.9`, `0.24.9`, and `latest`. | Blocked | |
-| Deployment refresh/sniff tests | yes | Pending QA canary update, pre-update encrypted FULL rollback backup, production update, health/count readback, and rollback receipt. | Blocked | |
-| Post-release reopen | yes | Pending post-publish closeout PR updating first-install version pins (`v0.24.8` to `v0.24.9`), recording deployment evidence, and reopening development on `main`. | Blocked | |
+| GHCR publish verification | yes | Follows the tag: digest, source revision, package versions, and the version tags and `latest` on the same digest. | Blocked | |
+| Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
+| Post-release reopen | yes | Follows the deployments. | Blocked | |
 
 ## Version
 
-v0.24.9 is planned as a patch release. No merged change carries `breaking`, the History SQLite schema version is unchanged from v0.24.8, and the design roadmap reserves `0.25` for the MCP server and the SSH key library. Note for owner confirmation before freeze: #1932 adds `UI_READ_ONLY` and `ADMIN_CONFIG_SOURCE` (both opt-in) and #2119 changes the Compose default of `ADMIN_AUTO_STOP_SECONDS` from `3600` to `0` (`feat` commits); confirm `0.24.9` rather than `0.25.0`.
+v0.24.9 is a patch release. No change carries `breaking`, the History database schema is unchanged, and there are no new endpoints that need a setting and no down-migrations. The two new settings of #1932 are off by default. #2119 changes a default in the Compose files, which the upgrade notes put near the top. The design documents reserve 0.25 for the MCP server and the SSH key library.
 
-## Planned deviations (same as v0.24.8)
+## Timing against v0.24.8
 
-- **No running Windows installation for fresh FULL exports:** the checklist asks for fresh exports from a running Windows Docker stack. As accepted for v0.24.8, Linux QA restores the retained complete FULL without network access and exports fresh `tar.zst` and `7z` archives through the candidate Admin API unless the owner asks for another source.
-- **`dev_check.py --full` split:** POSIX source gates run as the exact-head CI jobs rather than one local command; Windows portable tests run as QA gate 5 on the Windows QA machine.
-- **Merged PR list limit:** the checklist command `gh pr list --limit 1000` truncates the oldest merged PRs (over 1,050 merged PRs now); release tooling uses `--limit 3000`.
-- **No large-database migration rehearsal:** the History database schema version is unchanged from v0.24.8.
-- **No manual hardware writes during automated QA:** locate lights, certificate pinning, and account setup writes on real appliances are not exercised by read-only QA restores; any manual hardware verification must be recorded explicitly before claiming it.
+Average of three, on the same restored data with real systems. These systems also served the production installation at the same time.
+
+| Measurement | v0.24.8 | v0.24.9 |
+| --- | ---: | ---: |
+| Full History pass over all systems (one pass) | 270 s | 207 s |
+| Forced refresh of a TrueNAS CORE system | 24.3 s | 25.6 s |
+| Inventory from the cache | 17 ms | 10 ms |
+| Storage views from the cache | 136 ms | 126 ms |
+| Main health | 15 ms | 17 ms |
+| Export estimate, whole workflow | 175 ms | 298 ms |
+| History health | 7 ms | 11 ms |
+| History page | 18 ms | 21 ms |
+
+The slow values swing between runs. In the first round, on `16626706`, the pass took 295 s and the forced refresh 40.8 s. So these numbers show neither a gain nor a loss there.
+
+## Restores and deviations
+
+- The checklist asks for exports from a running Windows installation. There is none. The candidate restored the complete retained FULL (0.24.0-rc.5) without a network and exported it twice through its own Admin. The two required restores used these files. Ryoko (maintainer agent) accepted this, as for v0.24.8.
+- The first round of the gates ran on `16626706`. The Linux gates passed there, the Windows gate failed (#2132). Its results are not used here.
+- The QA scripts are those of v0.24.8 with new version, commit and image constants. The workaround for empty files in `7z` exports (#2103) is gone, because #2114 fixed it.
+- The older archive has no runtime overrides or SAS Fabric aliases. Existing host keys were used and no new one was learned.
+- No migration rehearsal with a database larger than production ran. The schema is unchanged.
+- All temporary containers, networks, volumes, images and exports are gone. Containers, networks, volumes and folders on the QA host match the list from before the round.
+- The checklist's `gh pr list --limit 1000` no longer returns every merged pull request. A limit of 3,000 was used.

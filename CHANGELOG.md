@@ -322,6 +322,9 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   into the container on its own. Admin now refuses such a restore before anything
   changes, names the path and says what to mount instead. Before, it answered with
   a server error, and a restore that was cut off could leave History closed (#2131).
+- Stopped the Dark Reader browser extension from recolouring the main, admin,
+  history and setup builder pages, which are already dark. Scrollbars,
+  checkboxes and dropdown lists on the main pages are now dark too (#2133).
 
 ### Performance
 
