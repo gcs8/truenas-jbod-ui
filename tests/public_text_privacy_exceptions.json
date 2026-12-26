@@ -131,13 +131,10 @@
   "docs/archive/STORAGE_VIEW_CONFIG_SKETCH.md": {
     "findings": {
       "internal_hostname": {
-        "sha256:8651e716e2e5a1e65984c718ab296b6f5935b082238f1a72d0dbc06f7ad3a822": 2
+        "sha256:1b53769bf3c8cd4abfb0c593c930f8f13331a54cc08a54f244c11e6df5366666": 1
       },
       "realistic_serial_example": {
         "sha256:356dd221e9c2c1faeb0eb97650e64276050ac2d3aa9c5f8e4ecc409b25654b3f": 4
-      },
-      "rfc1918_ipv4": {
-        "sha256:8af795bbd88a16011c8719477bf18ba19888f88653ffe91ee32c7a99f74d892d": 2
       },
       "sas_wwn_identifier": {
         "sha256:cb9686da5437270fe6ffc47d73e8ddf548b90c875c0b449dc079efdfde935a6b": 1
@@ -165,9 +162,6 @@
     "findings": {
       "private_posix_host_path": {
         "sha256:589860de91990ee77f5b6b71462509db391c54ba74a5fa094b4e03358525ed28": 1
-      },
-      "rfc1918_ipv4": {
-        "sha256:d068e92614c805add869337565ef8f225248552c088640baaa2ab0b427742b70": 2
       }
     },
     "reason": "Reviewed public documentation example; exact detector counts are pinned."
@@ -176,9 +170,6 @@
     "findings": {
       "compact_lab_host_id": {
         "sha256:6827e135b9d9d07835934f36afdda7ca4f9f8c6d83d0671f8783d2319e9dc21e": 2
-      },
-      "rfc1918_ipv4": {
-        "sha256:86222564ab45953d14259e5136d4af5b7b722ee0fd3a3e241a977af973dd1a9f": 1
       }
     },
     "reason": "Reviewed public documentation example; exact detector counts are pinned."
@@ -573,9 +564,6 @@
       "local_windows_drive_path": {
         "sha256:cc38cad3af63afc3d125e0ffaa7e5f98e1f19839eb0d4669391c59477c977ef7": 41
       },
-      "rfc1918_ipv4": {
-        "sha256:d5363628e881b66d6825605a543b014632618b3b9bd14cc2cc8bac61f17222ec": 10
-      },
       "sas_wwn_identifier": {
         "sha256:c790276575cf23a90f09f3966dd6e0335e6055639bddf320350cd7d79b35dcbc": 2
       }
@@ -618,9 +606,6 @@
     "findings": {
       "compact_lab_host_id": {
         "sha256:98e2036972c8a7b8aab309e0340808b7499a8815247f266cfb61b170f421a2c6": 1
-      },
-      "rfc1918_ipv4": {
-        "sha256:b24a5590a87e1464303bbeeb4f749247b8aa5db2c7d8d60693e27c1a2a23b706": 5
       }
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
@@ -650,7 +635,7 @@
         "sha256:2c4bad5b735e2092c0fe4941ec6ec0cce684ba68e202180166d25e5fec72f9fe": 3
       },
       "rfc1918_ipv4": {
-        "sha256:1dcbec214c335287b7d5381f812ca247487d70cc969bb1741a9864f840387d35": 108
+        "sha256:4e5d13198808c89de34810338c67361d705f1022d616938bd96f756a956a0609": 96
       },
       "sas_wwn_identifier": {
         "sha256:a075025e8dbfe239ee4d7adb2bb9c5a8383a1fbdfe3db407ef4978e19b48f7cf": 161
@@ -660,9 +645,6 @@
   },
   "tests/test_inventory_helpers.py": {
     "findings": {
-      "rfc1918_ipv4": {
-        "sha256:43428151b4155ec6f6079a469dbd49c9639edd5857e6d2bf6f0f92d96493e760": 9
-      },
       "sas_wwn_identifier": {
         "sha256:0268acd59f7e425424cab814a803e57683f6e3d7a14c31c2de11431171914705": 62
       }
@@ -723,14 +705,6 @@
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
   },
-  "tests/test_quantastor_api.py": {
-    "findings": {
-      "rfc1918_ipv4": {
-        "sha256:dededa22d6e593f0768490b5740c55e59d3d2a4a64c740b491398accae896238": 1
-      }
-    },
-    "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
-  },
   "tests/test_release_changelog_coverage.py": {
     "findings": {
       "sas_wwn_identifier": {
@@ -771,9 +745,6 @@
       "compact_lab_host_id": {
         "sha256:fa6401a9ffe2e315c3b60f36a6453ab8a4bd4e5a8bf44e8974813bd43a5ff9c1": 1
       },
-      "rfc1918_ipv4": {
-        "sha256:6cb8593861b5a374425ec6c3b1fd75ccb83715cba8df9695ac9bcfa8396bae02": 6
-      },
       "sas_wwn_identifier": {
         "sha256:7bbd27ec206bdda268a36863d2f4515fe610edac1efb8478d009e31b34b261f0": 4
       }
@@ -788,14 +759,6 @@
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
   },
-  "tests/test_ssh_probe.py": {
-    "findings": {
-      "rfc1918_ipv4": {
-        "sha256:0dcec5eabe26c04c47b36ef831a1343a773b69481576468fdb8773c948cb5181": 4
-      }
-    },
-    "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
-  },
   "tests/test_system_backup.py": {
     "findings": {
       "internal_hostname": {
@@ -803,9 +766,6 @@
       },
       "local_windows_drive_path": {
         "sha256:72d1da1cfc961bc4d5ff3e9f983bd667555607f98a33e14e6e771a4445ccc49f": 4
-      },
-      "rfc1918_ipv4": {
-        "sha256:11c701a784d32ac22922225b968a0c79c4ace0c77fe68c4679e1ea8b17048e12": 25
       }
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
@@ -814,17 +774,6 @@
     "findings": {
       "internal_hostname": {
         "sha256:ac144a266844fa7886b77d77fd97b3f6c9fe31554d3b45e0d98c8c966b9012a9": 26
-      },
-      "rfc1918_ipv4": {
-        "sha256:1813f298dc7fefe34f88cd24b72c2468fe9a50456db28ceae1e60761363122ca": 6
-      }
-    },
-    "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
-  },
-  "tests/test_truenas_ws.py": {
-    "findings": {
-      "rfc1918_ipv4": {
-        "sha256:dededa22d6e593f0768490b5740c55e59d3d2a4a64c740b491398accae896238": 1
       }
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."

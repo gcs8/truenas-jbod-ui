@@ -454,7 +454,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="unvr.gcs8.io",
+                host="unvr.example.test",
                 user="root",
                 key_path="",
                 password="secret-pass",
@@ -466,7 +466,7 @@ class SSHProbeTests(unittest.TestCase):
 
         self.assertIs(client, ssh_client)
         ssh_client.connect.assert_called_once_with(
-            hostname="unvr.gcs8.io",
+            hostname="unvr.example.test",
             port=22,
             username="root",
             key_filename=None,
@@ -493,7 +493,7 @@ class SSHProbeTests(unittest.TestCase):
             probe = SSHProbe(
                 SSHConfig(
                     enabled=True,
-                    host="unvr.gcs8.io",
+                    host="unvr.example.test",
                     user="root",
                     key_path="",
                     password="secret-pass",
@@ -586,7 +586,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 key_path="",
                 password="secret-pass",
@@ -617,7 +617,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 password="secret-pass",
                 strict_host_key_checking=False,
@@ -676,7 +676,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 password="secret-pass",
                 strict_host_key_checking=False,
@@ -994,7 +994,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 password="secret-pass",
                 strict_host_key_checking=False,

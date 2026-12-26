@@ -162,7 +162,7 @@ test("Codex P2 1: the crawler gives every state its target's scope, and a live t
   for (const call of begins) assert.match(call, /bind: this\.bindFor\(target\)/, call);
   const { Crawler } = req("qa/ui-crawl/crawler");
   const bindFor = Crawler.prototype.bindFor;
-  assert.deepEqual(bindFor.call({ fixtureMode: false, writeSystem: null }, { system: "sys-a", url: `${ORIGIN}/?system_id=sys-a&enclosure_id=enc-1` }), { system_id: "sys-a", enclosure_id: "enc-1", storage_view_id: null });
+  assert.deepEqual(bindFor.call({ fixtureMode: false }, { system: "sys-a", url: `${ORIGIN}/?system_id=sys-a&enclosure_id=enc-1` }), { system_id: "sys-a", enclosure_id: "enc-1", storage_view_id: null });
 });
 
 test("Codex P2 1: the CI fixture has a long SMART prefetch delay page and crawls every selecting state on it", () => {
