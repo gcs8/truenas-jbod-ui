@@ -350,7 +350,7 @@ test("r9: the crawler gives each state the reach of its target's scope kind and 
   assert.equal(scopeFor.call({}, { page: "fabric", url: `${UI}/sas-fabric?storage_view_id=view-a` }), "enclosure");
   assert.equal(scopeFor.call({}, { page: "admin", url: `${ADMIN}/` }), "page");
   const bindFor = Crawler.prototype.bindFor;
-  assert.deepEqual(bindFor.call({ fixtureMode: false, writeSystem: null }, { system: "sys-a", url: `${UI}/?system_id=sys-a&storage_view_id=view-a` }),
+  assert.deepEqual(bindFor.call({ fixtureMode: false }, { system: "sys-a", url: `${UI}/?system_id=sys-a&storage_view_id=view-a` }),
     { system_id: "sys-a", enclosure_id: null, storage_view_id: "view-a", optional: ["enclosure_id"] });
 });
 
@@ -367,7 +367,7 @@ test("r9: the CI fixture serves a storage view's heat-map history and crawls a t
   assert.equal(withWrites.some((id) => ["main.rename.save", "main.mapping.notes", "main.led"].includes(id)), false, "the view-first fixture target runs read states only");
   const spec = fs.readFileSync(path.join(root, "qa/ui-coverage.spec.js"), "utf8");
   assert.match(spec, /read GET \/api\/storage-views\/\{view_id\}\/history/);
-  assert.match(spec, /Crawler\.prototype\.bindFor\.call\(\{ fixtureMode: false, writeSystem: null \}, target\)/, "the browser test binds the view target with the live bindFor");
+  assert.match(spec, /Crawler\.prototype\.bindFor\.call\(\{ fixtureMode: false \}, target\)/, "the browser test binds the view target with the live bindFor");
   assert.match(spec, /viewEnclosure = viewBoundEnclosure\(viewRuntime\)/, "with the enclosure its view is bound to (SVBIND)");
 });
 

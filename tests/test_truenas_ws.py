@@ -383,9 +383,9 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_passes_tls_server_name_override_to_connect(self, connect_mock: MagicMock) -> None:
         client = TrueNASWebsocketClient(
             TrueNASConfig(
-                host="https://10.13.37.10",
+                host="https://192.0.2.10",
                 api_key="token",
-                tls_server_name="TrueNAS.gcs8.io",
+                tls_server_name="TrueNAS.example.test",
             )
         )
 
@@ -399,7 +399,7 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
             async with client._session():
                 pass
 
-        self.assertEqual(connect_mock.call_args.kwargs["server_hostname"], "TrueNAS.gcs8.io")
+        self.assertEqual(connect_mock.call_args.kwargs["server_hostname"], "TrueNAS.example.test")
 
 
 class SyntheticDDPPeer:

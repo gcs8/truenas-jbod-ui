@@ -104,6 +104,9 @@ INDEX_BUILD_EXACT_SCAN_POLL_SECONDS = 0.25
 SQLITE_CONNECT_TIMEOUT_SECONDS = 5.0
 SQLITE_WRITE_LOCK_RETRY_ATTEMPTS = 2
 SQLITE_WRITE_LOCK_RETRY_DELAY_SECONDS = 0.05
+# A health check or a reader holds the History lock for milliseconds. A write waits for that,
+# and still gives up when a migration or restore keeps the lock.
+WRITE_LOCK_PATIENCE_SECONDS = 3.0
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
 RENAME_EXCHANGE = 2
@@ -399,6 +402,22 @@ def history_write_lock(file_path: Path, *, blocking: bool):
     from history_service.migration_lock import history_write_lock as posix_history_write_lock
 
     return posix_history_write_lock(file_path, blocking=blocking)
+
+
+@contextmanager
+def patient_history_write_lock(file_path: Path) -> Iterator[None]:
+    """The write lock, after a short wait for whoever holds it only for a moment."""
+    deadline = time.monotonic() + WRITE_LOCK_PATIENCE_SECONDS
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(history_write_lock(file_path, blocking=False))
+                break
+            except sqlite3.OperationalError:  # HistoryWriteLockBusy; its module needs fcntl
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        yield
 
 
 @dataclass(slots=True)
@@ -4793,11 +4812,7 @@ class HistoryStore:
             self._hot_summary_counts.clear()
 
     def _execute_write(self, operation: Any, *, migration_lock_held: bool = False) -> Any:
-        lock_context = (
-            nullcontext()
-            if migration_lock_held
-            else history_write_lock(self.file_path, blocking=False)
-        )
+        lock_context = nullcontext() if migration_lock_held else patient_history_write_lock(self.file_path)
         with lock_context:
             with self._lock:
                 self._require_no_pending_lifecycle_markers()

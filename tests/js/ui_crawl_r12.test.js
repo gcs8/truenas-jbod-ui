@@ -173,7 +173,7 @@ const PARTNER_ENC = "enc-node-b"; // the HA partner node's enclosure
 
 function liveBind(target) {
   const { Crawler } = req("qa/ui-crawl/crawler");
-  return Crawler.prototype.bindFor.call({ fixtureMode: false, writeSystem: null }, target);
+  return Crawler.prototype.bindFor.call({ fixtureMode: false }, target);
 }
 
 function stateGuard(stateId, scope, bind) {

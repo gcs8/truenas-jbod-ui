@@ -51,6 +51,7 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
                     commands: list[str],
                     *,
                     then=None,
+                    reads_first=False,
                     _a_ok: bool = host_a_passes_preflight,
                     _b_moved: bool = host_b_moved,
                 ) -> list[tuple[SSHCommandResult, float]]:

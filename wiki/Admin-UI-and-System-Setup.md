@@ -358,7 +358,7 @@ Restore any temporary SSH settings after setup.
 | Code | What to do |
 | --- | --- |
 | `host_key_rejected` | Verify the fingerprint independently. Use Check setup to trust a new key or confirm a replacement. |
-| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
+| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. TrueNAS refuses that option for a user other than root without a valid home directory and login shell. In System > Services > SSH enable **Allow Password Authentication**. |
 | `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
 | `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
