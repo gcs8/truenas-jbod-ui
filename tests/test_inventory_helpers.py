@@ -929,10 +929,10 @@ class InventoryHelpersTests(unittest.TestCase):
 
     def test_quantastor_backoff_warnings_are_collapsed_across_cli_and_ses(self) -> None:
         warnings = [
-            "Quantastor SSH CLI enrichment failed on 10.13.37.31 (retry_backoff; exit 255; retry after 2026-06-12T15:07:44.593780+00:00). REST data is still being used.",
-            "Quantastor SSH CLI enrichment failed on 10.13.37.30 (retry_backoff; exit 255; retry after 2026-06-12T15:07:41.513217+00:00). REST data is still being used.",
-            "Quantastor SSH SES discovery failed on 10.13.37.31 (retry_backoff; exit 255; retry after 2026-06-12T15:07:44.593780+00:00).",
-            "Quantastor SSH SES discovery failed on 10.13.37.30 (retry_backoff; exit 255; retry after 2026-06-12T15:07:41.513217+00:00).",
+            "Quantastor SSH CLI enrichment failed on 192.0.2.31 (retry_backoff; exit 255; retry after 2026-06-12T15:07:44.593780+00:00). REST data is still being used.",
+            "Quantastor SSH CLI enrichment failed on 192.0.2.30 (retry_backoff; exit 255; retry after 2026-06-12T15:07:41.513217+00:00). REST data is still being used.",
+            "Quantastor SSH SES discovery failed on 192.0.2.31 (retry_backoff; exit 255; retry after 2026-06-12T15:07:44.593780+00:00).",
+            "Quantastor SSH SES discovery failed on 192.0.2.30 (retry_backoff; exit 255; retry after 2026-06-12T15:07:41.513217+00:00).",
             "IO fencing is off on this QuantaStor cluster.",
         ]
 
@@ -941,8 +941,8 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(len(collapsed), 2)
         self.assertEqual(collapsed[1], "IO fencing is off on this QuantaStor cluster.")
         self.assertIn("is paused after a connection failure", collapsed[0])
-        self.assertIn("10.13.37.30", collapsed[0])
-        self.assertIn("10.13.37.31", collapsed[0])
+        self.assertIn("192.0.2.30", collapsed[0])
+        self.assertIn("192.0.2.31", collapsed[0])
         self.assertIn("Data still comes from the QuantaStor API", collapsed[0])
         self.assertNotIn("SES discovery", "\n".join(collapsed))
         self.assertNotIn("disk inventory", "\n".join(collapsed))
@@ -1521,7 +1521,7 @@ class InventoryHelpersTests(unittest.TestCase):
                 id="cryo-esxi",
                 label="CryoStorage ESXi",
                 truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="10.88.88.20", user="root"),
+                ssh=SSHConfig(enabled=True, host="198.51.100.120", user="root"),
             )
             settings = Settings(systems=[system])
             service = build_inventory_service(settings, system, MagicMock(), MagicMock(), temp_dir)
@@ -2290,7 +2290,7 @@ class InventoryHelpersTests(unittest.TestCase):
                 id="cryo-esxi",
                 label="CryoStorage ESXi",
                 truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="10.88.88.20", user="root"),
+                ssh=SSHConfig(enabled=True, host="198.51.100.120", user="root"),
             )
             settings = Settings(systems=[system])
             service = build_inventory_service(settings, system, MagicMock(), MagicMock(), temp_dir)
@@ -2316,7 +2316,7 @@ class InventoryHelpersTests(unittest.TestCase):
                 id="cryo-esxi",
                 label="CryoStorage ESXi",
                 truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="10.88.88.20", user="root"),
+                ssh=SSHConfig(enabled=True, host="198.51.100.120", user="root"),
             )
             settings = Settings(systems=[system])
             service = build_inventory_service(settings, system, MagicMock(), MagicMock(), temp_dir)

@@ -11,8 +11,8 @@
 // were refused, so a live `--appliance-load` admin crawl ended safety-failed.
 // The fixture crawl binds nothing and never saw it.
 //
-// Now the crawler reads the system the state will select (the first listed,
-// or the `--write-system` one when the run names it) before the state's read
+// Now the crawler reads the system the state will select (the first listed one
+// that the run crawls, `--systems`) before the state's read
 // window opens, pins the click to that system, and binds the window to it.
 // Reads for any other system stay refused. Live-shaped: fixtureMode false and
 // the target exactly as liveTargets() builds it. No browser, no network.
@@ -84,12 +84,12 @@ function fakeAdminPage(systems) {
 // button the selector matches, and the page then sends that system's live
 // enclosures, storage-view candidates and saved-certificate check. After the
 // steps the test sends one read for another system, which must be refused.
-function liveAdminCrawler({ systems, writeSystem = null, fixtureMode = false, other = "sys-other", outDir }) {
+function liveAdminCrawler({ systems, fixtureMode = false, other = "sys-other", outDir }) {
   const { Crawler } = req("qa/ui-crawl/crawler");
   const { RequestGuard } = req("qa/ui-crawl/guard");
   const { inventory } = inventoryStates();
   const guard = new RequestGuard({ origins: { admin: ADMIN } });
-  const crawler = new Crawler({ context: null, cdpFactory: null, guard, inventory, outDir, widths: [1600], fixtureMode, writeSystem, log: () => {} });
+  const crawler = new Crawler({ context: null, cdpFactory: null, guard, inventory, outDir, widths: [1600], fixtureMode, log: () => {} });
   const page = fakeAdminPage(systems);
   crawler.page = page;
   crawler.load = async () => 0;
@@ -121,14 +121,14 @@ function liveAdminCrawler({ systems, writeSystem = null, fixtureMode = false, ot
   return { crawler, guard, seen };
 }
 
-async function crawlAdmin(stateId, options) {
+async function crawlAdmin(stateId, { target = {}, ...options }) {
   const { byId } = inventoryStates();
   const state = byId.get(stateId);
   assert.ok(state, `${stateId} is in the inventory`);
   const outDir = tmpDir("admin");
   try {
     const harness = liveAdminCrawler({ ...options, outDir });
-    const record = await harness.crawler.crawlState({ ...ADMIN_TARGET }, state);
+    const record = await harness.crawler.crawlState({ ...ADMIN_TARGET, ...target }, state);
     return { ...harness, record };
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
@@ -138,7 +138,7 @@ async function crawlAdmin(stateId, options) {
 test("#1135: the live admin target binds no system, so without a selected system any system_id stays refused", () => {
   const { Crawler } = req("qa/ui-crawl/crawler");
   const crawler = Object.create(Crawler.prototype);
-  Object.assign(crawler, { fixtureMode: false, writeSystem: null });
+  Object.assign(crawler, { fixtureMode: false });
   assert.deepEqual(crawler.bindFor({ ...ADMIN_TARGET }), { system_id: null, enclosure_id: null, storage_view_id: null });
 });
 
@@ -163,10 +163,10 @@ test("#1135: a live read-only admin crawl binds each system-selecting state to t
   }
 });
 
-test("#1135: with --write-system the state selects and binds that system, even when it is not the first listed", async () => {
-  const { record, seen, guard } = await crawlAdmin("admin.system-form", { systems: ["sys-a", "sys-b"], writeSystem: "sys-b", other: "sys-a" });
+test("#1135: a crawl limited with --systems selects only one of those systems, even when another is listed first", async () => {
+  const { record, seen, guard } = await crawlAdmin("admin.system-form", { systems: ["sys-a", "sys-b"], target: { systems: ["sys-b"] }, other: "sys-a" });
   assert.equal(record.status, "done", JSON.stringify(record));
-  assert.deepEqual(seen.clicked, ["sys-b"], "the click is pinned to the write system");
+  assert.deepEqual(seen.clicked, ["sys-b"], "the click is pinned to the crawled system");
   assert.equal(seen.bindAtRun.system_id, "sys-b");
   for (const entry of seen.sent) assert.equal(entry.allowed, true, `${entry.path}: ${entry.reason}`);
   assert.equal(seen.other.allowed, false, "the first listed system is another system here");
@@ -174,12 +174,25 @@ test("#1135: with --write-system the state selects and binds that system, even w
   assert.equal(guard.blocked().length, 1);
 });
 
-test("#1135: a --write-system the admin page does not list is not-applicable, and nothing is clicked or admitted", async () => {
-  const { record, seen } = await crawlAdmin("admin.system-form", { systems: ["sys-a", "sys-b"], writeSystem: "sys-z" });
+test("#1135: an admin page that lists none of the crawled systems is not-applicable, and nothing is clicked or admitted", async () => {
+  const { record, seen } = await crawlAdmin("admin.system-form", { systems: ["sys-a", "sys-b"], target: { systems: ["sys-z"] } });
   assert.equal(record.status, "not-applicable", JSON.stringify(record));
-  assert.match(record.reason, /sys-z is not listed/);
+  assert.match(record.reason, /none of the crawled systems \(sys-z\) is listed/);
   assert.deepEqual(seen.clicked, []);
   assert.equal(seen.bindAtRun, null, "no step ran");
+});
+
+test("#1135: liveTargets() gives the admin target the systems of --systems, and no limit without it", async (t) => {
+  const { liveTargets } = req("scripts/ui_crawl");
+  t.mock.method(global, "fetch", async (input) => {
+    const url = new URL(input);
+    const body = url.pathname === "/" ? '<select id="system-select"><option value="sys-a">A</option><option value="sys-b">B</option></select>'
+      : JSON.stringify(url.pathname === "/api/inventory" ? { enclosures: [{ id: "enc-1" }] } : { views: [] });
+    return new Response(body);
+  });
+  const admin = async (systems) => (await liveTargets({ ui: "http://ui.example.test", admin: ADMIN, systems })).find((target) => target.page === "admin");
+  assert.deepEqual(await admin(null), ADMIN_TARGET);
+  assert.deepEqual(await admin(["sys-b"]), { ...ADMIN_TARGET, systems: ["sys-b"] });
 });
 
 test("#1135: an admin page with no saved system selects nothing and keeps refusing every system_id", async () => {

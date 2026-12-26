@@ -15,10 +15,12 @@
 //                     for that long after its steps end (the refresh chain's
 //                     delayed follow-up); the crawler ends that window at the
 //                     next navigation.
+//                     The next two classes change something: the request guard
+//                     admits their writes on the synthetic fixture only.
 //   app-write-revert  capture -> refuse unless the rules bind to one object
 //                     (bay, enclosure object) and the target has an
 //                     enclosure scope -> semantic store read -> open a window
-//                     for the declared writes, bound to the write system, the
+//                     for the declared writes, bound to the target system, the
 //                     target enclosure and the captured object -> steps -> revert
 //                     (always, once anything was written) -> close window ->
 //                     verify by re-reading -> semantic store read again, which
@@ -135,12 +137,7 @@ async function runReverted(driver, state, options) {
       return result(state, "precheck-failed", { error: `store read before the write failed: ${errorText(error)}` });
     }
   }
-  const action = () => applyAndRevert(driver, state, options, rules, before);
-  if (state.safety === "app-write-revert" && options.writeRecovery) {
-    try { return await options.writeRecovery.run(driver, state, before, action); }
-    catch { return result(state, "revert-failed", { error: "write recovery could not be verified; nothing more may be written" }); }
-  }
-  return action();
+  return applyAndRevert(driver, state, options, rules, before);
 }
 
 async function applyAndRevert(driver, state, options, rules, before) {
@@ -176,7 +173,7 @@ async function applyAndRevert(driver, state, options, rules, before) {
     admitted = driver.guard.closeWrites();
   }
   if (admitted.every((entry) => entry.cls === "appliance-load")) {
-    return result(state, actError ? "failed" : "no-write", { error: errorText(actError), admitted, wrote: false });
+    return result(state, actError ? "failed" : "no-write", { error: errorText(actError), admitted });
   }
   // The writes' own follow-up refreshes (a save's forced inventory read, then
   // the forced storage-view read sent when it answers) can land after the
@@ -256,4 +253,4 @@ async function runState(driver, state, options = {}) {
   return runReverted(driver, state, options);
 }
 
-module.exports = { SAFETY_CLASSES, runState, semanticDiff, stable };
+module.exports = { SAFETY_CLASSES, runState, semanticDiff };

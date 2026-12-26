@@ -60,7 +60,7 @@ RFC1918_NETWORKS = tuple(
 PRIVATE_POSIX_PATH = re.compile(r"(?<![\w<])/(?:home|Users|mnt|media|Volumes)/[^\s`\"']+")
 LOCAL_WINDOWS_PATH = re.compile(r"(?i)(?<![\w])(?:[a-z]:[\\/])[^\s`\"']+")
 INTERNAL_HOST_SUFFIX = re.compile(
-    r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.(?:local|lan|internal)\b"
+    r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.(?:local|lan|internal|gcs8\.io)\b"
 )
 COMPACT_LAB_HOST_ID = re.compile(r"(?i)(?<![a-z0-9])[hn][0-9a-f]{4}(?![a-z0-9])")
 SAS_WWN_IDENTIFIER = re.compile(r"(?i)(?<![a-z0-9])(?:0x)?[0-9a-f]{16}(?![a-z0-9])")
@@ -142,7 +142,7 @@ def _finding_fingerprint(category: str, values: Counter[str]) -> str:
 # this suite's time.
 _PRIVATE_POSIX_PATH_LITERALS = ("/home/", "/Users/", "/mnt/", "/media/", "/Volumes/")
 _LOCAL_WINDOWS_PATH_LITERALS = (":/", ":\\")
-_INTERNAL_HOST_SUFFIX_PREFILTER = re.compile(r"(?i)\.(?:local|lan|internal)")
+_INTERNAL_HOST_SUFFIX_PREFILTER = re.compile(r"(?i)\.(?:local|lan|internal|gcs8\.io)")
 
 
 def _may_match(text: str, literals: tuple[str, ...]) -> bool:
@@ -304,6 +304,11 @@ class PublicDocPrivacyTests(unittest.TestCase):
         replacement = _scan_text("host: 10.23.45.68\n")
 
         self.assertNotEqual(first, replacement)
+
+    def test_the_maintainers_own_hosts_are_refused_but_not_the_project_links(self) -> None:
+        domain = ".".join(("gcs8", "io"))
+        self.assertTrue(_scan_text(f"host nas.{domain} answers"))
+        self.assertFalse(_scan_text("ghcr.io/gcs8/x github.com/gcs8/x gcs8.github.io/x"))
 
     def test_internal_hostname_prefilter_keeps_non_ascii_look_alikes(self) -> None:
         # Dotted capital I and dotless i both case-fold to the pattern's "i".

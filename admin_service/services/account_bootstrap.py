@@ -120,7 +120,8 @@ _BOOTSTRAP_REFUSALS = {
     "auth_password_disabled_scale": (
         "Use key login, or in Credentials > Users edit the setup user (including root). Turn on 'SSH Access'. "
         "If 'Disable Password' is checked, clear it and set a password. Then select "
-        "'Allow SSH Login with Password (not recommended)'. In System > Services > SSH, enable "
+        "'Allow SSH Login with Password (not recommended)'. TrueNAS refuses that option for a user other than root "
+        "without a valid home directory and login shell. In System > Services > SSH, enable "
         "'Allow Password Authentication'. Restore temporary settings after setup."
     ),
     "auth_password_disabled_core": (
@@ -850,6 +851,7 @@ class ServiceAccountBootstrapService:
         policy_unverified = payload.install_sudo_rules and not sudo_verified
         account_created = details.get("account_created") == "1"
         restricted = "TNJ_KEY_RESTRICTED=1" in result.stdout.splitlines()
+        unread = re.findall(r"(?m)^TNJ_SHELF_UNREAD=(/dev/sg[0-9]{1,9})$", result.stdout)
         provisioned = (
             f"Created {payload.service_user} on {payload.host} through the TrueNAS middleware"
             if account_created and payload.platform == "core"
@@ -862,6 +864,10 @@ class ServiceAccountBootstrapService:
                       "Those bootstrap credentials were used only for this action and were not written to config.yaml.")
             if no_slots:
                 detail += " Installed read-only permissions. Identify lights are unavailable: no SES slots found."
+            if unread:
+                more = f" and {len(unread) - 8} more" if len(unread) > 8 else ""
+                detail += (f"\nWarning: {', '.join(unread[:8])}{more} did not answer in time, so identify lights are not allowed there. "
+                           "Check that shelf, then run setup again.")
             if payload.platform in {"linux", "quantastor"}:
                 detail += grant_notes(result.stdout, after_setup=True)
         if restricted:
@@ -871,7 +877,7 @@ class ServiceAccountBootstrapService:
             )
         return {
             "ok": not policy_unverified,
-            "sudo_warning": no_slots or has_grant_warning(result.stdout),
+            "sudo_warning": no_slots or bool(unread) or has_grant_warning(result.stdout),
             "key_restricted": restricted,
             "host": payload.host,
             "platform": payload.platform,
@@ -1086,7 +1092,14 @@ class ServiceAccountBootstrapService:
             ])
             if payload.platform == "scale":
                 script_lines.extend([
-                    f'  installed=$(scale_account "$midclt_payload") || {_refusal_command("scale_policy_unverified")}',
+                    '  if ! installed=$(scale_account "$midclt_payload"); then',
+                    # The key and the sudo list are saved by now. Show the check's own reason,
+                    # but none that says that nothing was changed.
+                    "    case \"$installed\" in scale_admin_group|scale_root_uid|scale_admin_uid|scale_immutable|"
+                    "scale_password_sudo|scale_foreign_sudo) ;; *) installed= ;; esac",
+                    f'    printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{installed:-scale_policy_unverified}}" >&2',
+                    "    exit 1",
+                    "  fi",
                     f'  [ "$installed" = "$svc_account" ] || {_refusal_command("scale_policy_unverified")}',
                 ])
         elif payload.install_sudo_rules:
@@ -1194,7 +1207,10 @@ if "roles" in user:
         refuse("scale_admin_group")
 # SCALE membership uses middleware IDs, not Unix GIDs. Request only these
 # groups and the built-in admin group, never the full directory or its grants.
-groups = user["groups"] + [user["group"]["id"]]
+try:
+    groups = user["groups"] + [user["group"]["id"]]
+except (KeyError, TypeError):
+    refuse("scale_groups_unverified")
 if not all(type(group) is int and group > 0 for group in groups):
     refuse("scale_groups_unverified")
 filters = [["local", "=", True], ["OR", [["name", "=", "builtin_administrators"], ["id", "in", groups]]]]
@@ -1454,6 +1470,7 @@ print(str(user["id"]) + ":" + home)
             r"""cd /dev
 count=0
 identified=0
+unread_shelves=
 grant() {
     count=$((count + 1))
     [ "$count" -le 4096 ] || limit
@@ -1503,7 +1520,10 @@ for node in $devices; do
             # Identify uses the AES device slot number, not the element
             # index or the position in the list. Never guess a range.
             [ "$writes" = 1 ] || continue
-            aes=$(timeout 3 /usr/bin/sg_ses -p aes "$dev" 2>/dev/null) || continue
+            if aes=$(timeout 3 /usr/bin/sg_ses -p aes "$dev" 2>/dev/null); then :; else
+                [ $? -ne 124 ] || unread_shelves="$unread_shelves $dev"
+                continue
+            fi
             slots=$(printf '%s\n' "$aes" | awk '
                 tolower($0) ~ /^[ \t]*element type:/ {
                     slots = tolower($0) ~ /^[ \t]*element type:[ \t]*(array[ \t]+)?device slot[ \t]*(,|$)/
@@ -1580,6 +1600,7 @@ done""",
                 writes=all(command in commands for command in LINUX_SG_SES_SUDO_COMMANDS[3:]),
             ),
             '  } > "$temp_sudoers_path"',
+            '    for dev in $unread_shelves; do echo "TNJ_SHELF_UNREAD=$dev"; done',
             "  fi",
             '  chmod 440 "$temp_sudoers_path"',
             '  timeout 10 visudo -cf "$temp_sudoers_path" >/dev/null 2>&1 ||',

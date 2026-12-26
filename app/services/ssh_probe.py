@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import errno
 import functools
+import ipaddress
 import logging
 import os
 import re
@@ -22,13 +23,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
-from typing import Literal
+from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 import paramiko
 from paramiko.transport import Transport
 
-from app.config import SSHConfig
+from app.config import AppConfig, SSHConfig
 from app.log_limiter import RepeatedLogLimiter
 from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
@@ -110,6 +111,26 @@ DEFAULT_PLANNED_PARALLEL_CHANNELS = 4
 _CONTROLLER_PASSTHRU_PROGRAM_RE = re.compile(r"(?<![\w.-])(?:mprutil|mpsutil)(?![\w.-])")
 _CONTROLLER_PASSTHRU_LOCKS: WeakValueDictionary[tuple[str, int], threading.Lock] = WeakValueDictionary()
 _CONTROLLER_PASSTHRU_LOCKS_GUARD = threading.Lock()
+# Admin and the main UI are separate processes, so the lock above cannot keep
+# them apart. Repeat only this exact read when the controller was busy.
+_CONTROLLER_SHOW_RE = re.compile(r"(?:sudo (?:-n )?)?(?:/[\w./-]+/)?(?:mprutil|mpsutil)(?: -u \d+)? show \w+")
+CONTROLLER_BUSY_RETRY_SECONDS = (0.25, 0.75)
+
+
+def _controller_lock_key(host: str, port: int) -> tuple[str, int]:
+    """One key for every spelling of a host: case, URL form, trailing dot, IPv6 zeros."""
+    name = SSHConnectionBudget.host_key(host)
+    try:
+        name = str(ipaddress.ip_address(name))
+    except ValueError:
+        pass  # A host name.
+    return name, port
+
+
+def _controller_was_busy(result: SSHCommandResult) -> bool:
+    return (not result.ok and result.local_failure is None and "device busy" in result.stderr.lower()
+            and _CONTROLLER_SHOW_RE.fullmatch(result.command) is not None)
+
 # How long the app keeps a finished connection open for the next SSH call to the
 # same host. A refresh makes several SSH calls, and the browser refreshes every
 # 30 s by default; outliving that interval lets them all share one login, which
@@ -629,6 +650,8 @@ def classify_ssh_command_failure(*, exit_code: int | None, stderr: str = "") -> 
         return "sudo_password_required"
     if "permission denied" in detail or "not allowed to execute" in detail:
         return "permission_denied"
+    if "device busy" in detail:
+        return "device_busy"
     return SSH_COMMAND_FAILURE_REASON
 
 
@@ -1062,10 +1085,20 @@ class SSHConnectionBudget:
         logger.debug("SSH connect admitted: work=%s used=%d limit=%d window_seconds=120", kind, used, limit)
 
 
+def ssh_connect_options(app: AppConfig) -> dict[str, Any]:
+    """The operator's connection limits as ``SSHProbe`` arguments."""
+    return {
+        "connect_limit": app.ssh_connect_limit_per_120s,
+        "syn_retries": app.ssh_syn_retries,
+        "connect_wait": app.ssh_connect_wait_seconds,
+    }
+
+
 class SSHProbe:
     def __init__(
         self, config: SSHConfig, *, idle_seconds: float = 0.0,
         budget: SSHConnectionBudget | None = None, connect_limit: int = 4, syn_retries: int = 2,
+        connect_wait: float | None = None,
     ) -> None:
         """``idle_seconds`` > 0 keeps one finished connection for the next call.
 
@@ -1080,6 +1113,7 @@ class SSHProbe:
         self.budget = budget
         self.connect_limit = connect_limit
         self.syn_retries = syn_retries
+        self.connect_wait = connect_wait
         self._idle: tuple[paramiko.SSHClient, threading.Timer] | None = None
         self._idle_lock = threading.Lock()
         self._opened_at: dict[int, float] = {}
@@ -1304,23 +1338,57 @@ class SSHProbe:
             )
         return self._run_command_sync(command, stdin_data=stdin_data, timeout_seconds=timeout_seconds)
 
-    @contextmanager
-    def _controller_passthru(self, command: str, cancellation: _WorkerCancellation | None):
-        """Take the target lock before any channel slot and hold it through channel close."""
+    def _run_exclusive(
+        self,
+        command: str,
+        cancellation: _WorkerCancellation | None,
+        run: Callable[[float | None], SSHCommandResult],
+        timeout_seconds: float | None = None,
+    ) -> SSHCommandResult:
+        """Run a command; let controller reads on one target run one at a time.
+
+        The target lock is taken before any channel slot and held through
+        channel close. ``timeout_seconds`` covers the wait for the lock too;
+        ``run`` gets what is left of it.
+        """
         if _CONTROLLER_PASSTHRU_PROGRAM_RE.search(command) is None:
-            yield
-            return
-        host = normalize_ssh_host(self.config.host) or self.config.host.strip().lower()
+            return run(timeout_seconds)
         cancellation = cancellation or _WorkerCancellation()
         cancellation.check()
+        until = float("inf") if timeout_seconds is None else time.monotonic() + timeout_seconds
+
+        def remaining() -> float | None:
+            return None if timeout_seconds is None else max(0.0, until - time.monotonic())
+
+        key = _controller_lock_key(self.config.host, self.config.port)
         with _CONTROLLER_PASSTHRU_LOCKS_GUARD:
-            lock = _CONTROLLER_PASSTHRU_LOCKS.setdefault((host, self.config.port), threading.Lock())
-        while not lock.acquire(timeout=0.05):
+            lock = _CONTROLLER_PASSTHRU_LOCKS.setdefault(key, threading.Lock())
+        while not lock.acquire(timeout=min(0.05, max(0.0, until - time.monotonic()))):
             cancellation.check()
+            if time.monotonic() >= until:
+                logger.warning("SSH command timed out behind another controller read on %s", self.config.host)
+                return self._failure_result(
+                    command, "SSH command timed out.", SSHLocalFailure("timeout", during_command=True),
+                )
         try:
-            yield
+            result = run(remaining())
+            for pause in CONTROLLER_BUSY_RETRY_SECONDS:
+                if not _controller_was_busy(result) or time.monotonic() + pause >= until:
+                    break
+                cancellation.cancelled.wait(pause)
+                cancellation.check()
+                result = run(remaining())
+            return result
         finally:
             lock.release()
+
+    def _run_on_client(
+        self, client: paramiko.SSHClient, command: str, stdin_data: str | None,
+        cancellation: _WorkerCancellation | None, timeout_seconds: float | None,
+    ) -> SSHCommandResult:
+        return self._run_single_command(
+            client, command, stdin_data=stdin_data, timeout_seconds=timeout_seconds, _cancel=cancellation,
+        )
 
     def _run_commands_sync(
         self,
@@ -1341,8 +1409,9 @@ class SSHProbe:
             with self._owned_client(_cancel) as (client, reused):
                 for command in command_list:
                     _cancel.check()
-                    with self._controller_passthru(command, _cancel):
-                        results.append(self._run_single_command(client, command, stdin_data=stdin_data, _cancel=_cancel))
+                    results.append(self._run_exclusive(command, _cancel, functools.partial(
+                        self._run_on_client, client, command, stdin_data, _cancel,
+                    )))
         except Exception as exc:
             error_message = str(exc) or exc.__class__.__name__
             failure = classify_ssh_exception(exc)
@@ -1434,8 +1503,7 @@ class SSHProbe:
         root_error_lock = threading.Lock()
 
         def run_one(command: str) -> SSHCommandResult:
-            with self._controller_passthru(command, _cancel):
-                return run_channel(command)
+            return self._run_exclusive(command, _cancel, lambda _timeout: run_channel(command))
 
         def run_channel(command: str) -> SSHCommandResult:
             while True:
@@ -1489,8 +1557,14 @@ class SSHProbe:
                         batch_results: list[SSHCommandResult | None] = [None] * len(pending_commands)
                         cancelled_error: asyncio.CancelledError | None = None
                         with ThreadPoolExecutor(max_workers=batch_width, thread_name_prefix="ssh-channel") as executor:
-                            futures = [executor.submit(run_one, command) for command in pending_commands]
-                            for position, future in enumerate(futures):
+                            # Controller reads wait for each other. Start the rest first,
+                            # so that no channel thread only waits for the controller.
+                            order = sorted(
+                                range(len(pending_commands)),
+                                key=lambda item: _CONTROLLER_PASSTHRU_PROGRAM_RE.search(pending_commands[item]) is not None,
+                            )
+                            futures = {item: executor.submit(run_one, pending_commands[item]) for item in order}
+                            for position, future in sorted(futures.items()):
                                 try:
                                     batch_results[position] = future.result()
                                 except asyncio.CancelledError as exc:
@@ -1659,13 +1733,12 @@ class SSHProbe:
     ) -> SSHCommandResult:
         _cancel = _cancel or _WorkerCancellation()
         try:
-            with self._owned_client(_cancel) as (client, _reused), self._controller_passthru(command, _cancel):
-                return self._run_single_command(
-                    client,
+            with self._owned_client(_cancel) as (client, _reused):
+                return self._run_exclusive(
                     command,
-                    stdin_data=stdin_data,
-                    timeout_seconds=timeout_seconds,
-                    _cancel=_cancel,
+                    _cancel,
+                    functools.partial(self._run_on_client, client, command, stdin_data, _cancel),
+                    timeout_seconds,
                 )
         except Exception as exc:
             error_message = str(exc) or exc.__class__.__name__
@@ -1694,10 +1767,12 @@ class SSHProbe:
             try:
                 timeout = self.config.timeout_seconds + 1
                 connect_timeout = timeout
-                if sys.platform == "linux" and hasattr(socket, "TCP_SYNCNT"):
+                # Admin has no budget. Trusting a key must not give up sooner
+                # than the setup check that showed it.
+                if self.budget is not None and sys.platform == "linux" and hasattr(socket, "TCP_SYNCNT"):
                     # Recent kernels can add linear SYN retries to TCP_SYNCNT.
                     # Also bound connect itself, not SSH negotiation or reads.
-                    connect_timeout = min(timeout, self.syn_retries + 0.5)
+                    connect_timeout = min(timeout, self.connect_wait or self.syn_retries + 0.5)
                     try:
                         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_SYNCNT, self.syn_retries)
                     except OSError:
@@ -2077,6 +2152,12 @@ class SSHSession:
     def __init__(self, probe: SSHProbe, *, locate: bool = False) -> None:
         self._probe = probe
         self._locate = locate
+        # Set only while every command is a read. One that fails on a kept
+        # connection, which can look alive after the host dropped it, is then
+        # read again once on another connection. A write is never repeated.
+        self.reads_only = False
+        self._reused = False
+        self._borrowed = False  # A disk sync had to take the kept connection.
         self._clean = True
         self._client: paramiko.SSHClient | None = None
         self._lock = threading.Lock()
@@ -2104,39 +2185,60 @@ class SSHSession:
         _cancel: _WorkerCancellation | None = None,
     ) -> SSHCommandResult:
         with self._lock:
+            try:
+                result = self._run_command_locked(command, timeout_seconds, _cancel)
+                failure = result.local_failure
+                if self.reads_only and self._reused and failure is not None and failure.during_command:
+                    logger.info("Kept SSH connection to %s failed (%s); reading again on another one",
+                                self._probe.config.host, failure.reason)
+                    self._drop_client()
+                    result = self._run_command_locked(command, timeout_seconds, _cancel)
+                return result
+            finally:
+                if self._borrowed:
+                    # Give the background reads their connection back between commands.
+                    self._borrowed = False
+                    client, self._client = self._client, None
+                    if client is not None:
+                        self._probe._return_client(client, _cancel or _WorkerCancellation(), reusable=self._clean)
+
+    def _run_command_locked(
+        self, command: str, timeout_seconds: float | None, _cancel: _WorkerCancellation | None,
+    ) -> SSHCommandResult:
+        if _cancel is not None:
+            _cancel.check()
+        try:
+            client = self._connected_client(_cancel=_cancel)
+        except Exception as exc:
             if _cancel is not None:
                 _cancel.check()
-            try:
-                client = self._connected_client(_cancel=_cancel)
-            except Exception as exc:
-                if _cancel is not None:
-                    _cancel.check()
-                error_message = str(exc) or exc.__class__.__name__
-                failure = classify_ssh_exception(exc)
-                _log_local_failure(
-                    "SSH command failed to start for %s@%s: {detail}",
-                    (self._probe.config.user, self._probe.config.host),
-                    failure,
-                    exc,
-                )
-                return self._probe._failure_result(command, error_message, failure)
-            try:
-                if _cancel is not None:
-                    _cancel.register(client)
-                    _cancel.check()
-                with self._probe._controller_passthru(command, _cancel):
-                    result = self._probe._run_single_command(
-                        client, command, timeout_seconds=timeout_seconds, _cancel=_cancel,
-                    )
-                if result.local_failure is not None:
-                    self._clean = False
-                return result
-            except BaseException:
+            error_message = str(exc) or exc.__class__.__name__
+            failure = classify_ssh_exception(exc)
+            _log_local_failure(
+                "SSH command failed to start for %s@%s: {detail}",
+                (self._probe.config.user, self._probe.config.host),
+                failure,
+                exc,
+            )
+            return self._probe._failure_result(command, error_message, failure)
+        try:
+            if _cancel is not None:
+                _cancel.register(client)
+                _cancel.check()
+            result = self._probe._run_exclusive(
+                command, _cancel,
+                functools.partial(self._probe._run_on_client, client, command, None, _cancel),
+                timeout_seconds,
+            )
+            if result.local_failure is not None:
                 self._clean = False
-                raise
-            finally:
-                if _cancel is not None:
-                    _cancel.discard(client)
+            return result
+        except BaseException:
+            self._clean = False
+            raise
+        finally:
+            if _cancel is not None:
+                _cancel.discard(client)
 
     def close(self) -> None:
         with self._lock:
@@ -2145,23 +2247,37 @@ class SSHSession:
             if self._locate:
                 self._probe._return_client(client, _WorkerCancellation(), reusable=self._clean)
             else:
-                client.close()
+                self._probe._close(client)
 
     def _connected_client(self, *, _cancel: _WorkerCancellation | None = None) -> paramiko.SSHClient:
         client = self._client
         transport = client.get_transport() if client is not None else None
         if client is not None and transport is not None and transport.is_active():
             return client
-        if client is not None:
-            self._probe._close(client)
-            self._client = None
+        self._drop_client()
         if self._locate:
             with ssh_work("locate"):
                 client, reused = self._probe._lease_client(_cancel or _WorkerCancellation())
         else:
-            client = self._probe._client() if _cancel is None else self._probe._client(_cancel=_cancel)
             reused = False
+            try:
+                client = self._probe._client() if _cancel is None else self._probe._client(_cancel=_cancel)
+            except _ConnectionDeferred:
+                # Background reads used up the connection limit. Somebody asked
+                # for this sync, so run it on the connection those reads kept.
+                spare = self._probe._take_idle_client()
+                if spare is None:
+                    raise
+                client, reused = spare, True
+                self._borrowed = True
         self._client = client
+        self._reused = reused
+        self._clean = True
         if not reused:
             self.connections += 1
         return client
+
+    def _drop_client(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            self._probe._close(client)

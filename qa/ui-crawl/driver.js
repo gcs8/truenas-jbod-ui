@@ -102,8 +102,8 @@ class CrawlDriver {
     return this.page.waitForTimeout(ms);
   }
 
-  // #1118: the app's own read API for the stores a state writes, read fresh
-  // (never from the harness cache) in the target's scope. The values must be
+  // #1118: the app's own read API for the stores a state writes, in the
+  // target's scope. The values must be
   // equal before the write and after the revert.
   async semanticSnapshot(reads) {
     const out = {};
@@ -116,7 +116,7 @@ class CrawlDriver {
           if (value) query.set(key, value);
         }
         try {
-          const response = await fetch(`${path}${query.toString() ? `?${query}` : ""}`, { headers: { Accept: "application/json", "X-UI-Crawl-Fresh": "1" }, cache: "no-store" });
+          const response = await fetch(`${path}${query.toString() ? `?${query}` : ""}`, { headers: { Accept: "application/json" }, cache: "no-store" });
           if (!response.ok) return { error: `${response.status}` };
           return { json: await response.json() };
         } catch (error) {
@@ -148,7 +148,7 @@ class CrawlDriver {
         const params = new URLSearchParams(location.search);
         const query = new URLSearchParams();
         for (const key of ["system_id", "enclosure_id"]) if (params.get(key)) query.set(key, params.get(key));
-        const response = await fetch(`/api/inventory?${query}`, { headers: { Accept: "application/json", "X-UI-Crawl-Fresh": "1" }, cache: "no-store" });
+        const response = await fetch(`/api/inventory?${query}`, { headers: { Accept: "application/json" }, cache: "no-store" });
         if (!response.ok) return { error: response.status };
         const data = await response.json();
         const match = ((data.snapshot || data).slots || []).find((item) => Number(item.slot) === slotNumber);
@@ -385,7 +385,7 @@ class CrawlDriver {
         const params = new URLSearchParams(location.search);
         const query = new URLSearchParams();
         for (const key of ["system_id", "enclosure_id"]) if (params.get(key)) query.set(key, params.get(key));
-        const response = await fetch(`/api/inventory?${query}`, { headers: { Accept: "application/json", "X-UI-Crawl-Fresh": "1" }, cache: "no-store" });
+        const response = await fetch(`/api/inventory?${query}`, { headers: { Accept: "application/json" }, cache: "no-store" });
         const data = await response.json();
         const snapshot = data.snapshot || data;
         const match = (snapshot.slots || []).find((item) => Number(item.slot) === slotNumber);
@@ -398,4 +398,4 @@ class CrawlDriver {
   }
 }
 
-module.exports = { CrawlDriver, NotApplicable, navigate, stripKeys, BUSY_RETRY, busyRetryWaitMs };
+module.exports = { CrawlDriver, NotApplicable, navigate, BUSY_RETRY, busyRetryWaitMs };

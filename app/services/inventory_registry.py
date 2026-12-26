@@ -10,7 +10,7 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.proxmox_api import ProxmoxClient
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
-from app.services.ssh_probe import SSHConnectionBudget, SSHProbe
+from app.services.ssh_probe import SSHConnectionBudget, SSHProbe, ssh_connect_options
 from app.services.slot_detail_store import SlotDetailStore
 from app.services.storage_views import printed_bay_of_shelf
 from app.services.supermicro_bmc import SupermicroBMCService
@@ -132,8 +132,7 @@ class InventoryRegistry:
                 truenas_client=api_client,
                 ssh_probe=SSHProbe(
                     system.ssh, idle_seconds=self.ssh_idle_seconds, budget=self._ssh_budget,
-                    connect_limit=self.settings.app.ssh_connect_limit_per_120s,
-                    syn_retries=self.settings.app.ssh_syn_retries,
+                    **ssh_connect_options(self.settings.app),
                 ),
                 bmc_service=SupermicroBMCService(system.bmc) if system.bmc.enabled else None,
                 mapping_store=self.mapping_store,
