@@ -312,7 +312,7 @@ def known_loss(store: HistoryStore, settings: HistorySettings, *, own: bool = Fa
     from history_service import restore_marker
 
     folders = (store.file_path.parent,) if own else (restore_marker.config_folder(), store.file_path.parent)
-    if restore_marker.present(*folders):
+    if restore_marker.has_marker(*folders):
         return None
     live = live_history(store, own=own)
     if own and live.kind == "unknown":
@@ -405,7 +405,7 @@ def _require_start_over_possible(store: HistoryStore) -> None:
     folders = (restore_marker.config_folder(), store.file_path.parent)
     if interrupted := restore_marker.notice("admin", *folders):
         raise StartOverRefused(interrupted)
-    if restore_marker.present(*folders):
+    if restore_marker.has_marker(*folders):
         raise StartOverRefused(str(restore_marker.RestoreRunning()))
     live = live_history(store)
     if store.read_collection_pause()[0]:

@@ -262,7 +262,7 @@ def page(text: str) -> str:
             f"overflow-wrap:anywhere\"><h1>{title}</h1><p>{html.escape(text)}</p></body></html>")
 
 
-def present(*folders: Path) -> bool:
+def has_marker(*folders: Path) -> bool:
     """Whether any marker exists in ``folders``, interrupted or still running."""
     for folder in folders:
         try:

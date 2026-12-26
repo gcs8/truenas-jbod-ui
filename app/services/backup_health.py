@@ -97,7 +97,7 @@ def backup_archive_problems(path: str | Path | None = None) -> list[str]:
     if isinstance(lost, dict):
         from history_service import restore_marker
 
-        if not restore_marker.present(restore_marker.config_folder()):
+        if not restore_marker.has_marker(restore_marker.config_folder()):
             from history_service.lost_history import describe
 
             problems.append(describe(lost))

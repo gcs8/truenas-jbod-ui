@@ -644,7 +644,7 @@ def interrupted_restore_notice() -> str | None:
 
 
 def restore_marker_present() -> bool:
-    return restore_marker.present(*_restore_marker_folders())
+    return restore_marker.has_marker(*_restore_marker_folders())
 
 
 def _restore_marker_folders() -> tuple[Path, Path]:
