@@ -13869,7 +13869,7 @@ class InventoryService(
         if _profile_is_manual_only(frame.selected_profile):
             return DriveListCheck([], {}, None)  # Its bays take no disk from any list (#1068).
         views = [view for view in resolve_system_storage_views(
-            self.system, self.profile_registry, inferred_profile_id=frame.selected_profile.id) if view.enabled]
+            self.system, self.profile_registry, inferred_profile_id=frame.selected_profile.id) if storage_view_is_shown(view)]
         return DriveListCheck(
             disks, *args, **kwargs, views=views,
             shown_in_view=lambda disk: any(

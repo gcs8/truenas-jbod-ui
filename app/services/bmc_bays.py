@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.models.domain import SlotState, SlotView, slot_occupancy
 from app.services.parsers import canonicalize_ssh_command
+from app.services.storage_views import storage_view_is_shown
 
 if TYPE_CHECKING:
     from app.config import StorageViewConfig
@@ -149,12 +150,12 @@ def mark_unread_view_bays(
     A number that only the RAID card lists proves a bay taken, but the view
     can't show which disk it is.
     """
-    bays, disks, runtime_views = list(bays), list(disks), list(runtime_views)
+    bays, disks, runtime_views, views = list(bays), list(disks), list(runtime_views), list(views)
     numbers = {view.id: set(bmc_slot_numbers(view.binding.device_names)) for view in views if view.enabled}
-    known = set().union(*numbers.values(), *(
+    known = set().union(*(numbers[view.id] for view in views if storage_view_is_shown(view)), *(
         bmc_slot_numbers(bay.raw_status.get("device_names") or []) or [bay.slot] for bay in bays
     ))
-    shown = _shown_disks([*bays, *(slot for view in runtime_views for slot in view.slots)])
+    shown = _shown_disks([*bays, *(slot for view in runtime_views if storage_view_is_shown(view) for slot in view.slots)])
     homeless = [disk for disk in disks if disk.slot not in known and not _is_shown(disk, shown)]
     bmc_slots = {disk.slot for disk in disks if _lister(disk) == BMC}
     raid_only = [disk for disk in disks if disk.slot not in bmc_slots]
