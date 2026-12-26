@@ -32,6 +32,8 @@
       <div id="collector-activity-banner" class="collector-banner" role="status" aria-live="polite"{% if not collector_banner_text %} hidden{% endif %}>{{ collector_banner_text | replace('History background collection is backed off for', 'History collection paused for') }}</div>
       <div id="history-storage-degraded" class="collector-banner" role="status" aria-live="polite"{% if not degraded_reason %} hidden{% endif %}>{{ degraded_reason or '' }}</div>
 
+      <div id="history-lost-notice" class="collector-banner" role="status" aria-live="polite"{% if not status.get('history_lost_notice') %} hidden{% endif %}>{{ status.get('history_lost_notice') or '' }}</div>
+
       <p id="history-collector-freshness" class="note-text" role="status" aria-live="polite">Last checked: page load. Collector status snapshot; live checks require JavaScript.</p>
       <p id="history-overview-freshness" class="note-text" role="status" aria-live="polite">Last checked: page load. Overview snapshot; live checks require JavaScript.</p>
       <section class="grid">
@@ -77,9 +79,9 @@
         <h2>Collector status</h2>
         <p>Times use your browser's local time. Without JavaScript, timestamps include their recorded UTC offset.</p>
         <dl>
-          <dt>Recovery required</dt><dd id="status-history-recovery-required" class="{{ 'status-error' if status.get('history_recovery_required') else '' }}">{{ 'yes, earlier history was quarantined and this database started empty' if status.get('history_recovery_required') else 'no' }}</dd>
+          <dt>Recovery required</dt><dd id="status-history-recovery-required" class="{{ 'status-error' if status.get('history_recovery_required') else '' }}">{{ 'yes, the earlier history is gone and this database started empty' if status.get('history_lost_notice') else 'yes, earlier history was quarantined and this database started empty' if status.get('history_recovery_required') else 'no' }}</dd>
           <dt>Collection paused</dt><dd id="status-history-collection-paused" class="{{ 'status-error' if status.get('history_collection_paused') else '' }}">{{ 'yes, the database is damaged; nothing is written until it is recovered' if status.get('history_collection_paused') else 'no' }}</dd>
-          <dt>History quarantined at</dt><dd id="status-history-quarantined-at">{{ timestamp(status.get('history_quarantined_at'), 'never') }}</dd>
+          <dt>History quarantined or lost at</dt><dd id="status-history-quarantined-at">{{ timestamp(status.get('history_quarantined_at'), 'never') }}</dd>
           <dt>Collecting now</dt><dd id="status-current-collection">{{ current_collection_label if status.get('collection_running') else 'no' }}</dd>
           <dt>Last shelf scan</dt><dd id="status-last-inventory-at">{{ timestamp(status.get('last_inventory_at'), 'never') }}</dd>
           <dt>Last known skipped scopes</dt><dd id="status-last-skipped-scopes" class="{{ 'status-error' if status.get('last_skipped_scopes') else '' }}">{{ skipped_scopes_label | default('not recorded') }}</dd>

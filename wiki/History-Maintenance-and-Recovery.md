@@ -280,6 +280,61 @@ by hand with a known-good copy:
    quarantine. Collection resumes on the next pass. It does not touch
    `*.broken-*` files or history rows, and it adds no network endpoint.
 
+## The earlier History is gone
+
+If the History folder is suddenly empty, for example because a drive or share
+wasn't mounted, History starts a new database. The app then says "The earlier
+History is gone" and names the date of the newest backup that has it. It looks
+for backups made from the same database path, for History's own copies in
+`backups/` and for leftover files in its folder. A real first start shows
+nothing, and neither does a second copy of History in another folder.
+
+Until you decide, no backup that has the earlier History is deleted because of
+newer ones, and neither are History's own older copies. Settings are still
+backed up.
+
+1. **Check the folder first.** If it is on a drive or share, mount it and
+   restart History. The old database is then back. Readings that went into the
+   new one in the meantime are not in it.
+2. **Or restore.** Restore the backup with the date in the message on the
+   **Backups** page in Admin. If only one of History's own copies is left, stop
+   History, put the copy in place as `history.db` and start History again.
+3. **Or start over.** Choose **Start over** on the same page. History goes on
+   with the new readings, and the usual limits can then delete the older
+   backups. To have one for good, choose **Keep** on it first. If History is
+   off, start it once; **Start over** then appears. Without Admin, run
+   `python -m history_service.recovery acknowledge` in the History container.
+
+The [failed disks](#failed-disks-that-cannot-be-read) that the earlier History
+remembered are gone with it, and a restore brings them back. The new History
+counts a failed disk once SMART reports it as failed again. **Start over**
+changes nothing about those it has found by then.
+
+**Start over** is not offered in two cases:
+
+- **Segmented History without its catalog.** It would not collect, and full
+  backups would fail. Restore a backup. To start over instead, remove
+  `HISTORY_SEGMENT_CATALOG_PATH` from `.env` and recreate the containers.
+  History is then an ordinary one, and **Start over** is there. You can segment
+  it again later.
+- **History is paused because its database was damaged.** Restore a backup.
+
+Where it is said depends on what each part can see:
+
+| Backups made by | Backups page | Main UI `/healthz` | History page and health | Job log |
+|---|---|---|---|---|
+| Backup scheduler | yes | yes | yes, from the next start of History if it can see `./backup-status` | no |
+| One-shot job | yes, if Admin can see `./backup-status` | no | the same | yes |
+
+An older Compose file may not give `./backup-status` and
+`SCHEDULED_BACKUP_STATUS_FILE` to Admin or History. Take them over from the
+current `docker-compose.yml`. A History that can't see them says it is fine.
+
+Records from an app version that did not note the database path are no proof
+that this History was lost. The backups stay, but the app only says so if there
+is another sign, such as one of History's own copies. The next full backup notes
+the path.
+
 ## Roll back after an incompatible history change
 
 So far every history schema change only adds to the database, and the previous

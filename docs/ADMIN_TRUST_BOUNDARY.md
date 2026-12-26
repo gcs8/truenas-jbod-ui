@@ -90,7 +90,8 @@ same ordered chain on later starts and updates.
 In both chains, admin has writable host binds for `./config`, `./data`,
 `./history`, and `./backup-journal`, plus the raw Docker socket. Upload staging
 uses the writable named volume `host-prep-staging` at `/app/host-prep`, not
-another host bind. `./config/ssh` is read-only at `/run/ssh`, and `./backup-api`
+another host bind. `./config/ssh` is read-only at `/run/ssh`, `./backup-status`
+is read-only at `/app/backup-status`, and `./backup-api`
 is read-only at `/app/backup-api`. That read-only mount still permits requests
 through the scheduler's Unix socket; it is not an API authorization boundary.
 The optional hardening reduces accidental filesystem reach but does not weaken

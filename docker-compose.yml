@@ -191,6 +191,9 @@ services:
       BACKUP_TARGETS_JSON: '${BACKUP_TARGETS_JSON:-}'
       BACKUP_ARCHIVE_PASSPHRASE_FILE: ${BACKUP_ARCHIVE_PASSPHRASE_FILE:-}
       SCHEDULED_BACKUP_PASSPHRASE_FILE: ${SCHEDULED_BACKUP_PASSPHRASE_FILE:-}
+      # The status of both backup jobs shows whether an earlier History is missing.
+      SCHEDULED_BACKUP_STATUS_FILE: ${SCHEDULED_BACKUP_STATUS_FILE:-}
+      BACKUP_ARCHIVE_STATUS_FILE: /app/backup-status/backup-archive.json
       BACKUP_JOURNAL_PATH: /app/backup-journal/config-changes.jsonl
       BACKUP_SCHEDULER_SOCKET: /app/backup-api/scheduler.sock
     ports:
@@ -206,6 +209,7 @@ services:
       - ./backup-journal:/app/backup-journal
       # Unix socket of the backup scheduler API; connecting needs no write mount.
       - ./backup-api:/app/backup-api:ro
+      - ./backup-status:/app/backup-status:ro
     restart: "no"
     mem_limit: ${ADMIN_MEM_LIMIT:-1g}
     healthcheck:

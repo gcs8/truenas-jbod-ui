@@ -29,6 +29,7 @@ from app.metrics import install_metrics
 from app.script_json import register_script_json_filters
 from app.services.history_status import project_public_collector_status
 from app.services.release_status import ReleaseStatusService
+from history_service import lost_history
 from history_service.collector import (
     COLLECTION_PAUSED_REASON,
     SCOPE_SKIP_REASONS,
@@ -140,7 +141,7 @@ def open_history_runtime(
         return loaded, open_history_store_after_recovery(
             sqlite_path=loaded.sqlite_path,
             segment_catalog_path=loaded.segment_catalog_path,
-            build_store=lambda: build_history_store(loaded),
+            build_store=lambda: lost_history.open_and_note_start(loaded, build_history_store),
         )
 
     return open_history_store_with_retries(
@@ -198,6 +199,7 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     # recovery indication has to be visible.
     "history_recovery_required",
     "history_quarantined_at",
+    "history_lost_notice",
     "history_collection_paused",
     "history_collection_paused_at",
     "last_error_kind",
@@ -389,6 +391,15 @@ def _history_read_busy_response() -> JSONResponse:
     return error_reply(
         HISTORY_READ_BUSY_DETAIL, 503, headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)}
     )
+
+
+def read_collector_status(**options: bool) -> dict[str, object]:
+    """The collector's status, and what to do if this database replaced a lost one (#2059)."""
+    status = collector.status(**options)
+    if isinstance(status, dict) and status.get("history_recovery_required"):
+        loss = lost_history.known_loss(store, settings, own=True)
+        return status | {"history_lost_notice": lost_history.describe(loss) if loss is not None else None}
+    return status
 
 
 def public_collector_status(
@@ -623,7 +634,7 @@ async def read_history_summary(exact_counts: bool, *, degrade_missing_catalog: b
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request, exact_counts: bool = Query(default=False)) -> HTMLResponse:
-    status = public_collector_status(await asyncio.to_thread(collector.status))
+    status = public_collector_status(await asyncio.to_thread(read_collector_status))
     summary = await read_history_summary(exact_counts, degrade_missing_catalog=True)
     disk = await asyncio.to_thread(database_disk_metrics, degrade_missing_catalog=True)
     return templates.TemplateResponse(
@@ -682,7 +693,7 @@ async def healthz() -> JSONResponse:
             },
             status_code=503,
         )
-    collector_status = public_collector_status(await asyncio.to_thread(collector.status, probe=True))
+    collector_status = public_collector_status(await asyncio.to_thread(read_collector_status, probe=True))
     busy = collector_status.get("history_recovery_required", False) is None
     if collector.readiness_busy_expired(busy=busy, now=time.monotonic()):
         return JSONResponse(
@@ -707,7 +718,7 @@ async def healthz() -> JSONResponse:
     degraded_reason = (
         COLLECTION_PAUSED_REASON
         if collector_status.get("history_collection_paused")
-        else "Earlier history was quarantined; recovery is required."
+        else str(collector_status.get("history_lost_notice") or "Earlier history was quarantined; recovery is required.")
         if recovery_required
         else await asyncio.to_thread(collector.degraded_reason)
     )
@@ -769,7 +780,7 @@ async def overview(exact_counts: bool = False, *, degrade_missing_catalog: bool 
     """The overview payload. Refresh replies reuse it with their shape unchanged."""
     summary = await read_history_summary(exact_counts, degrade_missing_catalog=degrade_missing_catalog)
     payload: dict[str, object] = {
-        "collector": public_collector_status(await asyncio.to_thread(collector.status)),
+        "collector": public_collector_status(await asyncio.to_thread(read_collector_status)),
         "refresh": refresh_cooldown_status(),
         "counts": summary.counts,
         "counts_exact": summary.counts_exact,
@@ -877,7 +888,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
         except Exception:  # noqa: BLE001 - keep the original refresh failure visible even if summary loading also fails.
             logger.exception("Manual history %s refresh failed while loading summary payload", normalized_mode)
             payload = {
-                "collector": public_collector_status(await asyncio.to_thread(collector.status), last_error_detail=failure_detail),
+                "collector": public_collector_status(await asyncio.to_thread(read_collector_status), last_error_detail=failure_detail),
                 "counts": {},
                 "counts_exact": False,
                 "scopes": [],

@@ -59,7 +59,7 @@ from history_service.segment_reader import (
     metric_sample_identity,
 )
 from history_service.sqlite_temp import effective_sqlite_temporary_directory
-from history_service import store_backup, store_retention, store_retention_pass
+from history_service import lost_history, store_backup, store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
 from history_service import restore_damaged_history, store_schema
 from history_service.startup import HistorySchemaVersionError, HistoryStartupError, recovery_command
@@ -3140,7 +3140,7 @@ class HistoryStore:
         if retention_count < 1:
             return
         snapshots = sorted(
-            backup_root.glob(f"{self.file_path.stem}-*.sqlite3"),
+            lost_history.removable_copies(self, backup_root.glob(f"{self.file_path.stem}-*.sqlite3"), retention_count),
             key=lambda candidate: candidate.name,
             reverse=True,
         )
@@ -3156,7 +3156,7 @@ class HistoryStore:
         weekly_retention_count: int,
         monthly_retention_count: int,
     ) -> None:
-        if not long_term_backup_dir:
+        if not long_term_backup_dir or lost_history.recovery_pending(self):
             return
 
         observed_at = self._parse_snapshot_label(snapshot_label)

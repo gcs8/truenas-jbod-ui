@@ -32,6 +32,8 @@ from history_service.backup_archive.lifecycle import (
     local_payload_digest,
 )
 from history_service.backup_capacity import NoSpaceError
+from history_service.lost_history import GONE, GOOD, Backup, is_another_history, parse_time
+from history_service.scheduled_backup import _MAX_FILES_BYTES, _read_json_object, files_path
 
 SCHEMA_VERSION = 1
 # Older archives read per run, and when a run stops starting another one.
@@ -98,7 +100,11 @@ def _valid(name: str, entry: object) -> bool:
         return False
     if entry.keys() == {"size", "tries"}:
         return type(entry["tries"]) is int and 0 <= entry["tries"] <= MAX_TRIES
-    if entry.keys() != {"size", "sha256", "contents"}:
+    if entry.keys() - {"history_started_at", "history_database"} != {"size", "sha256", "contents"}:
+        return False
+    if not isinstance(entry.get("history_database", ""), str):
+        return False
+    if "history_started_at" in entry and parse_time(entry["history_started_at"]) is None:
         return False
     contents, digest = entry["contents"], entry["sha256"]
     try:
@@ -114,14 +120,55 @@ def _valid(name: str, entry: object) -> bool:
     )
 
 
-def _entry(name: str, size: int, checked: object) -> dict[str, Any]:
-    """What one checked archive contains. A History without a single reading is nothing to lose."""
+def _entry(name: str, size: int, checked: object, database: object = None) -> dict[str, Any]:
+    """What one checked archive contains, and which database its History is from if this job just made it."""
     found = checked if isinstance(checked, dict) else {}
-    contents = found.get("contents")
-    if isinstance(contents, list) and found.get("history_empty"):
-        contents = [group for group in contents if group != HISTORY_GROUP]
-    entry = {"size": size, "sha256": found.get("sha256"), "contents": contents}
+    entry = {"size": size, "sha256": found.get("sha256"), "contents": found.get("contents")}
+    if found.get("history_started_at"):
+        entry["history_started_at"] = found["history_started_at"]
+    if database is not None and HISTORY_GROUP in (entry["contents"] or ()):
+        entry["history_database"] = str(Path(str(database)).absolute())
     return entry if _valid(name, entry) else {"size": size, "tries": 0}
+
+
+def _histories(archives: dict[str, dict[str, Any]]) -> list[tuple[datetime, str | None]]:
+    """The date of each archive with History, and when the History in it began."""
+    return [
+        (_created_at(name), entry.get("history_started_at"))
+        for name, entry in archives.items() if HISTORY_GROUP in entry.get("contents", ())
+    ]
+
+
+def _counted(archives: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """A History that began after an older backup was made does not replace the one in it."""
+    histories = _histories(archives)
+    return {
+        name: entry | {"contents": [group for group in entry["contents"] if group != HISTORY_GROUP]}
+        if is_another_history(entry.get("history_started_at"), histories) else entry
+        for name, entry in archives.items()
+    }
+
+
+def read_history_backups(status_file: str | Path, database: str) -> list[Backup] | None:
+    """The one-shot job's backups that have History, or None if it left no such file.
+
+    Several Histories can share this file. Entries of an older version, and of an
+    archive that was read later, do not say which database they are from.
+    """
+    payload = _read_json_object(files_path(status_file), _MAX_FILES_BYTES) or {}
+    archives = payload.get("archives")
+    if payload.get("schema_version") != SCHEMA_VERSION or not isinstance(archives, dict):
+        return None
+    mine = {k: v for k, v in archives.items() if _valid(k, v) and v.get("history_database", database) == database}
+    absent = payload.get("absent")
+    absent = absent if isinstance(absent, list) else []
+    return [
+        Backup(
+            _created_at(name), entry.get("history_started_at"), True if "history_database" in entry else None,
+            GONE if name in absent else GOOD,
+        )
+        for name, entry in _counted(mine).items() if HISTORY_GROUP in entry.get("contents", ())
+    ]
 
 
 def _since(kept: object) -> str | None:
@@ -181,7 +228,7 @@ class OneShotRotation:
 
     def remember(self, name: str, size: int, checked: object) -> None:
         """Save what a new archive contains, before its final name exists."""
-        self.archives[name] = _entry(name, size, checked)
+        self.archives[name] = _entry(name, size, checked, getattr(getattr(self.service, "store", None), "file_path", None))
         self._save()
 
     def run(self, passphrase: str, published: str, size: int, digest: str, now: datetime) -> int:
@@ -217,7 +264,7 @@ class OneShotRotation:
             if size is not None:
                 entry = self.archives.get(path.name)
                 found[path.name] = entry if entry and entry["size"] == size else {"size": size, "tries": 0}
-        return found
+        return _counted(found)
 
     def _records(self, files: dict[str, dict[str, Any]], published: str) -> list[ArtifactRecord]:
         """The archives that count, newest first: known contents, and not dated after the new one.
@@ -387,4 +434,5 @@ class OneShotRotation:
             del self.archives[name]
         self.save({
             "schema_version": SCHEMA_VERSION, "problem": self.problem, "kept": self.kept, "archives": self.archives,
+            "absent": sorted(self.archives.keys() - there),
         })

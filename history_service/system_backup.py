@@ -3022,10 +3022,10 @@ class SystemBackupService:
             history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
             present = set(selected_groups) - set(absent_groups)
             return {
-                "contents": sorted(backup_contents.archived_contents(present, history, self.store, archived_at)),
-                # Only used History is ever segmented.
-                "history_empty": history is not None and backup_contents.history_is_empty(history)
-                and manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION,
+                **backup_contents.archived_contents(
+                    present, history, self.store, archived_at,
+                    segmented=manifest.get("schema_version") == SEGMENTED_BACKUP_SCHEMA_VERSION,
+                ),
                 "sha256": archive_meta.get("_archive_sha256"),
                 "manifest": manifest,
                 "selected_groups": selected_groups,

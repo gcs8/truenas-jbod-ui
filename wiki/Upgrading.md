@@ -34,9 +34,9 @@ For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   place contain everything in it, so more can stay than your limit says. Check
   the free space, and check on the **Backups** page that the newest full backup
   contains History. The one-shot job never deletes `.7z` archives from before the
-  update. A missing or damaged History database now makes a backup fail. The
-  scheduler still counts a new, empty one as History, so keep a full backup in a
-  place that the app doesn't clean up.
+  update. A missing or damaged History database now makes a backup fail. In
+  v0.24.8 the scheduler still counts a new, empty one as History, so keep a full
+  backup in a place that the app doesn't clean up.
 - **Monitoring:** `/healthz` reports `degraded` (HTTP 200) when an automatic
   refresh fails.
 - **Going back:** start the old image and restore the backup from before the

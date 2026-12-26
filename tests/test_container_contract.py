@@ -1007,6 +1007,11 @@ class ContainerResourceContractTests(unittest.TestCase):
                     "${HISTORY_SEGMENTED_BACKUP_MAX_AGE_SECONDS:-129600}",
                 )
                 self.assertIn("./backup-status:/app/backup-status:ro", history["volumes"])
+                # Admin says from the same files that an earlier History is missing (#2059).
+                admin = services["enclosure-admin"]
+                for name in ("SCHEDULED_BACKUP_STATUS_FILE", "BACKUP_ARCHIVE_STATUS_FILE", "HISTORY_SQLITE_PATH"):
+                    self.assertEqual(admin["environment"][name], history["environment"][name])
+                self.assertIn("./backup-status:/app/backup-status:ro", admin["volumes"])
 
     def test_backup_scheduler_uses_the_history_service_backup_path_overrides(self) -> None:
         for compose_name in ("docker-compose.yml", "docker-compose.dev.yml"):

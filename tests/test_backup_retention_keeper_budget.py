@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import unittest
 from datetime import timedelta
@@ -1697,6 +1698,11 @@ class CoverageSchedulerTests(SchedulerTestBase):
 
         path = self.root / "history.db"
         store = HistoryStore(str(path))
+        with contextlib.closing(sqlite3.connect(path)) as history, history:
+            history.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type, details_json) "
+                "VALUES ('2025-01-01T00:00:00+00:00', 'primary', 'enc1', 1, '1', 'state_change', '{}')"
+            )
         service = SystemBackupService(HistorySettings(sqlite_path=str(path), backup_dir=str(self.root / "side")), store)
         config = self.root / "config.yaml"
         config.write_text("systems: []\n")

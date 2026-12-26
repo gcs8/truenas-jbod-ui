@@ -28,6 +28,7 @@ from contextlib import closing
 from datetime import datetime
 from typing import Any
 
+from history_service import lost_history
 from history_service.config import get_history_settings
 from history_service.startup import HistoryStartupError
 from history_service.store import SCHEMA, HistoryStore
@@ -147,7 +148,7 @@ def _settle(store: HistoryStore, exported_at: Any, paused: bool) -> list[str]:
                 "The backup does not say when it was made, so a notice stays"
             )
             left.append(
-                f"{why}: on {stays:%Y-%m-%d %H:%M} UTC an earlier database was damaged and set aside, so older "
+                f"{why}: on {stays:%Y-%m-%d %H:%M} UTC an earlier database was damaged and set aside, or lost, so older "
                 f"readings can be missing. Restore a backup made before that, or {_ACKNOWLEDGE}."
             )
         elif notice:
@@ -200,8 +201,12 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
     except HistoryStartupError as error:
         print(f"Refusing to acknowledge: {error}", file=sys.stderr)
         return EXIT_REFUSED
+    refusal = lost_history.segments_missing(store)
+    if refusal is not None and lost_history.live_history(store).kind == "lost":
+        print(f"Refusing to acknowledge: {refusal}", file=sys.stderr)
+        return EXIT_REFUSED
     cleared_pause = store.clear_collection_pause()
-    acknowledged_quarantine = before["recovery_required"] and _acknowledge_all(store)
+    acknowledged_quarantine = lost_history.settle(store)
     after = _status(store)
     print(
         json.dumps(

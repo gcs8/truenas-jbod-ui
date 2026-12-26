@@ -109,6 +109,7 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/system-setup/demo", ("POST",), "create_demo_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/system-setup/{system_id}", ("DELETE",), "delete_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/history/purge-orphaned", ("POST",), "purge_orphaned_history", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/history/start-over", ("POST",), "start_over_with_new_history", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/history/orphaned", ("GET",), "list_orphaned_history", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/systems", ("GET",), "list_history_systems", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/adopt-removed-system", ("POST",), "adopt_removed_system_history", "starlette.responses.JSONResponse", None, "admin-write"),
@@ -1671,7 +1672,8 @@ class RouteContractTests(unittest.TestCase):
         independent = {
             "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
             "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes",
-            "purge_orphaned_history", "adopt_removed_system_history", "preflight_service_account",
+            "purge_orphaned_history", "adopt_removed_system_history", "start_over_with_new_history",
+            "preflight_service_account",
             "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",
             "verify_backup", "preserve_backup", "unpreserve_backup", "inspect_catalog_backup",
         }

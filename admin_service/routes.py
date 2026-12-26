@@ -47,6 +47,7 @@ from admin_service.route_support import (
     get_backup_scheduler_client,
     get_backup_service,
     get_esxi_host_prep_service,
+    get_history_settings,
     get_history_store,
     get_maintenance_service,
     get_runtime_service,
@@ -90,6 +91,7 @@ from admin_service.services.runtime_control import (
 from admin_service.services.tls_trust import TLSTrustStoreService  # noqa: F401  (kept importable here)
 from admin_service.transport_routes import add_transport_routes
 from app import __version__
+from history_service.lost_history import can_start_over, describe, known_loss, start_over
 from app.config import (
     Settings,
     TrueNASConfig,
@@ -1221,6 +1223,24 @@ def build_router(admin_settings: Any) -> APIRouter:
             }
         )
 
+    @router.post("/api/admin/history/start-over")
+    async def start_over_with_new_history(payload: dict[str, Any]) -> JSONResponse:
+        if payload.get("confirm") is not True:
+            raise HTTPException(status_code=400, detail="Confirm that you want to go on without the earlier History.")
+
+        try:
+            await run_retained_thread_worker(lambda: start_over(get_history_store()))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except sqlite3.OperationalError as exc:
+            read_only = getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_READONLY
+            detail = (
+                "Admin can't write to the History database. Check the permissions of its folder and file."
+                if read_only else "History is busy. Try again in a minute."
+            )
+            raise HTTPException(status_code=409, detail=detail) from exc
+        return JSONResponse({"ok": True, "detail": "History goes on with the new readings."})
+
     @router.get("/api/admin/history/orphaned")
     async def list_orphaned_history(wait_for_preview: bool = False) -> JSONResponse:
         settings = reload_app_settings()
@@ -1602,10 +1622,18 @@ def build_router(admin_settings: Any) -> APIRouter:
         try:
             response = await asyncio.to_thread(client.request, "GET", "/internal/backups")
         except SchedulerUnavailableError:
-            return JSONResponse({**_UNAVAILABLE_LIBRARY, "detail": scheduler_unavailable_detail})
-        if response.status >= 400 or not isinstance(response.payload, dict):
-            return JSONResponse({**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."})
-        return JSONResponse(response.payload)
+            payload = {**_UNAVAILABLE_LIBRARY, "detail": scheduler_unavailable_detail}
+        else:
+            payload = response.payload
+            if response.status >= 400 or not isinstance(payload, dict):
+                payload = {**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."}
+        # The scheduler knows its backups. Without it, the status files and the database still show a lost History (#2059).
+        payload = dict(payload)
+        loss = payload.pop("lost_history", None) or await asyncio.to_thread(
+            known_loss, get_history_store(), get_history_settings()
+        )
+        problems = [*(payload.get("problems") or []), *([describe(loss)] if loss is not None else [])]
+        return JSONResponse({**payload, "problems": problems, "can_start_over": can_start_over(loss)})
 
     @router.post("/api/admin/backups/run")
     async def run_backup(payload: dict[str, Any]) -> JSONResponse:

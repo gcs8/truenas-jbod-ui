@@ -312,6 +312,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_restore_history_schema_gate",
             "tests.test_restore_hot_retirement",
             "tests.test_restore_refusal_cleanup",
+            "tests.test_lost_history",
             "tests.test_scheduled_backup",
             "tests.test_script_json",
             "tests.test_segment_census",
