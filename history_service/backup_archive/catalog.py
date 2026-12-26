@@ -595,6 +595,14 @@ class ArtifactCatalog:
             record = self._record_for_id(connection, artifact_id)
         return record
 
+    def record_contents(self, name: str, sha256: str, contents: frozenset[str]) -> None:
+        """Correct what every copy of one archive is known to contain, after it was read."""
+        with self._write() as connection:
+            connection.execute(
+                "UPDATE artifacts SET contents = ? WHERE name = ? AND sha256 = ? AND deletion_claimed_at IS NULL",
+                (json.dumps(sorted(contents)), name, sha256),
+            )
+
     def mark_unverified(self, artifact_id: str) -> ArtifactRecord:
         """Record a failed readback: clear the copy's ``verified`` catalogue flag.
 

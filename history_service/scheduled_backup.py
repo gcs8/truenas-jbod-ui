@@ -140,6 +140,8 @@ def validate_scheduled_backup_status(
 
 def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # Do not wait for a writer before fstat can reject a nonregular file.
+    flags |= getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(Path(path), flags)
     except OSError:
@@ -156,6 +158,8 @@ def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
             content = stream.read(limit + 1)
         if len(content) > limit:
             return None
+    except OSError:
+        return None  # A read can fail even after the file opened.
     finally:
         os.close(descriptor)
     try:
@@ -163,6 +167,12 @@ def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def files_path(status_file: str | Path) -> Path:
+    """A second file, because app versions that are already installed refuse a status file with new fields."""
+    path = Path(status_file)
+    return path.with_name(f"{path.stem}-files.json")
 
 
 def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:
@@ -189,71 +199,29 @@ class ScheduledBackupSettings(BaseModel):
     @model_validator(mode="after")
     def validate_enabled_settings(self) -> ScheduledBackupSettings:
         if self.archive_format not in _FULL_ARCHIVE_FORMATS:
-            raise ValueError(f"{FULL_ARCHIVE_FORMAT_ENV} must be 7z or tar.zst.")
+            raise ValueError(f"{FULL_ARCHIVE_FORMAT_ENV} in .env must be one of {', '.join(_FULL_ARCHIVE_FORMATS)}.")
         if not self.enabled:
             return self
         if not str(self.destination_dir or "").strip():
-            raise ValueError("Scheduled backups require an explicit destination directory.")
+            raise ValueError("SCHEDULED_BACKUP_DIR in .env must be set when SCHEDULED_BACKUP_ENABLED is true.")
         if not str(self.status_file or "").strip():
-            raise ValueError("Scheduled backups require an explicit status file.")
+            raise ValueError("SCHEDULED_BACKUP_STATUS_FILE in .env must be set when SCHEDULED_BACKUP_ENABLED is true.")
         if self.retention_count <= 0:
-            raise ValueError("Scheduled backups require a positive retention count.")
+            raise ValueError("SCHEDULED_BACKUP_RETENTION_COUNT in .env must be 1 or more.")
         groups = [str(group).strip() for group in self.included_groups if str(group).strip()]
         if not groups:
-            raise ValueError("Scheduled backups require explicit included groups.")
+            raise ValueError("SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must name at least one group.")
         if len(groups) != len(set(groups)):
-            raise ValueError("Scheduled backup included groups must be unique.")
+            raise ValueError("SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must name each group once.")
         if not str(self.passphrase_file or "").strip():
-            raise ValueError("Scheduled backups require an explicit passphrase file reference.")
+            raise ValueError("SCHEDULED_BACKUP_PASSPHRASE_FILE in .env must be set when SCHEDULED_BACKUP_ENABLED is true.")
         if type(self.app_gid) is not int or self.app_gid <= 0:
-            raise ValueError("Scheduled backups require a positive application group ID.")
+            raise ValueError("APP_GID in .env must be a positive whole number.")
         self.destination_dir = str(self.destination_dir).strip()
         self.status_file = str(self.status_file).strip()
         self.included_groups = groups
         self.passphrase_file = str(self.passphrase_file).strip()
         return self
-
-    @classmethod
-    def from_environment(cls) -> ScheduledBackupSettings:
-        enabled = str(os.getenv("SCHEDULED_BACKUP_ENABLED", "false")).strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        raw_groups = str(os.getenv("SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON", "[]"))
-        try:
-            groups = json.loads(raw_groups)
-        except json.JSONDecodeError as exc:
-            raise ValueError("SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON must be valid JSON.") from exc
-        if not isinstance(groups, list):
-            raise ValueError(  # noqa: TRY004 - environment values are configuration text
-                "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON must be a JSON array."
-            )
-        raw_retention = str(os.getenv("SCHEDULED_BACKUP_RETENTION_COUNT", "0")).strip()
-        try:
-            retention_count = int(raw_retention)
-        except ValueError as exc:
-            raise ValueError("SCHEDULED_BACKUP_RETENTION_COUNT must be an integer.") from exc
-        raw_app_gid = str(os.getenv("APP_GID", "")).strip()
-        try:
-            app_gid = int(raw_app_gid) if raw_app_gid else None
-        except ValueError as exc:
-            raise ValueError("APP_GID must be an integer.") from exc
-        return cls(
-            enabled=enabled,
-            destination_dir=os.getenv("SCHEDULED_BACKUP_DIR"),
-            status_file=os.getenv("SCHEDULED_BACKUP_STATUS_FILE"),
-            retention_count=retention_count,
-            included_groups=groups,
-            passphrase_file=os.getenv("SCHEDULED_BACKUP_PASSPHRASE_FILE"),
-            app_gid=app_gid,
-            archive_format=(
-                str(os.getenv(FULL_ARCHIVE_FORMAT_ENV) or "").strip().lower()
-                or DEFAULT_FULL_ARCHIVE_FORMAT
-            ),
-        )
-
 
 class ScheduledBackupRunner:
     def __init__(
@@ -286,6 +254,7 @@ class ScheduledBackupRunner:
         self.archive_format = archive_format
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
+        self.last_history_started_at: str | None = None
         self.before_publish = before_publish
         # Passed in, because the main UI imports this module only to read the status.
         if self.apply_retention and rotation is None:
@@ -496,8 +465,7 @@ class ScheduledBackupRunner:
 
     def _open_rotation(self) -> Any:
         assert self._rotation_factory is not None
-        # A second file, because app versions that are already installed refuse a status file with new fields.
-        path = self.status_file.with_name(f"{self.status_file.stem}-files.json")
+        path = files_path(self.status_file)
         return self._rotation_factory(
             self.backup_service, self.destination_dir, self.retention_count, self._owned_archive,
             load=lambda: _read_json_object(path, _MAX_FILES_BYTES),
@@ -593,6 +561,7 @@ class ScheduledBackupRunner:
             )
             contents = preflight.get("contents") if isinstance(preflight, dict) else None
             self.last_contents = frozenset(contents) if isinstance(contents, list) else None
+            self.last_history_started_at = preflight.get("history_started_at") if isinstance(preflight, dict) else None
             source_metadata = temporary.lstat()
             # Scheduler ownership must be durable before the final name exists.
             # The standalone runner keeps its existing retention/status contract.

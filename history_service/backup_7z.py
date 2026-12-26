@@ -380,6 +380,7 @@ def _validate_7z_listing_against_manifest(
 
 def _seven_zip_encryption_mode(backup_module: ModuleType, cls, entries: list[dict[str, str]]) -> bool:
     observed: set[bool] = set()
+    empty = False
     for entry in entries:
         if cls._is_7z_directory_entry(entry):
             continue
@@ -388,12 +389,15 @@ def _seven_zip_encryption_mode(backup_module: ModuleType, cls, entries: list[dic
         raw_mode = entry["Encrypted"].strip()
         if raw_mode not in {"+", "-"}:
             raise ValueError("Backup bundle 7z member encryption metadata is malformed.")
+        if raw_mode == "-" and entry.get("Size") == "0":
+            empty = True  # 7-Zip has nothing to encrypt in it and always lists it as plaintext (#2103).
+            continue
         observed.add(raw_mode == "+")
     if len(observed) > 1:
         raise ValueError("Backup bundle 7z archive mixes encrypted and plaintext members.")
-    if not observed:
+    if not observed and not empty:
         raise ValueError("Backup bundle 7z archive contains no regular members.")
-    return observed.pop()
+    return True in observed
 
 
 def _is_7z_directory_entry(backup_module: ModuleType, entry: dict[str, str]) -> bool:

@@ -276,8 +276,16 @@ h3 {
   color: #9ed5ff;
 }
 
+/* A stopped setup lists what is left on the host, one item per line. */
+#admin-status-banner,
+#setup-bootstrap-result {
+  white-space: pre-line;
+}
+
+#managed-config-notice,
 #admin-status-banner,
 #admin-configuration-warnings,
+#setup-bootstrap-result,
 #backup-import-result,
 .backup-dialog-result {
   overflow-wrap: anywhere;
@@ -305,6 +313,28 @@ h3 {
 .status-banner.is-warning {
   border-color: rgba(255, 204, 115, 0.42);
   color: var(--warning);
+}
+
+/* ADMIN_CONFIG_SOURCE=managed: the server refuses these, so they are not offered (#1863). */
+.settings-managed :is(
+  #runtime-behavior-save-button,
+  #backup-import-button,
+  #setup-trust-remote-tls-button,
+  #setup-add-pinned-tls-button,
+  #setup-tls-import-ca-button,
+  #setup-generate-key-button,
+  #setup-create-button,
+  #existing-system-delete-button,
+  #setup-create-demo-button,
+  #profile-builder-save-button,
+  #profile-builder-delete-button,
+  .toggle-group:has(#backup-import-stop-toggle),
+  .toggle-group:has(#existing-system-delete-history-toggle),
+  [data-runtime-action],
+  [data-backup-action="restore"],
+  [data-backup-action="policy-save"]
+) {
+  display: none;
 }
 
 .admin-views {

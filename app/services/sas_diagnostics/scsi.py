@@ -904,7 +904,8 @@ def _sense_fault_family(reason: str, sense_key: str, asc: tuple[int, int] | None
             if ascq in {0x20, 0x21, 0x22}:
                 return "target_failure"
             return "target_failure"
-        if asc_code == 0x08:
+        # 05: the disk does not answer selection. 25: the kernel drops the disk.
+        if asc_code in {0x05, 0x08, 0x25}:
             return "logical_unit_communication"
         if asc_code == 0x09:
             return "target_failure"

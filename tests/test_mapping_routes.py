@@ -11,7 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
@@ -69,6 +69,7 @@ class MappingImportRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(json.loads(response.body), {
             "ok": False,
+            "request_id": ANY,
             "error": "mapping_durability_indeterminate",
             "detail": MappingDurabilityError.public_detail,
         })
@@ -84,6 +85,7 @@ class MappingImportRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(json.loads(response.body), {
             "ok": False,
+            "request_id": ANY,
             "error": "mapping_scope_conflict",
             "detail": MappingScopeConflict.public_detail,
         })
@@ -1856,7 +1858,7 @@ class MappingImportRouteTests(unittest.TestCase):
             service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
             commands_seen: list[tuple[str | None, list[str]]] = []
 
-            async def fake_sequence(host, preflight_commands, *, then=None):
+            async def fake_sequence(host, preflight_commands, *, then=None, reads_first=False):
                 commands_seen.append((host, list(preflight_commands)))
                 if host == "scale-a.example.test":
                     err = TrueNASAPIError("synthetic shelf read failed")

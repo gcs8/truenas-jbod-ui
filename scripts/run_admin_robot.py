@@ -201,6 +201,15 @@ def verify_policy(cid, platform, writes, mode, iteration, public_key):
     docker("exec", "-i", "-u", user, cid, "python3", "-I", "/opt/fixture/check_policy.py", stdin=json.dumps(expected))
     print(f"Linux {mode}: sudo -n -l matched all {len(expected)} commands", flush=True)
     docker("exec", "-u", user, cid, "sudo", "-n", "-l", "/usr/bin/sg_ses", "-p", "aes", "/dev/sg900000")
+    # The same question about commands outside the policy. Still a listing: nothing runs.
+    for refused in (
+        "/usr/bin/sg_ses -p aes /dev/sg900000 /dev/sg900001", "/usr/bin/sg_ses -p aes /dev/sda",
+        "/usr/bin/sg_ses --control -p ec /dev/sg900000", "/usr/bin/sg_ses", "/usr/bin/id",
+        *(() if writes else ("/usr/bin/sg_ses --dev-slot-num=1 --set=ident /dev/sg900000",)),
+        *(("/usr/bin/sg_ses -p aes /dev/sg900001",) if mode == "exact" else ()),
+    ):
+        answer = docker("exec", "-u", user, cid, "sh", "-c", f"sudo -n -l {refused} >/dev/null 2>&1; echo $?")
+        assert answer == "1", f"sudo should refuse {refused}"
     fragment = docker("exec", cid, "cat", f"/etc/sudoers.d/truenas-jbod-ui-{user}")
     if mode == "exact":
         actual = [line.split("NOPASSWD: ", 1)[1] for line in fragment.splitlines() if "NOPASSWD: " in line]

@@ -212,6 +212,37 @@ def _health_case() -> tuple[SystemConfig, InventorySnapshot, dict[str, str]]:
     return SystemConfig(id="synthetic-health", label="Synthetic health", truenas=TrueNASConfig(platform="linux")), snapshot, {}
 
 
+def _quantastor_case() -> tuple[SystemConfig, InventorySnapshot, dict[str, str]]:
+    """A QuantaStor shelf, which reports each disk's health and no path state:
+    a good disk in each of the forms it is sent, one whose enclosure predicts
+    a failure, one with a fault, one nobody read, and an empty bay."""
+
+    cells: list[tuple[str | None, dict[str, object]]] = [
+        ("ONLINE", {}),
+        ("OK (0x01 0x00 0x00 0x00)", {}),
+        ("Normal", {"status": "OK", "ses_fault_sensed": False, "ses_predicted_failure": False}),
+        ("ONLINE", {"status": "OK", "ses_fault_sensed": False, "ses_predicted_failure": True}),
+        ("1 fault", {}),
+        (None, {}),
+        (None, {"present": False, "status": "Critical"}),
+    ]
+    slots = [
+        SlotView(
+            slot=bay, slot_label=f"{bay + 1:02d}", row_index=0, column_index=bay, present=raw.get("present") is not False,
+            state=SlotState.empty if raw.get("present") is False else SlotState.healthy,
+            device_name=None if raw.get("present") is False else f"sd{chr(ord('a') + bay)}",
+            health=health, enclosure_id=FRONT, raw_status={"enclosure_id": FRONT, **raw},
+            ssh_ses_device="/dev/sg11", ssh_ses_element_id=bay, ssh_ses_targets=[{"ses_device": "/dev/sg11", "ses_element_id": bay}],
+        )
+        for bay, (health, raw) in enumerate(cells)
+    ]
+    snapshot = InventorySnapshot(
+        slots=slots, refresh_interval_seconds=30, last_updated=SNAPSHOT_TIME, selected_system_id="synthetic-quantastor",
+        selected_system_platform="quantastor", selected_enclosure_id=FRONT, selected_enclosure_label="Synthetic shelf",
+    )
+    return SystemConfig(id="synthetic-quantastor", label="Synthetic QuantaStor", truenas=TrueNASConfig(platform="quantastor")), snapshot, {}
+
+
 def _non_ascii_label_case() -> tuple[SystemConfig, InventorySnapshot, dict[str, str]]:
     """SCALE SES bays whose profile labels them with Arabic-Indic digits
     (U+0661..U+0663), which the producer keeps as the bay label, beside one
@@ -244,6 +275,7 @@ CASES = {
     "linux_virtual": _virtual_case,
     "scale_ses": _ses_case,
     "linux_health": _health_case,
+    "quantastor_health": _quantastor_case,
     "ses_non_ascii_labels": _non_ascii_label_case,
 }
 

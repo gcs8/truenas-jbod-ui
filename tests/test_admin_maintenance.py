@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
 import os
 import shutil
+import socket
 import stat
 import tempfile
 import threading
@@ -15,6 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock, PropertyMock, patch
 
 from admin_service.config import AdminSettings
+from admin_service.services.backup_receipts import BackupInspectionReceiptStore
 from admin_service.services.maintenance import (
     AdminMaintenanceService,
     MaintenanceOperationError,
@@ -119,6 +122,10 @@ def quiesced_import(
         stop_services=stop_services,
         restart_services=restart_services,
     )
+
+
+# Without it a restore asks the default addresses of UI and History.
+nothing_answers = patch("admin_service.services.runtime_control.port_answers", new=lambda *_: False)
 
 
 class MaintenanceQuiesceTests(unittest.TestCase):
@@ -281,6 +288,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
 
         self.assertIs(observed.get("writable"), True)
 
+    @nothing_answers
     def test_restore_rechecks_inventory_after_stop_and_recovers_on_ambiguous_state(self):
         runtime = DockerRuntimeService(AdminSettings())
         ui = runtime.settings.container_ui_name
@@ -306,6 +314,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     backup.import_bundle_from_file.assert_not_called()
                     start.assert_called_once_with("ui")
 
+    @nothing_answers
     def test_restore_without_docker_requires_confirmation_and_keeps_docker_strict(self):
         runtime = DockerRuntimeService(AdminSettings(docker_socket_path="/nonexistent/docker.sock"))
         ui = runtime.settings.container_ui_name
@@ -358,6 +367,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
                 backup.import_bundle_from_file.assert_not_called()
 
+    @nothing_answers
     def test_restore_stops_restarting_ui_and_ignores_missing_ui_container(self):
         runtime = DockerRuntimeService(AdminSettings())
         ui = runtime.settings.container_ui_name
@@ -440,23 +450,108 @@ class MaintenanceQuiesceTests(unittest.TestCase):
             backup.import_bundle_from_file.assert_called_once()
             backup.import_bundle_from_file.reset_mock()
 
-            # Missing both UI and History still restores without starting anything.
+            # Missing both UI and History needs the extra confirmation, then starts nothing (#1861).
             admin_only = {admin_name: {"Names": [f"/{admin_name}"], "State": "running"}}
             with (
                 patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
                 patch.object(runtime, "_request_json", side_effect=lambda *_: list(admin_only.values())),
                 patch.object(runtime, "stop_container") as stop,
                 patch.object(runtime, "start_container") as start,
+                patch("admin_service.services.runtime_control.port_answers", return_value=False),
             ):
-                _result, outcome = AdminMaintenanceService(
-                    backup, runtime, clean_backup_targets=("ui", "history")
-                ).import_bundle_from_file(archive, stop_services=True, restart_services=True)
+                service = AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history"))
+                self.assertIs(runtime.status_payload()["can_pause_writers"], False)
+                with self.assertRaisesRegex(DockerRuntimeError, "Confirm the unpaused restore"):
+                    service.import_bundle_from_file(archive, stop_services=True, restart_services=True)
+                backup.import_bundle_from_file.assert_not_called()
+                _result, outcome = service.import_bundle_from_file(
+                    archive, stop_services=True, restart_services=True, confirm_unpaused=True,
+                )
             stop.assert_not_called()
             start.assert_not_called()
             self.assertEqual(outcome.stopped_containers, [])
             self.assertEqual(outcome.restarted_containers, [])
             backup.import_bundle_from_file.assert_called_once()
 
+    def test_restore_is_refused_while_an_unknown_container_still_answers(self):
+        """A renamed container is running, not missing (#1861)."""
+        backup = MagicMock()
+        with tempfile.TemporaryDirectory() as directory, socket.create_server(("127.0.0.1", 0)) as listener:
+            # Accepts connections and never replies, like a hung History that still has its database open.
+            busy = f"http://127.0.0.1:{listener.getsockname()[1]}/livez"
+            with socket.create_server(("127.0.0.1", 0)) as unused:
+                quiet = f"http://127.0.0.1:{unused.getsockname()[1]}/livez"
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            for key, other, variable in (
+                ("history", "ui", "ADMIN_CONTAINER_HISTORY_NAME"), ("ui", "history", "ADMIN_CONTAINER_UI_NAME"),
+            ):
+                runtime = DockerRuntimeService(AdminSettings(**{
+                    f"container_{key}_livez_url": busy, f"container_{other}_livez_url": quiet,
+                }))
+                known = runtime.managed_containers[other]["name"]
+                service = AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history"))
+                for state, confirm in (("exited", False), ("exited", True), (None, True)):
+                    inventory = [{"Names": ["/renamed"], "State": "running"},
+                                 {"Names": [f"/{runtime.managed_containers['admin']['name']}"], "State": "running"}]
+                    if state:
+                        inventory.append({"Names": [f"/{known}"], "State": state})
+                    with (
+                        self.subTest(key=key, state=state, confirm=confirm),
+                        patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                        patch.object(runtime, "_request_json", return_value=inventory),
+                        self.assertRaisesRegex(DockerRuntimeError, variable),
+                    ):
+                        service.import_bundle_from_file(archive, stop_services=True, confirm_unpaused=confirm)
+            backup.import_bundle_from_file.assert_not_called()
+
+    def test_refused_restore_keeps_the_receipt_and_a_started_one_uses_it_up(self):
+        """Only a restore that began to change data uses up the inspection receipt (#1861)."""
+        receipts = BackupInspectionReceiptStore(signing_key=b"s" * 32)
+        content = b"synthetic"
+        digest = hashlib.sha256(content).hexdigest()
+        receipt = receipts.issue_digest(digest, observed_encryption_mode="plaintext")["receipt"]
+        runtime = FakeRuntimeService(["ui"], stop_failures={"ui": "stop failed"})
+        backup = MagicMock()
+
+        def preflight(_path, *, identity_callback, **_kwargs):
+            identity_callback(digest, "plaintext")
+            return digest
+
+        backup.preflight_import_bundle_file.side_effect = preflight
+        service = build_service(runtime, backup)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(content)
+
+            def restore() -> None:
+                admission = receipts.begin_admission(receipt, expected_encryption_mode="plaintext")
+
+                def use(check_only: bool = False) -> None:
+                    receipts.consume_digest(
+                        receipt, digest, expected_encryption_mode="plaintext",
+                        admission=admission, check_only=check_only,
+                    )
+
+                try:
+                    service.import_bundle_from_file(
+                        archive, stop_services=True,
+                        admission_callback=lambda *_: use(check_only=True), starting_callback=use,
+                    )
+                finally:
+                    receipts.release_admission(admission)
+
+            with self.assertRaisesRegex(DockerRuntimeError, "stop failed"):
+                restore()
+            backup.import_bundle_from_file.assert_not_called()
+            runtime.stop_failures.clear()
+            backup.import_bundle_from_file.side_effect = ValueError("synthetic failure while restoring")
+            with self.assertRaisesRegex(ValueError, "while restoring"):
+                restore()
+            with self.assertRaisesRegex(ValueError, "already used"):
+                restore()
+
+    @nothing_answers
     def test_dead_or_removing_containers_count_as_stopped_for_a_restore(self):
         runtime = DockerRuntimeService(AdminSettings())
         backup = MagicMock()
@@ -588,6 +683,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     self.assertEqual(left, [])
                     self.assertEqual(_metric_rows(live)[0][0], late if hold_early else before_import)
 
+    @nothing_answers
     def test_restore_requires_stopped_writers_even_without_automatic_pause(self):
         import asyncio
         from types import SimpleNamespace
@@ -889,6 +985,25 @@ class MaintenanceQuiesceTests(unittest.TestCase):
         self.assertEqual(runtime_payload["before_stop"]["running"], ["ui", "history"])
         self.assertEqual(runtime_payload["after_stop"]["running"], [])
         self.assertEqual(runtime.status_calls, 2)
+
+    def test_debug_export_keeps_reason_and_health_apart_and_asks_once(self) -> None:
+        """Without runtime control nothing stops, so one health check is enough (#1856)."""
+        runtime = MagicMock()
+        runtime.status_payload.return_value = {
+            "available": False, "mode": "docker", "detail": "Docker denied access to the socket. Check its permissions.",
+            "containers": [{"key": "history", "label": "History", "status": "up", "status_text": "Health check passed."}],
+        }
+        backup = FakeBackupService()
+
+        build_service(runtime, backup).export_debug_bundle(DebugBundleExportRequest(), stop_services=False)
+
+        runtime.status_payload.assert_called_once_with()
+        payload = backup.debug_calls[0]["runtime_payload"]
+        self.assertEqual(payload["after_stop"], payload["before_stop"])
+        self.assertIn("denied access", payload["before_stop"]["detail"])
+        card = payload["before_stop"]["containers"][0]
+        self.assertEqual((card["running"], card["status"]), (None, "unknown"))
+        self.assertEqual((card["health_check"], card["health_check_detail"]), ("up", "Health check passed."))
 
     def test_debug_export_without_debug_state_skips_runtime_snapshots(self) -> None:
         runtime = FakeRuntimeService(["ui", "history"])

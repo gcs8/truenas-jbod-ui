@@ -1,0 +1,323 @@
+"""Old SMART readings are refreshed after the inventory read, not in competition with it.
+
+A CORE appliance gives the UI two request slots. The background inventory read
+asks for the state of every disk (``smart.test.results``, ``disk.temperatures``)
+and can hold both slots longer than one SMART call may take. Twelve SMART
+refreshes started beside it used up their time limit in the queue, asked again
+under names that CORE does not know (code 14), and then read over SSH.
+The appliance is a loopback fake that follows the public CORE 13.0 source.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from datetime import timedelta
+from unittest.mock import AsyncMock, patch
+
+from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig, proxmox_token_secret_path
+from app.models.domain import SmartSummaryView
+from app.services.truenas_ws import TrueNASWebsocketClient
+from tests import fake_truenas_middleware
+from tests.fake_truenas_middleware import API_KEY, FakeMiddleware
+from tests.inventory_fixtures import build_inventory_service
+
+DISKS = 14
+LIMIT = 1  # seconds for one call
+
+
+class CoreAppliance(FakeMiddleware):
+    """``disk.smartctl`` knows the names of ``disk.query`` only, not the second path or the multipath name."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.whole_shelf_seconds = 0.0
+        self.fail_whole_shelf = False
+        self.failing: set[str] = set()
+        self.slow_text: set[str] = set()
+        self.asked: list[str] = []
+        self.asked_calls: list[tuple[str, tuple[str, ...]]] = []
+        self.active_smart = 0
+        self.peak_smart = 0
+
+    async def _call(self, ws, app, message, jsonrpc) -> None:
+        method = message["method"]
+        if method == "disk.smartctl":
+            name, args = message["params"][0], tuple(message["params"][1])
+            self.asked.append(name)
+            self.asked_calls.append((name, args))
+            known = name.startswith("da") and int(name[2:]) < DISKS and name not in self.failing
+            self.active_smart += 1
+            self.peak_smart = max(self.peak_smart, self.active_smart)
+            try:
+                if args == ("-x",) and name in self.slow_text:
+                    await asyncio.sleep(LIMIT + 0.5)
+                else:
+                    await asyncio.sleep(0.02)
+            finally:
+                self.active_smart -= 1
+            await self._reply(ws, message, jsonrpc, **({"result": json.dumps({
+                "smart_status": {"passed": True}, "power_on_time": {"hours": 321}, "temperature": {"current": 31},
+                "device": {"protocol": "SCSI"}, "serial_number": f"SANITIZED-{int(name[2:]):02d}",
+            })} if known else {"error": {"error": 14, "reason": "synthetic"}}))
+            return
+        if method in ("smart.test.results", "disk.temperatures"):
+            await asyncio.sleep(self.whole_shelf_seconds)
+            if self.fail_whole_shelf:
+                await self._reply(ws, message, jsonrpc, error={"error": 5, "reason": "synthetic"})
+                return
+        await super()._call(ws, app, message, jsonrpc)
+
+
+class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for active in (
+            patch.dict(os.environ, {"APP_SERVICE_ROLE": "ui"}),
+            patch.dict(fake_truenas_middleware.RESULTS, {
+                "enclosure.query": [{"id": "shelf", "label": "Shelf", "elements": [
+                    {"slot": bay + 1, "dev": f"/dev/da{bay}", "status": "OK"} for bay in range(DISKS)
+                ]}],
+                "disk.query": [{
+                    "name": f"da{bay}", "serial": f"SANITIZED-{bay:02d}", "status": "ONLINE",
+                    "devname": f"multipath/disk{bay}", "multipath_name": f"disk{bay}",
+                    "multipath_member": f"da{bay + 100}", "enclosure": {"id": "shelf", "slot": bay + 1},
+                } for bay in range(DISKS)],
+                "disk.temperatures": {},
+            }),
+        ):
+            active.start()
+            self.addCleanup(active.stop)
+        self.appliance = await CoreAppliance().__aenter__()
+        self.addAsyncCleanup(self.appliance.__aexit__)
+        profile = EnclosureProfileConfig(
+            id="synthetic", label="Synthetic", rows=1, columns=DISKS, slot_layout=[list(range(DISKS))],
+        )
+        system = SystemConfig(
+            id="core-lab", default_profile_id=profile.id,
+            truenas=TrueNASConfig(host=self.appliance.host, api_key=API_KEY, platform="core", timeout_seconds=LIMIT),
+            ssh=SSHConfig(enabled=True, host="nas.example.test", user="reader", commands=[]),
+        )
+        self.service = build_inventory_service(
+            Settings(systems=[system], profiles=[profile]), system,
+            TrueNASWebsocketClient(system.truenas), AsyncMock(), temp.name,
+        )
+        self.service._run_ssh_commands = AsyncMock(return_value=[])
+        self.over_ssh = self.service._fetch_smart_summary_over_ssh = AsyncMock(
+            return_value=(SmartSummaryView(available=True, power_on_hours=1), None))
+        await self.read()
+        self.appliance.asked.clear()
+
+    async def read(self, **options: bool):
+        return await self.service.get_slot_smart_summaries(list(range(DISKS)), "shelf", **options)
+
+    def make_old(self) -> None:
+        """Five minutes later: the inventory and every SMART reading are past their time."""
+        for until in (self.service._smart_cache_until, self.service._cache_until):
+            for key in until:
+                until[key] -= timedelta(minutes=30)
+        self.service._source_bundle_until -= timedelta(minutes=30)
+
+    async def background_work(self) -> None:
+        while tasks := [*self.service._smart_refresh_tasks.values(), *self.service._snapshot_refresh_tasks.values()]:
+            await asyncio.wait_for(asyncio.wait(tasks), 30)
+            await asyncio.sleep(0)
+
+    async def test_a_long_inventory_read_costs_no_smart_reading(self) -> None:
+        self.appliance.whole_shelf_seconds = 1.6 * LIMIT
+        self.make_old()
+        started = asyncio.get_running_loop().time()
+        items = await self.read(allow_stale_cache=True)
+        self.assertLess(asyncio.get_running_loop().time() - started, LIMIT, "the page must not wait for the refresh")
+        self.assertEqual([item.summary.power_on_hours for item in items], [321] * DISKS)
+        await self.background_work()
+        # Every disk once per kind of call, always under the name that CORE knows.
+        self.assertEqual(sorted(set(self.appliance.asked)), sorted(f"da{bay}" for bay in range(DISKS)))
+        self.over_ssh.assert_not_awaited()
+        self.assertEqual({summary.power_on_hours for summary in self.service._smart_cache.values()}, {321})
+        self.assertGreater(min(self.service._smart_cache_until.values()), max(self.service._cache_until.values()))
+
+    async def test_a_reading_that_somebody_waits_for_does_not_wait_for_the_inventory(self) -> None:
+        endless = asyncio.create_task(asyncio.Event().wait())
+        self.service._snapshot_refresh_tasks["shelf"] = endless
+        try:
+            for key in self.service._smart_cache_until:
+                self.service._smart_cache_until[key] -= timedelta(minutes=30)
+            await asyncio.wait_for(self.read(allow_stale_cache=True), 10)
+            self.assertEqual(self.appliance.asked, [])
+            self.assertEqual(len(self.service._smart_refresh_tasks), DISKS)
+            items = await asyncio.wait_for(self.read(), 10)
+            self.assertEqual([item.summary.power_on_hours for item in items], [321] * DISKS)
+            self.assertTrue(self.appliance.asked)
+        finally:
+            self.service._snapshot_refresh_tasks.pop("shelf")
+            endless.cancel()
+        # The background work finds the readings of that request and asks nothing again.
+        asked = len(self.appliance.asked)
+        await self.background_work()
+        self.assertEqual(len(self.appliance.asked), asked)
+
+    async def test_the_log_names_the_system_and_counts_the_disks(self) -> None:
+        self.appliance.failing = {"da2", "da5", "da9"}
+        self.make_old()
+        with self.assertLogs("app.services.inventory", level="WARNING") as logs:
+            await self.read(allow_stale_cache=True)
+            await self.background_work()
+        lines = [record.getMessage() for record in logs.records]
+        self.assertEqual(
+            [line for line in lines if line.startswith("Disks with")],
+            ["Disks with a failed disk.smartctl call: 3 (system=core-lab)."],
+        )
+        calls = [line for line in lines if line.startswith("SMART API collection failed")]
+        self.assertTrue(calls)
+        self.assertTrue(all(line.endswith("system=core-lab)") for line in calls), calls)
+        self.assertNotIn("SANITIZED", "\n".join(lines))
+
+        # A request that waits for its readings ends with the same line.
+        self.make_old()
+        with self.assertLogs("app.services.inventory", level="WARNING") as logs:
+            await self.read(bypass_negative_cache=True)
+            await asyncio.sleep(0)
+        self.assertEqual(sum("disk.smartctl call: " in record.getMessage() for record in logs.records), 1)
+
+    async def test_failed_cancelled_and_cooldown_inventory_reads_do_not_block(self) -> None:
+        # Failed inventory read.
+        self.appliance.fail_whole_shelf = True
+        self.make_old()
+        await self.read(allow_stale_cache=True)
+        await self.background_work()
+        self.assertEqual(sorted(set(self.appliance.asked)), sorted(f"da{bay}" for bay in range(DISKS)))
+        self.over_ssh.assert_not_awaited()
+        self.appliance.fail_whole_shelf = False
+
+        # Cancelled inventory read and a short post-timeout limiter cooldown.
+        self.appliance.asked.clear()
+        cancelled = asyncio.create_task(asyncio.Event().wait())
+        self.service._snapshot_refresh_tasks["shelf"] = cancelled
+        self.service._core_api_inventory_tasks.add(cancelled)
+        cancelled.add_done_callback(self.service._core_api_inventory_tasks.discard)
+        limiter = self.service.truenas_client.call_limiter
+        limiter.note_busy()
+        self.make_old()
+        await self.read(allow_stale_cache=True)
+        await asyncio.sleep(0.02)
+        cancelled.cancel()
+        await asyncio.gather(cancelled, return_exceptions=True)
+        self.service._snapshot_refresh_tasks.pop("shelf", None)
+        await self.background_work()
+        self.assertEqual(sorted(set(self.appliance.asked)), sorted(f"da{bay}" for bay in range(DISKS)))
+        self.over_ssh.assert_not_awaited()
+        self.assertEqual(self.service._smart_background_semaphore._value, limiter.limit)
+
+    async def test_stuck_inventory_read_stops_waiting_at_deadline(self) -> None:
+        self.service.system.truenas.timeout_seconds = 0.1
+        endless = asyncio.create_task(asyncio.Event().wait())
+        self.service._source_bundle_refresh_task = endless
+        try:
+            for key in self.service._smart_cache_until:
+                self.service._smart_cache_until[key] -= timedelta(minutes=30)
+            started = asyncio.get_running_loop().time()
+            await self.read(allow_stale_cache=True)
+            await asyncio.wait_for(asyncio.wait(list(self.service._smart_refresh_tasks.values())), 5)
+            elapsed = asyncio.get_running_loop().time() - started
+            self.assertLess(elapsed, 4.0)
+            self.assertEqual(sorted(set(self.appliance.asked)), sorted(f"da{bay}" for bay in range(DISKS)))
+            self.over_ssh.assert_not_awaited()
+        finally:
+            self.service._source_bundle_refresh_task = None
+            endless.cancel()
+            await asyncio.gather(endless, return_exceptions=True)
+
+    async def test_foreground_inventory_read_and_views_stay_within_slot_limit(self) -> None:
+        self.appliance.whole_shelf_seconds = 0.3
+        limiter = self.service.truenas_client.call_limiter
+        self.make_old()
+        await self.read(allow_stale_cache=True)
+        # Trigger a foreground CORE API inventory task alongside background SMART.
+        foreground = asyncio.create_task(self.service._collect_inventory_source_bundle())
+        await asyncio.sleep(0.05)
+        self.assertTrue(self.service._core_api_inventory_tasks)
+        await foreground
+        await self.background_work()
+        self.assertLessEqual(self.appliance.peak_smart, limiter.limit)
+        self.assertEqual(sorted(set(self.appliance.asked)), sorted(f"da{bay}" for bay in range(DISKS)))
+        self.over_ssh.assert_not_awaited()
+
+    async def test_non_core_platforms_do_not_wait_on_inventory_read(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        profile = EnclosureProfileConfig(
+            id="synthetic", label="Synthetic", rows=1, columns=1, slot_layout=[[0]],
+        )
+        for platform in ("scale", "quantastor", "esxi", "proxmox"):
+            with self.subTest(platform=platform):
+                truenas = (
+                    TrueNASConfig(
+                        host="https://fixture.invalid:8006", verify_ssl=True, platform=platform,
+                        token_id="viewer@pve!inventory", tls_leaf_sha256="a" * 64,
+                        token_secret_file=proxmox_token_secret_path("https://fixture.invalid:8006", "viewer@pve!inventory", "a" * 64),
+                        timeout_seconds=LIMIT,
+                    )
+                    if platform == "proxmox"
+                    else TrueNASConfig(host=self.appliance.host, api_key=API_KEY, platform=platform, timeout_seconds=LIMIT)
+                )
+                system = SystemConfig(
+                    id=f"{platform}-lab",
+                    default_profile_id=None if platform == "proxmox" else profile.id,
+                    truenas=truenas,
+                )
+                service = build_inventory_service(
+                    Settings(systems=[system], profiles=[profile]), system,
+                    TrueNASWebsocketClient(system.truenas), AsyncMock(), temp.name,
+                )
+                self.assertIsNone(service._smart_background_semaphore)
+                endless = asyncio.create_task(asyncio.Event().wait())
+                service._snapshot_refresh_tasks["shelf"] = endless
+                called = asyncio.Event()
+
+                async def fake_read(*_args, **_kwargs):
+                    called.set()
+                    return SmartSummaryView(available=True, power_on_hours=10)
+
+                service._get_slot_smart_summary_for_slot_view = fake_read
+                try:
+                    slot = (await self.service.get_snapshot(selected_enclosure_id="shelf")).slots[0]
+                    await asyncio.wait_for(
+                        service._background_refresh_smart_summary(("k",), slot, (0,)), timeout=1.0,
+                    )
+                    self.assertTrue(called.is_set())
+                finally:
+                    service._snapshot_refresh_tasks.pop("shelf", None)
+                    endless.cancel()
+                    await asyncio.gather(endless, return_exceptions=True)
+
+    async def test_timed_out_text_enrichment_is_not_repeated_in_same_batch(self) -> None:
+        self.appliance.slow_text = {"da3"}
+        self.appliance.asked_calls.clear()
+        self.make_old()
+        with self.assertLogs("app.services.inventory", level="WARNING") as logs:
+            items = await self.read(bypass_negative_cache=True)
+        self.assertEqual([item.summary.power_on_hours for item in items], [321] * DISKS)
+        self.assertEqual(self.appliance.asked_calls.count(("da3", ("-x",))), 1)
+        enrichment_logs = [
+            record.getMessage() for record in logs.records
+            if record.getMessage().startswith("SMART API enrichment failed")
+        ]
+        self.assertEqual(len(enrichment_logs), 1, enrichment_logs)
+        self.assertIn("category=timeout", enrichment_logs[0])
+        self.assertTrue(enrichment_logs[0].endswith("system=core-lab)"), enrichment_logs[0])
+
+        # The next read still attempts -x normally when the disk answers again.
+        self.appliance.slow_text.clear()
+        self.appliance.asked_calls.clear()
+        self.make_old()
+        await self.read(bypass_negative_cache=True)
+        self.assertEqual(self.appliance.asked_calls.count(("da3", ("-x",))), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

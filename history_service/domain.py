@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.models.domain import slot_occupancy
+from app.models.smart_health import ends_smart_failure, smart_health_result  # noqa: F401
 
 
 FIELD_LABELS = {

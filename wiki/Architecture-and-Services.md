@@ -49,6 +49,7 @@ flowchart LR
     Admin --> Data
     Admin --> HistDB
     Admin --> Journal
+    Admin --> Status
     UI --> Logs
     History --> Logs
     Backup --> Config

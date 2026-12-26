@@ -68,10 +68,11 @@ service logs.
 | `Last error` | A collection pass failed. The text stays generic on purpose. |
 | `What went wrong` | The classified reason for that failure, such as not reaching the main UI, a request timeout, or a rejected request with its status code. |
 | `Last known skipped scopes` | Each system or enclosure that was not recorded when it was last scanned, and why: its inventory could not be read, or its bay map is not trustworthy (for example SSH commands needed for the bay map failed). A scan of every system replaces the whole list. `Quick refresh` and the first collection after the service starts read only the selected system, so an entry for another system, or a storage-view failure, stays listed from the last scan that saw it. `none` means every scope was recorded. A failed optional SSH command, such as `lsscsi -g -t` on a UNVR, does not skip a scope. `/healthz` carries the same list as `collector.last_skipped_scopes`. |
+| `Failed disks` | How many disks SMART last reported as failed. A result that could not be read again says so, with the time it was read. `not read` means that no complete SMART reading exists yet, or that History could not look up the failed disks when it started. |
 | `Backup error` | The last snapshot attempt failed, named in plain words: a full disk, an unwritable backup directory, or a read-only database. |
 | `Cleanup error` | The last retention pass failed, named in plain words (read-only database, full disk, missing permission). Retention selects each batch with a bounded subquery, so any `HISTORY_RETENTION_BATCH_SIZE` works; a very large value only makes each cleanup transaction longer. |
 | `Cleanup waiting` | Retention is holding off because no recent backup exists. |
-| `Cleanup resumes by` | The deadline after which retention prunes anyway. |
+| `Cleanup resumes by` | The deadline after which retention prunes anyway. Segmented History shows `Health degrades at` instead: it never prunes without a backup. |
 | `Full refresh available` | When the next manual full refresh is allowed, instead of a refusal after the fact. |
 
 On ESXi, `storcli_missing` means History skipped the bay map because StorCLI
@@ -82,12 +83,73 @@ History can record another scope and already holds both failure and temperature
 evidence for those disks. If every scope has this skip on a full pass,
 `/healthz` reports `degraded` and explains why no bays could be read; a Quick
 refresh does not overwrite fleet health with that message. If History restarts
-or lacks carried-forward failure or temperature evidence while previously
+or lacks carried-forward SMART or temperature evidence while previously
 recorded ESXi disks cannot be read, it leaves the affected fleet SMART evidence
 time empty and reports `degraded` until those disks are read again. A failed
-BMC read on the same host also degrades health (`bmc_untrusted`). To restore
+BMC read on the same host also degrades health (`bmc_untrusted`), and History
+skips the bay map if a bay that only the BMC can report was not read. To restore
 the map, install the matching Broadcom StorCLI VIB and, on ESXi 8, reboot the
 host.
+
+### Failed disks that cannot be read
+
+History remembers each disk that SMART last reported as failed: its
+identifiers, when it was read and where it was seen last. The disk keeps
+counting as failed, also after History restarts, until one of these happens:
+
+- the disk is read healthy (`PASSED`, `PASS`, `OK` or `HEALTHY`), in whatever
+  bay, enclosure, system or storage view; `UGOOD`, `GHS` and `DHS` from StorCLI
+  count, too, and if only predictive errors made it a failed disk, a count of 0
+  is enough
+- the bay where it was seen last is read and is empty or holds another disk, and
+  the disk is not seen anywhere else
+- only storage views showed it, and its whole system is read without it: every
+  source answers, no bay is unknown, and every disk has a name or is healthy
+- its system is removed from the configuration
+
+A bay, enclosure or host that does not answer changes nothing, and neither does
+a word without a clear result, such as `UNKNOWN`, `N/A`, `SMART Disabled` or
+`STANDBY`. `/healthz` is then `degraded`, and its `detail` and the
+`Failed disks` cell say:
+
+```text
+1 failed disk has not been read again. This view keeps the result read at 2030-01-01 00:05:00 UTC.
+```
+
+The same text can appear for a few minutes after a restart, until the first
+collection from every system has read the disk again.
+
+It is the same disk if its LUN ID, WWN or other persistent ID matches, or its
+SAS address together with its serial number. Within one system, the same serial
+number and model are enough. A different serial number is always another disk.
+
+If two disks of a system have the same serial number and no better identifier,
+only their bays tell them apart. Each failed one then belongs to its bay: its
+failure ends when that bay is read healthy or empty or holds another disk, and
+it does not follow the disk to another bay. History knows that there are two
+disks if the collection that reads the failure, or the one before it, read both.
+
+In these cases the data cannot tell what happened, and the failure stays, with
+its date:
+
+- An enclosure is missing from the list. It can be switched off, removed or have
+  a new ID. If it is gone for good, the failure ends when the disk is read
+  healthy elsewhere or the system is removed from the configuration.
+- A disk is in the bay, but it has no name and gives no result.
+- A disk with only a serial number and model was moved to another system. It
+  counts as failed until its old bay is read.
+- Two disks with the same serial number and no better identifier, or a disk
+  without any identifier, are shown only by a storage view. The failure stays
+  until History restarts.
+
+Two disks with the same serial number that were not read in one collection count
+as one disk. A healthy reading of the other one then ends the failure.
+
+If History cannot look up the failed disks when it starts, health is `degraded`
+and `Failed disks` says `not read` until the next collection.
+
+A failure that an earlier version recorded only in memory is not known after
+the upgrade until the disk is read again.
 
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
@@ -112,14 +174,31 @@ next probe at or beyond that limit returns HTTP 503 with reason
 The timer starts at the first busy probe and resets on a non-busy probe or
 process restart. It does not limit how long a backup can run.
 
+If another copy of History, a backup or a restore has the folder locked when
+History starts, it waits up to 30 seconds. After that it stops with one
+sentence in the log, and the container's restart tries again.
+
 Otherwise the probe answers HTTP 200. Its `status` is `degraded`, with a plain
 `detail`, when the last background collection failed, the history database is
 read-only, cleanup failed twice in a
-row, or earlier history was quarantined and needs recovery. A failed manual
+row, cleanup of segmented History is overdue for a FULL backup, or earlier history was quarantined and needs recovery. A failed manual
 refresh shows in `Last error` but does not make the service degraded. The
 Collector card reads `Starting` during the startup grace period, and a scheduled
 backup status file with group or world write permission is named in
 `Cleanup error` (expected mode `0640`).
+
+When History is degraded, its card on the Admin page shows the same sentence.
+
+If `Cleanup waiting` stays set on **segmented** History, look at the scheduled
+FULL backup. Cleanup needs one that succeeded, contains History and is at most
+36 hours old (`HISTORY_SEGMENTED_BACKUP_MAX_AGE_SECONDS`), and it uses each
+backup once. Check on the admin **Backups** page that FULL backups run and
+include History, and that `SCHEDULED_BACKUP_STATUS_FILE` is set to the same
+file for History and for the backup job. Nothing is pruned until then, however
+long it takes, so the History folder keeps growing. After two cleanup intervals
+(two hours by default) health becomes `degraded`; restarts do not begin that
+time again. It clears with the first slow collection after a good FULL backup.
+The rest of this section is about History in a single file.
 
 If `Cleanup waiting` stays set, fix the backup first: read `Backup error`, check
 that the backup directory is writable by the history service and has free
@@ -202,6 +281,61 @@ by hand with a known-good copy:
    check passes, it removes the pause marker and acknowledges a pending
    quarantine. Collection resumes on the next pass. It does not touch
    `*.broken-*` files or history rows, and it adds no network endpoint.
+
+## The earlier History is gone
+
+If the History folder is suddenly empty, for example because a drive or share
+wasn't mounted, History starts a new database. The app then says "The earlier
+History is gone" and names the date of the newest backup that has it. It looks
+for backups made from the same database path, for History's own copies in
+`backups/` and for leftover files in its folder. A real first start shows
+nothing, and neither does a second copy of History in another folder.
+
+Until you decide, no backup that has the earlier History is deleted because of
+newer ones, and neither are History's own older copies. Settings are still
+backed up.
+
+1. **Check the folder first.** If it is on a drive or share, mount it and
+   restart History. The old database is then back. Readings that went into the
+   new one in the meantime are not in it.
+2. **Or restore.** Restore the backup with the date in the message on the
+   **Backups** page in Admin. If only one of History's own copies is left, stop
+   History, put the copy in place as `history.db` and start History again.
+3. **Or start over.** Choose **Start over** on the same page. History goes on
+   with the new readings, and the usual limits can then delete the older
+   backups. To have one for good, choose **Keep** on it first. If History is
+   off, start it once; **Start over** then appears. Without Admin, run
+   `python -m history_service.recovery acknowledge` in the History container.
+
+The [failed disks](#failed-disks-that-cannot-be-read) that the earlier History
+remembered are gone with it, and a restore brings them back. The new History
+counts a failed disk once SMART reports it as failed again. **Start over**
+changes nothing about those it has found by then.
+
+**Start over** is not offered in two cases:
+
+- **Segmented History without its catalog.** It would not collect, and full
+  backups would fail. Restore a backup. To start over instead, remove
+  `HISTORY_SEGMENT_CATALOG_PATH` from `.env` and recreate the containers.
+  History is then an ordinary one, and **Start over** is there. You can segment
+  it again later.
+- **History is paused because its database was damaged.** Restore a backup.
+
+Where it is said depends on what each part can see:
+
+| Backups made by | Backups page | Main UI `/healthz` | History page and health | Job log |
+|---|---|---|---|---|
+| Backup scheduler | yes | yes | yes, from the next start of History if it can see `./backup-status` | no |
+| One-shot job | yes, if Admin can see `./backup-status` | no | the same | yes |
+
+An older Compose file may not give `./backup-status` and
+`SCHEDULED_BACKUP_STATUS_FILE` to Admin or History. Take them over from the
+current `docker-compose.yml`. A History that can't see them says it is fine.
+
+Records from an app version that did not note the database path are no proof
+that this History was lost. The backups stay, but the app only says so if there
+is another sign, such as one of History's own copies. The next full backup notes
+the path.
 
 ## Roll back after an incompatible history change
 

@@ -65,6 +65,7 @@ from app.services.parsers import (
     parse_esxcli_smart_get,
 )
 from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
+from app.services.quantastor_reads import report_failed_requests
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_OPTIONAL_COMMAND,
     CORE_MPR_DMESG_EVENTS_COMMAND,
@@ -343,7 +344,8 @@ class InventorySourceCollectionMixin:
       and on the class ``_local_failure_sentence``;
     - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
       from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
-    - state, initialized by the host's constructor: ``_esxi_storcli_swapped``,
+    - state, initialized by the host's constructor: ``_core_api_inventory_tasks``,
+      ``_esxi_storcli_swapped``,
       ``_smp_counter_capability``, ``_smp_counter_checked_at``,
       ``_smp_counter_last_read``, ``_smp_counter_reads``,
       ``_smp_counter_silent_probes``; and reset here by
@@ -604,6 +606,9 @@ class InventorySourceCollectionMixin:
             summary = SmartSummaryView.model_validate(
                 parse_esxcli_smart_get(result.stdout, logical_block_size)
             )
+            if raw_drive.get("virtual_drive_names"):
+                # ESXi sees the RAID volume here; its health is not this disk's (#2072).
+                summary.smart_health_status = summary.smart_health_words = None
             if summary.available:
                 return summary
         return None
@@ -650,7 +655,8 @@ class InventorySourceCollectionMixin:
             if item.local_failure is not None or not fallback:
                 return None
             plugin = not fallback.startswith("esxcli ")
-            if item.exit_code != 127 and not (plugin and vib_read and item.exit_code == 1):
+            left_behind = item.exit_code == 0  # An old binary ran; see _resolve_esxi_storcli_forms.
+            if item.exit_code != 127 and not (vib_read and (left_behind or plugin and item.exit_code == 1)):
                 return None
         if any(driver in packages for driver in ("lsi-mr3", "megaraid", "lsuv2-lsiv2-drivers-plugin")):
             return "perccli_installed" if "perccli" in packages else "confirmed"
@@ -1088,16 +1094,26 @@ class InventorySourceCollectionMixin:
             dropped.update(id(result) for result in attempts if result is not keep)
             if self._storcli_answered(keep):
                 self._esxi_storcli_swapped = keep.command not in self.system.ssh.commands
-        if self._esxi_storcli_swapped and not any(
-            self._storcli_answered(result) for attempts in reads.values() for result in attempts
-        ) and any(
+        package_gone = any(
             result.ok
             and canonicalize_ssh_command(result.command) == "esxcli software vib list"
             and "storcli" not in result.stdout.lower()
             for result in command_results
+        )
+        if self._esxi_storcli_swapped and package_gone and not any(
+            self._storcli_answered(result) for attempts in reads.values() for result in attempts
         ):
             self._esxi_storcli_swapped = False
-        return [result for result in command_results if id(result) not in dropped]
+        kept = [result for result in command_results if id(result) not in dropped]
+        if not package_gone:
+            return kept
+        # A binary left behind by a removed package can exit 0 without a drive list. That is no answer (#1918).
+        return [
+            replace(result, ok=False)
+            if result.ok and esxi_storcli_fallback_command(result.command) and not self._storcli_answered(result)
+            else result
+            for result in kept
+        ]
 
     @staticmethod
     def _dedupe_unseen_ssh_commands(
@@ -1665,6 +1681,9 @@ class InventorySourceCollectionMixin:
                 return await _drain_inventory_worker(worker)
 
         api_task = asyncio.create_task(load_api_data()) if api_enabled else None
+        if api_task is not None and self.system.truenas.platform == "core":
+            self._core_api_inventory_tasks.add(api_task)
+            api_task.add_done_callback(self._core_api_inventory_tasks.discard)
         ssh_task = asyncio.create_task(load_ssh_payload()) if self.system.ssh.enabled else None
         bmc_task = asyncio.create_task(load_bmc_inventory()) if bmc_enabled else None
 
@@ -1785,7 +1804,10 @@ class InventorySourceCollectionMixin:
                         "provided a drive list."
                     ))
                 else:
-                    sources["bmc"] = SourceStatus(enabled=True, ok=True, message="BMC / IPMI inventory reachable.")
+                    sources["bmc"] = SourceStatus(enabled=True, ok=True, message=(
+                        "The BMC answered, but its disk list is not complete." if bmc_inventory.drive_list_gap
+                        else "BMC / IPMI inventory reachable."
+                    ))
                 warnings.extend(bmc_inventory.warnings)
 
         if self.system.truenas.platform == "scale" and ssh_collected:
@@ -1863,6 +1885,8 @@ class InventorySourceCollectionMixin:
                     enabled=True,
                     ok=False,
                     message="Quantastor CLI/SES enrichment completed with some failures.",
+                    # Another node gave the bays, so the read is partial (#1985).
+                    required_ok=True if quantastor_ses_loaded and not quantastor_cli_failures and not ssh_failures else None,
                 )
             elif quantastor_cli_loaded:
                 sources["ssh"] = SourceStatus(
@@ -1886,6 +1910,9 @@ class InventorySourceCollectionMixin:
                         else "Quantastor SES overlay completed with some failures."
                     ),
                 )
+            if quantastor_ses_data.ses_notes:
+                sources["ssh"].message = " ".join([sources["ssh"].message or "", *quantastor_ses_data.ses_notes]).strip()
+        report_failed_requests(raw_data, sources, warnings)
 
         return InventorySourceBundle(
             raw_data=raw_data,

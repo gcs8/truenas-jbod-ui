@@ -930,7 +930,7 @@ class FailureOriginTests(_InventoryFixture):
         self.assertTrue(
             logs.matching(
                 "SMART API collection failed (category=remote_error, code=5, method=disk.smartctl, "
-                "exception=TrueNASAPIError)"
+                "exception=TrueNASAPIError, system=synthetic-status)"
             ),
             logs.text(),
         )
@@ -2095,7 +2095,7 @@ class ActionPathLogTests(_InventoryFixture):
         )
         errors.append(("unifi action", await _raised_by_async(service._set_unifi_slot_led_over_ssh(slot, LedAction.identify))))
 
-        async def failing_preflight(_host, commands, *, then=None):
+        async def failing_preflight(_host, commands, *, then=None, reads_first=False):
             results = [self._failed_command(command) for command in commands]
             if then is not None:
                 then(results)
@@ -2124,7 +2124,7 @@ class ActionPathLogTests(_InventoryFixture):
             )
         )
 
-        async def one_failed_one_moved(host, commands, *, then=None):
+        async def one_failed_one_moved(host, commands, *, then=None, reads_first=False):
             if host is None:
                 results = [self._failed_command(command) for command in commands]
             else:

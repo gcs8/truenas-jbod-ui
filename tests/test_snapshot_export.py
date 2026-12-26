@@ -37,7 +37,6 @@ from app.models.domain import (
 from app.services.history_backend import (
     HISTORY_BACKEND_FAILURE_DETAIL,
     HistoryBackendClient,
-    HistoryBackendResponseError,
     HistoryBackendUnavailableError,
 )
 from app.services.snapshot_export import (
@@ -475,7 +474,7 @@ def build_snapshot() -> InventorySnapshot:
         enclosures=[EnclosureOption(id="front", label="Front Shelf", rows=1, columns=1, slot_count=1, slot_layout=[[0]])],
         sources={
             "api": SourceStatus(enabled=True, ok=True, message="API healthy on Archive CORE"),
-            "ssh": SourceStatus(enabled=False, ok=True, message="SSH disabled for 192.168.1.174"),
+            "ssh": SourceStatus(enabled=False, ok=True, message="SSH disabled for 192.0.2.74"),
         },
         summary=InventorySummary(
             disk_count=1,
@@ -485,7 +484,7 @@ def build_snapshot() -> InventorySnapshot:
             manual_mapping_count=0,
             ssh_slot_hint_count=0,
         ),
-        warnings=["SSH timed out for 192.168.1.174 on Archive CORE."],
+        warnings=["SSH timed out for 192.0.2.74 on Archive CORE."],
     )
 
 
@@ -535,7 +534,7 @@ def build_rear_snapshot() -> InventorySnapshot:
         ],
         sources={
             "api": SourceStatus(enabled=True, ok=True, message="API healthy on Archive CORE"),
-            "ssh": SourceStatus(enabled=False, ok=True, message="SSH disabled for 192.168.1.175"),
+            "ssh": SourceStatus(enabled=False, ok=True, message="SSH disabled for 192.0.2.75"),
         },
         summary=InventorySummary(
             disk_count=1,
@@ -545,7 +544,7 @@ def build_rear_snapshot() -> InventorySnapshot:
             manual_mapping_count=0,
             ssh_slot_hint_count=0,
         ),
-        warnings=["SSH timed out for 192.168.1.175 on Archive CORE rear shelf."],
+        warnings=["SSH timed out for 192.0.2.75 on Archive CORE rear shelf."],
     )
 
 
@@ -1021,13 +1020,13 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("host-01", rendered.html)
         self.assertIn("enc-01", rendered.html)
         self.assertIn("...3456", rendered.html)
-        self.assertIn("x.x.x.174", rendered.html)
+        self.assertIn("x.x.x.74", rendered.html)
         self.assertNotIn("host-02", rendered.html)
         self.assertNotIn("enc-02", rendered.html)
         self.assertNotIn("Archive CORE", rendered.html)
         self.assertNotIn("Front Shelf", rendered.html)
         self.assertNotIn("ABC123456", rendered.html)
-        self.assertNotIn("192.168.1.174", rendered.html)
+        self.assertNotIn("192.0.2.74", rendered.html)
         self.assertNotIn("5000c500c2a7f220", rendered.html)
         self.assertEqual(rendered.export_meta["redaction"], "partial")
         self.assertEqual(rendered.export_meta["redaction_label"], "Serials hidden")
@@ -1878,7 +1877,7 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(redactor_init_count, 1)
         self.assertIn("...3456", rendered.html)
         self.assertNotIn("ABC123456", rendered.html)
-        self.assertNotIn("192.168.1.174", rendered.html)
+        self.assertNotIn("192.0.2.74", rendered.html)
 
     async def test_history_drawer_only_opens_when_exported_open(self) -> None:
         snapshot = build_snapshot()
@@ -3362,8 +3361,11 @@ class HistoryResponseContractTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=response),
             ):
                 self.clear_caches()
-                with self.assertRaisesRegex(HistoryBackendResponseError, "malformed slot history"):
-                    await self.export(snapshot)
+                rendered = await self.export(snapshot)
+                self.assertFalse(rendered.history_available)
+                self.assertTrue(rendered.history_cache)
+                for history in rendered.history_cache.values():
+                    self.assertEqual((history["metrics"], history["events"]), ({}, []))
 
     async def test_partial_response_matches_scope_identity_and_marks_missing_slots_unavailable(self) -> None:
         scopes = [

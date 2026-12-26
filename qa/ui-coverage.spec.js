@@ -32,6 +32,10 @@ const inventory = loadInventory();
 
 test.use({ serviceWorkers: "block" });
 
+// Every test here builds its own fixture, context and output folder, so the
+// long crawls may run side by side when Playwright has more than one worker.
+test.describe.configure({ mode: "parallel" });
+
 test("every interactive control in the UI sources has an inventory entry", () => {
   expect(validateInventory(inventory)).toEqual([]);
   expect(controls.discoverUiSourceFiles(root), "a UI template or script is not scanned: add it to UI_SOURCES in qa/ui-crawl/controls.js")
@@ -383,7 +387,7 @@ test("a storage view as the first scope: every main read state stays inside the 
   // beta.7 QA: the page's own enclosure, as liveTargets() records it (here the view's too).
   const pageEnclosure = fixture.api["ui:/api/inventory"].selected_enclosure_id;
   expect(pageEnclosure).toBe(viewEnclosure);
-  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false, writeSystem: null }, target);
+  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false }, target);
   crawler.bindFor = liveBindFor;
   const target = { page: "main", ready: "main", scopeIndex: 0, system, pageEnclosure, viewEnclosure, viewSource: viewRuntime.source, label: "fixture/main-view-first", url: `${origins.ui}/?system_id=${system}&storage_view_id=${view}` };
   expect(liveBindFor(target)).toEqual({ system_id: system, enclosure_id: viewEnclosure, storage_view_id: view, optional: ["enclosure_id"] });
@@ -465,7 +469,7 @@ test("a saved view backed by another enclosure (QuantaStor HA partner) stays ins
   const viewEnclosure = viewBoundEnclosure(viewRuntime);
   expect(viewRuntime.source).toBe("inventory_binding");
   expect(viewEnclosure && viewEnclosure !== pageEnclosure, "the fixture view is backed by another enclosure than the page's").toBe(true);
-  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false, writeSystem: null }, target);
+  const liveBindFor = (target) => Crawler.prototype.bindFor.call({ fixtureMode: false }, target);
   crawler.bindFor = liveBindFor;
   // As liveTargets() emits a later view scope of the system.
   const target = { page: "main", ready: "main", scopeIndex: 1, system, pageEnclosure, viewEnclosure, viewSource: viewRuntime.source, label: "fixture/main-ha-view", url: `${origins["ui-ha-view"]}/?system_id=${system}&storage_view_id=${view}` };
@@ -552,4 +556,45 @@ test("a forbidden preview whose control is disabled is not-applicable; an enable
   expect(crawler.actuations.map((entry) => entry.status)).toEqual(["previewed"]);
   expect(stats.writes, "nothing was written").toEqual([]);
   expect(stats.blocked, "nothing was sent that needed admission").toEqual([]);
+});
+
+// #1120: the states no other browser test crawls: lights, writes, refreshes and
+// the two Storage Fabric selections. Their safety class is typed by hand, so
+// run them on the fixture (the only place where a light or a write is possible)
+// and compare the class with the routes the page really called.
+test("states outside the CI crawl call only what their safety class allows, and undo what they change", async ({ browser }, testInfo) => {
+  test.setTimeout(6 * 60_000);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "jbod-ui-1120-"));
+  const fixturePath = path.join(tempDir, "fixture.json");
+  execFileSync(process.env.PYTHON || "python3", ["scripts/build_ui_crawl_fixture.py", "--output", fixturePath], { cwd: root, stdio: "inherit" });
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
+  const origins = { ui: "https://ui.synthetic.invalid", assets: "https://synthetic.invalid" };
+  const guard = new RequestGuard({ origins });
+  const stats = { blocked: [], writes: [], routeErrors: [] };
+  const context = await browser.newContext({ viewport: null, serviceWorkers: "block" });
+  const routesHandle = await installRoutes(context, { guard, origins, stats, fixture: fixtureHandler(fixture) });
+  const crawler = new Crawler({
+    context, cdpFactory: (page) => context.newCDPSession(page), guard, inventory, outDir: testInfo.outputPath("ui-crawl-1120"),
+    widths: [inventory.widths.ci[0]], fixtureMode: true, settleMs: 300, allow: ["app-write-revert", "led"], log: (line) => process.stdout.write(`${line}\n`),
+  });
+  const states = expandStates(inventory).filter((state) => !state.ci && !state.heavy && (state.steps || []).length
+    && (["app-write-revert", "led"].includes(state.safety) || (state.safety === "read" && (state.appliance_load || state.page === "fabric"))));
+  expect(states.map((state) => state.id)).toEqual(expect.arrayContaining(["main.led", "main.mapping.notes", "main.rename.save", "main.refresh-now", "fabric.refresh"]));
+  try {
+    for (const [page, url] of [["main", `${origins.ui}/`], ["fabric", `${origins.ui}/sas-fabric`]]) {
+      await crawler.crawlTarget({ page, ready: page, label: `fixture/${page}`, url }, states.filter((state) => state.page === page));
+    }
+  } finally {
+    await routesHandle.drain();
+    await context.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+  expect(crawler.records.map((record) => `${record.state}: ${record.status}`)).toEqual(states.map((state) => `${state.id}: done`));
+  expect(stats.blocked).toEqual([]);
+  expect(stats.routeErrors).toEqual([]);
+  const misclassified = states.flatMap((state) => checkObserved(state, [...(guard.observed.get(state.id) || new Map()).keys()], readsFor(inventory, state, "*")));
+  expect(misclassified).toEqual([]);
+  const changed = crawler.actuations.filter((entry) => entry.reverted && entry.verified).map((entry) => entry.state).sort();
+  expect(changed).toEqual(["main.led", "main.mapping.notes", "main.rename.save"]);
+  expect(stats.writes.length, "each of the three changes and its undo").toBe(6);
 });

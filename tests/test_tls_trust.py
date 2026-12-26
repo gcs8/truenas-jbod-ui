@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import os
 import ssl
 import tempfile
@@ -206,19 +207,19 @@ class TLSTrustStoreServiceTests(unittest.TestCase):
         build_tls_client_context_mock.return_value = context
 
         result = self.service.validate_bundle_for_host(
-            "https://10.13.37.10",
+            "https://192.0.2.10",
             str(bundle_path),
             timeout_seconds=5,
-            tls_server_name="TrueNAS.gcs8.io",
+            tls_server_name="TrueNAS.example.test",
         )
 
         self.assertTrue(result["validated"])
-        self.assertEqual(result["connect_host"], "10.13.37.10")
-        self.assertEqual(result["server_hostname"], "TrueNAS.gcs8.io")
+        self.assertEqual(result["connect_host"], "192.0.2.10")
+        self.assertEqual(result["server_hostname"], "TrueNAS.example.test")
         config = build_tls_client_context_mock.call_args.args[0]
-        self.assertEqual(config.host, "https://10.13.37.10")
-        self.assertEqual(config.tls_server_name, "TrueNAS.gcs8.io")
-        context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="TrueNAS.gcs8.io")
+        self.assertEqual(config.host, "https://192.0.2.10")
+        self.assertEqual(config.tls_server_name, "TrueNAS.example.test")
+        context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="TrueNAS.example.test")
 
     @patch("admin_service.services.tls_trust.socket.create_connection")
     @patch("admin_service.services.tls_trust.build_tls_client_context")
@@ -416,7 +417,10 @@ class TLSCertificateValidityWindowTests(unittest.TestCase):
         create_connection.assert_not_called()
 
 
-@unittest.skipUnless(os.name == "posix", "Admin startup requires POSIX flock for segmented history migration")
+@unittest.skipUnless(
+    importlib.util.find_spec("fcntl") is not None,
+    "Admin startup requires POSIX flock for segmented history migration",
+)
 class SavedTLSBundleStatusRouteTests(unittest.TestCase):
     """#954: admin re-checks a saved bundle on load and returns the real failure reason."""
 
@@ -516,12 +520,12 @@ class TLSContextTests(unittest.TestCase):
     def test_resolve_tls_server_name_prefers_override(self) -> None:
         server_name = resolve_tls_server_name(
             TrueNASConfig(
-                host="https://10.13.37.10",
-                tls_server_name="TrueNAS.gcs8.io",
+                host="https://192.0.2.10",
+                tls_server_name="TrueNAS.example.test",
             )
         )
 
-        self.assertEqual(server_name, "TrueNAS.gcs8.io")
+        self.assertEqual(server_name, "TrueNAS.example.test")
 
     def test_build_tls_client_context_loads_custom_bundle_when_present(self) -> None:
         pem = build_self_signed_pem("archive-core.local")
@@ -576,10 +580,10 @@ class TLSContextTests(unittest.TestCase):
         urlopen_mock: MagicMock,
         build_opener_mock: MagicMock,
     ) -> None:
-        request = Request("https://10.13.37.40/qstorapi/storageSystemEnum?flags=0")
+        request = Request("https://192.0.2.40/qstorapi/storageSystemEnum?flags=0")
         context = build_tls_client_context(
             TrueNASConfig(
-                host="https://10.13.37.40",
+                host="https://192.0.2.40",
                 verify_ssl=False,
             )
         )
@@ -588,7 +592,7 @@ class TLSContextTests(unittest.TestCase):
             request,
             timeout=5,
             context=context,
-            server_hostname="TrueNAS.gcs8.io",
+            server_hostname="TrueNAS.example.test",
         )
 
         # #737: the opener still carries the same-origin redirect handler,
@@ -793,25 +797,28 @@ class ApplianceLeafPinTests(unittest.TestCase):
             store.trust_remote_certificate(host, tls_server_name=name, mode="add", existing_bundle_path=str(four_path))
 
         # Route rejects paths outside the saved pin and local trust store.
-        import tests.admin_test_env  # noqa: F401
-        from admin_service import routes as admin_routes
-        from admin_service.main import app as admin_app
-        from app.models.domain import TLSRemoteCertificateTrustRequest
-        from fastapi import HTTPException
-        route = next(r for r in admin_app.routes if getattr(r, "path", None) == "/api/admin/tls/trust-remote")
-        outside = root / "outside.pem"
-        outside.write_bytes(first.public_bytes(pem))
-        fake_settings = MagicMock(config_file=str(root / "settings.yaml"), systems=[])
-        with patch.object(admin_routes, "reload_app_settings", return_value=fake_settings):
-            with self.assertRaises(HTTPException) as refused_route:
-                asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
-                    host=host, tls_server_name=name, mode="add", existing_bundle_path=str(outside),
+        with self.subTest(route="trust-remote"):
+            if importlib.util.find_spec("fcntl") is None:
+                self.skipTest("the Admin routes require POSIX flock")
+            import tests.admin_test_env  # noqa: F401
+            from admin_service import routes as admin_routes
+            from admin_service.main import app as admin_app
+            from app.models.domain import TLSRemoteCertificateTrustRequest
+            from fastapi import HTTPException
+            route = next(r for r in admin_app.routes if getattr(r, "path", None) == "/api/admin/tls/trust-remote")
+            outside = root / "outside.pem"
+            outside.write_bytes(first.public_bytes(pem))
+            fake_settings = MagicMock(config_file=str(root / "settings.yaml"), systems=[])
+            with patch.object(admin_routes, "reload_app_settings", return_value=fake_settings):
+                with self.assertRaises(HTTPException) as refused_route:
+                    asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
+                        host=host, tls_server_name=name, mode="add", existing_bundle_path=str(outside),
+                    )))
+                self.assertEqual(refused_route.exception.status_code, 400)
+                ok_route = asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
+                    host=host, tls_server_name=name, mode="add", existing_bundle_path=str(first_path),
                 )))
-            self.assertEqual(refused_route.exception.status_code, 400)
-            ok_route = asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
-                host=host, tls_server_name=name, mode="add", existing_bundle_path=str(first_path),
-            )))
-            self.assertEqual(ok_route.status_code, 200)
+                self.assertEqual(ok_route.status_code, 200)
 
         present(regenerated)
         wrong_name = store.validate_bundle_for_host(host, str(saved), tls_pin_leaf=True, tls_server_name="other.example.test")

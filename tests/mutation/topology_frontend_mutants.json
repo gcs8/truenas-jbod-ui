@@ -184,8 +184,8 @@
   "to": "const chipPhys = (view) => view.phys.map((row) => row.phy);"
  },
  "A1": {
-  "from": "TIER_RANK[item.tier] > TIER_RANK[best.tier] || (TIER_RANK[item.tier] === TIER_RANK[best.tier] && item.row.errors > best.row.errors)",
-  "to": "item.row.errors > best.row.errors"
+  "from": "TIER_RANK[item.tier] - TIER_RANK[best.tier] || item.row.errors - best.row.errors",
+  "to": "item.row.errors - best.row.errors"
  },
  "B1": {
   "from": "(measured || (named !== null && !named.includes(key)))",
@@ -272,8 +272,8 @@
   "to": "disks: census.length ?"
  },
  "X5": {
-  "from": "if (!states.length && bay.occupancy !== \"no\" && !bay.notRead.includes(\"path_states\")) {",
-  "to": "if (!states.length && bay.occupancy === \"yes\" && !bay.notRead.includes(\"path_states\")) {"
+  "from": "if (!states.length && !health && bay.occupancy !== \"no\" && !bay.notRead.includes(\"path_states\")) {",
+  "to": "if (!states.length && !health && bay.occupancy === \"yes\" && !bay.notRead.includes(\"path_states\")) {"
  },
  "N1": {
   "from": "const tier = worse(...flags.map((item) => item.tier), ...all.map((reading) => reading.tier));",
@@ -1026,16 +1026,16 @@
   "to": "if (row.handleState === \"ambiguous\" ||"
  },
  "AH2": {
-  "from": " || model.sas.controllers.get(port.controllerId)?.ambiguousHandles?.has(port.handle)) ? port.handle : \"\";",
-  "to": ") ? port.handle : \"\";"
+  "from": " || model.sas.controllers.get(port.controllerId)?.ambiguousHandles?.has(port.handle)) ? [`",
+  "to": ") ? [`"
  },
  "LS1": {
   "from": "const sources = group.map((item) => [item.mpr_lists, listed[text(item.name)]].filter(isRecord));",
   "to": "const sources = group.map((item) => [item.mpr_lists || listed[text(item.name)]].filter(isRecord));"
  },
  "HV2": {
-  "from": "\"critical\" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? \"\" : context.phyTier(port.phy),",
-  "to": "\"critical\" : context.phyTier(port.phy),"
+  "from": "\"critical\" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? \"\" : port.phy && port.expanderId",
+  "to": "\"critical\" : port.phy && port.expanderId"
  },
  "PATH1": {
   "from": "${port.expanderId && !context.portPhyOwner(model, port).ok ? ` (not read as this path's: ${context.portPhyOwner(model, port).why})` : \"\"}",
@@ -1336,5 +1336,41 @@
  "UNREADPORT": {
   "from": "if (!port.phys.length && port.state !== \"ambiguous\") {",
   "to": "if (false) {"
+ },
+ "PATHGRADE": {
+  "from": "[\"fault\", \"missing\"].includes(tone) ? \"bad\" : \"ungraded\";",
+  "to": "[\"fault\", \"missing\"].includes(tone) ? \"bad\" : \"good\";"
+ },
+ "PATHOFFLINE": {
+  "from": "    offline: \"fault\",\n",
+  "to": ""
+ },
+ "PATHBAYS": {
+  "from": "context.statesWithBays(model, known, (item) => context.pathGrade(item.state) === \"bad\")",
+  "to": "context.statesWithBays(model, known, () => false)"
+ },
+ "DISKNOTPATH": {
+  "from": "          if (state.basis === context.MEMBER_HEALTH) {",
+  "to": "          if (false) {"
+ },
+ "DISKGRADE": {
+  "from": "warning: \"bad\", critical: \"bad\" }[grade] || \"unread\", word",
+  "to": "warning: \"bad\", critical: \"bad\" }[grade] || \"ok\", word"
+ },
+ "HANDLEOWNER": {
+  "from": "held.handles = [...new Set([...list(held.handles), ...list(claimant.handles)])].sort();",
+  "to": "held.handles = list(held.handles);"
+ },
+ "CHIPCRITICAL": {
+  "from": "model.checks.filter((check) => check.status === \"critical\").map((check) => cut(",
+  "to": "model.checks.filter((check) => check.status === \"none\").map((check) => cut("
+ },
+ "DISKGAP": {
+  "from": "    for (const label of found.gaps) cover.gap([\"disk\", \"disks\"], label);\n",
+  "to": ""
+ },
+ "CHIPSHORT": {
+  "from": "cut(check.lines.join(\"; \"))",
+  "to": "check.lines.join(\"; \")"
  }
 }

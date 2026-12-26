@@ -330,8 +330,9 @@ class AdminMaintenanceService:
         runtime = self.runtime_service.status_payload()
         if runtime.get("available"):
             return runtime
-        # A health response cannot tell support whether a container stopped.
-        reason = "Unknown (no runtime control)."
+        # A health response cannot tell support whether a container stopped, so
+        # the reason, the container state and the health check stay apart.
+        reason = runtime.get("detail") or "Unknown (no runtime control)."
         return {
             "available": False, "mode": runtime.get("mode"), "detail": reason,
             "containers": [
@@ -339,6 +340,7 @@ class AdminMaintenanceService:
                     "key": card["key"], "label": card["label"], "running": None,
                     "status": "unknown", "status_text": reason,
                     "lifecycle_state": "unknown", "lifecycle_label": "Unknown",
+                    "health_check": card.get("status"), "health_check_detail": card.get("status_text"),
                 }
                 for card in runtime.get("containers", [])
             ],
@@ -356,7 +358,12 @@ class AdminMaintenanceService:
             runtime_before = self._debug_runtime_snapshot() if include_debug_state else None
 
             def operation(stopped_containers: list[str]) -> Any:
-                runtime_after_stop = self._debug_runtime_snapshot() if include_debug_state else None
+                # Without runtime control nothing was stopped; don't ask every service twice.
+                runtime_after_stop = (
+                    self._debug_runtime_snapshot()
+                    if runtime_before and runtime_before["available"]
+                    else runtime_before
+                )
                 return self.backup_service.export_debug_bundle_to_file(
                     encrypt=payload.encrypt,
                     passphrase=payload.passphrase,
@@ -396,6 +403,7 @@ class AdminMaintenanceService:
         restart_services: bool = True,
         confirm_unpaused: bool = False,
         admission_callback: Callable[[str, str], None] | None = None,
+        starting_callback: Callable[[], None] | None = None,
     ) -> tuple[dict[str, Any], MaintenanceOutcome]:
         # A custom pause list must not let another Admin action start a writer.
         with reserve_runtime_targets((*self._reservation_targets, "ui", "history")):
@@ -423,6 +431,8 @@ class AdminMaintenanceService:
                         stopped,
                         confirm_unpaused=confirm_unpaused,
                     )
+                    if starting_callback is not None:
+                        starting_callback()
                     return self.backup_service.import_bundle_from_file(
                         snapshot,
                         passphrase=passphrase,

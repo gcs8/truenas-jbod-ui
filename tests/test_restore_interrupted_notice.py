@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import re
 import shlex
@@ -639,6 +640,123 @@ class KilledRestoreTests(unittest.TestCase):
                 foreign.unlink()
                 self.restore(target, "segmented")
                 self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+    def test_a_vanishing_sibling_does_not_abort_second_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            target = folder / "runtime-overrides.yaml"
+            linked = folder / ".runtime-overrides.yaml.previous-00000000000000000000000000000001"
+            vanishing = folder / "ephemeral.tmp"
+            target.write_text("seconds: 61\n", encoding="utf-8")
+            os.link(target, linked)
+            vanishing.write_text("gone soon\n", encoding="utf-8")
+            real_lstat = Path.lstat
+
+            def lstat_with_vanishing(path: Path) -> os.stat_result:
+                if path == vanishing:
+                    vanishing.unlink(missing_ok=True)
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+                return real_lstat(path)
+
+            with patch.object(Path, "lstat", lstat_with_vanishing):
+                self.assertEqual(restore_marker._second_names(target), [linked])
+
+    def test_interrupted_restore_wins_over_lost_history(self) -> None:
+        from admin_service import main as admin_main, route_support, routes as admin_routes
+        from app.services.backup_health import backup_archive_problems
+        from history_service import lost_history
+        from history_service.backup_archive.policy import load_backup_policy
+        from history_service.backup_scheduler.main import build_scheduler
+        from history_service.config import get_history_settings
+        from tests.test_backup_integration import asgi_call
+
+        target = self.install("ordinary")
+        from history_service import main as history_main
+
+        archive_root = target.root / "archive"
+        status_file = target.root / "status" / "backup-archive.json"
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        status_file.parent.chmod(0o2750)
+        passphrase_file = target.root / "backup.pass"
+        passphrase_file.write_text("synthetic-passphrase", encoding="utf-8")
+        passphrase_file.chmod(0o600)
+        env = {
+            "BACKUP_ARCHIVE_DIR": str(archive_root / "local"),
+            "BACKUP_ARCHIVE_STATE_DIR": str(archive_root / "state"),
+            "BACKUP_JOURNAL_PATH": str(archive_root / "journal" / "config-changes.jsonl"),
+            "BACKUP_ARCHIVE_STATUS_FILE": str(status_file),
+            "BACKUP_ARCHIVE_PASSPHRASE_FILE": str(passphrase_file),
+            "BACKUP_FULL_ENABLED": "true",
+            "BACKUP_FULL_SCHEDULE": "0 3 * * *",
+            "APP_GID": str(os.getgid()),
+            "HISTORY_BACKUP_DIR": str(target.history / "backups"),
+            "HISTORY_LONG_TERM_BACKUP_DIR": "",
+            "SCHEDULED_BACKUP_STATUS_FILE": "",
+        }
+        with patch.dict(os.environ, env):
+            get_history_settings.cache_clear()
+            self.addCleanup(get_history_settings.cache_clear)
+            with closing(build_scheduler(load_backup_policy(target.config / "config.yaml", os.environ))) as scheduler:
+                scheduler.run_now("full")
+                # Interrupt a restore and simulate history.db being absent mid-restore.
+                self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+                for suffix in ("", "-wal", "-shm"):
+                    Path(f"{target.database}{suffix}").unlink(missing_ok=True)
+
+                # History stays closed with the restore notice BEFORE look_before_start / record_start can create a DB.
+                with patch.object(lost_history, "look_before_start", side_effect=AssertionError("must not run")):
+                    with self.assertRaisesRegex(HistoryStartupError, "A restore was interrupted"):
+                        history_main.open_history_runtime(attempts=1)
+                self.assertFalse(target.database.exists())
+
+                # Even if backup-archive.json still carried an older lost_history entry, main health suppresses it
+                # immediately, and the scheduler's next 60s tick clears it on disk too.
+                status_payload = json.loads(status_file.read_text(encoding="utf-8"))
+                stale_loss = {"backup_at": "2026-01-01T00:00:00+00:00"}
+                status_file.write_text(json.dumps({**status_payload, "lost_history": stale_loss}), encoding="utf-8")
+                scheduler._published_loss = stale_loss
+                self.assertEqual(backup_archive_problems(status_file), [])
+                scheduler.next_full_at = None
+                scheduler._monotonic = lambda: time.monotonic() + 120
+                scheduler.tick()
+                self.assertIsNone(json.loads(status_file.read_text(encoding="utf-8")).get("lost_history"))
+
+                # known_loss is suppressed, Admin /api/admin/backups suppresses lost History and Start over,
+                # and POST /api/admin/history/start-over is refused.
+                self.assertIsNone(lost_history.known_loss(target.store(), get_history_settings()))
+                self.assertRaisesRegex(
+                    lost_history.StartOverRefused, "A restore was interrupted", lost_history.start_over, target.store()
+                )
+                route_support.get_history_store.cache_clear()
+                self.addCleanup(route_support.get_history_store.cache_clear)
+                stale = SimpleNamespace(
+                    status=200,
+                    payload={**json.loads(json.dumps(scheduler.library())), "lost_history": stale_loss},
+                )
+                with (
+                    patch.object(admin_routes, "get_backup_scheduler_client", lambda: SimpleNamespace(request=lambda *_a, **_k: stale)),
+                    patch.object(admin_main, "_request_origin_allowed", return_value=True),
+                    patch.object(admin_main, "_basic_auth_matches", return_value=True),
+                ):
+                    status_code, body = asgi_call(admin_main.app, "GET", "/api/admin/backups", None, {"origin": "http://test"})
+                    library = json.loads(body)
+                    self.assertEqual(status_code, 200)
+                    self.assertFalse(library["can_start_over"])
+                    self.assertNotIn("The earlier History is gone", " ".join(library["problems"]))
+                    so_status, so_body = asgi_call(
+                        admin_main.app, "POST", "/api/admin/history/start-over", {"confirm": True}, {"origin": "http://test"}
+                    )
+                    self.assertEqual(so_status, 409)
+                    self.assertIn("A restore was interrupted", json.loads(so_body)["detail"])
+
+                # Follow the advice: restore the same backup again. Neither notice remains.
+                self.restore(target, "ordinary")
+                _, opened = history_main.open_history_runtime(attempts=1)
+                self.assertIsNone(lost_history.known_loss(opened, get_history_settings()))
+                scheduler._monotonic = lambda: time.monotonic() + 240
+                scheduler.tick()
+                self.assertEqual(backup_archive_problems(status_file), [])
+                self.assertEqual(set(self.notices(target).values()), {None})
 
     def test_a_damaged_marker_does_not_keep_old_restore_records(self) -> None:
         target = self.install("segmented")

@@ -1778,6 +1778,7 @@ class DiscoveryScaleAndReportedHostTests(unittest.IsolatedAsyncioTestCase):
         same = InventoryService._quantastor_hosts_match
         self.assertFalse(same("2001:db8::1", "2001:db8::2"))
         self.assertTrue(same("2001:db8::1", "https://[2001:db8::1]:8153"))
+        self.assertTrue(same("[2001:0DB8:0::1]", "https://[2001:db8::1]:8153"))
         self.assertTrue(same("Node-A.Example.Test", "node-a.example.test"))
         for value in ("[::1", "::1]", "[bad]", "\uff3b2001:db8::1\uff3d", "node\uff1a22.example.test"):
             with self.subTest(value=value):

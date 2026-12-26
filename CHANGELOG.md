@@ -31,6 +31,271 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.8 - 2026-12-23
+
+### Highlights
+
+- Bays show the numbers printed on the chassis on every platform. Some go up by one. Refs #2067, #2029.
+- The locate light belongs to the bay, also with a Supermicro BMC and an outdated assignment. Refs #2062.
+- An old backup is deleted only when enough newer ones contain everything in it, and a backup job never replaces a damaged History with an empty one. Refs #2053, #2066, #2032.
+- Admin can pin the exact certificate of a CORE, SCALE or QuantaStor system. It stays off until you turn it on. Refs #1949.
+- A failed refresh shows on the main page and in `/healthz` instead of old bays with OK. Refs #2027.
+
+### Upgrade notes
+
+- **Don't share debug bundles for now.** A bundle can still contain real serial numbers, disk IDs and device names, even if **Remove disk serial numbers** is on, also bundles you have already shared. v0.24.7 has the same fault.
+- Check the bay number on the chassis before you pull a drive: on TrueNAS CORE,
+  SCALE without SES data, QuantaStor, ESXi and IPMI, some bays now print one more
+  than before. **No disk moved.** Assignments, notes, locate lights and History stay
+  on the same bay, and assignment backups restore to the same bay. **This affects
+  you if** you use a built-in layout that counts from 1 and
+  `LAYOUT_SLOT_NUMBER_BASE` is 0, the default: Dell MD1280 (both drawers, top or
+  bottom), UniFi UNVR, UNVR Pro, UNVR-G2, UNVR-G2-Pro, ENVR or ENVR-Core. The new
+  numbers match the ones printed on the chassis. A custom layout with its own
+  `slot_number_base` now prints its own numbers as well. UniFi and other Linux
+  systems and SCALE with SES data already did. **If you relabelled the shelf by hand**
+  to match the old numbers: load the layout in Admin, give it a new ID and name, set
+  **First bay number** to 0, save it and choose this copy as the layout. For the
+  84-bay MD1280 layout, also empty **Row groups** before you save (#2067).
+- With a Supermicro BMC on CORE, SCALE or QuantaStor, Identify and Clear now act on
+  the bay itself and no longer on the bay of the disk assigned to it. **This affects
+  you if** you used saved assignments to correct wrong bay numbers. The light can then
+  come on at another bay than before. Lights through the TrueNAS API, SES or UniFi
+  already followed the bay. When you press Identify, the page warns you if the hardware
+  reports another disk there, or none. **What to do:** always check the serial number
+  before you pull a drive, and correct the bay numbering in the layout if you can. A bay
+  that could not be read and has no other light keeps the light of its assigned disk, as
+  long as nothing contradicts the assignment (#2062).
+- **Saved views:** a saved serial number now also matches a drive if only upper and lower case differ; v0.24.7 ignored it. Such a view can show its drives in another order, although no disk moved. Check the serial number before you pull a drive (#1978).
+- TrueNAS SCALE account setup and **Check setup** now refuse accounts with an
+  effective `FULL_ADMIN` role (when `user.query` reports `roles`) or sudo
+  commands inherited from a primary or auxiliary group. Use a dedicated local
+  service account without those grants before rerunning setup (#2023).
+- Existing installations stay unpinned after upgrading; upgrading never turns
+  certificate pinning on by itself. To opt in for a self-signed appliance
+  certificate, open Admin, choose **Show certificate**, compare its SHA-256
+  fingerprint on the box itself, choose **Pin this certificate**,
+  enter the API key or password again, and save (#1949).
+- **Backups:** an old backup is deleted only when enough newer ones in the same place contain everything in it, so more can stay than your limit says. Check the free space, and check on the **Backups** page that the newest full backup contains History. The one-shot job never deletes `.7z` archives from before the update. A missing or damaged History database now makes a backup fail, and your older backups stay. The scheduler still counts a new, empty one as History (#2059), so keep a full backup in a place that the app doesn't clean up. Refs #2053, #2066, #2032.
+- **Monitoring:** `/healthz` reports `degraded` with HTTP 200 when an automatic refresh fails. Refs #2027.
+- **Admin API clients:** send `system_id` for SSH checks when two saved systems share a host name. A restore without Docker control needs `confirm_unpaused=true`. Refs #1940, #1944.
+- **Going back:** start the old image and restore the backup from before the update. Finish an interrupted restore first, which leaves a `.pending` file next to the History database.
+
+### Security
+
+- Added exact certificate checks for CORE, SCALE and QuantaStor. New setups
+  write `truenas.tls_pin_leaf: true` only when the targeted release supports it;
+  when a certificate is already valid under the Docker host's trusted CAs, the
+  installer prints its issuer and fingerprint, still saves it to
+  `config/storage-ca.pem`, and leaves out `tls_pin_leaf` and
+  `.accepted-storage.pem`. After a renewal, a certificate from a public CA keeps
+  working; one from a CA only the Docker host knows needs a rerun of
+  `./install.sh`. Admin now shows the pin, warns before a save
+  turns it off, offers **Pin this certificate** for unpinned systems, and offers
+  **Replace saved certificate** or **Add for other controller** (up to four
+  certificates) after **Show certificate** for pinned systems and HA pairs.
+  Existing CA trust stayed unchanged (#1949).
+
+### Fixed
+
+- Handled unreadable Content-Length headers from Docker and History as upstream
+  errors instead of letting the request fail with an internal error (#1925).
+- Admin rejects manual SSH key files larger than 64 KiB and special files such as FIFOs, and reports manual key errors separately from platform key errors. Start fresh selects the first managed key, just as it does on first load (#1926).
+- Account setup warns when existing SSH key options may restrict service login, even when Admin also cannot verify the requested sudo policy (#1928).
+- QuantaStor now uses the same fallback for placeholder WWNs with plain or
+  missing device paths, preserves by-id names and restores saved readings
+  when a matching serial identifies the disk. It preserves the first multipath
+  lookup error on standby timeout and distinguishes silent lookup failures
+  from SMART errors (#1930).
+- Kept `/healthz` readable when backup status messages contained lone Unicode
+  surrogates. The response replaced those characters and preserved the failure (#1933).
+- Kept segmented FULL backups from failing immediately during History cleanup.
+  Snapshots waited up to five minutes for the write lock, and cleanup deferred
+  to the next slow collection when another writer held it (#1934).
+- Deferred public demo Storage Fabric Topology initialization when loaded at
+  `?mode=topology` while `#demo-storage-fabric` is hidden, preventing
+  `fabric-topology-mode` body class leakage, hidden listener attachment, and
+  zero-width layout before the Storage Fabric view is opened (#1935).
+- Raised contrast on NVMe and boot-device heat-map tile labels, limited the QuantaStor discovery password note to QuantaStor systems, added spacing above Admin system sub-panels, omitted empty backup-policy fieldsets and styled populated ones, styled History collector status definition lists, prevented narrow Admin password placeholder clipping, and added horizontal scroll cues for History and Admin backup tables, see #1922 (#1936).
+- Saving or clearing a bay assignment skips a duplicate enclosure read only
+  when a refresh already in progress returns new data during the request.
+  Otherwise the page reads the enclosure again to show disk changes (#1938).
+- Derived the Connections bay map lane and chip minimums from each rendered
+  layout's column count, divider spacing, and bay label width instead of
+  matching top-loader enclosures only. Kept the inspector at least 300 px wide
+  on desktop, allowed wide bay maps to scroll locally at 390 px while keeping
+  24 px tap targets, and added a Playwright overflow guard covering 60-bay
+  top-loader, 14-column 2- and 3-digit, and 24-column layouts, see #1785 (#1939).
+- Kept Admin SSH checks and host-key updates on the selected system's trust
+  file when systems shared a hostname. Required API clients to send `system_id`
+  when the hostname matched different trust files. Kept linked files readable
+  for setup, made new files writable by the runtime user and refused updates
+  to linked, oversized or changed files or updates that would drop group read
+  access (#1940).
+- Reported missing StorCLI on ESXi in SMART and History without degrading
+  otherwise healthy systems, including after the ESXi 8 plugin form is removed;
+  forgetting the remembered form lets a reinstalled package be found again.
+  Hosts with PercCLI installed and StorCLI missing kept the clear missing-StorCLI
+  warning while staying degraded. History kept the last known readings for
+  skipped bays, updated the failed-disk count and maximum temperature for other
+  systems, and limited the all-skipped degradation to full passes so Quick
+  refresh cannot overwrite fleet health. When History restarts or lacks carried-forward failure or temperature evidence
+  while previously recorded ESXi disks cannot be read, it left the affected fleet
+  SMART evidence time empty and reported degraded health until those disks are
+  read again; unread bays on other platforms keep `main` behavior so restarts do
+  not freeze fleet failure counts or maximum temperatures. It also reported
+  degraded health when no bays could be read or the BMC also failed (#1941).
+- Added a read-only backup scheduler health check to Admin without Docker control.
+  Explained missing controls and hid unavailable pause options for backup and debug
+  exports. Marked unverified container states as unknown in debug bundles and
+  replaced Compose instructions on Kubernetes with deployment-specific guidance (#1942).
+- Verified that the main UI and History are stopped before Admin restores a
+  backup whenever Docker can read the containers, even when automatic pausing is
+  turned off. Restores stop both services in any state except `created`,
+  `exited`, `dead` or `removing` (including restart loops), skip missing
+  containers, and start only what was active before. Whenever Admin cannot read
+  the containers (Kubernetes, no socket, denied or unresponsive socket, a folder
+  at that path, or none of the configured containers found), uploaded and library
+  restores stay available with one extra confirmation (Cancel focused) that the
+  server also requires. A restore refused because History was busy left History
+  alone, put the settings back, removed its temporary copies and answered with
+  HTTP 409 instead of a server error; if anything could not be put back, the
+  message says so. After a refused restore the page reads the container state
+  again (#1944).
+- NVMe carrier cards stack in slot order in narrow windows so wrapped disk details and heat map values no longer cover the next slot (#1945).
+- Aligned Admin's **Check setup** with service account setup for SSH login,
+  platform detection and missing sudo include directories. When **Check setup**
+  finds more permissions than expected, it reports them and explains what to do
+  in Admin without changing saved write permissions. Failed or unreadable account
+  lookups, built-in or directory accounts on TrueNAS CORE, and accounts with UID 0
+  on TrueNAS SCALE now each get their own message. Proxies that filter Admin routes
+  must allow `POST /api/admin/system-setup/preflight` (#1946).
+- Admin refused directory and wildcard command grants during Linux and
+  QuantaStor setup, kept ambiguous sudo rules for manual review and separated
+  deny rules from unsafe grants. Setup reported the final commands and status
+  after cleanup and explained when a terminal requirement could block the check (#1947).
+- Fixed QuantaStor HTTPS connections that ignored the configured CA bundle
+  when `tls_server_name` overrode the hostname (#1949).
+- Shared per-connection rules between the `sg_ses` AES and join readers so each bay keeps one connection's address, phy identifier, and protocol together (an unused connection never beats a live connection even when it carries a leftover address, missing addresses count as unused, and an omitted phy stays unknown rather than coming from another connection), and classified malformed Supermicro BMC HTTP replies and unreadable `Content-Length` headers as remote failures (so inventory falls back to the BMC web page and locator actions report a typed error). Valid configured BMC host URLs (including trailing-colon ports and Latin-1 hostnames) keep working while malformed URLs (including unbracketed IPv6-with-port such as `http://::1:8080`) fail as a local settings error without echoing the address or trying the web fallback, and redirects to malformed IPv6 locations fail only that request as a remote error instead of aborting the whole BMC read (#1975).
+- Saved views no longer slide drives up when one with a saved serial disappears.
+  Its slot is shown as unknown or holds the replacement, and a warning names the
+  saved serial. Live drives that do not fit are named too. See #1956 (#1978).
+- A FULL restore now works when the live History database is damaged or missing
+  its main file. Admin keeps the old files, lists them, and restores the backup.
+  A healthy database is restored as before. If the restore is interrupted,
+  History waits instead of starting empty, and you can restore again in Admin (#2010).
+- Stopped TrueNAS SCALE account setup when a service user had an effective
+  `FULL_ADMIN` role (when `user.query` reports `roles`) or inherited sudo
+  commands from a primary or auxiliary group. SCALE releases whose `user.query`
+  omits `roles` skip only the roles check and still run the group and sudo
+  checks. Unreadable `roles` values and unverifiable local group records are
+  refused with distinct messages that say what could not be read or verified (#2023).
+- Kept the selected bay and its SMART reading, including a pending result, when a
+  Storage Fabric switch or refresh failed. The loading message named the system
+  and shelf still on screen. Systems without shelves remained accessible, and
+  Topology links and sign-in respected the installation path (#2024).
+- After a bay assignment changes, or a refresh finds another disk in a bay, saved views, tooltips, History, SMART and Connections wait for a new reading instead of showing the old disk. A refused save no longer cancels a refresh that is already running (#2025).
+- Showed a failed automatic refresh on the main page and in `/healthz`. The page
+  had kept the last known bays and still said OK. The status line now names the
+  source that could not be read and says when the bays were read, in local time:
+  red for a failed source, yellow for old or partial data. Kept occupied bays
+  occupied in saved views after a settings change during an outage (#2027).
+- Fitted 15-column top-loader enclosures inside 1600 px desktop viewports with a visible scroll hint and scrollbar whenever a chassis overflows horizontally, scrolled clipped bays into view on selection and arrow-key navigation, and reversed the heat-map legend bar for low-polarity remaining-life metrics across main, card, and offline views; see #2011 and #2013 (#2028).
+- Showed the bay numbers printed on the chassis in the Admin layout editor, its
+  previews, Bay names and M.2 sizes, and added a First bay number field. Before,
+  these counted from 0 even for a chassis that counts from 1. Saved layouts,
+  names and sizes stay on their bays, and only the person editing changes the
+  first number. A saved chassis view on the main page now also follows
+  `LAYOUT_SLOT_NUMBER_BASE` for bays without a live reading when its layout has
+  no number of its own; see #2015 (#2029).
+- Fixed UniFi UNVR and UNVR Pro locate-light readback to check the pressed bay's zero-based GPIO entry instead of the next bay (#2031).
+- Stopped backups and exports from creating, upgrading or replacing the History
+  database. A History that is missing, damaged or an empty file, including any
+  missing part of a segmented one, is now a failed backup that says to restore a
+  backup in Admin, and older backups are kept. An installation that never used
+  History still gets its other settings backed up (#2032).
+- Stopped Admin and system setup from filling an SSH host from the BMC address (comparing hosts in normalized form); SSH on without an SSH host now asks to enter one unless QuantaStor HA nodes supply SSH hosts, SSH off saves blank, the account setup host tracks the SSH host case-insensitively until edited, already-saved systems matching the BMC show `This is also the BMC's address.` whenever a BMC host is in the form, and TLS bundle name suggestions fall back to the main address (or the BMC address on IPMI) before `trusted-remote` (#2034).
+- Reconnected FTP and FTPS after an interrupted or broken download so the next
+  check or deletion used a fresh connection with the same security settings and
+  folder. Reported S3 sign-in, clock-skew, and incomplete-read connection
+  failures separately from errors reading one backup (#2049).
+- Clean-up deleted an old backup only when enough newer copies in the same place
+  contained everything in it, so backups without a usable History, Config or
+  mapping file no longer pushed out the last good ones. A new, empty History
+  database still counts as History here; see #2059. A newer copy was read back
+  first, and an unavailable target or a damaged copy no longer cost good backups.
+  The Backups page said why older copies stayed, and named the place and the
+  missing part when the newest backup lacked something an older one had (#2053).
+- Kept every friendly name and saved disk detail when two copies of the main UI
+  save to one folder at the same time, and let only one of several History copies
+  on a database collect; the others say so in their health and metrics and take
+  over when it stops or fails. A lock that cannot be used never blocks a save, an
+  inventory read or a collection; see #1677 (#2056).
+- Pointed a bay's locate light at the bay itself. With a Supermicro BMC on CORE,
+  SCALE or QuantaStor, an outdated saved assignment could make Identify and Clear
+  act on another bay. On ESXi, a wrong assignment could switch the light off. The
+  disk shown in a bay does not change. Identify now warns, on the page and as
+  `warning` in its reply, when the page shows a disk but the hardware reports
+  another one, or none, at the light. It also warns when the light follows a saved
+  assignment because the bay could not be read. Light warnings on the page have
+  their own colour. Below the light buttons, the warning stays while you work on
+  that bay, until the light is off or you refresh. See #2048 (#2062).
+- The one-shot backup job deleted old backups by file name, so a few nights
+  without History removed the last backup that had it. It now deletes one only
+  when enough newer backups contain everything in it, and keeps a backup it can't
+  read. The log and a file beside the status file say how many stay beyond the
+  limit, why, and what to do (#2066).
+- Printed the bay numbers of the chosen layout on every platform. TrueNAS CORE,
+  SCALE without SES data, QuantaStor, ESXi and IPMI ignored the layout's own first
+  bay number and printed one less than the chassis, for example 00 to 83 on a Dell
+  MD1280. Warnings, light messages and the question before an assignment restore
+  now use the printed number too, also where the number comes from
+  `LAYOUT_SLOT_NUMBER_BASE`. So does the History note about a disk's earlier bays, if
+  the shelf is loaded or its own layout is known; otherwise the note keeps the number
+  that was printed then. A saved chassis view prints
+  the numbers of the live shelf it shows, so it no longer skips or repeats one. The disk path card in
+  Storage Fabric calls the number that the HBA itself reports `HBA slot`; see
+  #2061 (#2067).
+- Held a slot for a missing drive, and warned about it, only for values that the saved
+  view's **Match drives by** setting uses. A view in **Pool** mode that names a pool
+  matches by pool only, so an old saved serial number holds no slot there and gives no
+  warning. Saved serial numbers, addresses and device names still set the order of its
+  drives. The preview in Admin now lists saved drives in the page's order: serial
+  numbers, then addresses, then device names; see #2074 (#2082).
+- The Backups page said that older copies were kept for what they contain even
+  when none of them had passed its last check. It now says so and points to Verify (#2092).
+- Restoring a backup with History over a damaged database now ends the collection
+  pause once the restored database passed its check, so History records again
+  without a command in the container. If something is left to do, Admin says what (#2097).
+
+### Docs
+
+- Updated `README.md`, Quick Start, the Docker deployment guide, the wiki Home page, and the setup builder from `v0.24.0` to `v0.24.7`, added an outdated install-version check to `scripts/check_public_docs.py`, and replaced removed Admin button labels in the wiki guides for #1970 (#2026).
+- Added cross-UI house rules for colour, wording, missing values, risky actions,
+  messages, times and units, shared styling, and shared service helpers to
+  CONTRIBUTING.md (#2035).
+- Added `docs/DESIGN_RULES.md`, one page on how bays, disks, locate lights, missing
+  data, setup, History and backups are meant to behave (#2050).
+- Updated the MCP server and SSH key library design proposals to limit MCP full
+  scope to this app only, keep external secret stores add-only, align key-library
+  MCP tool names and locate-light write-grant rules, and note the planned Admin
+  auto-stop default change in #2051 (#2057).
+- Added the v0.24.8 release notes and upgrade guide (#2087).
+
+### Internal
+
+- Made the passthru controller test fixture's lock re-entrant, so a
+  garbage-collected fake SSH channel can no longer deadlock a CI unittest shard (#1890).
+- Made the two history quarantine socket test fixtures bind by bare file name, so
+  a long `TMPDIR` no longer stops them before their assertions (#1892).
+- Made backup clean-up tests wait for the scheduler worker before checking
+  its state after a client timeout (#1927).
+- Stopped counting a History health poll aborted by crawler navigation as a
+  page failure after the document settled (#1937).
+- Narrowed the `topology-mutants` CI job scope on pull requests to Storage Fabric Topology files, listed topology tests, their fixtures and helpers (`qa/ui-states.json`, `qa/ui-crawl/**`, the fixture/preview scripts, and imported Python test helpers except `tests/test_inventory.py`), `tests/mutation/**`, package and requirements locks, and `.github/workflows/ci.yml`, while leaving non-topology `app/`/`history_service/` imports and `tests/test_inventory.py` to pushes to `main`, and keeping `main` CI runs in their own uncancelled concurrency group so back-to-back pushes cannot lose the mutation check; see #1191 (#1974).
+- Moved the pure History view helpers out of `app.js` into their own script. No
+  behaviour change (#2055).
+
 ## v0.24.7 - 2026-12-21
 
 ### Highlights

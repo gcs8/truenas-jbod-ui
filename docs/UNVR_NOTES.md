@@ -11,10 +11,10 @@ Release context:
 
 ## Host Under Test
 
-- Appliance: `unvr.gcs8.io`
+- Appliance: `unvr.example.test`
 - Protect integration API key auth tested
 - SSH tested as `root` with password auth
-- companion consistency probe: `192.168.1.174` (UNVR Pro) over the same
+- companion consistency probe: `192.0.2.74` (UNVR Pro) over the same
   password-only `root` SSH path
 
 ## Protect API Endpoints Verified
@@ -30,7 +30,7 @@ Live results:
 - `/proxy/protect/integration/v1/nvrs` returned a single NVR object with:
   - `id`
   - `modelKey = "nvr"`
-  - `name = "UNVR.gcs8.io"`
+  - `name = "UNVR.example.test"`
 
 This is useful for appliance identity, but it does not expose per-drive slot
 inventory by itself.
@@ -45,7 +45,7 @@ These appliance-local routes also worked:
 Observed highlights:
 
 - `hardware.shortname = "UNVR"`
-- `name = "UNVR.gcs8.io"`
+- `name = "UNVR.example.test"`
 - `apps = []`, `controllers = []`
 
 These storage-looking routes did not produce usable inventory with the API key:
@@ -182,7 +182,7 @@ That means the current practical LED stance is:
 
 ## UNVR Pro Consistency Probe
 
-The tested UNVR Pro at `192.168.1.174` looks like the same family from the app's
+The tested UNVR Pro at `192.0.2.74` looks like the same family from the app's
 point of view:
 
 - `uname -a` reports the same `alpine-unvr` kernel family

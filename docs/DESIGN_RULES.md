@@ -59,13 +59,14 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **Admin may add keys to an external secret store, [M]** and never changes or deletes anything there. (#1794, not built yet)
 - **Setup grants all read permissions; write permissions sit behind one checkbox. [M]**
 - **The main UI works without History and Admin,** including every edit with a pencil. [M]
-- **Admin keeps running by default, and the auto-stop timer is opt-in. [M]** Not built yet. (#2051)
+- **Admin keeps running by default, and the auto-stop timer is opt-in. [M]** (#2051)
 - **An upgrade is a new image. [M]** The app migrates its own data.
 - **Only Admin may get the Docker socket. [C]**
 
 ## History and backups
 
 - **Damaged history is kept and collection pauses. [M]** The app never carries on with an empty database. (#463)
+- **A missing History isn't a first start. [C]** If earlier backups, History's own copies or files in its folder show that there was one, History collects into a new database, and History, Admin and health say that the earlier one is gone. Until someone restores it or starts over, backups of the new database don't count as History. A real first start shows nothing, and neither does a second copy of History in another folder. All of them use one rule, `find_loss`. Starting over is offered only where History then collects and can be backed up, and it never ends a pause for damage. (#2059)
 - **There are two kinds of backup: small settings backups after a change, and scheduled full ones. [M]** History's own daily database copies are a safety net, not a third kind. [C]
 - **Keys and certificates go into encrypted full backups only. [M]** Scheduled ones don't include them yet. (#1966)
 - **A backup may go only when enough newer ones in the same place contain everything it contains. [M]** (#1965) One of those is read back and compared first. [C] (#1188) When older copies stay for this reason, the Backups page says so. It isn't a health problem. The one-shot job uses the same rule and says it in its log and in a file beside its status file. (#2065)

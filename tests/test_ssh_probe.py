@@ -454,7 +454,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="unvr.gcs8.io",
+                host="unvr.example.test",
                 user="root",
                 key_path="",
                 password="secret-pass",
@@ -466,7 +466,7 @@ class SSHProbeTests(unittest.TestCase):
 
         self.assertIs(client, ssh_client)
         ssh_client.connect.assert_called_once_with(
-            hostname="unvr.gcs8.io",
+            hostname="unvr.example.test",
             port=22,
             username="root",
             key_filename=None,
@@ -493,7 +493,7 @@ class SSHProbeTests(unittest.TestCase):
             probe = SSHProbe(
                 SSHConfig(
                     enabled=True,
-                    host="unvr.gcs8.io",
+                    host="unvr.example.test",
                     user="root",
                     key_path="",
                     password="secret-pass",
@@ -586,7 +586,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 key_path="",
                 password="secret-pass",
@@ -617,7 +617,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 password="secret-pass",
                 strict_host_key_checking=False,
@@ -676,7 +676,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 password="secret-pass",
                 strict_host_key_checking=False,
@@ -994,7 +994,7 @@ class SSHProbeTests(unittest.TestCase):
         probe = SSHProbe(
             SSHConfig(
                 enabled=True,
-                host="192.168.1.174",
+                host="192.0.2.74",
                 user="root",
                 password="secret-pass",
                 strict_host_key_checking=False,
@@ -1823,7 +1823,7 @@ class KnownHostsPathSettingsTests(unittest.TestCase):
         )
 
     def test_admin_ssh_targets_resolve_the_saved_systems_own_file(self) -> None:
-        from app.config import known_hosts_path_for_target
+        from admin_service.routes import setup_trust_file
 
         temp_root, settings = self._load_settings(
             [
@@ -1833,6 +1833,7 @@ class KnownHostsPathSettingsTests(unittest.TestCase):
                 "  - id: primary",
                 "    ssh:",
                 "      host: primary.example.test",
+                "      known_hosts_path: /srv/primary/known_hosts",
                 "  - id: secondary",
                 "    ssh:",
                 "      host: secondary.example.test",
@@ -1842,10 +1843,18 @@ class KnownHostsPathSettingsTests(unittest.TestCase):
             {},
         )
 
-        self.assertEqual(known_hosts_path_for_target(settings, system_id="secondary"), "/srv/secondary/known_hosts")
-        self.assertEqual(known_hosts_path_for_target(settings, target_host="PEER.example.test"), "/srv/secondary/known_hosts")
-        self.assertEqual(known_hosts_path_for_target(settings, system_id="primary"), "/srv/default/known_hosts")
-        self.assertEqual(known_hosts_path_for_target(settings, target_host="new.example.test"), settings.ssh.known_hosts_path)
+        for host, system_id, new_system, expected in (
+            ("primary.example.test", "primary", False, "/srv/primary/known_hosts"),
+            ("secondary.example.test", "secondary", False, "/srv/secondary/known_hosts"),
+            # No saved ID: the host decides. A new system and an unknown host get the shared file.
+            ("PEER.example.test", None, False, "/srv/secondary/known_hosts"),
+            ("peer.example.test", "not-saved-yet", False, "/srv/secondary/known_hosts"),
+            ("peer.example.test", "not-saved-yet", True, "/srv/default/known_hosts"),
+            ("peer.example.test", "secondary", True, "/srv/default/known_hosts"),
+            ("new.example.test", None, False, "/srv/default/known_hosts"),
+        ):
+            with self.subTest(host=host, system_id=system_id, new_system=new_system):
+                self.assertEqual(setup_trust_file(settings, host, system_id, new_system), expected)
 
     def test_documentation_advertises_the_override(self) -> None:
         root = Path(__file__).resolve().parents[1]

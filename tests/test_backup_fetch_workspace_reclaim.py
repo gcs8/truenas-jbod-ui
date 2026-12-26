@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -932,7 +933,38 @@ class PinnedStateFolderTests(_FetchWorkspaceBase):
         with self._logged() as logs:
             self.fetch()
         self.assertTrue(empty.is_dir(), "an empty directory proves nothing about who made it")
-        self.assertTrue(any("left 1" in line and "unrecognised-layout=1" in line for line in logs), logs)
+        self.assertTrue(any("left 1" in line and "empty=1" in line for line in logs), logs)
+
+    def test_empty_workspaces_hold_no_copy_and_never_block_a_fetch(self) -> None:
+        # What earlier releases left behind on NFS and older ZFS (#1991).
+        for index in range(ABANDONED_LIMIT + 2):
+            (self.state_dir / f"backup-fetch-{index}").mkdir(mode=0o700)
+        before = self.workspaces()
+        self.assertTrue(self.verify()["ok"])
+        self.assertEqual(self.workspaces(), before)
+
+    def _refuse_noreplace(self):
+        refusal = OSError(errno.EINVAL, "Invalid argument")
+        return mock.patch.object(service, "_rename_noreplace_in", side_effect=refusal)
+
+    def test_storage_without_a_noreplace_rename_leaves_nothing_behind(self) -> None:
+        with self._refuse_noreplace():
+            for _ in range(ABANDONED_LIMIT + 1):
+                self.assertEqual(self.verify()["outcome"], "matched")
+                self.assertEqual(self.workspaces(), [])
+
+    def test_a_swapped_workspace_is_not_removed_without_a_noreplace_rename(self) -> None:
+        with self._refuse_noreplace():
+            self.test_a_workspace_swapped_after_its_identity_check_is_not_removed()
+
+    def test_a_failed_removal_can_be_reclaimed_later(self) -> None:
+        failure = OSError(errno.EIO, "synthetic failure")
+        with mock.patch.object(service, "_rename_noreplace_in", side_effect=failure):
+            self.fetch()
+        [left] = self.workspaces()
+        self.assertEqual([p.name for p in (self.state_dir / left).iterdir()], [FETCH_MARKER_NAME])
+        self.fetch()
+        self.assertEqual(self.workspaces(), [])
 
     def test_a_workspace_its_fetch_marked_is_reclaimed_before_any_bytes_arrive(self) -> None:
         marked = self.state_dir / "backup-fetch-marked"

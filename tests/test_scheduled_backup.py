@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from history_service.config import load_scheduled_backup_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
@@ -158,24 +159,24 @@ class ScheduledBackupSettingsTests(unittest.TestCase):
         self.assertNotIn("ScheduledBackup", admin_main)
 
     def test_enabled_schedule_requires_explicit_one_shot_configuration(self) -> None:
-        with self.assertRaisesRegex(ValueError, "destination"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_DIR in .env must be set"):
             ScheduledBackupSettings(enabled=True)
-        with self.assertRaisesRegex(ValueError, "status"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_STATUS_FILE in .env must be set"):
             ScheduledBackupSettings(enabled=True, destination_dir="/var/backups/jbod")
-        with self.assertRaisesRegex(ValueError, "retention"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_RETENTION_COUNT in .env must be 1 or more"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
                 status_file="/var/lib/jbod-backup/status.json",
             )
-        with self.assertRaisesRegex(ValueError, "included groups"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must name at least one"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
                 status_file="/var/lib/jbod-backup/status.json",
                 retention_count=7,
             )
-        with self.assertRaisesRegex(ValueError, "passphrase file"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_PASSPHRASE_FILE in .env must be set"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
@@ -183,7 +184,7 @@ class ScheduledBackupSettingsTests(unittest.TestCase):
                 retention_count=7,
                 included_groups=["config_file", "mapping_file"],
             )
-        with self.assertRaisesRegex(ValueError, "unique"):
+        with self.assertRaisesRegex(ValueError, "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON in .env must name each group once"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
@@ -192,7 +193,7 @@ class ScheduledBackupSettingsTests(unittest.TestCase):
                 included_groups=["mapping_file", "mapping_file"],
                 passphrase_file="/run/backup-secrets/passphrase",
             )
-        with self.assertRaisesRegex(ValueError, "application group"):
+        with self.assertRaisesRegex(ValueError, "APP_GID in .env must be a positive whole number"):
             ScheduledBackupSettings(
                 enabled=True,
                 destination_dir="/var/backups/jbod",
@@ -234,6 +235,16 @@ class ScheduledBackupStatusReaderTests(unittest.TestCase):
             "last_retention_removed": 0,
             "last_error_code": None,
         }
+
+    @unittest.skipUnless(hasattr(os, "O_NONBLOCK"), "requires nonblocking open")
+    def test_reader_requests_nonblocking_open_before_inspecting_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "scheduled-backup.json"
+            path.write_text(json.dumps(self._status()), encoding="utf-8")
+            path.chmod(0o600)
+            with patch("os.open", wraps=os.open) as opened:
+                self.assertEqual(read_scheduled_backup_status(path), self._status())
+            self.assertTrue(opened.call_args.args[1] & os.O_NONBLOCK)
 
     def test_reader_accepts_private_valid_status(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1301,11 +1312,7 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
 
         with (
             patch.object(scheduled_backup_main, "configure_service_logging"),
-            patch.object(
-                scheduled_backup_main.ScheduledBackupSettings,
-                "from_environment",
-                return_value=settings,
-            ),
+            patch.object(scheduled_backup_main, "load_scheduled_backup_settings", return_value=settings),
             patch.object(
                 scheduled_backup_main,
                 "get_history_settings",
@@ -1334,12 +1341,12 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
     def test_one_shot_archive_format_defaults_to_tar_zst_and_reads_the_env_switch(self) -> None:
         self.assertEqual(ScheduledBackupSettings().archive_format, "tar.zst")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": ""}, clear=False):
-            self.assertEqual(ScheduledBackupSettings.from_environment().archive_format, "tar.zst")
+            self.assertEqual(load_scheduled_backup_settings(ScheduledBackupSettings).archive_format, "tar.zst")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": " 7Z "}, clear=False):
-            self.assertEqual(ScheduledBackupSettings.from_environment().archive_format, "7z")
+            self.assertEqual(load_scheduled_backup_settings(ScheduledBackupSettings).archive_format, "7z")
         with patch.dict(os.environ, {"BACKUP_FULL_ARCHIVE_FORMAT": "zip"}, clear=False):
-            with self.assertRaisesRegex(ValueError, "BACKUP_FULL_ARCHIVE_FORMAT must be 7z or tar.zst"):
-                ScheduledBackupSettings.from_environment()
+            with self.assertRaisesRegex(ValueError, "BACKUP_FULL_ARCHIVE_FORMAT in .env must be one of 7z, tar.zst"):
+                load_scheduled_backup_settings(ScheduledBackupSettings)
 
     def test_runner_module_has_no_network_server_or_docker_control_dependency(self) -> None:
         source = (Path(__file__).resolve().parents[1] / "history_service/scheduled_backup_main.py").read_text(
@@ -1483,6 +1490,27 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             get_history_settings.cache_clear()
             self._both_jobs(success=False)
 
+    @unittest.skipUnless(shutil.which("7z"), "real 7z executable unavailable")
+    def test_an_empty_file_survives_a_7z_backup_of_both_jobs_and_a_restore(self) -> None:
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        self.config.write_text(self.config.read_text() + "    archive_format: 7z\n", encoding="utf-8")
+        overrides = self.config.with_name("runtime-overrides.yaml")
+        overrides.touch()
+        with patch.dict(os.environ, BACKUP_FULL_ARCHIVE_FORMAT="7z"):
+            self.assertNotIn("runtime_overrides_file", self._both_jobs(success=True)["last_absent_groups"])
+        service = SystemBackupService(get_history_settings(), HistoryStore(str(self.db), initialize=False))
+        archives = [*self.dest.glob("*.7z"), *(self.db.parents[1] / "local" / "full").glob("*.7z")]
+        self.assertEqual(len(archives), 2)
+        for archive in archives:
+            for content in (None, b"{}\n"):
+                with self.subTest(archive=archive.parent.name, before_restore=content):
+                    overrides.unlink(missing_ok=True) if content is None else overrides.write_bytes(content)
+                    service.import_bundle_from_file(archive, passphrase="synthetic-passphrase")
+                    self.assertEqual(overrides.read_bytes(), b"")
+
     def test_healthy_history_backup_preserves_wal_rows(self) -> None:
         from history_service.config import get_history_settings
         from history_service.store import HistoryStore
@@ -1537,14 +1565,18 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         HistoryStore(str(self.db))
         with closing(sqlite3.connect(self.db)) as history, history:
             history.execute("INSERT INTO history_maintenance_state VALUES ('synthetic', '', 'ready')")
+            history.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type, details_json) "
+                "VALUES ('2025-01-01T00:00:00+00:00', 'primary', 'enc1', 1, '1', 'state_change', '{}')"
+            )
         healthy = self.db.read_bytes()
         damaged = healthy[:100] + b"\xff" * 100 + healthy[200:]
         aside = f"{self.db}.damaged-before-restore-20260901T000000.000000Z"
 
-        def copies() -> tuple[dict[str, bool], list[str]]:
+        def copies() -> tuple[dict[str, bool], dict]:
             with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as scheduler:
                 records = scheduler.catalog.list(backup_class="full", location="local")
-                return {r.name: "history_db" in (r.contents or ()) for r in records}, scheduler.library()["notices"]
+                return {r.name: "history_db" in (r.contents or ()) for r in records}, scheduler.library()
 
         def restore(source: Path) -> None:
             SystemBackupService(get_history_settings(), HistoryStore(
@@ -1599,11 +1631,16 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
 
                 def check_jobs() -> None:
                     self._both_jobs(success=success, advice=label != "restore interrupted")
-                    kept, notices = copies()
+                    kept, library = copies()
+                    # An undone restore over a file without a byte leaves one without a table.
+                    lost = not self.db.exists() or (label == "no bytes" and self.db.stat().st_size > 0)
                     self.assertEqual(good in kept, not contains, "only a FULL with History replaces one with it")
                     self.assertEqual(list(kept.values()), [True] if contains or not success else [True, False])
-                    self.assertEqual(bool(backup_archive_problems(self.archive)), not success)
-                    self.assertEqual(any("does not contain History" in n for n in notices), success and not contains)
+                    self.assertEqual(bool(backup_archive_problems(self.archive)), lost or not success)
+                    self.assertEqual(library["lost_history"] is not None, lost)
+                    self.assertEqual(
+                        any("does not contain History" in n for n in library["notices"]), success and not contains and not lost
+                    )
 
                 check_jobs()
                 own_notice = label.endswith("restored")

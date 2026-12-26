@@ -148,15 +148,17 @@ Important framing:
 
 - It is intended for LAN/headless/local infrastructure use, not public Internet
   exposure.
-- It is explicitly started when needed.
-- The published Compose files set `ADMIN_AUTO_STOP_SECONDS=3600`, so it stops
-  itself after one hour. The application default is `0` (no auto-stop), so set
-  it explicitly when running admin any other way.
+- It is optional and explicitly started.
+- It keeps running by default. `ADMIN_AUTO_STOP_SECONDS` is `0` in the app, the
+  Compose files and `.env.example`. A positive number, for example `3600`, turns
+  on a timer that stops it that many seconds after it starts.
+- It has no login by default, so anyone who can reach its port can use it while
+  it runs. The timer and Basic sign-in are opt-in.
 - It is powerful because it can touch config, runtime state, backups, and Docker
   control paths.
 
 Do not describe the intended LAN/headless model as inherently wrong. Do keep the
-operator guardrails clear: explicit start, time-limited runtime, no public-facing
+operator guardrails clear: explicit start, restricted port, no public-facing
 assumptions, cautious backup/import handling, and careful treatment of secrets.
 
 ## Validation Tiers
@@ -241,7 +243,11 @@ Windows. Run the POSIX CI/Linux gate for their coverage.
 
 Windows, including running the app under Docker Desktop, is best-effort. CI has
 no Windows runner and no native Windows `dev_check.py --safe` run is recorded,
-so a Windows failure is a bug to fix, not a regression CI would have caught.
+so a Windows failure is a bug to fix. CI catches one kind: it runs the portable
+list on Linux with `fcntl` blocked (`python scripts/check_windows_portable_tests.py`),
+and both required Python checks fail when a listed module or test needs it.
+Import such a module inside the test and skip there without `fcntl`, or put the
+test in a module that is not on the list.
 
 Raw command reference (the wrapper remains authoritative):
 
@@ -399,7 +405,7 @@ npx playwright test qa/admin-draft-target-ownership.spec.js qa/chassis-row-overf
 
 In CI they run as four parallel `Fixture browser specs (leg N)` jobs. Each leg
 runs the explicit spec list in its matrix entry in `.github/workflows/ci.yml`,
-in the `Run fixture-only browser specs` step, with one Playwright worker; leg 1
+in the `Run fixture-only browser specs` step, with two Playwright workers; leg 4
 also runs the public demo checks and the current-source demo smoke once. The
 legs need only the route job, so they start beside the unit shards. The
 required `Checked-in public demo artifact` check waits for all four legs and
@@ -446,7 +452,10 @@ tooling exists to catch those automatically.
   a fingerprint of its handler source. A new, removed or edited route fails CI
   until its class is re-reviewed and its fingerprint updated (the failure
   prints the new value), and so does a browser script that calls an `/api/`
-  path no route matches.
+  path no route matches. A reading class (`read`, `read-post`, `read-heavy`,
+  `appliance-load`) also has to agree with the app: it fails on a route that
+  the main UI guards as a write or a sign-in, and on any POST, PUT, PATCH or
+  DELETE that `READING_NON_GET` in `qa/ui-crawl/routes.js` does not name.
 - `qa/ui-read-reach.json` is generated (`node scripts/generate_ui_read_reach.js`;
   do not edit it). It lists, per page and scope kind (an enclosure or a
   storage view on the main page), every `read`/`read-post` request the page's
@@ -507,7 +516,7 @@ node scripts/ui_crawl.js --fixture /tmp/ui-fixture.json --out /tmp/ui-crawl --ci
 node scripts/ui_crawl.js --ui http://127.0.0.1:8080 --history http://127.0.0.1:8081 --out /tmp/ui-crawl --tier pr --pages main,fabric
 ```
 
-A live crawl is read-only by default. The request guard admits only exact
+A live crawl only reads. The request guard admits only exact
 method + path templates from `qa/ui-routes.json`, and plain reads only from
 the running state's read allowlist: its page's own documents and static
 assets (`reads` in `qa/ui-states.json`, never an `/api/` route) plus the
@@ -529,55 +538,38 @@ when the page declares them as `load_requests` for the target's platform (the
 QuantaStor startup re-check of locate lights): admitted only while the page
 loads, once per load, bound to the target. A state whose steps click a saved
 system (the admin page's `[data-existing-system-id]`) declares it as
-`selects_system`: before its steps run, the crawler picks the run's
-`--write-system` (not-applicable when the page does not list it) or else the
-first listed system, pins the click to it and binds the state's reads to it,
+`selects_system`: before its steps run, the crawler picks the first listed
+system that the run crawls (`--systems`; not-applicable when the page lists
+none of them), pins the click to it and binds the state's reads to it,
 so reads for any other system stay refused. A refresh state may declare
 `follow_up_ms` (at most 60 s) for the requests its refresh chain sends after
 the steps end: only its declared forced reads with budget left, bound to the
 target, until that time passes or the next page load starts; a later
-follow-up fails the run. Live write and identify actuation requires the
-explicit `--allow app-write-revert,led --write-system ID --led-ledger FILE`
-bindings. A signal prevents another app-local write and waits for the active
-write to revert and verify before the process exits. IDENTIFY and CLEAR
-requests use a durable lease generation that the application explicitly issues
-for that bay and process boot before IDENTIFY can act. IDENTIFY and CLEAR carry
-that generation and boot epoch; the application serializes it for the bay, so
-a delayed IDENTIFY from a cleared or prior-boot generation is refused.
-The watchdog keeps covering the generation until cleanup settles and verifies
-the light off. The write system, target enclosure and captured object remain
-bound throughout (the bay, or the enclosure for a rename, whose `object_id`
-must match the target). Each write state reads its store through the app's API
-(`semantic_reads`) before the write and after the revert and fails when they
-differ. Every identify is a lease in the `--led-ledger` file (written and
-fsynced with its directory before the request leaves; `--led-lease-ms`,
-default 20 s, at most 120 s), timed on the monotonic clock so a wall-clock
-step cannot extend it. An independent watchdog
-(`qa/ui-crawl/led-watchdog.js`, started detached before the crawl) turns the
-exact bay off when the lease expires or the crawler disappears, SIGKILL
-included. Before every identify the crawler checks that the watchdog is alive
-and heartbeating, and a supervisor thread in the crawler
-(`qa/ui-crawl/led-supervisor.js`) keeps checking: if the watchdog stops, the
-crawler turns its lights off itself and the run fails. The crawler also clears and verifies
-on SIGTERM/SIGINT/SIGHUP, after a browser disconnect, at exit, at the start of
-the next run, and with `--led-sweep`. Keep the ledger outside the run's `--out`
-and reuse it across runs. A busy response that the application marks as not
-sent still fails the state. The lease can clear only after CLEAR and settled
-off readback. A gateway error, timeout or lost reply does not prove that the
-press finished. After owner death the watchdog keeps trying for a bounded
-recovery period, then exits nonzero with any unresolved leases intact. Before
-using `--led-sweep --quiesced-led-request UUID`, independently establish that
-the dead owner's exact request cannot still reach the bay. Use its request ID
-from the ledger. The command clears and verifies that bay only; other leases
-still block the crawl. Never delete the ledger to lift the hold.
-Disk sync previews must show and dismiss their
+follow-up fails the run. On a live system the crawler follows no redirect and
+opens no WebSocket: a 3xx answer never reaches the browser, and the report
+names the route and where it pointed and fails the run. The app itself answers
+no crawled route with a redirect, so this points at something in front of it,
+such as a sign-in proxy or an HTTP to HTTPS rule. Give the final address.
+
+Lights and writes are for the synthetic fixture only:
+`--allow app-write-revert,led` needs `--fixture`, and the guard refuses a light, a write
+or a forbidden route on every origin except the fixture's own
+(`FIXTURE_ORIGINS` in `qa/ui-crawl/guard.js`), whatever a state declares. So a
+live run that is stopped or killed leaves nothing switched on or changed. On
+the fixture a write state is still bound to its bay or enclosure, reads its
+store through the app's API (`semantic_reads`) before the write and after the
+revert, and fails when they differ. Crawlers up to v0.24.8 could change a live
+system and kept a record until that was undone. If one is still there
+(`~/.tnj-crawl-write.json`, or the file named by `--led-ledger`), a live start
+names the bay or enclosure to check, sends nothing and exits 3. `--led-sweep`
+only does that check. Disk sync previews must show and dismiss their
 confirmation and send nothing.
 
 Exit status is derived from the evidence, never from the absence of a bad row:
 0 ok, 1 states or captures errored, 2 safety gate failed (a revert, verify,
 semantic store check or preview failed, a request was blocked, an admitted
 write is unaccounted for, or a merged report is missing or malformed), 3 an
-identify light could not be verified off. `findings.json` carries the same
+older crawler left something to check. `findings.json` carries the same
 result under `safety`, and `receipt.json` is written on every exit path.
 The index groups repeated findings (same type and element pattern) into one
 row with a count and example tiles, with severity, known/new and type filters;
@@ -703,7 +695,11 @@ Review such an edit with the same attention as a test removal. Every
 `tests/test_*.py` module must sit in exactly one shard; `run` refuses to start
 otherwise and `tests.test_unittest_shards` asserts the same partition. Report-only
 coverage runs on the 3.14 shards with coverage's `sys.monitoring` core and is
-combined in the 3.14 gate. Coverage is report-only. CodeQL is report-only until
+combined in the 3.14 gate. The gate fails when line and branch coverage of
+`app`, `admin_service`, `history_service` or `scripts` drops below the floor in
+its `Keep coverage above the floor of each package` step. The floors sit one to
+two points under the measured value and are raised by hand. The per-shard
+collection itself is report-only. CodeQL is report-only until
 repository branch protection explicitly makes it required. `Image-only upgrade smoke` (the previous public release upgraded by
 `JBOD_UI_IMAGE` only, then rolled back, by `scripts/run_image_upgrade_smoke.py`)
 is required on `main`. `Hardened, interrupted and segmented upgrade smoke` runs
@@ -737,6 +733,11 @@ misses), and pushes to `main` run in their own uncancelled concurrency group so
 back-to-back pushes cannot cancel an in-progress or queued run and drop the
 mutation check. On manual dispatch it always runs; otherwise it reports that it
 does not apply.
+The frontend runner first tries the one test file that
+`tests/mutation/topology_frontend_killers.json` names for a mutant and runs all
+stages when that file does not catch it, so a missing or outdated entry only
+costs time. The log names the file that caught each mutant; refresh the list
+with `--write-killers` when many mutants or tests change.
 On Linux, pass `--trace-opens` to the frontend runner to use the same `strace`
 child-process coverage as CI, including children that clear their environment.
 A selected backend module with only skipped tests is not an exercised baseline.
@@ -770,7 +771,10 @@ label unless an ID disappears. The Python 3.12 reader requires regular source
 blobs no larger than 2,000,000 bytes. Unreadable or ambiguous declarations
 fail the check; a label does not waive that error. Test generation and application code
 run during imports can change what unittest discovers without changing a
-static ID. The dynamic comparison and the reviewer guidance above still apply.
+static ID: `del Class.test_x`, a test reassigned to `None`, `setattr` on a test
+class, a `load_tests` hook or a skip decorator inside `tests/` all pass this
+check. Reviewers look for those. The dynamic comparison catches the ones that
+remove an identity, and it stays required.
 
 For a deliberate removal, apply `tests-removed-ok` after the latest push. A
 label left on from an earlier head does not count: remove it and reapply it.
@@ -783,7 +787,10 @@ the label as before.
 After the base workflow lands, verify a fresh `pull_request_target` run from
 `test-removal.yml` for the current head before adding `Test removal admission`
 to branch protection. A matching check name alone does not establish its
-source. The dynamic comparison remains required before and after activation.
+source: branch protection can bind a required check to the GitHub Actions app,
+not to a workflow file, and a pull request can add a job with any name.
+Workflow runs of outside contributors wait for a maintainer's approval; before
+approving one, read its changes under `.github/`. The dynamic comparison remains required before and after activation.
 
 ## High-Risk File Rules
 
@@ -1117,8 +1124,12 @@ fragments. A pull request does not edit `CHANGELOG.md`. The rules:
   `docs` to `documentation`, `test` to `tests`, `ci` to `ci`,
   `refactor`/`chore`/`build` to `internal`, `security` (type or scope) to
   `security`, and a `!` after the type or scope (`feat!:`, `fix(api)!:`) adds
-  `breaking`. Changing the title swaps the type label; `security` and
-  `breaking` are only ever added automatically, so a hand-applied one stays.
+  `breaking`. It runs from `main` on every merge and once an hour, never in the
+  pull request, so a label can take up to an hour. Changing the title swaps the
+  type label. A type label somebody added or removed by hand after the last
+  title change stays as it is; `security` and `breaking` are only ever added
+  automatically, so a hand-applied one stays too. Run the workflow by hand from
+  `main` when a label is needed at once.
   `.github/release.yml` maps those labels to the categories Breaking changes,
   Security, Features, Fixes, Performance, Documentation, Dependencies, and
   Internal. Dependencies precedes Internal so a Dependabot pull request that

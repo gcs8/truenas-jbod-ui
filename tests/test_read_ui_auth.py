@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import yaml
 from pydantic import SecretStr
@@ -40,7 +40,7 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
         from admin_service.config import get_admin_settings
 
         self.assertEqual(set(ReadUiAuthSettings.model_fields), {
-            "auth_mode", "auth_username", "auth_password", "public_origin", "allowed_hosts",
+            "auth_mode", "auth_username", "auth_password", "public_origin", "allowed_hosts", "ui_read_only",
         })
         with tempfile.TemporaryDirectory() as temporary:
             password_file = Path(temporary) / "password"
@@ -49,6 +49,7 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
             environment = {
                 "ADMIN_AUTH_MODE": "basic",
                 "ADMIN_AUTH_USERNAME": "  1234  ",
+                "UI_READ_ONLY": "true",
                 "ADMIN_AUTH_PASSWORD": "synthetic-direct-password",
                 "ADMIN_AUTH_PASSWORD_FILE": str(password_file),
                 "ADMIN_PUBLIC_ORIGIN": "https://admin.example.test",
@@ -60,12 +61,53 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
                 get_admin_settings.cache_clear()
                 self.addCleanup(get_admin_settings.cache_clear)
                 admin = get_admin_settings()
-                for field in ReadUiAuthSettings.model_fields:
+                for field in set(ReadUiAuthSettings.model_fields) - {"ui_read_only"}:
                     self.assertEqual(getattr(shared, field), getattr(admin, field))
+                self.assertTrue(shared.ui_read_only)
                 self.assertEqual(shared.auth_username, "1234")
                 assert shared.auth_password is not None
                 self.assertEqual(shared.auth_password.get_secret_value(), "  synthetic-file-password  ")
                 self.assertTrue(Path(admin.host_prep_temp_dir).is_dir())
+
+    def test_each_service_reads_only_its_own_switch_and_blank_means_the_default(self):
+        """As ``env_file`` passes .env on: both services get both lines, with no Compose default in between."""
+        from admin_service import main as admin_main
+        from admin_service.config import get_admin_settings
+
+        self.addCleanup(get_admin_settings.cache_clear)
+
+        def start_ui():
+            return self.create_ui().state.operator_auth_settings.ui_read_only
+
+        def start_admin():
+            get_admin_settings.cache_clear()
+            admin_main.create_app()
+            return get_admin_settings().config_managed
+
+        # Setting, value, what the main UI and Admin then use. None: that service refuses to start.
+        cases = (
+            *(("UI_READ_ONLY", value, False, False) for value in ("", "  ", "false", "0")),
+            *(("UI_READ_ONLY", value, True, False) for value in ("true", "TRUE", "1", " yes ", '"true"')),
+            *(("UI_READ_ONLY", value, None, False) for value in ("maybe", "2")),
+            *(("ADMIN_CONFIG_SOURCE", value, False, False) for value in ("", "  ", "admin")),
+            ("ADMIN_CONFIG_SOURCE", "managed", False, True),
+            ("ADMIN_CONFIG_SOURCE", "git", False, None),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, value, *expected in cases:
+                environment = {
+                    name: value,
+                    "ADMIN_HOST_PREP_TEMP_DIR": temporary,
+                    "ADMIN_PUBLIC_ORIGIN": "https://admin.example.test",
+                }
+                for service, start, result in zip(("ui", "admin"), (start_ui, start_admin), expected):
+                    with self.subTest(service=service, setting=name, value=value), \
+                            patch.dict(os.environ, environment, clear=True):
+                        if result is None:
+                            with self.assertRaisesRegex(ValueError, f"{name} in .env must be"):
+                                start()
+                        else:
+                            self.assertIs(start(), result)
 
     def test_invalid_shared_auth_still_rejects_ui(self):
         cases = (
@@ -289,6 +331,118 @@ class ReadUIAuthorizationTests(unittest.TestCase):
     ):
         return build_app(auth_mode=auth_mode, public_origin=public_origin, allowed_hosts=allowed_hosts)
 
+    def test_read_only_refuses_mutations_even_with_valid_credentials_but_keeps_reads(self) -> None:
+        from unittest.mock import AsyncMock
+
+        backend = patch.object(app_routes, "get_history_backend")
+        backend.start().return_value.refresh = AsyncMock(return_value={})
+        self.addCleanup(backend.stop)
+        for mode in ("network", "basic"):
+            app = self.make_app(auth_mode=mode, public_origin="http://ui.example.test")
+            app.state.operator_auth_settings = app.state.operator_auth_settings.model_copy(update={"ui_read_only": True})
+            for method, path in (*MUTATION_ROUTES, ("POST", "/api/history/refresh")):
+                with self.subTest(mode=mode, path=path, method=method):
+                    status, _, body = asyncio.run(invoke_asgi(
+                        app, path, method=method, origin="http://ui.example.test",
+                        authorization=basic_header("operator", "synthetic-passphrase"),
+                    ))
+                    self.assertEqual(status, 403)
+                    self.assertIn("read-only", json.loads(body)["detail"])
+                    self.assertIn("Ask the person who runs it", json.loads(body)["detail"])
+            self.assertEqual(asyncio.run(invoke_asgi(app, "/api/mappings/import/preview", method="POST"))[0], 200)
+
+    def test_read_only_answers_only_after_sign_in_and_origin(self) -> None:
+        home, foreign = "http://ui.example.test", "https://other.example.test"
+        signed_in = basic_header("operator", "synthetic-passphrase")
+        for mode, origin, authorization, host, expected in (
+            ("basic", home, None, "ui.example.test", 401),
+            ("basic", foreign, None, "ui.example.test", 401),
+            ("basic", foreign, signed_in, "ui.example.test", 403),
+            ("network", foreign, None, "ui.example.test", 403),
+            ("network", None, None, "unlisted.example.test", 403),
+        ):
+            app = self.make_app(auth_mode=mode, public_origin=home if mode == "basic" else None)
+            for method, path in MUTATION_ROUTES:
+                with self.subTest(mode=mode, origin=origin, host=host, path=path, method=method):
+                    answers = []
+                    for read_only in (False, True):
+                        app.state.operator_auth_settings.ui_read_only = read_only
+                        answers.append(asyncio.run(invoke_asgi(
+                            app, path, method=method, origin=origin, authorization=authorization, host_header=host,
+                        )))
+                    usual, display = ((status, headers.get("www-authenticate"), json.loads(body)["detail"])
+                                      for status, headers, body in answers)
+                    self.assertEqual(display[0], expected)
+                    self.assertEqual(display, usual)
+
+    def test_only_a_read_only_display_is_marked_on_both_pages(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+        from app.config import SystemConfig
+        from app.models.domain import SasFabricSnapshot
+
+        service = MagicMock(system=SystemConfig(id="example", label="Example"))
+        service.get_snapshot = AsyncMock(return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30))
+        service.get_storage_view_runtime = AsyncMock(return_value=StorageViewRuntimePayload(system_id="example"))
+        service.get_sas_fabric_snapshot = AsyncMock(return_value=SasFabricSnapshot())
+        with patch.object(app_routes, "get_inventory_registry") as registry, tempfile.TemporaryDirectory() as root, \
+                patch.object(app_routes, "upgrade_notice_data_dir", return_value=Path(root)):
+            registry.return_value.get_service.return_value = service
+            for read_only in (False, True):
+                app = self.make_app(auth_mode="network")
+                app.state.operator_auth_settings.ui_read_only = read_only
+                for path in ("/", "/sas-fabric"):
+                    with self.subTest(path=path, read_only=read_only):
+                        status, _, body = asyncio.run(invoke_asgi(app, path))
+                        self.assertEqual(status, 200)
+                        self.assertEqual(b'<body class="read-only-display">' in body, read_only)
+                        self.assertEqual(b"<body>" in body, not read_only)
+
+    def test_read_only_history_keeps_recording_after_startup(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+        from app.config import SystemConfig
+        from app.models.domain import SlotView
+        from history_service.collector import HistoryCollector
+        from history_service.config import HistorySettings
+        from history_service.store import HistoryStore
+
+        app = self.make_app(auth_mode="network")
+        app.state.operator_auth_settings.ui_read_only = True
+        service = MagicMock(system=SystemConfig(id="example", label="Example"))
+        service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+            selected_system_id="example", selected_enclosure_id="shelf", refresh_interval_seconds=30,
+            slots=[SlotView(slot=0, slot_label="01", row_index=0, column_index=0, state="empty")],
+        ))
+        service.get_storage_view_runtime = AsyncMock(return_value=StorageViewRuntimePayload(system_id="example"))
+
+        async def read_ui(path, *, params, **kwargs):
+            from urllib.parse import urlencode
+            query = urlencode({k: v for k, v in params.items() if v is not None})
+            status, _, body = await invoke_asgi(app, f"{path}?{query}")
+            self.assertEqual(status, 200, (path, query))
+            return json.loads(body)
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(app_routes, "get_inventory_registry") as registry,
+            patch.object(app_routes, "runtime_warnings_for", return_value=[]),
+        ):
+            registry.return_value.get_service.return_value = service
+            settings = HistorySettings(
+                sqlite_path=str(Path(root) / "history.db"), backup_dir=root,
+                long_term_backup_dir=None, backup_interval_seconds=0,
+            )
+            collector = HistoryCollector(settings, HistoryStore(settings.sqlite_path))
+            with patch.object(collector, "_fetch_json", read_ui):
+                asyncio.run(collector.run_once(
+                    collection_kind="background", force_fast=True, include_due_intervals=False, cached_root_only=True,
+                ))
+                self.assertIsNone(collector.last_slow_metrics_at)
+                asyncio.run(collector.run_once(collection_kind="background"))
+                self.assertTrue(collector.last_collection_inventory_forced)
+                self.assertIsNotNone(collector.last_slow_metrics_at)
+                asyncio.run(collector.run_once(collection_kind="background"))
+                self.assertFalse(collector.last_collection_inventory_forced)
+
     def test_network_mode_keeps_reads_and_mutations_available_without_auth(self) -> None:
         app = self.make_app(auth_mode="network")
         unlisted = self.make_app(auth_mode="network", allowed_hosts="")
@@ -476,16 +630,16 @@ class ReadUIAuthorizationTests(unittest.TestCase):
             anonymous_headers.get("www-authenticate"),
             'Basic realm="truenas-jbod-ui"',
         )
-        self.assertEqual(json.loads(anonymous_body), {"ok": False, "detail": "Main UI authentication required."})
+        self.assertEqual(json.loads(anonymous_body), {"ok": False, "detail": "Main UI authentication required.", "request_id": ANY})
         self.assertEqual(invalid_status, 401)
-        self.assertEqual(json.loads(invalid_body), {"ok": False, "detail": "Main UI authentication required."})
+        self.assertEqual(json.loads(invalid_body), {"ok": False, "detail": "Main UI authentication required.", "request_id": ANY})
         self.assertEqual(valid_status, 200)
         self.assertEqual(json.loads(valid_body), {"ok": True})
         self.assertEqual(valid_headers.get("cache-control"), "no-store")
         self.assertEqual(unavailable_status, 403)
         self.assertEqual(
             json.loads(unavailable_body),
-            {"ok": False, "detail": "Sign-in is not enabled on this server."},
+            {"ok": False, "detail": "Sign-in is not enabled on this server.", "request_id": ANY},
         )
 
     def test_basic_mode_requires_explicit_main_ui_public_origin(self) -> None:

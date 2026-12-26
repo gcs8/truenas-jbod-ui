@@ -73,7 +73,7 @@ function functionSource(source, name) {
 }
 
 // #1161: SMART summary reads carry a native deadline through these helpers.
-const SMART_DEADLINE_HELPERS = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage"];
+const SMART_DEADLINE_HELPERS = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartEntryNeedsRead", "startSmartRead", "settleSmartRead"];
 function smartDeadlineHelpers(source) {
   return source.includes("function smartSummaryRequestSignal(")
     ? SMART_DEADLINE_HELPERS.map((name) => functionSource(source, name)).join("\n")
@@ -83,7 +83,7 @@ function smartDeadlineHelpers(source) {
 const MAPPING_CHANGE_NAMES = new Set(["saveMapping", "clearMapping", "importMappingsFromFile"]);
 function mappingChangeHelpers(source, names) {
   return names.some((name) => MAPPING_CHANGE_NAMES.has(name))
-    ? `${functionSource(source, "applyMappingChangeSnapshot")}\n`
+    ? `${functionSource(source, "applyMappingChangeSnapshot")}\n${functionSource(source, "getSelectedLiveSlot")}\n`
     : "";
 }
 

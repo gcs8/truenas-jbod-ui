@@ -262,10 +262,25 @@ def page(text: str) -> str:
             f"overflow-wrap:anywhere\"><h1>{title}</h1><p>{html.escape(text)}</p></body></html>")
 
 
+def present(*folders: Path) -> bool:
+    """Whether any marker exists in ``folders``, interrupted or still running."""
+    for folder in folders:
+        try:
+            os.lstat(Path(os.path.abspath(folder)) / NAME)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno != errno.ENOTDIR:
+                return True
+        else:
+            return True
+    return False
+
+
 def config_folder() -> Path:
     """Where config.yaml belongs. Settings cannot say it: the file can be missing or damaged."""
     default = Path(__file__).resolve().parents[1] / "config" / "config.yaml"  # As in app.config.
-    return Path(os.getenv("APP_CONFIG_PATH") or default).parent
+    return Path((os.getenv("APP_CONFIG_PATH") or "").strip() or default).parent
 
 
 def remove_abandoned_work_folders(*folders: Path) -> int:
@@ -351,8 +366,13 @@ def _second_names(target: Path) -> list[Path] | None:
         return None
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink < 2:
         return None
-    return sorted(path for path in target.parent.iterdir()
-                  if path != target and os.path.samestat(path.lstat(), metadata))
+    found: list[Path] = []
+    for path in target.parent.iterdir():
+        if path != target:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(path.lstat(), metadata):
+                    found.append(path)
+    return sorted(found)
 
 
 def _require_one_name(target: Path) -> None:

@@ -32,9 +32,11 @@ from app.config import (
 from app.settings_reload import SettingsGeneration, SettingsRuntime, config_reload_problems
 from app.services.profile_registry import build_profile_reference_warnings
 from app.services.ssh_key_manager import configured_key_paths, configured_platform_keys, private_key_warnings
+from app.error_replies import error_reply
 from app.http_auth import (
     basic_auth_matches,
     browser_write_origin_decision,
+    configured_origin_identity,
     unlisted_host_rejection_detail,
 )
 from app.logging_config import configure_logging
@@ -75,6 +77,7 @@ from app.services.snapshot_export import (
     SnapshotExportBusyError,
     SnapshotExportService,
 )
+from app.services.storage_views import storage_view_is_shown
 from app.services.storage_writability import (
     KnownHostsFile,
     check_known_hosts_files,
@@ -189,7 +192,7 @@ async def mapped_exception_handler(
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
             "restore_notice": getattr(request.state, "restore_notice", None),
         }, status_code=spec.status_code, headers=spec.headers_for(exc))
-    payload: dict[str, object] = {"ok": False, "detail": spec.detail_for(exc)}
+    payload: dict[str, object] = {}
     if isinstance(exc, InventoryDiscoveryUnavailable):
         payload.update(
             error="inventory_discovery_unavailable", selected_system_id=exc.snapshot.selected_system_id,
@@ -209,25 +212,14 @@ async def mapped_exception_handler(
             enclosure_id=exc.enclosure_id,
             member_enclosure_ids=list(exc.member_ids),
         )
-    return JSONResponse(
-        payload,
-        status_code=spec.status_code,
-        headers=spec.headers_for(exc),
-    )
+    return error_reply(spec.detail_for(exc), spec.status_code, headers=spec.headers_for(exc), **payload)
 
 
 async def mapping_scope_conflict_exception_handler(
     _: Request,
     _exc: Exception,
 ) -> JSONResponse:
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": "mapping_scope_conflict",
-            "detail": MappingScopeConflict.public_detail,
-        },
-        status_code=409,
-    )
+    return error_reply(MappingScopeConflict.public_detail, 409, error="mapping_scope_conflict")
 
 
 async def mapping_read_busy_exception_handler(
@@ -238,14 +230,8 @@ async def mapping_read_busy_exception_handler(
     # wait for a writer, so this is a prompt, retryable refusal; the log line
     # carries the configured file, the response does not.
     logger.warning("%s", getattr(exc, "operator_message", MappingReadBusy.public_detail))
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": MappingReadBusy.error_code,
-            "detail": MappingReadBusy.public_detail,
-        },
-        status_code=503,
-        headers={"Retry-After": "1"},
+    return error_reply(
+        MappingReadBusy.public_detail, 503, headers={"Retry-After": "1"}, error=MappingReadBusy.error_code
     )
 
 
@@ -253,14 +239,7 @@ async def mapping_durability_exception_handler(
     _: Request,
     _exc: Exception,
 ) -> JSONResponse:
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": "mapping_durability_indeterminate",
-            "detail": MappingDurabilityError.public_detail,
-        },
-        status_code=503,
-    )
+    return error_reply(MappingDurabilityError.public_detail, 503, error="mapping_durability_indeterminate")
 
 
 @dataclass(slots=True)
@@ -509,8 +488,7 @@ def _filter_storage_view_runtime(
     views = [
         view
         for view in runtime.views
-        if view.enabled is not False
-        and view.render.show_in_main_ui is not False
+        if storage_view_is_shown(view)
         and (not selected_ids or view.id in selected_ids)
     ]
     exported_view_ids = {view.id for view in views}
@@ -700,6 +678,7 @@ async def _load_live_enclosure_export_sources(
     return snapshots_by_enclosure, smart_summaries_by_enclosure
 
 
+READ_UI_READ_ONLY_REASON = "This display is read-only. Ask the person who runs it to make changes, or to turn off UI_READ_ONLY."
 READ_UI_SIGN_IN_REQUIRED_REASON = "Sign in to make changes."
 READ_UI_WRITE_POLICY_UNAVAILABLE_REASON = "Changes are disabled because the sign-in settings could not be read."
 
@@ -711,6 +690,12 @@ def build_read_ui_write_policy(auth_settings: Any | None) -> dict[str, object]:
     the operator signs in. Missing or unknown settings fail closed.
     """
 
+    if getattr(auth_settings, "ui_read_only", False) is True:
+        return {
+            "enabled": False,
+            "mode": "read_only",
+            "reason": READ_UI_READ_ONLY_REASON,
+        }
     auth_mode = getattr(auth_settings, "auth_mode", None)
     if auth_mode == "basic":
         return {
@@ -759,6 +744,13 @@ def require_read_ui_basic_credentials(request: Request) -> None:
 
 
 def require_read_ui_mutation_authorization(request: Request) -> None:
+    """Sign-in and origin first, then read-only, in the same order as Admin."""
+    _require_read_ui_sign_in_and_origin(request)
+    if getattr(request.app.state.operator_auth_settings, "ui_read_only", False) is True:
+        raise HTTPException(status_code=403, detail=READ_UI_READ_ONLY_REASON)
+
+
+def _require_read_ui_sign_in_and_origin(request: Request) -> None:
     auth_settings = request.app.state.operator_auth_settings
     if auth_settings.auth_mode == "network":
         # #779, #737: the Host-derived origin is only trusted for IPs, localhost and listed names.
@@ -1036,8 +1028,7 @@ class AdminLaunchState:
     """What the System Setup button shows.
 
     ``url`` is set when admin answered its health probe; ``stopped`` is set when
-    admin is configured but did not answer, the normal state once it has
-    stopped itself after its idle timeout.
+    admin is configured but did not answer.
     """
 
     url: str | None
@@ -1099,8 +1090,8 @@ def _start_admin_probe_refresh(service_url: str, timeout_seconds: float) -> None
 def admin_service_reachable(service_url: str, timeout_seconds: float) -> bool:
     """Answer from the last admin health probe; never wait for a new one if there is an answer.
 
-    Admin is stopped by design most of the time, and a probe of a stopped
-    admin costs a refused connection, a timeout or a DNS miss. A fresh answer
+    Admin is optional, and a probe of an admin that isn't there costs a
+    refused connection, a timeout or a DNS miss. A fresh answer
     is used as is. An expired answer is still returned at once, and one
     background probe per URL replaces it, so the next page load sees the new
     state. Only the very first lookup for a URL, before startup has warmed it,
@@ -1127,12 +1118,21 @@ def admin_service_reachable(service_url: str, timeout_seconds: float) -> bool:
     return cached.reachable if cached is not None else False
 
 
-def warm_admin_probe(settings: Settings) -> None:
-    """Probe admin once at startup so the first page load has an answer ready."""
+# Compose starts admin beside the main UI, so it often isn't up yet at the first try.
+ADMIN_PROBE_WARM_RETRY_SECONDS = (5, 10, 20, 40)
+
+
+def warm_admin_probe(settings: Settings, stopping: threading.Event) -> None:
+    """Probe admin at startup so the first page load has an answer ready; end when the app stops."""
 
     service_url = str(settings.admin.service_url or "").strip()
-    if service_url:
-        admin_service_reachable(service_url, settings.admin.timeout_seconds)
+    if not service_url:
+        return
+    reachable = admin_service_reachable(service_url, settings.admin.timeout_seconds)
+    for delay_seconds in ADMIN_PROBE_WARM_RETRY_SECONDS:
+        if reachable or stopping.wait(delay_seconds):
+            return
+        reachable = _refresh_admin_probe(service_url, settings.admin.timeout_seconds)
 
 
 def resolve_admin_launch_url(request: Request, settings: Settings) -> AdminLaunchState | None:
@@ -1143,9 +1143,13 @@ def resolve_admin_launch_url(request: Request, settings: Settings) -> AdminLaunc
         return AdminLaunchState(url=None, stopped=True)
 
     public_url = str(settings.admin.public_url or "").strip()
+    hostname = request.url.hostname
+    if not public_url and hostname and hostname == (configured_origin_identity(settings.app.public_origin) or ("", ""))[1]:
+        # Opened at the main UI's public address: Admin's is the one that goes with it (#2021).
+        origin = getattr(getattr(request.app.state, "operator_auth_settings", None), "public_origin", None)
+        public_url = origin if configured_origin_identity(origin) else ""
     if public_url:
         return AdminLaunchState(url=public_url.rstrip("/"), stopped=False)
-    hostname = request.url.hostname
     # URL.hostname strips the brackets required around an IPv6 authority.
     authority_host = f"[{hostname}]" if hostname and ":" in hostname else hostname
     return AdminLaunchState(

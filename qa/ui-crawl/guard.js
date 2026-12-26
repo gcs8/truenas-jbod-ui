@@ -45,12 +45,48 @@
 //      next, each with its own budget and binding (Codex #1108).
 //   6. Everything else aborts and is recorded.
 //
+// A light, a write or a forbidden route is refused on every origin except the
+// crawler's own synthetic fixture (isFixtureUrl), whatever the state or the
+// command line declares (#1117, #1118). Against a real system the crawler only
+// reads.
+//
 // The guard never sees credentials: it gets method, URL and the request body.
 
 const { RouteTable, BASE_READ_CLASSES, templateRegExp, loadManifest, parseQueryBool, forcesRefresh, FORCE_PARAMS } = require("./routes");
 
 const BOUND_CLASSES = new Set(["app-write", "led", "appliance-load", "read-heavy"]);
 const BIND_KEYS = ["system_id", "enclosure_id"];
+// Classes that change something; every admitted one must belong to an
+// actuation. (Admitted appliance polls are counted separately.)
+const WRITE_CLASSES = new Set(["app-write", "led", "forbidden"]);
+
+// The origins of the synthetic fixture. `.invalid` never resolves (RFC 2606),
+// so a request to one of them cannot reach a real system.
+const FIXTURE_ORIGINS = {
+  ui: "https://ui.synthetic.invalid",
+  history: "https://history.synthetic.invalid",
+  admin: "https://admin.synthetic.invalid",
+  "admin-kubernetes": "https://admin-kubernetes.synthetic.invalid",
+  "admin-unknown": "https://admin-unknown.synthetic.invalid",
+  offline: "https://offline.synthetic.invalid",
+  // build_current_source_browser_fixture renders static URLs on this host.
+  assets: "https://synthetic.invalid",
+  // Fixture variants for states that need another configuration (Sol #1108).
+  "ui-write-sign-in": "https://ui-write-sign-in.synthetic.invalid",
+  "ui-storage-views-error": "https://ui-storage-views-error.synthetic.invalid",
+  // A QuantaStor system with LED-capable bays: the page sends a forced
+  // inventory read at startup (Sol #1108), declared in pages.main.load_requests.
+  "ui-quantastor": "https://ui-quantastor.synthetic.invalid",
+  // 24 narrow 2.5-inch sleds, where heat values once wrapped mid-number (#1145).
+  "ui-dense-sleds": "https://ui-dense-sleds.synthetic.invalid",
+  // A fabric with links and bay nodes, so Topology draws them (#937).
+  "ui-fabric-topology": "https://ui-fabric-topology.synthetic.invalid",
+};
+
+// The exact scheme, host and port of a fixture origin, nothing similar to it.
+function isFixtureUrl(url) {
+  return Object.values(FIXTURE_ORIGINS).includes(new URL(url).origin);
+}
 // Target keys a read rule may bind: the window keys plus the storage view.
 const READ_BIND_KEYS = [...BIND_KEYS, "storage_view_id"];
 // D-TNJ-20261109-CRAWLER-SVBIND (DayBreak-Blue #1108 r9): the value a target
@@ -313,6 +349,10 @@ class RequestGuard {
     const cls = BASE_READ_CLASSES.has(routeClass) && forcesRefresh(parsed) ? "appliance-load" : routeClass;
     const route = `${entry.method} ${entry.path}`;
     const info = { cls, route, service };
+    if (WRITE_CLASSES.has(cls) && !isFixtureUrl(parsed)) {
+      this.observe(cls, route, parsed);
+      return this.record(verb, url, false, `${cls} route on a real system; only the synthetic fixture may be changed`, null, info);
+    }
     // Codex #1108: a page-load rule whose budget is spent does not refuse the
     // request by itself; the running state's declared requests and the
     // follow-up window still get their say (each with its own budget and
@@ -480,8 +520,4 @@ class RequestGuard {
   }
 }
 
-// Classes that change something; every admitted one must belong to an
-// actuation. (Admitted appliance polls are counted separately.)
-const WRITE_CLASSES = new Set(["app-write", "led", "forbidden"]);
-
-module.exports = { RequestGuard, WRITE_CLASSES, forcesRefresh, parseQueryBool, matchesRule, compileRule, jsonIncludes, pathParams, FORCE_PARAMS, READ_BIND_KEYS };
+module.exports = { RequestGuard, WRITE_CLASSES, FIXTURE_ORIGINS, isFixtureUrl, forcesRefresh, parseQueryBool, matchesRule, compileRule, jsonIncludes, pathParams, FORCE_PARAMS, READ_BIND_KEYS };

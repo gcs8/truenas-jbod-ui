@@ -171,24 +171,6 @@ function isUnreadState(state) {
     return !value || value.toLowerCase() === "unknown" || value === STATE_UNREAD || notRead.includes("state");
   }
 
-const PATH_STATE_TONES = {
-    active: "active",
-    online: "active",
-    optimal: "active",
-    passive: "standby",
-    standby: "standby",
-    fail: "fault",
-    failed: "fault",
-    fault: "fault",
-    missing: "missing",
-    unknown: "unknown",
-    [STATE_UNREAD]: "unknown",
-    mapped: "mapped",
-    unmapped: "unmapped",
-    present: "member",
-    mixed: "member",
-  };
-
 const PATH_CAPTIONS = {
     block: "block device",
     nvme: "NVMe device",
@@ -849,7 +831,9 @@ function phyReading(model, id, phy) {
     const observations = tables.flatMap(([owner, rows]) => list(rows).map((row) => ({ owner, row, tier: phyTier(row) })));
     const missing = tables.filter(([, rows, known]) => known && !list(rows).length).map(([owner]) => owner);
     const conflict = tables.some(([, rows]) => list(rows).length > 1);
-    const worst = observations.reduce((best, item) => (!best || TIER_RANK[item.tier] > TIER_RANK[best.tier] || (TIER_RANK[item.tier] === TIER_RANK[best.tier] && item.row.errors > best.row.errors) ? item : best), null);
+    // Between equals the one read in part stands, whichever came first.
+    const worse = (item, best) => TIER_RANK[item.tier] - TIER_RANK[best.tier] || item.row.errors - best.row.errors || Number(best.row.measured) - Number(item.row.measured);
+    const worst = observations.reduce((best, item) => (!best || worse(item, best) > 0 ? item : best), null);
     const disagree = PHY_COUNTERS.some(([name]) => new Set(observations.map((item) => item.row.counters?.[name]).filter((value) => value !== null && value !== undefined)).size > 1);
     const devices = [...new Set(observations.map((item) => item.row.device).filter(Boolean))];
     const reading = {
@@ -2870,7 +2854,6 @@ function modelParts(fabric, core) {
     CACHE_FRESH: { configurable: true, get: () => CACHE_FRESH },
     STATE_UNREAD: { configurable: true, get: () => STATE_UNREAD },
     isUnreadState: { configurable: true, get: () => isUnreadState },
-    PATH_STATE_TONES: { configurable: true, get: () => PATH_STATE_TONES },
     PATH_CAPTIONS: { configurable: true, get: () => PATH_CAPTIONS },
     list: { configurable: true, get: () => list },
     isRecord: { configurable: true, get: () => isRecord },
@@ -2981,6 +2964,8 @@ function modelParts(fabric, core) {
     boardLabel: context.boardLabel,
     composeInspector: context.composeInspector,
     render: context.render,
+    criticalNote: context.criticalNote,
+    comparePathSeverity: context.comparePathSeverity,
     // After the drawing is in place: the band's height is held first, so
     // the page is as long as it stays when mount puts the view and the page
     // back; then the band is followed.

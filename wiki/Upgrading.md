@@ -5,6 +5,43 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.8.md):
+
+- **Debug bundles:** don't share them for now. A bundle can still contain real
+  serial numbers, disk IDs and device names, even if **Remove disk serial
+  numbers** is on. Bundles you have already shared can contain them, too.
+  v0.24.7 has the same fault. Wait until this is fixed.
+- **Bay numbers:** on TrueNAS CORE, SCALE without SES data, QuantaStor, ESXi and
+  BMC-only systems, the Dell MD1280 and UniFi layouts now print the numbers on
+  the chassis, one more than before (01 to 84 instead of 00 to 83). No disk
+  moved, and assignments, notes, lights and History stay on their bay. A layout
+  with its own first bay number now prints that, too. To keep the old numbers on
+  a relabelled shelf, see
+  [[Profiles and Custom Layouts|Profiles-and-Custom-Layouts]].
+- **Locate light:** with a Supermicro BMC on CORE, SCALE or QuantaStor, the light
+  now follows the bay and no longer the disk assigned to it. If you used
+  assignments to correct wrong bay numbers, it can come on at another bay than
+  before. Compare the serial number before you pull a disk.
+- **Saved views:** a saved serial number now also matches if only upper and lower
+  case differ. Such a view can show its drives in another order than before,
+  although no disk moved. Check the serial number before you pull a drive.
+- **TrueNAS SCALE:** **Check setup** and **Set up the user** refuse an account
+  with `FULL_ADMIN` rights or sudo commands from one of its groups. Use a separate
+  local account. An account that is already set up keeps working.
+- **Certificates:** pinning is new and stays off until you turn it on. See
+  [Admin UI](#admin-ui).
+- **Backups:** an old backup is deleted only when enough newer ones in the same
+  place contain everything in it, so more can stay than your limit says. Check
+  the free space, and check on the **Backups** page that the newest full backup
+  contains History. The one-shot job never deletes `.7z` archives from before the
+  update. A missing or damaged History database now makes a backup fail. In
+  v0.24.8 the scheduler still counts a new, empty one as History, so keep a full
+  backup in a place that the app doesn't clean up.
+- **Monitoring:** `/healthz` reports `degraded` (HTTP 200) when an automatic
+  refresh fails.
+- **Going back:** start the old image and restore the backup from before the
+  update. Finish an interrupted restore first (a `.pending` file next to the
+  History database): v0.24.7 would start with an empty History.
 - If a proxy filters Admin routes, allow `POST /api/admin/system-setup/preflight`
   for **Check setup**. Select a service key for both the check and setup.
   On SCALE, a non-root setup user needs a valid home directory and login
@@ -214,7 +251,7 @@ with `--keep-overlay` so it stays in the chain. A kept overlay may set only
 the shipped files define, nothing else: environment, ports, labels, logging,
 resource limits and every other setting are refused, and there is no flag to
 allow them. Setting `restart: always` or `unless-stopped` on the admin service
-undoes its auto-stop, because Docker starts it again after it exits. The deployment directory, `.env` and every Compose file must be
+undoes an auto-stop timer, because Docker starts it again after it exits. The deployment directory, `.env` and every Compose file must be
 owned by root or the user running the helper and not writable by group or
 others, and every directory from / down to the deployment must be owned by
 root and not writable by group or others, so keep the deployment under a
@@ -250,16 +287,32 @@ Segmented history is an advanced opt-in. Ignore its tools unless you set
 Existing installations stay unpinned after upgrading; upgrading never turns
 certificate pinning on by itself. To opt in for a self-signed appliance
 certificate, open Admin, choose **Show certificate**, compare its SHA-256
-fingerprint on the box itself, choose **Pin this certificate**, and save. For
+fingerprint on the box itself, choose **Pin this certificate**, enter the API
+key or password again, and save. For
 HA pairs, use **Add for other controller** after inspecting the second node.
 
 Reload any admin page that was open before the upgrade: an older page can show
 a clean-up whose answer did not arrive as "Deleted 0 copies."
 
-The published Compose files set `ADMIN_AUTO_STOP_SECONDS=3600`, so the admin UI
-stops itself an hour after it starts. A plain `docker compose up -d` starts it
-again if `admin` is in `COMPOSE_PROFILES`. For a one-time session, leave it out
-and start it by name:
+From v0.24.9 the Compose files keep Admin running; until v0.24.8 they stopped it
+after an hour. What you get depends on your files:
+
+- `ADMIN_AUTO_STOP_SECONDS` is set in `.env`: nothing changes. An `.env` copied
+  from an older `.env.example` has `3600`; set `0` to keep Admin running.
+- It isn't set and you take the new Compose file: Admin keeps running. To get
+  the timer back, set `ADMIN_AUTO_STOP_SECONDS=3600`.
+- It isn't set and you keep the old Compose file: Admin still stops after an
+  hour. Set `0` to keep it running.
+
+After a change, run `docker compose up -d --force-recreate enclosure-admin`.
+
+Admin has no login by default, so anyone who can reach its port can use it
+while it runs. If more people than its operators can reach it, restrict the
+port, set the timer or turn on
+[[Basic sign-in|Admin-UI-and-System-Setup#optional-authentication]].
+
+A plain `docker compose up -d` starts Admin if `admin` is in `COMPOSE_PROFILES`.
+For a one-time session, leave it out and start it by name:
 
 ```bash
 docker compose up -d enclosure-admin

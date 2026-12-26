@@ -100,7 +100,7 @@ def fake_led_sequence(respond):
     respond(host, command) returns the stdout for one command. Every command
     the session runs, including those `then` adds, is recorded in run.sent.
     """
-    async def run(host, commands, *, then=None):
+    async def run(host, commands, *, then=None, reads_first=False):
         results = []
         pending = list(commands)
         while pending:
@@ -2888,7 +2888,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
                     }
                 ],
                 truenas=TrueNASConfig(
-                    host="https://10.13.37.40",
+                    host="https://192.0.2.40",
                     api_user="jbodmap",
                     api_password="secret",
                     platform="quantastor",
@@ -3029,7 +3029,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
                     }
                 ],
                 truenas=TrueNASConfig(
-                    host="https://10.13.37.40",
+                    host="https://192.0.2.40",
                     api_user="jbodmap",
                     api_password="secret",
                     platform="quantastor",
@@ -3135,7 +3135,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
                 id="example-qs-ha",
                 label="ExampleQS HA",
                 truenas=TrueNASConfig(
-                    host="https://10.13.37.40",
+                    host="https://192.0.2.40",
                     api_user="jbodmap",
                     api_password="secret",
                     platform="quantastor",
@@ -6473,7 +6473,7 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
                 id="ft-node-1",
                 default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
                 truenas=TrueNASConfig(platform="ipmi"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -6533,8 +6533,8 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
                 id="ft-node-1",
                 default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
                 truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="esxi-ft-node-1.gcs8.io", user="root"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                ssh=SSHConfig(enabled=True, host="esxi.example.test", user="root"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -6596,8 +6596,8 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
                 id="ft-node-1",
                 default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
                 truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="esxi-ft-node-1.gcs8.io", user="root"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                ssh=SSHConfig(enabled=True, host="esxi.example.test", user="root"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -6642,8 +6642,8 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
                 id="ft-node-1",
                 default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
                 truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="esxi-ft-node-1.gcs8.io", user="root"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                ssh=SSHConfig(enabled=True, host="esxi.example.test", user="root"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -6895,7 +6895,7 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
             system = SystemConfig(
                 id="core-1",
                 truenas=TrueNASConfig(platform="core"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -6963,7 +6963,7 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
             system = SystemConfig(
                 id="scale-1",
                 truenas=TrueNASConfig(platform="scale"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -7102,7 +7102,7 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
             system = SystemConfig(
                 id="example-qs-ha",
                 truenas=TrueNASConfig(platform="quantastor"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             service = build_inventory_service(
                 settings,
@@ -12793,7 +12793,7 @@ Enclosure Status diagnostic page:
             set(getattr(inventory_module, "SMART_SUMMARY_VALUE_FIELDS", ())),
             set(SmartSummaryView.model_fields)
             - {"available", "message", "unavailable_since", "unavailable_reason",
-               "smartctl_exit_status", "smartctl_status_flags", "unread_fields"},
+               "smartctl_exit_status", "smartctl_status_flags", "unread_fields", "smart_health_words"},
         )
 
 
@@ -18166,7 +18166,7 @@ ses0:
         service = self.led_service("quantastor", slot)
         sent: list[tuple[str, str]] = []
 
-        async def run(host, commands, *, then=None):
+        async def run(host, commands, *, then=None, reads_first=False):
             # node-a passes its shelf check but its locate command fails;
             # node-b now reports another shelf.
             results = []
@@ -19228,7 +19228,7 @@ Enclosure Status diagnostic page:
             system = SystemConfig(
                 id="ft-node-1",
                 truenas=TrueNASConfig(platform="ipmi"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             bmc_service = MagicMock()
             service = build_inventory_service(
@@ -19280,7 +19280,7 @@ Enclosure Status diagnostic page:
             system = SystemConfig(
                 id="ft-node-1",
                 truenas=TrueNASConfig(platform="ipmi"),
-                bmc=BMCConfig(enabled=True, host="10.13.0.20", username="ADMIN", password="secret"),
+                bmc=BMCConfig(enabled=True, host="198.51.100.20", username="ADMIN", password="secret"),
             )
             bmc_service = MagicMock()
             bmc_service.get_uid_status.return_value = True

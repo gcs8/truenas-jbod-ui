@@ -813,7 +813,7 @@ test("wiring checks disclose repeated reasons by subject, after individual findi
   const before = panel.slice(0, panel.indexOf("<details data-topology-unread"));
   assert.match(before, /is-critical[^]*101 invalid dword/);
   assert.match(before, /is-warning[^]*: 1 invalid dword/);
-  assert.match(before, /6 passive, 1 fail, 1 missing/);
+  assert.match(before, /6 passive, 1 fail \(Bay 02\), 1 missing \(Bay 05\)/);
 });
 
 test("disk path checks fold all bays with the same unread cause, not the individual findings", () => {

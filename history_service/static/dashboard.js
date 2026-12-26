@@ -32,16 +32,24 @@
     return `${value}`;
   }
 
-  function setCount(id, value) {
+  // The same markup as the count() macro in dashboard.html. The label sits on
+  // its own span: a <dd> or a table cell may not take the role a label needs.
+  function missingCount() {
+    const mark = document.createElement("span");
+    mark.setAttribute("role", "img");
+    mark.setAttribute("title", "not counted yet");
+    mark.setAttribute("aria-label", "not counted yet");
+    mark.textContent = "-";
+    return mark;
+  }
+
+  function setCount(id, value, suffix = "") {
     const element = document.getElementById(id);
     if (!element) return;
-    element.textContent = formatCount(value);
     if (value === null || value === undefined) {
-      element.setAttribute("title", "not counted yet");
-      element.setAttribute("aria-label", "not counted yet");
+      element.replaceChildren(missingCount(), suffix);
     } else {
-      element.removeAttribute("title");
-      element.removeAttribute("aria-label");
+      element.textContent = `${formatCount(value)}${suffix}`;
     }
   }
 
@@ -93,6 +101,22 @@
       parts.push(enclosure ? `${name} / ${enclosure}: ${scope.detail}` : `${name}: ${scope.detail}`);
     }
     return parts.join(" ");
+  }
+
+  // #2063: a failed disk that was not read again keeps its result, with the date.
+  function failedDisksLabel(collector) {
+    const count = collector.last_smart_failure_evidence_disks;
+    if (count === null) return "not read";
+    if (!Number.isInteger(count)) return "not recorded";
+    if (count === 0) return collector.last_smart_failure_evidence_at ? "none" : "not read";
+    const old = collector.last_smart_failure_unread_disks;
+    if (!Number.isInteger(old) || old < 1) return String(count);
+    const date = new Date(collector.last_smart_failure_unread_at ?? "");
+    const readAt = Number.isNaN(date.getTime()) ? "an unknown time" : date.toLocaleString();
+    const total = old === count ? "" : `${count} in total. `;
+    return old === 1
+      ? `${total}1 failed disk has not been read again. This view keeps the result read at ${readAt}.`
+      : `${total}${old} failed disks have not been read again. This view keeps the results, the oldest read at ${readAt}.`;
   }
 
   function collectionInventoryLabel(value) {
@@ -189,9 +213,18 @@
     // Recovery is a separate observation from collector liveness. Missing or
     // malformed evidence must not turn an accepted poll into a fresh "no".
     const recoveryRequired = collector.history_recovery_required;
+    const lostNotice = typeof collector.history_lost_notice === "string" ? collector.history_lost_notice : "";
+    const lostBanner = document.getElementById("history-lost-notice");
+    // An unknown state keeps the last known notice.
+    if (lostBanner && typeof recoveryRequired === "boolean") {
+      lostBanner.textContent = recoveryRequired ? lostNotice : "";
+      lostBanner.hidden = !lostBanner.textContent;
+    }
     setText(
       "status-history-recovery-required",
-      recoveryRequired === true
+      recoveryRequired === true && lostNotice
+        ? "yes, the earlier history is gone and this database started empty"
+        : recoveryRequired === true
         ? "yes, earlier history was quarantined and this database started empty"
         : recoveryRequired === false ? "no" : "unknown",
     );
@@ -222,6 +255,11 @@
     document.getElementById("status-last-skipped-scopes")?.classList?.toggle(
       "status-error",
       skippedLabel !== "none" && skippedLabel !== "not recorded",
+    );
+    setText("status-failed-disks", failedDisksLabel(collector));
+    document.getElementById("status-failed-disks")?.classList?.toggle(
+      "status-error",
+      collector.last_smart_failure_evidence_disks > 0,
     );
     setText("status-last-fast-metrics-at", formatTimestamp(collector.last_fast_metrics_at));
     setText("status-last-slow-metrics-at", formatTimestamp(collector.last_slow_metrics_at));
@@ -275,10 +313,10 @@
     setCount("segment-census-unindexed", censusCount(census.unindexed));
     const candidates = censusCount(census.candidates);
     const candidateBytes = censusCount(census.candidate_bytes);
-    setCount("segment-census-candidates", candidates);
-    setText(
+    setCount(
       "segment-census-candidates",
-      `${formatCount(candidates)} (${candidateBytes === null ? "not counted yet" : formatBytes(candidateBytes)})`,
+      candidates,
+      ` (${candidateBytes === null ? "not counted yet" : formatBytes(candidateBytes)})`,
     );
     setText("segment-census-last-at", formatTimestamp(census.last_census_at, "not run yet"));
     // Plain text like the page render: the census is informational and never
@@ -356,10 +394,10 @@
       ];
       for (const [index, value] of cells.entries()) {
         const cell = document.createElement("td");
-        cell.textContent = value;
         if (index >= 2 && index <= 4 && value === "-") {
-          cell.setAttribute("title", "not counted yet");
-          cell.setAttribute("aria-label", "not counted yet");
+          cell.replaceChildren(missingCount());
+        } else {
+          cell.textContent = value;
         }
         row.appendChild(cell);
       }

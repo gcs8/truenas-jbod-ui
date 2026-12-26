@@ -10,13 +10,15 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
 from fastapi.routing import APIRoute
 
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN  # must precede admin_service.main
 from admin_service import main as admin_main
+from admin_service import managed_config
 from admin_service import routes as admin_routes
 from app import main as app_main
 from app import route_support as app_route_support
@@ -107,6 +109,7 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/system-setup/demo", ("POST",), "create_demo_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/system-setup/{system_id}", ("DELETE",), "delete_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/history/purge-orphaned", ("POST",), "purge_orphaned_history", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/history/start-over", ("POST",), "start_over_with_new_history", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/history/orphaned", ("GET",), "list_orphaned_history", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/systems", ("GET",), "list_history_systems", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/adopt-removed-system", ("POST",), "adopt_removed_system_history", "starlette.responses.JSONResponse", None, "admin-write"),
@@ -1250,7 +1253,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertEqual(start["status"], 404)
         self.assertEqual(
             json.loads(body),
-            {"ok": False, "detail": "Requested enclosure is not available for this system."},
+            {"ok": False, "detail": "Requested enclosure is not available for this system.", "request_id": ANY},
         )
         self.assertNotIn(b"caller-controlled-value", body)
 
@@ -1591,7 +1594,7 @@ class RouteContractTests(unittest.TestCase):
 
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.headers["retry-after"], retry_after)
-                self.assertEqual(json.loads(response.body), {"ok": False, "detail": detail})
+                self.assertEqual(json.loads(response.body), {"ok": False, "detail": detail, "request_id": ANY})
 
     def test_system_retention_refusals_map_to_bounded_503s(self) -> None:
         from app.services.inventory import SystemRetentionBusyError
@@ -1602,7 +1605,7 @@ class RouteContractTests(unittest.TestCase):
                 response = asyncio.run(app_main.mapped_exception_handler(MagicMock(), error))
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.headers.get("retry-after"), retry_after)
-                self.assertEqual(json.loads(response.body), {"ok": False, "detail": str(error)})
+                self.assertEqual(json.loads(response.body), {"ok": False, "detail": str(error), "request_id": ANY})
 
     def test_retention_scope_too_large_has_typed_bounded_count_contract(self) -> None:
         from app.services.inventory import SYSTEM_RETENTION_MAX_ENCLOSURES, SystemRetentionTooLargeError
@@ -1613,6 +1616,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertNotIn("retry-after", response.headers)
         self.assertEqual(json.loads(response.body), {
             "ok": False,
+            "request_id": ANY,
             "error": "retention_scope_too_large",
             "detail": "This system has too many enclosures for a system-wide disk check.",
             # The exception does not carry the exact size, only proof it exceeds the cap.
@@ -1627,7 +1631,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertNotIn("retry-after", response.headers)
         self.assertEqual(
             json.loads(response.body),
-            {"ok": False, "detail": "Requested enclosure is not available for this system."},
+            {"ok": False, "detail": "Requested enclosure is not available for this system.", "request_id": ANY},
         )
 
     def test_slot_bounds_reuse_the_exception_response_table(self) -> None:
@@ -1637,7 +1641,7 @@ class RouteContractTests(unittest.TestCase):
         ):
             with self.subTest(error=type(error).__name__):
                 service = SimpleNamespace(get_snapshot=AsyncMock(side_effect=error))
-                with self.assertRaises(app_main.HTTPException) as raised:
+                with self.assertRaises(HTTPException) as raised:
                     asyncio.run(app_route_support.resolve_layout_slots(service, None))
 
                 self.assertEqual(raised.exception.status_code, status_code)
@@ -1652,7 +1656,7 @@ class RouteContractTests(unittest.TestCase):
         for snapshot, status_code in ((unreachable, 503), (wrong_shelf, 404)):
             with self.subTest(selected=snapshot.selected_enclosure_id):
                 service = SimpleNamespace(get_snapshot=AsyncMock(return_value=snapshot))
-                with self.assertRaises(app_main.HTTPException) as raised:
+                with self.assertRaises(HTTPException) as raised:
                     asyncio.run(app_route_support.resolve_layout_slots(service, "enc-a"))
                 self.assertEqual(raised.exception.status_code, status_code)
 
@@ -1664,6 +1668,22 @@ class RouteContractTests(unittest.TestCase):
 
     def test_admin_route_matrix_is_frozen(self) -> None:
         self.assertEqual(_route_matrix(admin_main.create_app()), [row[:5] for row in ADMIN_ROUTE_MATRIX])
+        # A new action must say whether it changes the settings (#1863). These do not.
+        independent = {
+            "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
+            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes",
+            "purge_orphaned_history", "adopt_removed_system_history", "start_over_with_new_history",
+            "preflight_service_account",
+            "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",
+            "verify_backup", "preserve_backup", "unpreserve_backup", "inspect_catalog_backup",
+        }
+        self.assertCountEqual(
+            [name for _, methods, name, *_ in ADMIN_ROUTE_MATRIX if set(methods) - {"GET", "HEAD"} and name != "static"],
+            [
+                *managed_config.SETTINGS_ACTIONS, *managed_config.RECORDING_ACTIONS,
+                *managed_config.CONTAINER_ACTIONS, *managed_config.EXPORT_ACTIONS, *independent,
+            ],
+        )
 
     def test_critical_openapi_request_and_response_contracts_are_frozen(self) -> None:
         app_schema = app_main.create_app().openapi()
@@ -1726,7 +1746,7 @@ class RouteContractTests(unittest.TestCase):
         )
         self.assertEqual(
             {node.name for node in nested},
-            {"lifespan", "http_exception_handler", "unhandled_exception_handler"},
+            {"lifespan", "unhandled_exception_handler"},
         )
 
     def test_admin_create_app_delegates_routes_to_apirouter(self) -> None:

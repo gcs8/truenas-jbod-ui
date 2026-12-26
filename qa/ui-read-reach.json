@@ -121,6 +121,7 @@
     {"method":"POST","path":"/api/admin/esxi-host-prep/upload","class":"forbidden","sites":["admin_service/static/admin.js#uploadEsxiHostPrepPackage"]},
     {"method":"POST","path":"/api/admin/history/adopt-removed-system","class":"forbidden","sites":["admin_service/static/admin.js#adoptRemovedSystemHistory"]},
     {"method":"POST","path":"/api/admin/history/purge-orphaned","class":"forbidden","sites":["admin_service/static/admin.js#purgeOrphanedHistory"]},
+    {"method":"POST","path":"/api/admin/history/start-over","class":"forbidden","sites":["admin_service/static/admin_backups.js#startOver"]},
     {"method":"POST","path":"/api/admin/profiles","class":"forbidden","sites":["admin_service/static/admin.js#saveCustomProfile"]},
     {"method":"POST","path":"/api/admin/runtime-behavior","class":"forbidden","sites":["admin_service/static/admin.js#saveRuntimeBehaviorSettings"]},
     {"method":"POST","path":"/api/admin/runtime/containers/{container_key}/restart","class":"forbidden","sites":["admin_service/static/admin.js#executeRuntimeAction"]},

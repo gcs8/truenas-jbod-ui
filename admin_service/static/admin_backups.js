@@ -246,7 +246,12 @@
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
-          if (state.data.available && els.status) {
+          if (els.status) {
+            for (const problem of Array.isArray(payload.problems) ? payload.problems : []) {
+              els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(problem) }));
+            }
+            // #2059: offered beside the lost History, unless starting over would not help.
+            if (payload.can_start_over === true) els.status.append(" ", button("Start over", { action: "start-over" }));
             // Why older copies stay (#1965). Not a problem, so no problem colour.
             for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
               els.status.append(" ", el("span", { text: scrubText(notice) }));
@@ -902,6 +907,33 @@
       });
     }
 
+    function openStartOver(trigger) {
+      openDialog("Go on without the earlier History?", [
+        el("p", { text: "New backups then count as having History, so the usual limits can delete the older backups that hold the earlier History." }),
+        el("p", { className: "subtle", text: "To have one for good, close this and choose Keep on it first. Nothing is deleted now." }),
+      ], [primary("Start over", "start-over-confirm", "danger"), cancelButton()], trigger);
+      els.dialog?.querySelector("[data-backup-action=dialog-cancel]")?.focus?.();
+    }
+
+    function startOver() {
+      const scope = dialogScope();
+      return once("start-over", async () => {
+        try {
+          await deps.fetchJson("/api/admin/history/start-over", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ confirm: true }),
+          });
+          if (scope.live()) closeDialog();
+          setBanner("History goes on with the new readings.", "success");
+        } catch (error) {
+          scope.result(`Couldn't start over: ${errorText(error)}`);
+          return;
+        }
+        await load({ quiet: true, fresh: true });
+      });
+    }
+
     function unpreserve(id) {
       const artifact = findArtifact(id);
       if (!artifact) return Promise.resolve();
@@ -1293,6 +1325,12 @@
           break;
         case "restore":
           openRestore(id, target);
+          break;
+        case "start-over":
+          openStartOver(target);
+          break;
+        case "start-over-confirm":
+          void startOver();
           break;
         case "run":
           void runNow(target.dataset.backupClass);
