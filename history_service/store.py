@@ -3001,7 +3001,7 @@ class HistoryStore:
         """
         self._require_unsegmented_operation("v1 restore")
         try:
-            with damaged.hold_for_decision(self) if damaged else history_write_lock(self.file_path, blocking=False):
+            with damaged.hold_for_decision(self) if damaged else patient_history_write_lock(self.file_path):
                 self._restore_backup_locked(
                     source_path,
                     member_check=member_check,

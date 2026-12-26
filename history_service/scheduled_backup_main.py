@@ -33,12 +33,12 @@ def warn_about_lost_history(history_settings: HistorySettings, store: HistorySto
 
 
 def main() -> int:
-    configure_service_logging(
-        log_level=env_log_level(),
-        log_format=os.getenv("LOG_FORMAT", "text"),
-        service_name="enclosure-backup",
-    )
     try:
+        configure_service_logging(
+            log_level=env_log_level(),
+            log_format=os.getenv("LOG_FORMAT", "text"),
+            service_name="enclosure-backup",
+        )
         settings = load_scheduled_backup_settings(ScheduledBackupSettings)
         if not settings.enabled:
             logger.info("Scheduled state backup is disabled.")

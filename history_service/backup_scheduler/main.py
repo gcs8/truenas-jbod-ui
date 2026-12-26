@@ -198,12 +198,12 @@ def serve(scheduler: Any, socket_path: Path, stop: threading.Event) -> None:
 
 
 def main() -> int:
-    configure_service_logging(
-        log_level=env_log_level(),
-        log_format=os.getenv("LOG_FORMAT", "text"),
-        service_name="enclosure-backup-scheduler",
-    )
     try:
+        configure_service_logging(
+            log_level=env_log_level(),
+            log_format=os.getenv("LOG_FORMAT", "text"),
+            service_name="enclosure-backup-scheduler",
+        )
         policy = load_backup_policy()
     except ConfigurationError as exc:
         for problem in exc.problems:

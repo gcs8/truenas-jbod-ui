@@ -231,6 +231,20 @@ class OneShotRotation:
         self.archives[name] = _entry(name, size, checked, getattr(getattr(self.service, "store", None), "file_path", None))
         self._save()
 
+    def history_counts(self, name: str) -> bool:
+        """Whether History in ``name`` counts now, before any older unread archives can hide a loss."""
+        files = self._files()
+        entry = files.get(name) or {}
+        if HISTORY_GROUP not in entry.get("contents", ()):
+            return False
+        start = parse_time(entry.get("history_started_at"))
+        if start is None:
+            return True
+        return not any(
+            "contents" not in other and other.get("tries", MAX_TRIES) < MAX_TRIES and _created_at(other_name) < start
+            for other_name, other in files.items()
+        )
+
     def run(self, passphrase: str, published: str, size: int, digest: str, now: datetime) -> int:
         """Read a few older archives, delete what the rule allows and say what stays. Returns the number deleted.
 
