@@ -7,18 +7,19 @@ Previous release tag: `v0.24.8`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-Status: **Draft release preparation only.** Prepared on branch `release/v0.24.9-prep` from `main` at `1d255f377e30c82ed640d54c977ea5b3171ddeee`. Version bump, changelog fragment collection, public demo rebuild, screenshots, QA host runs, tag, GHCR publication, and production deployment have not run yet.
+Status: **Draft release preparation only.** Prepared on branch `release/v0.24.9-prep` from `main` at `bb88b70a1f858987e93699fde7589ba809754ced`. Version bump, changelog fragment collection, public demo rebuild, screenshots, QA host runs, tag, GHCR publication, and production deployment have not run yet.
 
-Changelog coverage: pass (28 PRs)
+Changelog coverage: pass (31 PRs)
 
-On `main` at `1d255f377e30c82ed640d54c977ea5b3171ddeee`, 30 PRs have merged since tag `v0.24.8` (`f2078c3650e14d1ecfbaf2df403c982a9a9d612e`): 28 PRs with changelog fragments, 1 CI PR labelled `no-changelog` (#2118), and 1 v0.24.8 publication closeout PR labelled `no-changelog` (#2111). Once the freeze PR merges, rerun `check_release_changelog_coverage.py` against the final `## v0.24.9 - YYYY-MM-DD` section and update the count above.
+On `main` at `bb88b70a1f858987e93699fde7589ba809754ced`, 33 PRs have merged since tag `v0.24.8` (`f2078c3650e14d1ecfbaf2df403c982a9a9d612e`): 31 PRs with changelog fragments, 1 CI PR labelled `no-changelog` (#2118), and 1 v0.24.8 publication closeout PR labelled `no-changelog` (#2111). Once the freeze PR merges, rerun `check_release_changelog_coverage.py` against the final `## v0.24.9 - YYYY-MM-DD` section and update the count above.
 
-## Scope (29 v0.24.9 changes)
+## Scope (32 v0.24.9 changes)
 
-All 29 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog`, which recorded v0.24.8 publication and production update):
+All 32 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog`, which recorded v0.24.8 publication and production update):
 
 - **Security:** #2110 (reliable `Remove disk serial numbers` scrubbing in debug bundles).
 - **Features and settings:** #1932 (`UI_READ_ONLY` display mode, `ADMIN_CONFIG_SOURCE=managed`, plain refused-save and proxy errors), #2119 (Admin keeps running by default with `ADMIN_AUTO_STOP_SECONDS=0`, turning certificate pinning off, unsaved-system SSH trust isolation, container-name restore checks, `confirm_unpaused=true`), #2117 (consistent `.env` parsing across services, shared API error shape `ok`/`detail`/`request_id`, `.env.example` cache defaults, backup job `PATH_*` Compose forwarding, `ADMIN_PUBLIC_ORIGIN` link), #2116 (`APP_SSH_CONNECT_WAIT_SECONDS`, safe shared-host SSH reads, clearer SMART and SCALE setup errors, loopback-only Python tests and privacy check).
+- **Fixes found by trying all changes together:** #2128 (a full backup made with a lost History no longer counts for retention, a running History shows the loss at once, refusals keep the restore receipt), #2129 (one rule for disk health words, unknown bays in Topology, request slots, hidden BMC views), #2131 (restore onto a file or folder mounted on its own is refused before anything changes; no note is left when the settings folder is read-only).
 - **Backups and restore:** #2101 (interrupted-restore notices, History lock-out until repaired, abandoned work-folder cleanup), #2088 (lost-History detection, backup protection, **Start over** flow), #2114 (lost remote target cleanup continuation, unmounted `filesystem` target guard, NFS/ZFS download workspaces, empty files in encrypted `7z`, bounded backup metadata), #2122 (UI `/healthz` `Backup status unavailable` and `truenas_jbod_ui_backup_status_available` metric).
 - **History and SMART health:** #2086 (count SMART `FAILED!` and SAS failure predictions as failed disks, `no clear result` label), #2069 (remember failed disks across unread bays and History restarts, `Failed disks` line on History page), #2083 (segmented History newest-row ordering and slow/busy multi-enclosure exports), #2120 (due-reading cadence, 30 s startup lock wait, SQLite <3.43 FULL backups, restart-resilient segmented cleanup deadline, Admin History degraded detail), #2125 (3 s write-lock wait for health checks during collection).
 - **Platforms, inventory, and Storage Fabric:** #2079 (TrueNAS busy-slot leak fix and shared concurrent refreshes), #2126 (TrueNAS CORE background SMART waits for running inventory read, no immediate retry of timed-out detail calls), #2089 (QuantaStor partial API handling, unread HA node warnings, owning-node SMART for saved views), #2030 (Proxmox parallel node reads and offline node skipping), #2085 (BMC unread bays as `Unknown`, BMC disk totals, Supermicro BMC web sign-out), #2115 (ESXi BMC bay placement, manual-bay RAID SMART, `esxi-packages` host prep isolation/timeouts, missing StorCLI reporting), #2094 (saved-view isolation, no cached busy SMART answers, no green "No disks" on unreadable hosts), #2090 (Storage Fabric PHY counters, CORE kernel event severity, disk-scoped Fault Evidence, kernel HBA target numbers, second BMC controller), #2091 (Topology fault/path/expander checks, `STORAGE DATA LOADED` chip and red critical count).
@@ -27,10 +28,10 @@ All 29 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 ## Open points and known problems
 
 - **No release gates or hardware checks have run on the final commit yet.** Nothing in v0.24.9 is claimed as tested on real hardware.
-- **User-facing open issues on GitHub** (verified not closed by the 29 PRs above):
+- **User-facing open issues on GitHub** (verified not closed by the 32 PRs above):
   - Debug bundle scrubbing edge cases remaining after #2110 ([#2121](https://github.com/gcs8/truenas-jbod-ui/issues/2121)).
   - Interrupted segmented-History restore still requires a server command rather than an Admin button ([#2106](https://github.com/gcs8/truenas-jbod-ui/issues/2106)).
-  - Single-file bind mounts such as `config.yaml` fail restore with a generic error instead of naming the file ([#2107](https://github.com/gcs8/truenas-jbod-ui/issues/2107)).
+  - A file mounted on its own, such as `config.yaml`, still cannot be replaced by a restore; Admin refuses and names it (#2131) ([#2107](https://github.com/gcs8/truenas-jbod-ui/issues/2107)).
   - No UI action yet to clear a remembered failed disk manually, such as after a shelf is permanently removed ([#2104](https://github.com/gcs8/truenas-jbod-ui/issues/2104), [#2071](https://github.com/gcs8/truenas-jbod-ui/issues/2071)).
   - Segmented History restore directly over a damaged database can fail unless History is restarted first ([#2100](https://github.com/gcs8/truenas-jbod-ui/issues/2100)).
   - Open browser page can stay on "Requested enclosure is not available for this system." if the app started before the storage host was up ([#2098](https://github.com/gcs8/truenas-jbod-ui/issues/2098)).
@@ -47,7 +48,7 @@ All 29 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | Draft prep only on `release/v0.24.9-prep` from `main` `1d255f377e30c82ed640d54c977ea5b3171ddeee`. Version bump (`0.24.8` to `0.24.9`), changelog fragment collection, and final freeze PR have not run yet. | Blocked | |
+| Scope and branch | yes | Draft prep only on `release/v0.24.9-prep` from `main` `bb88b70a1f858987e93699fde7589ba809754ced`. Version bump (`0.24.8` to `0.24.9`), changelog fragment collection, and final freeze PR have not run yet. | Blocked | |
 | Python unit and syntax gates | yes | Pending final freeze commit CI run on Python 3.12 and 3.14, CodeQL, and Windows QA portable test run. | Blocked | |
 | JavaScript syntax gates | yes | Pending final freeze commit CI run for JS syntax, npm lock, Node unit tests, and topology mutation suites. | Blocked | |
 | Docker build and health gates | yes | Pending final freeze commit candidate image build on Linux QA, OCI revision verification, package minimums, and container/upgrade smokes. | Blocked | |
