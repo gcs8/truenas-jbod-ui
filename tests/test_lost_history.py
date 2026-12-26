@@ -734,6 +734,68 @@ class LostHistoryTests(unittest.TestCase):
         self.assertTrue(sw and all("history_db" not in g for g in sw), sw)
         self.assertTrue(ow and all("history_db" not in g for g in ow), ow)
 
+    def test_running_history_reports_lost_history_when_backup_status_appears_without_restart(self) -> None:
+        from admin_service.services import runtime_health
+
+        # Start History blindly (before backup status files exist), then write an earlier backup record.
+        self.history()
+        self.nights(-2)
+        self.lose()
+        archive_bytes = self.archive.read_bytes()
+        oneshot_files = self.oneshot.with_name(f"{self.oneshot.stem}-files.json")
+        oneshot_files_bytes = oneshot_files.read_bytes()
+        self.archive.unlink()
+        oneshot_files.unlink()
+        self.oneshot.unlink(missing_ok=True)
+
+        # Running History starts with no sign of the earlier one -> ok, no false alarm.
+        self.history()
+        self.assertIs(self.store.quarantine_recovery_status()["history_recovery_required"], False)
+        collector = HistoryCollector(self.settings, self.store)
+
+        def check_live() -> tuple[dict[str, object], str, str]:
+            with patch.multiple(
+                history_main, settings=self.settings, store=self.store, collector=collector, startup_failure_reason=None
+            ):
+                health = json.loads(asyncio.run(history_main.healthz()).body)
+                page = asgi_call(history_main.app, "GET", "/")[1].decode()
+            probe_result = {"status": "degraded", "problem": health["detail"]} if health["status"] == "degraded" else {"status": "up"}
+            with patch.object(runtime_health, "_probe", return_value=probe_result):
+                card = runtime_health.with_history_problem("Health check passed.", "http://127.0.0.1:8001/livez", 1.0)
+            return health, page, card
+
+        health, page, card = check_live()
+        self.assertEqual(health["status"], "ok")
+        self.assertIn('id="history-lost-notice" class="collector-banner" role="status" aria-live="polite" hidden>', page)
+        self.assertEqual(card, "Health check passed.")
+
+        for source, restore_status in (
+            ("scheduler", lambda: (self.archive.write_bytes(archive_bytes), self.archive.chmod(0o640))),
+            ("one-shot", lambda: (oneshot_files.write_bytes(oneshot_files_bytes), oneshot_files.chmod(0o640))),
+        ):
+            with self.subTest(source=source):
+                self.archive.unlink(missing_ok=True)
+                oneshot_files.unlink(missing_ok=True)
+                restore_status()
+                # Without restarting History, /healthz, the page, and Admin's card immediately report the loss.
+                health, page, card = check_live()
+                self.assertEqual(health["status"], "degraded")
+                self.assertIn(GONE, health["detail"])
+                self.assertTrue(health["collector"]["history_recovery_required"])
+                self.assertIn(GONE, health["collector"]["history_lost_notice"])
+                banner = page.split('id="history-lost-notice"')[1].split("</div>")[0]
+                self.assertNotIn(" hidden>", banner)
+                self.assertIn(GONE, banner)
+                self.assertIn("yes, the earlier history is gone", page)
+                self.assertIn(f"History reports a problem: {GONE}", card)
+
+        # Start over clears the notice on the running History without a restart.
+        self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+        health, page, card = check_live()
+        self.assertEqual(health["status"], "ok")
+        self.assertIn('id="history-lost-notice" class="collector-banner" role="status" aria-live="polite" hidden>', page)
+        self.assertEqual(card, "Health check passed.")
+
 
 if __name__ == "__main__":
     unittest.main()
