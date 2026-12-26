@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import http.server
+import itertools
 import json
 import os
 import sqlite3
@@ -27,9 +28,11 @@ from unittest.mock import AsyncMock, patch
 from history_service import collector as collector_module
 from history_service import main as history_main
 from history_service import startup, store_backup
+from history_service import store as store_module
 from history_service.collector import HistoryCollector
 from history_service.config import HistorySettings, get_history_settings
-from history_service.migration_lock import history_write_lock
+from history_service.domain import SlotEvent
+from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.store import HistoryStore, validated_import_counts
 from history_service.system_backup import SystemBackupService
@@ -254,6 +257,54 @@ class SecondCopyStartTests(_TempFolder):
         self.assertEqual([record.getMessage() for record in logs.records], [startup.WRITE_LOCK_BUSY_REASON])
         self.assertIsNone(logs.records[0].exc_info)
         self.assertEqual(database.read_bytes(), before)
+
+
+class BusyLockWriteTests(_TempFolder):
+    """A pass that had read disks for minutes was thrown away when a write met a health check."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store = HistoryStore(str(self.folder / "history.db"))
+        self.event = SlotEvent("2026-01-01T00:00:00+00:00", "sys", "System", "enc", "enc", "Shelf", 1, "1",
+                               "state_change", "ok", "failed", None, None, "{}")
+
+    def test_a_write_waits_for_a_health_check_that_holds_the_lock(self) -> None:
+        inside, release, waits = threading.Event(), threading.Event(), []
+        real = self.store._readonly_connection
+
+        def slow(**options: object):
+            inside.set()
+            self.assertTrue(release.wait(30))
+            return real(**options)
+
+        with patch.object(self.store, "_readonly_connection", slow):
+            check = threading.Thread(target=self.store.quarantine_recovery_status, kwargs={"probe": True})
+            check.start()
+            self.addCleanup(check.join)
+            self.addCleanup(release.set)
+            self.assertTrue(inside.wait(30))
+
+            def sleep(seconds: float) -> None:
+                waits.append(seconds)
+                if len(waits) == 3:
+                    release.set()
+                    check.join(30)
+
+            with patch.object(store_module.time, "sleep", sleep):
+                self.store.insert_events([self.event])
+        self.assertEqual(len(waits), 3)
+        self.assertEqual(self.store.counts()["event_count"], 1)
+
+    def test_a_write_gives_up_while_a_migration_keeps_the_lock(self) -> None:
+        clock = itertools.count()
+        with (
+            history_write_lock(self.store.file_path, blocking=False),
+            patch.object(store_module.time, "monotonic", lambda: float(next(clock))),
+            patch.object(store_module.time, "sleep"),
+            self.assertRaises(HistoryWriteLockBusy),
+        ):
+            self.store.insert_events([self.event])
+        self.assertEqual(self.store.counts()["event_count"], 0)
 
 
 class OldSqliteTests(_TempFolder):
