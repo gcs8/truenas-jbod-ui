@@ -211,6 +211,24 @@ class AnsweredCallSlotTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(call.cancelled())
                     self.assertEqual(limiter.active, 0)
 
+    async def test_a_reply_after_cancel_before_cleanup_gives_the_slot_back(self) -> None:
+        # Cancellation cancels the pending future, then the reader consumes the
+        # reply before call()'s finally runs (the same-tick timeout+reply race).
+        for dispatcher_class, good, busy in self.DIALECTS:
+            for reply in (good, busy, {**good, "msg": "error"}):
+                with self.subTest(dispatcher=dispatcher_class.__name__, reply=reply):
+                    limiter = MiddlewareCallLimiter(1)
+                    dispatcher = dispatcher_class(AnsweringSocket(None), limiter=limiter)
+                    self.addAsyncCleanup(dispatcher.close)
+                    call = asyncio.create_task(dispatcher.call("disk.query", []))
+                    while not dispatcher.ws.sent:
+                        await asyncio.sleep(0)
+                    call.cancel()
+                    await dispatcher._handle_message({"id": dispatcher.ws.sent[0]["id"], **reply})
+                    await asyncio.wait({call})
+                    self.assertTrue(call.cancelled())
+                    self.assertEqual(limiter.active, 0)
+
     async def test_an_unanswered_call_keeps_its_slot_until_one_late_reply(self) -> None:
         for dispatcher_class, good, _busy in self.DIALECTS:
             # DDP: an unusable kind of message is an answer too (#1313).

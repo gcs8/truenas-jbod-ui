@@ -52,6 +52,12 @@ def smart_health_result(words: str | None) -> SmartHealthResult | None:
     return "failed" if _PREDICTED_FAILURE.fullmatch(text) else None
 
 
+def is_scsi_test_sense(words: str | None) -> bool:
+    """Whether these words carry the SCSI failure-prediction test code (5d/ff)."""
+    code = _SENSE_CODE.search((words or "").strip().upper())
+    return bool(code and int(code[1], 16) == 0x5D and int(code[2], 16) == 0xFF)
+
+
 def ends_smart_failure(words: str | None) -> bool:
     """Whether these words end an earlier failure of the same disk (#2063). A word without a clear result doesn't.
 

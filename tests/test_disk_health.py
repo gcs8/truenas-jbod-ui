@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from app.models.domain import SlotState, SlotView
+from app.models.smart_health import smart_health_result
 from app.services.disk_health import disk_health
 from app.services.inventory import InventoryService
 
@@ -52,6 +53,38 @@ class DiskHealthTests(unittest.TestCase):
             self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive=drive), grade, state)
         for alert in ({"smart_alert": "Yes"}, {"predictive_errors": 2}):
             self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive={"state": "Onln", **alert}), "warning")
+
+
+    def test_smart_health_failures_and_scsi_test_sense_agree_everywhere(self) -> None:
+        for word in (
+            "BAD",
+            "bad",
+            "SPARE AREA EXHAUSTION PREDICTION THRESHOLD EXCEEDED",
+            "THRESHOLD EXCEEDED [ASC=5d, ASCQ=10]",
+            "Media impending failure endurance limit met",
+            "Hardware impending failure general hard drive failure",
+        ):
+            self.assertEqual(smart_health_result(word), "failed", word)
+            self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("critical", True), word)
+        for test_sense in (
+            "FAILURE PREDICTION THRESHOLD EXCEEDED [ASC=5d, ASCQ=ff]",
+            "Failure prediction threshold exceeded (false) [asc=5d, ascq=ff]",
+        ):
+            self.assertIsNone(smart_health_result(test_sense), test_sense)
+            self.assertEqual((_grade(test_sense), InventoryService._health_is_bad(test_sense)), ("unknown", False), test_sense)
+
+    def test_unknown_unmatched_bay_is_not_read_unless_enclosure_reports_a_fault(self) -> None:
+        unknown_ok = SlotView(
+            slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+            state=SlotState.unknown, non_identify_state="unknown", health="OK", raw_status={"status": "OK"},
+        )
+        self.assertEqual(disk_health(unknown_ok, "quantastor"), {"health_grade": "not_read", "health_text": ""})
+        lit_unknown = unknown_ok.model_copy(update={"state": SlotState.identify})
+        self.assertEqual(disk_health(lit_unknown, "quantastor"), {"health_grade": "not_read", "health_text": ""})
+        self.assertEqual(_grade("Critical", state=SlotState.unknown), "critical")
+        self.assertEqual(_grade("OK", state=SlotState.unknown, ses_fault_sensed=True), "critical")
+        self.assertEqual(_grade("OK (0x51 0x00 0x00 0x40)", state=SlotState.unknown), "critical")
+        self.assertEqual(_grade("OK", state=SlotState.unknown, ses_predicted_failure=True), "warning")
 
 
 if __name__ == "__main__":

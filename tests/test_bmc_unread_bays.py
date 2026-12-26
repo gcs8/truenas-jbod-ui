@@ -13,7 +13,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig
+from app.config import (
+    EnclosureProfileConfig,
+    Settings,
+    SSHConfig,
+    StorageViewBindingConfig,
+    StorageViewConfig,
+    StorageViewRenderConfig,
+    SystemConfig,
+    TrueNASConfig,
+)
 from app.models.domain import ManualMapping, slot_occupancy
 from app.services.inventory import MappingSlotDiskUnverifiable
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID as FATTWIN
@@ -216,6 +225,43 @@ class UnreadBmcBayTests(BmcHost):
                 await self.read(service)
                 rear = next(view for view in (await service.get_storage_view_runtime()).views if view.id == "fat-twin-rear")
                 self.assertCountEqual([slot_occupancy(slot) for slot in rear.slots], expected)
+
+    async def test_a_hidden_saved_view_neither_hides_unplaced_bmc_warnings_nor_makes_bays_empty(self) -> None:
+        rear_profile = EnclosureProfileConfig(
+            id="rear-2", label="Rear 2", rows=1, columns=2, slot_layout=[[0, 1]],
+            slot_hints={0: ["bmc-slot:6"], 1: ["bmc-slot:7"]},
+        )
+        hidden_rear = StorageViewConfig(
+            id="sv-hidden-rear", label="Hidden Rear", kind="manual", template_id="generic-2bay", enabled=True,
+            binding=StorageViewBindingConfig(mode="auto", device_names=["bmc-slot:6", "bmc-slot:7"]),
+            render=StorageViewRenderConfig(rows=1, columns=2, slot_layout=[[0, 1]], show_in_main_ui=False),
+        )
+        esxi = self.build("esxi", FakeBMC([[0, 6, 7]]), storcli=[0])
+        esxi.system.storage_views = [hidden_rear]
+        bays, snapshot = await self.read(esxi)
+        self.assertEqual(bays, "D-----")
+        self.assert_warns(snapshot, "2 disks listed by the BMC fit no bay", "6, 7")
+
+        hidden_front = StorageViewConfig(
+            id="sv-hidden-front", label="Hidden Front", kind="manual", template_id="generic-2bay", enabled=True,
+            binding=StorageViewBindingConfig(mode="auto", device_names=["bmc-slot:0", "bmc-slot:1"]),
+            render=StorageViewRenderConfig(rows=1, columns=2, slot_layout=[[0, 1]], show_in_main_ui=False),
+        )
+        shown_extra = StorageViewConfig(
+            id="sv-shown-extra", label="Shown Extra", kind="manual", template_id="fat-twin-rear-2", enabled=True,
+            binding=StorageViewBindingConfig(mode="auto", device_names=["bmc-slot:8", "bmc-slot:9"]),
+            render=StorageViewRenderConfig(rows=1, columns=2, slot_layout=[[0, 1]], show_in_main_ui=True),
+        )
+        ipmi = self.build("ipmi", FakeBMC([[0, 1]]), profile="rear-2")
+        ipmi.settings.profiles.append(rear_profile)
+        ipmi.profile_registry._profiles[rear_profile.id] = rear_profile
+        ipmi.system.storage_views = [hidden_front, shown_extra]
+        bays, snapshot = await self.read(ipmi)
+        self.assertEqual(bays, "??")
+        self.assert_warns(snapshot, "2 disks listed by the BMC fit no bay", "0, 1")
+        self.assert_warns(snapshot, "Bays 00, 01 are unknown, not empty")
+        views = {view.id: view for view in (await ipmi.get_storage_view_runtime()).views}
+        self.assertEqual([slot_occupancy(slot) for slot in views["sv-shown-extra"].slots], ["unknown", "unknown"])
 
 
 class BmcHistoryHost(BmcHost):

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 from app.models.domain import SlotState, SlotView
+from app.models.smart_health import is_scsi_test_sense, smart_health_result
 from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_status_bytes, normalize_text
 
 # Words of a failed disk, found anywhere in the text, and StorCLI's
@@ -37,18 +38,29 @@ def without_denied_faults(text: str) -> str:
     return _DENIED.sub(" ", text.lower())
 
 
+def _bad_grade(text: str) -> str | None:
+    if is_scsi_test_sense(text):
+        return None
+    word = without_denied_faults(text)
+    if smart_health_result(text) == "failed" or _FAILED.search(word):
+        return "critical"
+    if _DEGRADED.search(word):
+        return "warning"
+    return None
+
+
 def health_is_bad(*values: str | None) -> bool:
-    words = [without_denied_faults(value) for value in values if value]
-    return any(_FAILED.search(word) or _DEGRADED.search(word) for word in words)
+    return any(_bad_grade(value) is not None for value in values if value)
 
 
 def _grade_words(text: str) -> str:
     """One text's grade, with its SES status bytes read as bytes."""
+    if bad := _bad_grade(text):
+        return bad
+    if is_scsi_test_sense(text):
+        return "unknown"
     status = SES_STATUS_BYTES_REGEX.search(text)
-    word = without_denied_faults(text)
-    if _FAILED.search(word):
-        return "critical"
-    if _DEGRADED.search(word) or word.strip() == "warning":
+    if without_denied_faults(text).strip() == "warning":
         return "warning"
     if status:
         # The low four bits of the first byte are the status code; 1 is OK.
@@ -93,6 +105,6 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
             return {"health_grade": grade, "health_text": ", ".join(words)}
     if (slot.non_identify_state or slot.state) == SlotState.fault:
         return {"health_grade": "warning", "health_text": "fault in the bay view"}
-    if not found:
+    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive):
         return {"health_grade": "not_read", "health_text": ""}
     return dict(zip(("health_grade", "health_text"), found[0]))
