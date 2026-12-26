@@ -37,20 +37,26 @@ class CoreAppliance(FakeMiddleware):
         self.whole_shelf_seconds = 0.0
         self.fail_whole_shelf = False
         self.failing: set[str] = set()
+        self.slow_text: set[str] = set()
         self.asked: list[str] = []
+        self.asked_calls: list[tuple[str, tuple[str, ...]]] = []
         self.active_smart = 0
         self.peak_smart = 0
 
     async def _call(self, ws, app, message, jsonrpc) -> None:
         method = message["method"]
         if method == "disk.smartctl":
-            name = message["params"][0]
+            name, args = message["params"][0], tuple(message["params"][1])
             self.asked.append(name)
+            self.asked_calls.append((name, args))
             known = name.startswith("da") and int(name[2:]) < DISKS and name not in self.failing
             self.active_smart += 1
             self.peak_smart = max(self.peak_smart, self.active_smart)
             try:
-                await asyncio.sleep(0.02)
+                if args == ("-x",) and name in self.slow_text:
+                    await asyncio.sleep(LIMIT + 0.5)
+                else:
+                    await asyncio.sleep(0.02)
             finally:
                 self.active_smart -= 1
             await self._reply(ws, message, jsonrpc, **({"result": json.dumps({
@@ -288,6 +294,29 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
                     service._snapshot_refresh_tasks.pop("shelf", None)
                     endless.cancel()
                     await asyncio.gather(endless, return_exceptions=True)
+
+    async def test_timed_out_text_enrichment_is_not_repeated_in_same_batch(self) -> None:
+        self.appliance.slow_text = {"da3"}
+        self.appliance.asked_calls.clear()
+        self.make_old()
+        with self.assertLogs("app.services.inventory", level="WARNING") as logs:
+            items = await self.read(bypass_negative_cache=True)
+        self.assertEqual([item.summary.power_on_hours for item in items], [321] * DISKS)
+        self.assertEqual(self.appliance.asked_calls.count(("da3", ("-x",))), 1)
+        enrichment_logs = [
+            record.getMessage() for record in logs.records
+            if record.getMessage().startswith("SMART API enrichment failed")
+        ]
+        self.assertEqual(len(enrichment_logs), 1, enrichment_logs)
+        self.assertIn("category=timeout", enrichment_logs[0])
+        self.assertTrue(enrichment_logs[0].endswith("system=core-lab)"), enrichment_logs[0])
+
+        # The next read still attempts -x normally when the disk answers again.
+        self.appliance.slow_text.clear()
+        self.appliance.asked_calls.clear()
+        self.make_old()
+        await self.read(bypass_negative_cache=True)
+        self.assertEqual(self.appliance.asked_calls.count(("da3", ("-x",))), 1)
 
 
 if __name__ == "__main__":

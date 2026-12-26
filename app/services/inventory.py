@@ -322,6 +322,7 @@ from websockets.exceptions import ConnectionClosed
 # degrade one shelf to that path instead of failing every slot in it.
 # `TimeoutError` in particular is not a `TrueNASAPIError`.
 SMART_BATCH_TRANSPORT_ERRORS = (TrueNASAPIError, TimeoutError, OSError, ConnectionClosed)
+_CORE_TEXT_ENRICHMENT_TIMED_OUT = object()
 
 SmartCacheKey = tuple[str, str, str, int, tuple[str, ...], tuple[str, str]]
 SmartCacheGenerationToken = tuple[int, int, int]
@@ -7430,7 +7431,7 @@ class InventoryService(
         generation_token: SmartCacheGenerationToken,
         allow_stale_cache: bool,
         detail_batch: SmartDetailBatch | None = None,
-        core_payloads: tuple[str, str | None] | None = None,
+        core_payloads: tuple[str, Any] | None = None,
     ) -> SmartSummaryView:
         # Single-slot/background loaders also keep disk operations off the loop.
         batch = detail_batch or SmartDetailBatch(self.slot_detail_store)
@@ -7607,7 +7608,9 @@ class InventoryService(
 
         if api_summary is not None:
             transport, groups = self._smart_enrichment_plan(api_summary, slot_view, candidates)
-            if api_candidate and "smartctl-text" in groups:
+            if api_candidate and "smartctl-text" in groups and not (
+                core_payloads is not None and core_payloads[1] is _CORE_TEXT_ENRICHMENT_TIMED_OUT
+            ):
                 try:
                     with perf_stage("smart.api.fetch_text_enrichment", candidate=api_candidate):
                         if core_payloads is not None and core_payloads[1] is not None:
@@ -7780,6 +7783,18 @@ class InventoryService(
                                     for item, text in zip(text_selected, text_payloads):
                                         if isinstance(text, BaseException):
                                             self._smart_failed_bays.add(self._smart_cache_key(item[0])[:4])
+                                            if isinstance(text, TimeoutError):
+                                                timeout = self._smart_call_timeout_seconds()
+                                                log_failure(
+                                                    logger, "SMART API enrichment",
+                                                    LocalServiceError(
+                                                        f"SMART lookup for {_public_device_path(item[1][0])} timed out "
+                                                        f"after {timeout:g}s; the disk did not answer.",
+                                                        category="timeout", method="disk.smartctl",
+                                                    ),
+                                                    identifiers={"system": self.system.id},
+                                                )
+                                                payloads[item[2]] = (payloads[item[2]][0], _CORE_TEXT_ENRICHMENT_TIMED_OUT)
                                             # The JSON half of this slot stands;
                                             # only its enrichment is missing.
                                             continue
