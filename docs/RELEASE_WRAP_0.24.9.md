@@ -7,9 +7,11 @@ Previous release tag: `v0.24.8`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-**Do not tag from this page.** The maintainer has not decided yet about the tag, the publication or the rollout.
+Published on December 26, 2026, at 6:23 PM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.9), tag `v0.24.9` on `b1a1846a5c372bee4165935cf442a031712be3a5`.
 
-Source freeze: `f6a98ba77184da806f291d7a0122a61ca87dba7f` on `main`. [#2127](https://github.com/gcs8/truenas-jbod-ui/pull/2127) set the version and collected the changelog. Two changes followed it: [#2132](https://github.com/gcs8/truenas-jbod-ui/pull/2132) (the History store loads on Windows again, found by the Windows gate) and [#2133](https://github.com/gcs8/truenas-jbod-ui/pull/2133) (Dark Reader). All gates below ran on that final commit. Its tree equals the reviewed head of #2133. The artifact PR after it changes only the changelog, docs, wiki, pictures and the demo, all outside the Docker build context. The image ID below belongs to a local QA build and is not a registry digest. Rerun coverage and the strict pre-tag check on the merged artifact commit before tagging.
+**Owner decision,** December 26, 2026: publish. The production installation still runs v0.24.8; its update is a separate decision.
+
+Source freeze: `f6a98ba77184da806f291d7a0122a61ca87dba7f` on `main`. [#2127](https://github.com/gcs8/truenas-jbod-ui/pull/2127) set the version and collected the changelog. Two changes followed it: [#2132](https://github.com/gcs8/truenas-jbod-ui/pull/2132) (the History store loads on Windows again, found by the Windows gate) and [#2133](https://github.com/gcs8/truenas-jbod-ui/pull/2133) (Dark Reader). All gates below ran on that final commit. Its tree equals the reviewed head of #2133. The artifact PR after it changes only the changelog, docs, wiki, pictures and the demo, all outside the Docker build context. The image ID below belongs to a local QA build and is not a registry digest. Coverage and the strict pre-tag check passed again on the merged artifact commit, [#2137](https://github.com/gcs8/truenas-jbod-ui/pull/2137), before tagging.
 
 Changelog coverage: pass (32 PRs)
 
@@ -69,8 +71,8 @@ All 34 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 | Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v0248). | Pass | |
 | Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.8 to the wiki, the changelog and the release notes. Demo rebuilt from the final commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.9 --public-demo-only` passed. | Pass | |
-| Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Follows the tag: digest, source revision, package versions, and the version tags and `latest` on the same digest. | Blocked | |
+| Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: b1a1846a5c372bee4165935cf442a031712be3a5; External wiki commit: e5a71260b81a30f2df64c6fe43712afcf79ea4be; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52025253332) succeeded on the tagged commit. The [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
+| GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52024398427) succeeded on the tagged commit. `v0.24.9`, `0.24.9` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:465db21a1b142fa3bebcaf8aac31b091859e6b5d27477a2bfef00d356107b4e3`. Its `linux/amd64` image has OCI revision `b1a1846a5c372bee4165935cf442a031712be3a5` and version `0.24.9`. | Pass | |
 | Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
 | Post-release reopen | yes | Follows the deployments. | Blocked | |
 
