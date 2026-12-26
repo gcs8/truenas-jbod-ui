@@ -27,9 +27,11 @@ from unittest.mock import AsyncMock, patch
 from history_service import collector as collector_module
 from history_service import main as history_main
 from history_service import startup, store_backup
-from history_service.collector import HistoryCollector
+from history_service.collector import HistoryCollectionStopping, HistoryCollector
 from history_service.config import HistorySettings, get_history_settings
-from history_service.migration_lock import history_write_lock
+from history_service.diagnostics import collection_failure_log_fields
+from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
+from history_service.scope_enumeration import ScopeSnapshot
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.store import HistoryStore, validated_import_counts
 from history_service.system_backup import SystemBackupService
@@ -375,6 +377,150 @@ class SegmentedCleanupWaitTests(_TempFolder):
         self.assertIsNotNone(read_scheduled_backup_status(self.status_file))
         with patch("history_service.scheduled_backup.os.fstat", side_effect=OSError(errno.EIO, "synthetic")):
             self.assertIsNone(read_scheduled_backup_status(self.status_file))
+
+
+class CollectorWriteLockWaitTests(_TempFolder):
+    def _scope(self, system_id: str = "sys-a", enclosure_id: str = "enc-1") -> ScopeSnapshot:
+        slot = {
+            "slot": 1, "label": "Bay 1", "present": True, "slot_occupancy": "present", "state": "ok",
+            "device": "da1", "serial": f"SER-{system_id}", "model": "SYN-DISK", "health": "HEALTHY",
+            "identify_active": False,
+        }
+        return ScopeSnapshot(
+            system_id=system_id, system_label=system_id, enclosure_id=enclosure_id, enclosure_label=enclosure_id,
+            snapshot={"system_id": system_id, "system_label": system_id, "enclosure_id": enclosure_id,
+                      "enclosure_label": enclosure_id, "slots": [slot]},
+        )
+
+    def _collector(self) -> tuple[HistoryStore, HistoryCollector]:
+        settings = self.settings(backup_interval_seconds=0)
+        store = HistoryStore(settings.sqlite_path)
+        return store, HistoryCollector(settings, store)
+
+    def _patches(self, collector: HistoryCollector, scopes: list[ScopeSnapshot]):
+        summary = {1: {"available": True, "temperature_c": 34, "smart_health_status": "PASSED"}}
+        return (
+            patch.object(collector, "_enumerate_scopes", AsyncMock(return_value=scopes)),
+            patch.object(collector, "_fetch_smart_summaries", AsyncMock(return_value=summary)),
+            patch.object(collector, "_run_retention_if_due"),
+        )
+
+    def test_collector_waits_out_brief_health_probe_lock_off_event_loop(self) -> None:
+        store, collector = self._collector()
+        probe_entered, release_probe, probe_done = threading.Event(), threading.Event(), threading.Event()
+        write_waiting = threading.Event()
+        original_readonly = store._readonly_connection
+
+        def slow_readonly(*args: object, **kwargs: object):
+            probe_entered.set()
+            release_probe.wait(5)
+            return original_readonly(*args, **kwargs)
+
+        probe_thread = threading.Thread(
+            target=lambda: (store.quarantine_recovery_status(probe=True), probe_done.set())
+        )
+
+        async def fetch_smart_then_probe(*_args: object, **_kwargs: object):
+            probe_thread.start()
+            self.assertTrue(probe_entered.wait(5))
+            return {1: {"available": True, "temperature_c": 34, "smart_health_status": "PASSED"}}
+
+        original_wait = collector._index_build_stopping.wait
+
+        def notify_wait(timeout: float | None = None) -> bool:
+            write_waiting.set()
+            return original_wait(timeout)
+
+        async def drive() -> bool:
+            loop = asyncio.get_running_loop()
+            p1, _, p3 = self._patches(collector, [self._scope()])
+            with (
+                patch.object(store, "_readonly_connection", side_effect=slow_readonly),
+                patch.object(collector._index_build_stopping, "wait", side_effect=notify_wait),
+                p1, patch.object(collector, "_fetch_smart_summaries", side_effect=fetch_smart_then_probe), p3,
+            ):
+                pass_task = asyncio.create_task(
+                    collector.run_once(force_fast=True, include_due_intervals=False, collection_kind="background")
+                )
+                self.assertTrue(await asyncio.to_thread(write_waiting.wait, 5))
+                heartbeat = loop.create_future()
+                loop.call_soon(heartbeat.set_result, True)
+                ran_on_loop = await asyncio.wait_for(heartbeat, 1)
+                release_probe.set()
+                await asyncio.wait_for(pass_task, 10)
+                probe_thread.join(5)
+            return ran_on_loop
+
+        self.assertTrue(asyncio.run(drive()))
+        self.assertTrue(probe_done.is_set())
+        self.assertEqual(store.counts()["tracked_slots"], 1)
+        self.assertEqual(store.counts()["metric_sample_count"], 1)
+
+    def test_collector_fails_fast_on_migration_restore_and_rotation_and_names_holder(self) -> None:
+        for kind in ("migration", "restore", "rotation"):
+            with self.subTest(holder=kind):
+                store, collector = self._collector()
+                p1, p2, p3 = self._patches(collector, [self._scope()])
+                started = time.monotonic()
+                with history_write_lock(store.file_path, blocking=False, holder=kind), p1, p2, p3:
+                    with self.assertRaises(HistoryWriteLockBusy) as caught:
+                        asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False, collection_kind="background"))
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertEqual(caught.exception.holder, kind)
+                self.assertIn(kind, str(caught.exception))
+                self.assertEqual(
+                    collection_failure_log_fields(caught.exception, stage="slot_state_write", scope_id="sys-a")["lock_holder"],
+                    kind,
+                )
+                self.assertEqual(store.counts()["tracked_slots"], 0)
+
+    def test_collector_wait_cancels_promptly_at_shutdown_without_deadlock(self) -> None:
+        store, collector = self._collector()
+        p1, p2, p3 = self._patches(collector, [self._scope()])
+        write_waiting = threading.Event()
+        original_wait = collector._index_build_stopping.wait
+
+        def notify_wait(timeout: float | None = None) -> bool:
+            write_waiting.set()
+            return original_wait(timeout)
+
+        async def drive() -> float:
+            with (
+                history_write_lock(store.file_path, blocking=False, holder="health_probe"),
+                patch.object(collector._index_build_stopping, "wait", side_effect=notify_wait),
+                p1, p2, p3,
+            ):
+                task = asyncio.create_task(
+                    collector.run_once(force_fast=True, include_due_intervals=False, collection_kind="background")
+                )
+                self.assertTrue(await asyncio.to_thread(write_waiting.wait, 5))
+                stop_started = time.monotonic()
+                stop_task = asyncio.create_task(collector.stop())
+                with self.assertRaises(HistoryCollectionStopping):
+                    await asyncio.wait_for(task, 2)
+                await asyncio.wait_for(stop_task, 2)
+                return time.monotonic() - stop_started
+
+        self.assertLess(asyncio.run(drive()), 0.5)
+        self.assertEqual(store.counts()["tracked_slots"], 0)
+
+    def test_collector_respects_pass_lock_wait_budget_and_never_writes_while_locked(self) -> None:
+        store, collector = self._collector()
+        p1, p2, p3 = self._patches(collector, [self._scope("sys-a"), self._scope("sys-b")])
+        with (
+            patch.object(collector_module, "COLLECTOR_WRITE_LOCK_WAIT_SECONDS", 0.25),
+            patch.object(collector_module, "COLLECTOR_PASS_WRITE_LOCK_BUDGET_SECONDS", 0.15),
+            history_write_lock(store.file_path, blocking=False, holder="backup"),
+            p1, p2, p3,
+        ):
+            started = time.monotonic()
+            with self.assertRaises(HistoryWriteLockBusy) as caught:
+                asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False, collection_kind="background"))
+            elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.12)
+        self.assertLess(elapsed, 0.23)
+        self.assertEqual(caught.exception.holder, "backup")
+        self.assertEqual(store.counts()["tracked_slots"], 0)
 
 
 if __name__ == "__main__":

@@ -395,10 +395,19 @@ def require_restored_timestamps_within(
         )
 
 
-def history_write_lock(file_path: Path, *, blocking: bool):
+def history_write_lock(file_path: Path, *, blocking: bool, **kwargs: Any):
     from history_service.migration_lock import history_write_lock as posix_history_write_lock
 
-    return posix_history_write_lock(file_path, blocking=blocking)
+    return posix_history_write_lock(file_path, blocking=blocking, **kwargs)
+
+
+@contextmanager
+def _store_history_lock(file_path: Path, *, blocking: bool, holder: str, use_wait_budget: bool = False) -> Iterator[None]:
+    from history_service.migration_lock import lock_options
+
+    with lock_options(holder=holder, use_wait_budget=use_wait_budget):
+        with history_write_lock(file_path, blocking=blocking):
+            yield
 
 
 @dataclass(slots=True)
@@ -902,7 +911,7 @@ class HistoryStore:
         self._index_maintenance_depth = 0
         self._exact_count_scans = 0
         if self._initialize_enabled:
-            with history_write_lock(self.file_path, blocking=False):
+            with _store_history_lock(self.file_path, blocking=False, holder="startup"):
                 # Quarantine publishes its durable intent under this same lock.
                 # Check it before the WAL-aware schema inspection so no SQLite
                 # open can replay an interrupted quarantine's retained WAL.
@@ -1175,7 +1184,7 @@ class HistoryStore:
 
     @contextmanager
     def segmented_retention_write_lock(self) -> Iterator[None]:
-        with history_write_lock(self.file_path, blocking=False):
+        with _store_history_lock(self.file_path, blocking=False, holder="retention"):
             yield
 
     @contextmanager
@@ -1187,7 +1196,7 @@ class HistoryStore:
         lock_context = (
             nullcontext()
             if migration_lock_held
-            else history_write_lock(self.file_path, blocking=False)
+            else _store_history_lock(self.file_path, blocking=False, holder="write")
         )
         with lock_context:
             with closing(self._connect(migration_lock_held=True)) as connection:
@@ -1613,7 +1622,7 @@ class HistoryStore:
     @contextmanager
     def _probe_recovery_connection(self) -> Iterator[sqlite3.Connection]:
         # Fence the intent check and database read, not the evidence scan.
-        with history_write_lock(self.file_path, blocking=False):
+        with _store_history_lock(self.file_path, blocking=False, holder="health_probe"):
             self._require_no_pending_quarantine_intent()
             self._require_no_pending_lifecycle_markers()
             with self._readonly_connection(timeout=0) as connection:
@@ -1844,7 +1853,7 @@ class HistoryStore:
         lock_context = (
             nullcontext()
             if migration_lock_held
-            else history_write_lock(self.file_path, blocking=True)
+            else _store_history_lock(self.file_path, blocking=True, holder="read_open", use_wait_budget=True)
         )
         with lock_context:
             return self._connect_locked()
@@ -2664,7 +2673,7 @@ class HistoryStore:
             source_identity, oversized_timestamps = store_backup.copy_history(
                 self, f"/proc/self/fd/{temp_fd}", count_oversized=count_oversized_timestamps
             )
-            with history_write_lock(self.file_path, blocking=True):
+            with _store_history_lock(self.file_path, blocking=True, holder="backup"):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
                         raise HistoryBackupSourceReplacedError(
@@ -2829,7 +2838,7 @@ class HistoryStore:
             raise ValueError(f"{snapshot} is not a rollback snapshot this history store wrote.")
         self._require_unsegmented_operation("v1 restore")
         try:
-            with history_write_lock(self.file_path, blocking=False):
+            with _store_history_lock(self.file_path, blocking=False, holder="restore"):
                 self._restore_backup_locked(snapshot, rollback_allowance=known[1])
         finally:
             self._hot_summary_counts.clear()
@@ -2956,7 +2965,7 @@ class HistoryStore:
     def restore_backup(self, source_path: str | Path) -> None:
         self._require_unsegmented_operation("v1 restore")
         try:
-            with history_write_lock(self.file_path, blocking=False):
+            with _store_history_lock(self.file_path, blocking=False, holder="restore"):
                 self._restore_backup_locked(source_path)
         finally:
             self._hot_summary_counts.clear()
@@ -2983,7 +2992,7 @@ class HistoryStore:
         """
         self._require_unsegmented_operation("v1 restore")
         try:
-            with damaged.hold_for_decision(self) if damaged else history_write_lock(self.file_path, blocking=False):
+            with damaged.hold_for_decision(self) if damaged else _store_history_lock(self.file_path, blocking=False, holder="restore"):
                 self._restore_backup_locked(
                     source_path,
                     member_check=member_check,
@@ -4796,7 +4805,7 @@ class HistoryStore:
         lock_context = (
             nullcontext()
             if migration_lock_held
-            else history_write_lock(self.file_path, blocking=False)
+            else _store_history_lock(self.file_path, blocking=False, holder="write", use_wait_budget=True)
         )
         with lock_context:
             with self._lock:
