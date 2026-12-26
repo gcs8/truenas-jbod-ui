@@ -32,6 +32,7 @@ from unittest.mock import Mock, patch
 
 from app.config import Settings
 from history_service import restore_marker, work_folders
+from history_service import store as store_module
 from history_service.config import HistorySettings, get_history_settings
 from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
 from history_service.segment_catalog import activation_pending_path
@@ -917,9 +918,25 @@ class KilledRestoreTests(unittest.TestCase):
                 archive = self.archives[kind]
                 digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
                 receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
-                with history_write_lock(target.database, blocking=False), self.assertRaises(HistoryWriteLockBusy):
+                with (
+                    history_write_lock(target.database, blocking=False),
+                    patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0),
+                    self.assertRaises(HistoryWriteLockBusy),
+                ):
                     run_with_receipt(maintenance, receipts, archive, receipt)
-                self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+                # A health check holds the same lock for a moment: the restore waits for it.
+                health_check = history_write_lock(target.database, blocking=False)
+                health_check.__enter__()
+                waits: list[float] = []
+
+                def sleep(seconds: float) -> None:
+                    waits.append(seconds)
+                    if len(waits) == 3:
+                        health_check.__exit__(None, None, None)
+
+                with patch.object(store_module.time, "sleep", sleep):
+                    self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+                self.assertEqual(len(waits), 3)
                 with self.assertRaisesRegex(ValueError, "already used"):
                     run_with_receipt(maintenance, receipts, archive, receipt)
 
