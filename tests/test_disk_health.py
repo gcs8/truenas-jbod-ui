@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from app.models.domain import SlotState, SlotView
+from app.models.smart_health import smart_health_result
 from app.services.disk_health import disk_health
 from app.services.inventory import InventoryService
 
@@ -52,6 +53,25 @@ class DiskHealthTests(unittest.TestCase):
             self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive=drive), grade, state)
         for alert in ({"smart_alert": "Yes"}, {"predictive_errors": 2}):
             self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive={"state": "Onln", **alert}), "warning")
+
+
+    def test_smart_health_failures_and_scsi_test_sense_agree_everywhere(self) -> None:
+        for word in (
+            "BAD",
+            "bad",
+            "SPARE AREA EXHAUSTION PREDICTION THRESHOLD EXCEEDED",
+            "THRESHOLD EXCEEDED [ASC=5d, ASCQ=10]",
+            "Media impending failure endurance limit met",
+            "Hardware impending failure general hard drive failure",
+        ):
+            self.assertEqual(smart_health_result(word), "failed", word)
+            self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("critical", True), word)
+        for test_sense in (
+            "FAILURE PREDICTION THRESHOLD EXCEEDED [ASC=5d, ASCQ=ff]",
+            "Failure prediction threshold exceeded (false) [asc=5d, ascq=ff]",
+        ):
+            self.assertIsNone(smart_health_result(test_sense), test_sense)
+            self.assertEqual((_grade(test_sense), InventoryService._health_is_bad(test_sense)), ("unknown", False), test_sense)
 
 
 if __name__ == "__main__":
