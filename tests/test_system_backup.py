@@ -8718,7 +8718,7 @@ class SecretWhitespaceModelTests(unittest.TestCase):
             platform="esxi",
             truenas_host="",
             ssh_enabled=True,
-            ssh_host="10.88.88.20",
+            ssh_host="198.51.100.120",
             ssh_user="root",
         )
         linux_payload = SystemSetupRequest(
@@ -8730,8 +8730,8 @@ class SecretWhitespaceModelTests(unittest.TestCase):
             ssh_user="jbodmap",
         )
 
-        self.assertEqual(esxi_payload.truenas_host, "10.88.88.20")
-        self.assertEqual(esxi_payload.ssh_host, "10.88.88.20")
+        self.assertEqual(esxi_payload.truenas_host, "198.51.100.120")
+        self.assertEqual(esxi_payload.ssh_host, "198.51.100.120")
         self.assertEqual(linux_payload.truenas_host, "gpu-server.local")
         self.assertEqual(linux_payload.ssh_host, "gpu-server.local")
 
@@ -8741,13 +8741,13 @@ class SecretWhitespaceModelTests(unittest.TestCase):
             platform="ipmi",
             truenas_host="",
             bmc_enabled=True,
-            bmc_host="10.13.0.20",
+            bmc_host="198.51.100.20",
             bmc_username="ADMIN",
             bmc_password="secret",
         )
 
-        self.assertEqual(payload.truenas_host, "10.13.0.20")
-        self.assertEqual(payload.bmc_host, "10.13.0.20")
+        self.assertEqual(payload.truenas_host, "198.51.100.20")
+        self.assertEqual(payload.bmc_host, "198.51.100.20")
 
     def test_system_setup_request_requires_explicit_bmc_host_when_enabled(self) -> None:
         with self.assertRaisesRegex(ValueError, "BMC host"):
@@ -8965,17 +8965,17 @@ class SystemSetupServiceTests(unittest.TestCase):
                 platform="esxi",
                 truenas_host="",
                 ssh_enabled=True,
-                ssh_host="10.88.88.20",
+                ssh_host="198.51.100.120",
                 ssh_user="root",
             )
         )
 
         saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(created.truenas.host, "10.88.88.20")
-        self.assertEqual(created.ssh.host, "10.88.88.20")
-        self.assertEqual(saved["systems"][0]["truenas"]["host"], "10.88.88.20")
-        self.assertEqual(saved["systems"][0]["ssh"]["host"], "10.88.88.20")
+        self.assertEqual(created.truenas.host, "198.51.100.120")
+        self.assertEqual(created.ssh.host, "198.51.100.120")
+        self.assertEqual(saved["systems"][0]["truenas"]["host"], "198.51.100.120")
+        self.assertEqual(saved["systems"][0]["ssh"]["host"], "198.51.100.120")
 
     def test_create_system_derives_known_hosts_path_instead_of_persisting_request_value(self) -> None:
         temp_dir = Path(tempfile.mkdtemp())
@@ -9058,7 +9058,7 @@ class SystemSetupServiceTests(unittest.TestCase):
                 platform="esxi",
                 truenas_host="",
                 ssh_enabled=True,
-                ssh_host="10.13.37.121",
+                ssh_host="192.0.2.121",
                 ssh_user="root",
                 ssh_key_path="",
                 ssh_password="#EDC2wsx!QAZ",
@@ -9067,7 +9067,7 @@ class SystemSetupServiceTests(unittest.TestCase):
 
         saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(created.truenas.host, "10.13.37.121")
+        self.assertEqual(created.truenas.host, "192.0.2.121")
         self.assertEqual(created.ssh.key_path, "")
         self.assertEqual(created.ssh.password, "#EDC2wsx!QAZ")
         self.assertEqual(saved["systems"][0]["ssh"]["key_path"], "")
@@ -9086,7 +9086,7 @@ class SystemSetupServiceTests(unittest.TestCase):
                 platform="ipmi",
                 truenas_host="",
                 bmc_enabled=True,
-                bmc_host="10.13.0.20",
+                bmc_host="198.51.100.20",
                 bmc_username="ADMIN",
                 bmc_password="secret",
                 bmc_verify_ssl=False,
@@ -9096,9 +9096,9 @@ class SystemSetupServiceTests(unittest.TestCase):
 
         saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(created.truenas.host, "10.13.0.20")
+        self.assertEqual(created.truenas.host, "198.51.100.20")
         self.assertTrue(created.bmc.enabled)
-        self.assertEqual(saved["systems"][0]["bmc"]["host"], "10.13.0.20")
+        self.assertEqual(saved["systems"][0]["bmc"]["host"], "198.51.100.20")
         self.assertFalse(saved["systems"][0]["bmc"]["verify_ssl"])
         self.assertEqual(saved["systems"][0]["default_profile_id"], "supermicro-fat-twin-front-6")
 
@@ -9145,7 +9145,7 @@ class SystemSetupServiceTests(unittest.TestCase):
                             "platform": "core",
                             "verify_ssl": True,
                             "tls_ca_bundle_path": "/app/config/tls/archive-core.pem",
-                            "tls_server_name": "TrueNAS.gcs8.io",
+                            "tls_server_name": "TrueNAS.example.test",
                             "timeout_seconds": 30,
                             "enclosure_filter": "front",
                         },
@@ -9216,7 +9216,7 @@ class SystemSetupServiceTests(unittest.TestCase):
         self.assertEqual(saved_system["truenas"]["api_password"], MARKER_INDIA)
         self.assertFalse(saved_system["truenas"]["verify_ssl"])
         self.assertEqual(saved_system["truenas"]["tls_ca_bundle_path"], "/app/config/tls/archive-core.pem")
-        self.assertEqual(saved_system["truenas"]["tls_server_name"], "TrueNAS.gcs8.io")
+        self.assertEqual(saved_system["truenas"]["tls_server_name"], "TrueNAS.example.test")
         self.assertEqual(saved_system["truenas"]["timeout_seconds"], 30)
         self.assertEqual(saved_system["ssh"]["extra_hosts"], ["archive-core-backup.local"])
         self.assertEqual(saved_system["ssh"]["timeout_seconds"], 45)
@@ -9615,24 +9615,24 @@ class SystemSetupServiceTests(unittest.TestCase):
                 label="QSOSN HA",
                 system_id="qsosn-ha",
                 platform="quantastor",
-                truenas_host="https://10.13.37.40",
+                truenas_host="https://192.0.2.40",
                 api_user="jbodmap",
                 api_password="secret",
                 verify_ssl=False,
                 ssh_enabled=True,
-                ssh_host="10.13.37.30",
+                ssh_host="192.0.2.30",
                 ssh_user="jbodmap",
                 ha_enabled=True,
                 ha_nodes=[
                     {
                         "system_id": "node-a",
                         "label": "QSOSN Left",
-                        "host": "10.13.37.30",
+                        "host": "192.0.2.30",
                     },
                     {
                         "system_id": "node-b",
                         "label": "QSOSN Right",
-                        "host": "10.13.37.31",
+                        "host": "192.0.2.31",
                     },
                 ],
                 storage_views=[
@@ -9669,8 +9669,8 @@ class SystemSetupServiceTests(unittest.TestCase):
         self.assertEqual(
             saved_system["ssh"]["ha_nodes"],
             [
-                {"system_id": "node-a", "label": "QSOSN Left", "host": "10.13.37.30"},
-                {"system_id": "node-b", "label": "QSOSN Right", "host": "10.13.37.31"},
+                {"system_id": "node-a", "label": "QSOSN Left", "host": "192.0.2.30"},
+                {"system_id": "node-b", "label": "QSOSN Right", "host": "192.0.2.31"},
             ],
         )
         self.assertEqual(saved_view["binding"]["target_system_id"], "node-b")
@@ -9760,13 +9760,13 @@ class SystemSetupServiceTests(unittest.TestCase):
                         "id": "qs-cryostorage",
                         "label": "QS CryoStorage",
                         "truenas": {
-                            "host": "https://10.13.37.40",
+                            "host": "https://192.0.2.40",
                             "platform": "quantastor",
                         },
                         "ssh": {
                             "enabled": True,
-                            "host": "10.13.37.30",
-                            "extra_hosts": ["10.13.37.31"],
+                            "host": "192.0.2.30",
+                            "extra_hosts": ["192.0.2.31"],
                             "port": 22,
                             "user": "jbodmap",
                             "key_path": "/run/ssh/id_truenas",

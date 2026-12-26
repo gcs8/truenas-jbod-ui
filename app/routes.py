@@ -287,6 +287,37 @@ def _smart_remote_http_exception(exc: TrueNASAPIError) -> HTTPException:
     )
 
 
+SMART_READ_FAILURES = (TrueNASAPIError, TlsTrustConfigurationError, OSError, ConnectionClosed)
+
+
+def _smart_read_http_exception(
+    exc: Exception, *, operation: str, scope: str, identifiers: dict[str, str | None],
+) -> HTTPException:
+    """The one answer of all four SMART read routes to a failed read (#1954)."""
+
+    if isinstance(exc, TrueNASAPIError):
+        return _smart_remote_http_exception(exc)
+    if _is_smart_batch_transport_failure(exc):
+        # A call that outlasts the timeout, or a dropped socket, is a temporary
+        # unavailability of this SMART data and not a server fault. One slow
+        # disk must never render as a 500 for the whole grid.
+        return HTTPException(status_code=503, detail=f"SMART data is temporarily unavailable for this {scope}.")
+    # Local faults. A filesystem failure shares OSError's base with the
+    # transport but means the data directory is misconfigured, and a missing CA
+    # bundle is neither: each says which path to look at.
+    trust = isinstance(exc, TlsTrustConfigurationError)
+    log_failure(
+        logger,
+        f"{operation} {'TLS CA bundle load' if trust else 'slot-detail cache write'}",
+        exc,
+        level=logging.ERROR,
+        identifiers=identifiers,
+    )
+    return HTTPException(
+        status_code=500, detail=SMART_BATCH_TLS_TRUST_DETAIL if trust else SMART_BATCH_LOCAL_STORAGE_DETAIL,
+    )
+
+
 def _authorized_action_failure_detail(exc: TrueNASAPIError, *, operation: str) -> str:
     """Failure text for a route behind ``require_read_ui_mutation_authorization``.
 
@@ -1590,8 +1621,10 @@ def build_router() -> APIRouter:
             return SmartSummaryView.model_validate(summary).model_copy(
                 update={"layout_bounds": layout_bounds}
             )
-        except TrueNASAPIError as exc:
-            raise _smart_remote_http_exception(exc) from exc
+        except SMART_READ_FAILURES as exc:
+            raise _smart_read_http_exception(
+                exc, operation="SMART read", scope="bay", identifiers={"enclosure": enclosure_id},
+            ) from exc
 
     @router.get("/api/storage-views/{view_id}/slots/{slot_index}/smart", response_model=SmartSummaryView)
     async def get_storage_view_slot_smart_summary(
@@ -1615,8 +1648,10 @@ def build_router() -> APIRouter:
                 allow_stale_cache=not fresh,
                 bypass_negative_cache=fresh,
             )
-        except TrueNASAPIError as exc:
-            raise _smart_remote_http_exception(exc) from exc
+        except SMART_READ_FAILURES as exc:
+            raise _smart_read_http_exception(
+                exc, operation="Storage-view SMART read", scope="bay", identifiers={"view": view_id},
+            ) from exc
 
     # The history routes live in app.history_routes and are added here, at
     # their place in the route table, reading their collaborators from this module.
@@ -1676,48 +1711,9 @@ def build_router() -> APIRouter:
                     allow_stale_cache=not fresh,
                     bypass_negative_cache=fresh,
                 )
-        except TrueNASAPIError as exc:
-            raise _smart_remote_http_exception(exc) from exc
-        except TlsTrustConfigurationError as exc:
-            # Classified before the broad OSError branch below, which
-            # would otherwise report a missing CA bundle's ENOENT as a
-            # slot-detail-cache write failure and name the wrong path.
-            log_failure(
-                logger,
-                "SMART batch TLS CA bundle load",
-                exc,
-                level=logging.ERROR,
-                identifiers={"enclosure": enclosure_id},
-            )
-            raise HTTPException(
-                status_code=500,
-                detail=SMART_BATCH_TLS_TRUST_DETAIL,
-            ) from exc
-        except (OSError, ConnectionClosed) as exc:
-            # A call that outlasts the timeout, or a dropped socket, is a
-            # temporary unavailability of this shelf's SMART data and not a
-            # server fault. One slow disk must never render as a 500 for the
-            # whole grid, whichever layer the transport failure escapes from.
-            # Only the transport may say that. A filesystem failure shares
-            # OSError's base but means the data directory is misconfigured, so
-            # it is reported as the server fault it is, with the message and the
-            # log line an operator needs to find it, rather than as a shelf
-            # outage they are invited to wait out.
-            if not _is_smart_batch_transport_failure(exc):
-                log_failure(
-                    logger,
-                    "SMART batch slot-detail cache write",
-                    exc,
-                    level=logging.ERROR,
-                    identifiers={"enclosure": enclosure_id},
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=SMART_BATCH_LOCAL_STORAGE_DETAIL,
-                ) from exc
-            raise HTTPException(
-                status_code=503,
-                detail="SMART data is temporarily unavailable for this enclosure.",
+        except SMART_READ_FAILURES as exc:
+            raise _smart_read_http_exception(
+                exc, operation="SMART batch", scope="enclosure", identifiers={"enclosure": enclosure_id},
             ) from exc
         return SmartBatchResponse(summaries=summaries, layout_bounds=layout_bounds)
 
@@ -1749,30 +1745,9 @@ def build_router() -> APIRouter:
                 allow_stale_cache=not fresh,
                 bypass_negative_cache=fresh,
             )
-        except TrueNASAPIError as exc:
-            raise _smart_remote_http_exception(exc) from exc
-        except TlsTrustConfigurationError as exc:
-            log_failure(
-                logger,
-                "Storage-view SMART batch TLS CA bundle load",
-                exc,
-                level=logging.ERROR,
-                identifiers={"view": view_id},
-            )
-            raise HTTPException(status_code=500, detail=SMART_BATCH_TLS_TRUST_DETAIL) from exc
-        except (OSError, ConnectionClosed) as exc:
-            if not _is_smart_batch_transport_failure(exc):
-                log_failure(
-                    logger,
-                    "Storage-view SMART batch slot-detail cache write",
-                    exc,
-                    level=logging.ERROR,
-                    identifiers={"view": view_id},
-                )
-                raise HTTPException(status_code=500, detail=SMART_BATCH_LOCAL_STORAGE_DETAIL) from exc
-            raise HTTPException(
-                status_code=503,
-                detail="SMART data is temporarily unavailable for this storage view.",
+        except SMART_READ_FAILURES as exc:
+            raise _smart_read_http_exception(
+                exc, operation="Storage-view SMART batch", scope="storage view", identifiers={"view": view_id},
             ) from exc
         return SmartBatchResponse(summaries=summaries)
 

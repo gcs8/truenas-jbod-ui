@@ -67,7 +67,7 @@ Current implementation status on `2026-05-19`:
 - focused regression coverage pins multi-HBA discovery, degraded path traces,
   bay trace link chains, and the non-CORE unavailable boundary.
 - local Docker Desktop was rebuilt/recreated from this branch on
-  `10.13.37.67`; live `/api/sas-fabric` against Archive CORE returned both
+  `192.0.2.67`; live `/api/sas-fabric` against Archive CORE returned both
   `mpr0` and `mpr1` per-unit command evidence plus expander/enclosure nodes.
 
 ## UX Direction

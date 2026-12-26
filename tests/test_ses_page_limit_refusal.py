@@ -575,7 +575,7 @@ class LedReadbackRefusalTests(unittest.IsolatedAsyncioTestCase):
         # No logical identifier on either side: the shelf check compares None with None.
         identity = "  SYNTH     BIGSHELF      0100\n"
 
-        async def run_sequence(_host, commands, *, then=None):  # noqa: ANN001, ANN202
+        async def run_sequence(_host, commands, *, then=None, reads_first=False):  # noqa: ANN001, ANN202
             preflight = [
                 SSHCommandResult(command=command, ok=True, stdout=identity, exit_code=0) for command in commands
             ]
@@ -617,7 +617,7 @@ class LedReadbackRefusalTests(unittest.IsolatedAsyncioTestCase):
             "        Ready to insert=0, RMV=0, Ident=1, Report=0\n",
         )
 
-        async def run_sequence(_host, commands, *, then=None):  # noqa: ANN001, ANN202
+        async def run_sequence(_host, commands, *, then=None, reads_first=False):  # noqa: ANN001, ANN202
             preflight = [
                 SSHCommandResult(command=command, ok=True, stdout=identity, exit_code=0) for command in commands
             ]

@@ -210,7 +210,7 @@ Restore any temporary SSH settings after setup.
 | Code | What to do |
 | --- | --- |
 | `host_key_rejected` | Verify the fingerprint independently. Use Check setup to trust a new key or confirm a replacement. |
-| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
+| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. TrueNAS refuses that option for a user other than root without a valid home directory and login shell. In System > Services > SSH enable **Allow Password Authentication**. |
 | `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
 | `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
@@ -222,6 +222,9 @@ Restore any temporary SSH settings after setup.
 | `scale_root_uid` | The account has UID 0, so it is a root account. Use a dedicated service account. |
 | `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
 | `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
+| `scale_admin_group` | Use a dedicated local service account without `builtin_administrators` membership, an effective `FULL_ADMIN` role or group sudo grants. |
+| `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
+| `scale_groups_unverified` | Admin could not verify `builtin_administrators` or the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
@@ -288,6 +291,9 @@ for locate lights. A locate press uses the system's idle connection if available
 It does not wait for a busy inventory connection. If a new connection would exceed
 the limit, `reason=connection_budget` gives the next retry time in the log. The
 app reports a refusal before dispatch and never replays a press automatically.
+If the idle connection turns out to be dead during the shelf check before a
+press, the check is read once more on another connection. A disk sync that finds
+the limit used up runs on the idle connection.
 
 After a connection timeout, reset or banner failure, optional reads pause for
 300 seconds plus up to 30 seconds of jitter. The SSH part of inventory waits
@@ -299,8 +305,11 @@ for `system`, `retry_seconds` and `refresh_retry_seconds` in the warning.
 On Linux with `TCP_SYNCNT`, `app.ssh_syn_retries` (`APP_SSH_SYN_RETRIES`) sets
 one or two retries. The default is two, targeting at most three SYNs including
 the initial request. Linux may add linear retries, so the UI also limits the TCP
-connect wait to 1.5 or 2.5 seconds respectively. SSH negotiation and commands
-keep their own timeouts. Other platforms retain their normal TCP settings.
+connect wait to 1.5 or 2.5 seconds respectively. On a slow link set
+`app.ssh_connect_wait_seconds` (`APP_SSH_CONNECT_WAIT_SECONDS`, 1 to 30) for a
+longer wait. Linux can still give up earlier once its retries are used up. SSH
+negotiation and commands keep their own timeouts. Other platforms retain their
+normal TCP settings.
 
 Suricata and UniFi IPS can report legitimate monitoring as **ET SCAN Potential
 SSH Scan** (SID 2001219). Check the alert's source address, especially behind
@@ -876,7 +885,10 @@ when `mdadm` is available. With identify enabled, setup skips known storage
 nodes without enclosure services and reads `sg_ses -p aes` for possible
 shelves. It grants set and clear only for reported device slots. If it finds
 disks but no SES slots, setup installs and records read-only access and reports
-that identify lights are unavailable. Both modes validate the fragment with
+that identify lights are unavailable. Some shelves mark empty bays as invalid
+and report no slot number for them. Such a bay gets no light rule until it holds
+a disk and setup runs again. If a shelf does not answer in time, the setup
+result names it: check the shelf, then run setup again. Both modes validate the fragment with
 `visudo -cf` before installation and check the active policy afterwards.
 
 **QuantaStor multipath SMART:** the SSH reader checks sysfs on the target
