@@ -662,6 +662,78 @@ class LostHistoryTests(unittest.TestCase):
         self.assertEqual(lost_history.live_history(self.store).kind, "fine")
         self.assertEqual(sorted(self.db.parent.iterdir()), before)
 
+    def test_uncounted_full_marks_history_absent_at_first_write_and_keeps_retention_waiting(self) -> None:
+        from history_service.scheduled_backup import read_scheduled_backup_status
+
+        writes: list[list[str]] = []
+        real_write = ScheduledBackupRunner._write_status
+
+        def spy_write(runner: ScheduledBackupRunner, status: dict[str, object]) -> None:
+            if runner.status_file == self.oneshot and status.get("last_success_at"):
+                writes.append(list(status["last_absent_groups"]))
+            real_write(runner, status)
+
+        def run_both(day: float) -> tuple[list[list[str]], list[list[str]]]:
+            writes.clear()
+            with patch.object(ScheduledBackupRunner, "_write_status", spy_write), self.scheduler(day) as job:
+                job.run_now("full")
+            sched_writes = list(writes)
+            writes.clear()
+            with patch.object(ScheduledBackupRunner, "_write_status", spy_write):
+                self.nights(day, scheduler=False)
+            return sched_writes, list(writes)
+
+        # Healthy baseline: History counts in both jobs.
+        self.history()
+        sw, ow = run_both(-2)
+        self.assertTrue(sw and all("history_db" not in g for g in sw), sw)
+        self.assertTrue(ow and all("history_db" not in g for g in ow), ow)
+
+        # Case 1: Quarantined, lost, and blind-another-history -> both jobs list history_db in every status write.
+        self.store.record_quarantine_recovery(self.start - timedelta(days=1))
+        for label, day in (("quarantined", 0.5), ("lost", 1), ("blind-another-history", 2)):
+            if label == "lost":
+                self.lose()
+                self.history()
+            elif label == "blind-another-history":
+                self.lose()
+                with patch.dict(os.environ, BACKUP_ARCHIVE_STATUS_FILE="", SCHEDULED_BACKUP_STATUS_FILE=""):
+                    self.history()
+                get_history_settings.cache_clear()
+                self.settings = get_history_settings()
+                self.assertIs(self.store.quarantine_recovery_status()["history_recovery_required"], False)
+            sw, ow = run_both(day)
+            with self.subTest(case=label):
+                self.assertTrue(sw and all("history_db" in g for g in sw), sw)
+                self.assertTrue(ow and all("history_db" in g for g in ow), ow)
+                status = read_scheduled_backup_status(self.oneshot)
+                assert status is not None
+                self.assertIn("history_db", status["last_absent_groups"])
+                collector = HistoryCollector(self.settings, self.store)
+                now = self.start + timedelta(days=day, minutes=5)
+                self.assertIsNone(collector._scheduled_full_backup_at(now, max_age=timedelta(days=7)))
+
+        # After Start over, the next FULL counts again and retention gets a backup timestamp.
+        self.assertEqual(self.admin(*self.START_OVER)[0], 200)
+        sw, ow = run_both(4)
+        self.assertTrue(sw and all("history_db" not in g for g in sw), sw)
+        self.assertTrue(ow and all("history_db" not in g for g in ow), ow)
+        collector = HistoryCollector(self.settings, self.store)
+        self.assertIsNotNone(collector._scheduled_full_backup_at(self.start + timedelta(days=4, minutes=5), max_age=timedelta(days=7)))
+        self.assertEqual(backup_archive_problems(self.archive), [])
+
+        # After Restore over a lost History, the next FULL also counts again.
+        good_bundle = sorted((self.archive.parents[1] / "local" / "full").glob("jbod-*"))[-1]
+        saved = self.config.parent / "saved-full.tar.zst.enc"
+        shutil.copy(good_bundle, saved)
+        self.lose()
+        self.history()
+        self.restore(saved)
+        self.history(readings=0)
+        sw, ow = run_both(5)
+        self.assertTrue(sw and all("history_db" not in g for g in sw), sw)
+        self.assertTrue(ow and all("history_db" not in g for g in ow), ow)
+
 
 if __name__ == "__main__":
     unittest.main()

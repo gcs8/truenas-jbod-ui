@@ -892,6 +892,7 @@ class BackupScheduler:
         snapshot: Mapping[str, Any] | None = None,
         *,
         before_publish: Callable[[Path, Path], None],
+        count_contents: Callable[[Any], frozenset[str] | None] | None = None,
     ) -> Any:
         status_file = (
             self.paths.full_status_file
@@ -914,6 +915,7 @@ class BackupScheduler:
             clock=self._clock,
             apply_retention=False,
             before_publish=before_publish,
+            count_contents=count_contents,
             archive_format=self.policy.full.archive_format if backup_class == "full" else "7z",
         )
 
@@ -924,16 +926,28 @@ class BackupScheduler:
         started = self._clock()
         artifact_id = new_artifact_id()
         try:
+            checked = False
+
+            def count_contents(active_runner: Any) -> frozenset[str] | None:
+                nonlocal checked
+                checked = True
+                return self._without_another_history(
+                    active_runner,
+                    active_runner.last_contents,
+                    getattr(active_runner, "last_history_started_at", None),
+                )
+
             runner = self._runner(
                 backup_class,
                 snapshot,
                 before_publish=lambda temporary, target: self._remember_publication(
                     artifact_id, backup_class, started, change_ids, temporary, target
                 ),
+                count_contents=count_contents if backup_class == "full" else None,
             )
             status = runner.run_once()
             contents, history_started_at = runner.last_contents, getattr(runner, "last_history_started_at", None)
-            if backup_class == "full":
+            if backup_class == "full" and not checked:
                 contents = self._without_another_history(runner, contents, history_started_at)
             name = f"{backup_class}/{status['last_artifact_name']}"
             record = ArtifactRecord(
