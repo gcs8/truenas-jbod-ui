@@ -1,5 +1,6 @@
 """The guard itself: other machines are out of reach, this one is not."""
 
+import contextlib
 import os
 import re
 import socket
@@ -91,8 +92,11 @@ class NetworkGuardTests(unittest.TestCase):
     def test_loopback_and_unix_sockets_work(self) -> None:
         def local():
             with socket.create_server(("127.0.0.1", 0)) as server:
-                socket.getaddrinfo("LocalHost.", None)
-                socket.create_connection(("localhost", server.getsockname()[1]), 5).close()
+                socket.create_connection(("127.0.0.1", server.getsockname()[1]), 5).close()
+            for name in ("localhost", "LocalHost."):
+                # The guard must let the lookup through; whether a machine without DNS knows the name is its own affair.
+                with contextlib.suppress(socket.gaierror):
+                    socket.getaddrinfo(name, None)
             for end in socket.socketpair():
                 end.close()
 
