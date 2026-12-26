@@ -22,7 +22,7 @@ from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig
 from app.models.domain import SmartSummaryView
 from app.services.truenas_ws import TrueNASWebsocketClient
 from tests import fake_truenas_middleware
-from tests.fake_truenas_middleware import API_KEY, FakeMiddleware
+from tests.fake_truenas_middleware import API_KEY, DDP_BUSY_ERROR, FakeMiddleware
 from tests.inventory_fixtures import build_inventory_service
 
 DISKS = 14
@@ -38,6 +38,8 @@ class CoreAppliance(FakeMiddleware):
         self.fail_whole_shelf = False
         self.failing: set[str] = set()
         self.slow_text: set[str] = set()
+        self.busy_text = False
+        self.text_reply: str | None = None
         self.asked: list[str] = []
         self.asked_calls: list[tuple[str, tuple[str, ...]]] = []
         self.active_smart = 0
@@ -59,6 +61,12 @@ class CoreAppliance(FakeMiddleware):
                     await asyncio.sleep(0.02)
             finally:
                 self.active_smart -= 1
+            if args == ("-x",) and self.busy_text:
+                await self._reply(ws, message, jsonrpc, error=DDP_BUSY_ERROR)
+                return
+            if args == ("-x",) and self.text_reply is not None and known:
+                await self._reply(ws, message, jsonrpc, result=self.text_reply)
+                return
             await self._reply(ws, message, jsonrpc, **({"result": json.dumps({
                 "smart_status": {"passed": True}, "power_on_time": {"hours": 321}, "temperature": {"current": 31},
                 "device": {"protocol": "SCSI"}, "serial_number": f"SANITIZED-{int(name[2:]):02d}",
@@ -317,6 +325,35 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         self.make_old()
         await self.read(bypass_negative_cache=True)
         self.assertEqual(self.appliance.asked_calls.count(("da3", ("-x",))), 1)
+
+    async def test_busy_text_enrichment_is_not_repeated_and_keeps_known_details(self) -> None:
+        self.appliance.text_reply = (
+            "Transport protocol:   SAS (SPL-4)\n"
+            "Read Cache is:        Enabled\n"
+            "Writeback Cache is:   Disabled\n"
+        )
+        self.make_old()
+        first = await self.read(bypass_negative_cache=True)
+        self.assertTrue(all(item.summary.read_cache_enabled is True for item in first))
+        self.assertTrue(all(item.summary.writeback_cache_enabled is False for item in first))
+
+        self.appliance.busy_text = True
+        self.appliance.asked_calls.clear()
+        self.make_old()
+        with patch.object(
+            self.service.truenas_client, "fetch_disk_smartctl", wraps=self.service.truenas_client.fetch_disk_smartctl,
+        ) as single_fetch:
+            items = await self.read(bypass_negative_cache=True)
+        self.assertEqual(single_fetch.await_count, 0)
+        x_calls = [call for call in self.appliance.asked_calls if call[1] == ("-x",)]
+        self.assertLessEqual(len(x_calls), self.service.truenas_client.call_limiter.limit)
+        self.assertEqual([item.summary.power_on_hours for item in items], [321] * DISKS)
+        self.assertTrue(all(item.summary.read_cache_enabled is True for item in items))
+        self.assertTrue(all(item.summary.writeback_cache_enabled is False for item in items))
+        stored = self.service.slot_detail_store.get_entry(self.service.system.id, "shelf", 0)
+        self.assertIsNotNone(stored)
+        self.assertIs(stored.smart_fields.get("read_cache_enabled"), True)
+        self.assertIs(stored.smart_fields.get("writeback_cache_enabled"), False)
 
 
 if __name__ == "__main__":
