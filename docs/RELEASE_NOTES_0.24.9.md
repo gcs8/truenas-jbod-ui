@@ -4,7 +4,11 @@ This release fixes debug bundle scrubbing, keeps Admin running by default, remem
 
 **If you created or shared debug bundles with v0.24.7 or v0.24.8:** those versions could leave real disk serial numbers, disk IDs, and device names inside a debug bundle even when **Remove disk serial numbers** was turned on. Treat any bundle you shared from v0.24.7 or v0.24.8 as containing those identifiers. **v0.24.9 fixes this (#2110):** **Remove disk serial numbers** now replaces serial numbers, WWN, LUN and GPT IDs, SAS addresses, and multipath names across every file in the bundle, including replaced-disk history, saved-view settings, notes, and labels. Still look through every bundle before you share it; `debug/README.txt` inside the bundle lists what a search cannot find (for example a serial number written only in a note for a disk the app no longer lists, or short values).
 
-**Nothing in this release has been tested on real hardware yet.** This is release-preparation documentation before the freeze and QA runs. Always compare the serial number on the disk with the page before you pull a drive.
+**Nobody has tried the changes by hand on real hardware.** Nobody has pressed a locate light, pinned a certificate, pulled a failed disk or run an account check on a real system.
+
+This version has only read from real systems: TrueNAS CORE, TrueNAS SCALE, a Linux server, UniFi UNVR and UNVR Pro, QuantaStor through its API, and an ESXi host without StorCLI. It has not read from an ESXi host with StorCLI, a server's BMC or Proxmox. Lost History and interrupted restores were tried in real containers with made-up data.
+
+Always compare the serial number on the disk with the page before you pull a drive.
 
 ## Read this before you update
 
@@ -65,6 +69,9 @@ If a restore is cut off halfway (for example by a power cut or killed container)
   - If a `filesystem` backup target's folder was on its own disk and later falls back to the app's own disk (for example because the drive was not mounted), the backup scheduler stops copying and cleaning up there and warns on the Backups page and in `/healthz`.
   - When backup status files are configured on the UI (`SCHEDULED_BACKUP_STATUS_FILE`, a custom `BACKUP_ARCHIVE_STATUS_FILE`, or `BACKUP_SCHEDULER_SOCKET`) and are missing or unreadable, UI `/healthz` reports `degraded` (`Backup status unavailable`, HTTP 200) and `/metrics` exposes `truenas_jbod_ui_backup_status_available`.
 - **Scripts using the Admin API (#2119, #2117):** if Docker lists neither the main UI nor History under the container names Admin expects, restoring through the Admin API now requires `confirm_unpaused=true`. API errors across the main UI, Admin, and History share `ok`, `detail`, and `request_id`.
+
+- **ESXi without StorCLI (#2115):** the host now counts 0 disks, because the app cannot read any. Before, it counted its bays. The bays stay visible as unknown.
+- **Dark Reader (#2133):** the browser extension no longer recolours the pages, which are already dark. Scrollbars, checkboxes and dropdown lists on the main page are dark now too.
 
 ## What to check after the update
 
