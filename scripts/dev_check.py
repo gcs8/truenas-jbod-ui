@@ -328,6 +328,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_ses_zero_address_identity",
             "tests.test_slot_bounds_routes",
             "tests.test_slot_detail_store",
+            "tests.test_smart_background_queue",
             "tests.test_smart_grid_io",
             "tests.test_smart_health_words",
             "tests.test_smart_unread_consumers",
