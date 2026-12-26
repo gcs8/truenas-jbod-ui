@@ -5,12 +5,71 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.9](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.9.md):
+
+- **Debug bundles:** v0.24.9 fixes **Remove disk serial numbers** so it replaces
+  serial numbers, WWN, LUN and GPT IDs, SAS addresses and multipath names across
+  every file in the bundle, including replaced-disk history, saved views, notes
+  and labels. Bundles already created with v0.24.7 or v0.24.8 can still hold
+  real identifiers even if scrubbing was turned on; treat any shared ones from
+  those versions accordingly, and still inspect every new bundle before sharing.
+- **Admin keeps running by default:** new Compose files and `.env.example` set
+  `ADMIN_AUTO_STOP_SECONDS=0`. An existing `.env` value (such as `3600` copied
+  from an older `.env.example`) still applies; an older Compose file without an
+  `.env` setting still stops Admin after an hour. Admin has no login by default,
+  so restrict port `8082`, turn on Basic sign-in or set the timer. See
+  [Admin UI](#admin-ui).
+- **Read-only display and managed Admin:** `UI_READ_ONLY=true` and
+  `ADMIN_CONFIG_SOURCE=managed` are new and off by default. Older Compose files
+  do not pass them through. See
+  [[Advanced Configuration|Advanced-Configuration#read-only-displays-and-managed-settings]].
+- **Failed disks:** SMART health texts such as `FAILED!` and SAS failure
+  predictions now count as failed disks (including on QuantaStor and Proxmox),
+  and History remembers failed disks across restarts and unread bays until they
+  read healthy, leave the bay or their system is removed. Unclear texts such as
+  `STANDBY` show as `no clear result` and no longer clear a failure. Check the
+  new **Failed disks** line on the History page after updating.
+- **Lost History and interrupted restores:** if the History folder is suddenly
+  empty, backups of the earlier History now stay protected and the app warns
+  **"The earlier History is gone"** until you mount the folder, restore or
+  choose **Start over**. If a restore is interrupted, Admin, the main page and
+  History warn you and History waits instead of starting empty. Older Compose
+  files lack the `./backup-status` mount on Admin; copy it from the current
+  `docker-compose.yml` so Admin can see backup status.
+- **QuantaStor:** check the API chip after updating. Failed or damaged API
+  requests now show `partial` and mark affected bays `Unknown` instead of
+  `Empty`; History waits when a request leaves bays incomplete.
+- **Saved views and Storage Fabric:** disabled or hidden saved views no longer
+  take disks from shown views (a wrongly empty view will get its disks after the
+  update). Storage Fabric's healthy status chip now reads `STORAGE DATA LOADED`
+  instead of `STORAGE OK` and turns red for critical Topology checks.
+- **`.env` and Compose:** `APP_CACHE_TTL` and `APP_REFRESH_INTERVAL` are now
+  commented out in `.env.example`; delete them from your `.env` if you copied
+  the whole file earlier, to restore the 60-second appliance-answer cache and
+  Admin's Timing fields. Set `RELEASE_CHECK_ENABLED=false` in `.env` (not only
+  `config.yaml`) to stop update checks in History too. Take the updated Compose
+  file if you moved files with `PATH_*` or `APP_CONFIG_PATH` so backup jobs
+  include them.
+- **Backups and monitoring:** an unmounted `filesystem` backup target disk now
+  stops copies and degrades `/healthz` instead of writing to the app's own disk.
+  Missing or unreadable configured backup status files now report `degraded`
+  (`Backup status unavailable`, HTTP 200) on UI `/healthz` and expose
+  `truenas_jbod_ui_backup_status_available`.
+- **Admin API scripts:** restoring when Docker lists neither the main UI nor
+  History under the expected container names now requires `confirm_unpaused=true`.
+- **Going back to v0.24.8:** start the v0.24.8 image and restore the encrypted
+  FULL backup from before the update (v0.24.8 refuses backups created by
+  v0.24.9). Remove `esxi-packages` inside `ADMIN_HOST_PREP_TEMP_DIR` or v0.24.8
+  Admin refuses new ESXi package uploads. Finish any interrupted restore first,
+  or remove both `.truenas-jbod-ui-restore-interrupted` marker files if you
+  finish it under v0.24.8.
+
 For [v0.24.8](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.8.md):
 
-- **Debug bundles:** don't share them for now. A bundle can still contain real
-  serial numbers, disk IDs and device names, even if **Remove disk serial
-  numbers** is on. Bundles you have already shared can contain them, too.
-  v0.24.7 has the same fault. Wait until this is fixed.
+- **Debug bundles:** don't share them from v0.24.7 or v0.24.8. A bundle can
+  still contain real serial numbers, disk IDs and device names, even if **Remove
+  disk serial numbers** is on. Bundles you have already shared from those
+  versions can contain them, too. Fixed in v0.24.9.
 - **Bay numbers:** on TrueNAS CORE, SCALE without SES data, QuantaStor, ESXi and
   BMC-only systems, the Dell MD1280 and UniFi layouts now print the numbers on
   the chassis, one more than before (01 to 84 instead of 00 to 83). No disk

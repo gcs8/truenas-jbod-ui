@@ -59,11 +59,13 @@ curl http://your-docker-host:8080/healthz
 
 - `ok` (HTTP 200): nothing to act on.
 - `degraded` (HTTP 200): the TrueNAS API is unreachable or partial, SSH or BMC
-  collection failed, the history service is unavailable or degraded, or the UI
-  cannot update a file used for automatic host-key pinning. Strict checking
-  only needs read access to existing pins. An uptime monitor that only
-  checks the HTTP code stays green; alert on `status` if you want to hear about
-  these.
+  collection failed, the history service is unavailable or degraded, configured
+  backup status files are missing or unreadable (`Backup status unavailable`),
+  a backup or offsite target failed, an earlier History is missing, a restore
+  was interrupted, or the UI cannot update a file used for automatic host-key
+  pinning. Strict checking only needs read access to existing pins. An uptime
+  monitor that only checks the HTTP code stays green; alert on `status` if you
+  want to hear about these.
 - `down` (HTTP 503): a local fault the container cannot operate through: its
   data or logs folder is not writable, or the UI cannot read a configured
   known-hosts file or create a missing one. `curl -f` and uptime checks trip
@@ -259,6 +261,8 @@ Allowed `operation` values: `inspect`, `import`, or `unknown`. Allowed `outcome`
 
 The 7z create deadline is 600 seconds or the staged input divided by 512 KiB/s, whichever is longer, with no fixed upper limit. The only `operation` value is `create`. A process that does not serve `/metrics`, such as the scheduled backup job, logs the same values in its `Portable 7z create deadline` line instead.
 
+On the main UI, when backup status files are expected (`SCHEDULED_BACKUP_STATUS_FILE`, a nondefault `BACKUP_ARCHIVE_STATUS_FILE`, or `BACKUP_SCHEDULER_SOCKET`), `truenas_jbod_ui_backup_status_available` reports `1` while all expected status files are readable and `0` when one is missing, unreadable, or invalid. It is omitted when neither file is expected.
+
 Request IDs never become metric labels. Metric labels also omit paths, archive names, system identifiers, credentials, request content, and exception messages.
 
 ### TrueNAS middleware call metrics
@@ -359,7 +363,7 @@ rule_files:
   - /etc/prometheus/rules/truenas-jbod-ui-alerts-v1.yml
 ```
 
-Add `truenas_jbod_ui_monitor: required` only to services that must remain available. The Admin service normally stops when it is not needed, so do not label it `required` unless you intentionally keep it running.
+Add `truenas_jbod_ui_monitor: required` only to services that must remain available. The Admin service is optional and may be stopped or configured with `ADMIN_AUTO_STOP_SECONDS`, so label it `required` only if you intentionally keep it running.
 
 ```yaml
 scrape_configs:

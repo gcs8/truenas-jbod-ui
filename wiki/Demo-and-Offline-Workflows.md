@@ -52,7 +52,7 @@ See [[History and Snapshot Export|History-and-Snapshot-Export]].
 
 ## Create a debug bundle
 
-Use `Debug Bundle` in Admin to collect selected configuration, history, logs, and support files. Apply the scrub options that fit the recipient, then inspect the archive before sending it.
+Use `Debug Bundle` in Admin to collect selected configuration, history, logs, and support files. Apply the scrub options that fit the recipient, then inspect the archive before sending it. Bundles made by v0.24.7 or v0.24.8 can still contain real serial numbers and disk IDs even with scrubbing enabled; v0.24.9 fixes this, and `debug/README.txt` inside the bundle lists what a search cannot find.
 
 A debug bundle is not an HTML viewer and cannot be restored. See [[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]].
 
