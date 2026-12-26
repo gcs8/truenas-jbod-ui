@@ -223,6 +223,21 @@ class LostHistoryTests(unittest.TestCase):
         with self.subTest("one is back"), self.scheduler(1) as scheduler:
             self.assertEqual(scheduler._lost_history()["backup_at"], (self.start - timedelta(days=2)).isoformat())
 
+    def test_the_scheduler_notices_a_loss_between_two_backups(self) -> None:
+        self.history()
+        self.nights(-3, -2)
+        with self.scheduler() as scheduler:
+            scheduler.next_full_at = None
+            clock = [1000.0]
+            scheduler._monotonic = lambda: clock[0]
+            scheduler.tick()
+            self.assertEqual(backup_archive_problems(self.archive), [])
+            self.lose()
+            for seconds, said in ((30, False), (31, True)):
+                clock[0] += seconds
+                scheduler.tick()
+                self.assertEqual(GONE in " ".join(backup_archive_problems(self.archive)), said, seconds)
+
     def test_a_first_start_a_second_copy_a_new_server_and_a_purge_show_nothing(self) -> None:
         self.history(readings=0)
         self.nights(1, 2)
@@ -333,6 +348,11 @@ class LostHistoryTests(unittest.TestCase):
         self.lose("history.db", "history.db-wal", "history.db-shm")
         self.nights(1)  # with History off
         self.assert_said(True, date=datetime(2026, 1, 12, tzinfo=timezone.utc))
+        broken = self.own / "history-20260119T000000Z.sqlite3"  # newer, but cut short
+        broken.write_bytes(max(copies.values(), key=len)[:-4096])
+        os.utime(broken, (1768780800, 1768780800))
+        self.assert_said(True, date=datetime(2026, 1, 12, tzinfo=timezone.utc))
+        broken.unlink()
         store = self.history()
         for day in range(1, 9):
             store.create_backup(

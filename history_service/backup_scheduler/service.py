@@ -774,9 +774,9 @@ class BackupScheduler:
                 self._coalescer_prior_run = None
                 if restore:
                     self._write_status()
-        if self._published_loss and self._monotonic() - self._loss_checked >= LOST_HISTORY_CHECK_SECONDS:
+        if self._monotonic() - self._loss_checked >= LOST_HISTORY_CHECK_SECONDS:
             if self._lost_history() != self._published_loss:
-                self._write_status()  # Someone restored it or started over.
+                self._write_status()  # It was lost, or someone restored it or started over.
             self._loss_checked = self._monotonic()
         now = self._clock()
         if self.next_full_at is not None and now >= self.next_full_at:

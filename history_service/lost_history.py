@@ -198,8 +198,11 @@ def live_history(store: HistoryStore, *, own: bool = False) -> LiveHistory:
 
 def newest_own_copy(
     folder: str | Path | None, long_term: str | Path | None, stem: str, before: datetime | None = None
-) -> datetime | None:
-    """The date of the newest used copy that History made of itself, before ``before``."""
+) -> tuple[bool, datetime | None]:
+    """Whether History left a used copy of itself from before ``before``, and the date of the newest readable one.
+
+    A copy that cannot be read is still a sign of an earlier History, but never the one to put back.
+    """
     roots = [Path(folder)] if folder else []
     roots += [Path(long_term) / "weekly", Path(long_term) / "monthly"] if long_term else []
     copies = []
@@ -211,19 +214,19 @@ def newest_own_copy(
                     copies.append((datetime.fromtimestamp(metadata.st_mtime, tz=timezone.utc), path))
         except OSError:
             continue
+    found = False
     for at, path in sorted(copies, reverse=True):
         if before is None or at < before:
             try:
                 with _look(path) as connection:
-                    unused = never_used(connection)
+                    if not never_used(connection):  # History also copies a database that has no readings yet.
+                        return True, at
             except (OSError, sqlite3.Error):
-                unused = False
-            if not unused:  # History also copies a database that has no readings yet.
-                return at
-    return None
+                found = True
+    return found, None
 
 
-def _own_copies(settings: HistorySettings) -> Callable[[datetime | None], datetime | None]:
+def _own_copies(settings: HistorySettings) -> Callable[[datetime | None], tuple[bool, datetime | None]]:
     stem = Path(settings.sqlite_path).stem
     return lambda before: newest_own_copy(settings.backup_dir, settings.long_term_backup_dir, stem, before)
 
@@ -265,7 +268,7 @@ def recorded_backups(settings: HistorySettings) -> list[Backup]:
 
 def find_loss(
     store: HistoryStore, live: LiveHistory, backups: Iterable[Backup],
-    newest_copy: Callable[[datetime | None], datetime | None], *, leftovers: bool = False,
+    newest_copy: Callable[[datetime | None], tuple[bool, datetime | None]], *, leftovers: bool = False,
 ) -> dict[str, Any] | None:
     """What is left of a History that is gone, or None. The one rule for History, both backup jobs and Admin.
 
@@ -281,8 +284,8 @@ def find_loss(
         known = [backup for backup in known if is_another_history(live.started_at, [(backup.made, backup.began)])]
     if live.kind == "fine" and not known:
         return None
-    copy_at = newest_copy(parse_time(live.started_at))
-    if not (live.kind == "lost" or leftovers or copy_at or any(backup.ours for backup in known)):
+    has_copy, copy_at = newest_copy(parse_time(live.started_at))
+    if not (live.kind == "lost" or leftovers or has_copy or any(backup.ours for backup in known)):
         return None
     good = max((backup.made for backup in known if backup.state == GOOD), default=None)
     return {
