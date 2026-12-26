@@ -3,9 +3,10 @@
 
 CI has no Windows runner. What breaks the Windows run most often is a listed
 module, or one test in it, that reaches a module needing the POSIX-only
-`fcntl`. This runs every listed module on Linux, each in its own interpreter,
-where importing `fcntl` fails as it does on Windows. Child processes a test
-starts are not blocked, and nothing else about Windows is imitated.
+`fcntl` or the open flags `O_DIRECTORY` and `O_NOFOLLOW`. This runs every listed
+module on Linux, each in its own interpreter, where these are missing as they
+are on Windows. Child processes a test starts are not blocked, and nothing else
+about Windows is imitated.
 """
 
 from __future__ import annotations
@@ -25,8 +26,10 @@ if str(ROOT) not in sys.path:
 from scripts.dev_check import WINDOWS_PORTABLE_TEST_MODULES  # noqa: E402
 
 BOOTSTRAP = """
-import sys, unittest
+import os, sys, unittest
 sys.modules["fcntl"] = None
+for name in ("O_DIRECTORY", "O_NOFOLLOW"):
+    delattr(os, name)
 unittest.main(module=None, argv=["unittest", "-v", sys.argv[1]])
 """
 RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)

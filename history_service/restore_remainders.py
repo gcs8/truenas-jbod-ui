@@ -13,7 +13,8 @@ from history_service.segment_catalog import file_identity, hash_descriptor, prin
 
 PREFIX = ".segmented-restore-retired-"
 _RECLAIM = PREFIX + "reclaim."
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Windows has neither flag; the History store imports this module there too.
+_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _MANUAL = ("Keep the listed remainders and manually compare each with the restore records "
            "and a verified backup before removing anything.")
 
