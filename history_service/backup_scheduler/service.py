@@ -94,6 +94,7 @@ from history_service.backup_archive.transport import (
     transport_encrypted,
 )
 from history_service.lost_history import (
+    GONE,
     GOOD,
     UNCHECKED,
     Backup,
@@ -1035,15 +1036,14 @@ class BackupScheduler:
             return
 
     def _history_backups(self) -> list[Backup]:
-        return [
-            Backup(
-                record.created_at, meta.get("history_started_at"),
-                state=GOOD if record.verified and (
-                    record.location == LOCAL_LOCATION or self.policy.target(record.location)
-                ) else UNCHECKED,
-            )
-            for record, meta in self._fulls_with_history(checked=True)
-        ]
+        found = []
+        for record, meta in self._fulls_with_history(checked=True):
+            # A file that is gone or cut short is never named as the one to restore.
+            state = {"ok": GOOD, "missing": GONE}.get(self._artifact_state(record, meta), UNCHECKED)
+            if record.location != LOCAL_LOCATION and not self.policy.target(record.location):
+                state = UNCHECKED
+            found.append(Backup(record.created_at, meta.get("history_started_at"), state=state))
+        return found
 
     def _lost_history(self) -> dict[str, Any] | None:
         """What is left of a History that is gone, until someone decides."""

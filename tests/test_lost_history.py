@@ -199,6 +199,30 @@ class LostHistoryTests(unittest.TestCase):
                     self.assertIn("config_file", scheduler.run_now("config").contents)
                     self.assertIn("config_file", scheduler.catalog.list(backup_class="full")[-1].contents)
 
+    def test_only_a_backup_that_is_still_there_is_named(self) -> None:
+        """The catalogue remembers a checked FULL also after somebody moved or damaged its file."""
+        self.history()
+        self.nights(-3, -2)
+        local = self.archive.parents[1] / "local" / "full"
+        older, newest = sorted(path for path in local.glob("jbod-*") if path.suffix != ".json")
+        self.lose()
+        whole = newest.read_bytes()
+        for label, change in (
+            ("cut short", lambda: newest.write_bytes(whole[:-1])),
+            ("moved away", newest.unlink),
+        ):
+            with self.subTest(label), self.scheduler(1) as scheduler:
+                change()
+                loss = scheduler._lost_history()
+                self.assertEqual(loss["backup_at"], (self.start - timedelta(days=3)).isoformat())
+        older.unlink()
+        with self.subTest("none is left"), self.scheduler(1) as scheduler:
+            loss = scheduler._lost_history()
+            self.assertEqual((loss["backup_at"], loss["unchecked"]), (None, False))
+        newest.write_bytes(whole)
+        with self.subTest("one is back"), self.scheduler(1) as scheduler:
+            self.assertEqual(scheduler._lost_history()["backup_at"], (self.start - timedelta(days=2)).isoformat())
+
     def test_a_first_start_a_second_copy_a_new_server_and_a_purge_show_nothing(self) -> None:
         self.history(readings=0)
         self.nights(1, 2)
