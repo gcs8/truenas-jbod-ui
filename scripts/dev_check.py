@@ -311,6 +311,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_sas_fabric",
             "tests.test_restore_history_schema_gate",
             "tests.test_restore_hot_retirement",
+            "tests.test_restore_interrupted_notice",
             "tests.test_restore_refusal_cleanup",
             "tests.test_lost_history",
             "tests.test_scheduled_backup",

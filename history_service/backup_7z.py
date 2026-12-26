@@ -17,7 +17,6 @@ import os
 import select
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -37,7 +36,7 @@ def _build_7z_archive_to_path(
     *,
     passphrase: str | None = None,
 ) -> None:
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with backup_module.work_folders.work_folder(backup_module.work_folders.CHECK_PREFIX) as temp_dir:
         staging_dir = Path(temp_dir) / "bundle"
         staging_dir.mkdir(parents=True, exist_ok=True)
         (staging_dir / "manifest.json").write_bytes(manifest_bytes)
@@ -104,7 +103,7 @@ def _read_7z_archive(
     workspace: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, ExtractedMember], ArchivePackaging, dict[str, Any]]:
     temp_root = (
-        Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-7z-import-"))
+        Path(backup_module.work_folders.make(prefix="truenas-jbod-ui-7z-import-"))
         if workspace is None
         else workspace
     )

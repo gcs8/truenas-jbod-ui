@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -207,6 +208,7 @@ class BundleRestoreSchemaGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = Path(tempfile.mkdtemp(prefix="restore-schema-gate-"))
         self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+        self.enterContext(mock.patch.dict(os.environ, APP_CONFIG_PATH=str(self.temp_dir / "config.yaml")))
         self.state_root = self.temp_dir / "state"
         self.state_root.mkdir()
         self.history_path = self.state_root / "history.sqlite3"

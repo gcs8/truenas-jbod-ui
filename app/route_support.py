@@ -190,6 +190,7 @@ async def mapped_exception_handler(
             and getattr(request.scope.get("route"), "name", None) in {"index", "sas_fabric_view"}):
         return templates.TemplateResponse(request, "inventory_unavailable.html", {
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
+            "restore_notice": getattr(request.state, "restore_notice", None),
         }, status_code=spec.status_code, headers=spec.headers_for(exc))
     payload: dict[str, object] = {}
     if isinstance(exc, InventoryDiscoveryUnavailable):

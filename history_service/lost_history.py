@@ -309,6 +309,11 @@ def can_start_over(loss: Mapping[str, Any] | None) -> bool:
 
 def known_loss(store: HistoryStore, settings: HistorySettings, *, own: bool = False) -> dict[str, Any] | None:
     """The rule, with what the status files and folders of this service show."""
+    from history_service import restore_marker
+
+    folders = (store.file_path.parent,) if own else (restore_marker.config_folder(), store.file_path.parent)
+    if restore_marker.has_marker(*folders):
+        return None
     live = live_history(store, own=own)
     if own and live.kind == "unknown":
         return None  # History reports that itself.
@@ -364,6 +369,11 @@ def record_start(store: HistoryStore, settings: HistorySettings, before: Before)
 
 
 def open_and_note_start(settings: HistorySettings, build: Callable[[HistorySettings], HistoryStore]) -> HistoryStore:
+    from history_service import restore_marker
+    from history_service.startup import HistoryStartupError
+
+    if interrupted := restore_marker.notice("history", Path(settings.sqlite_path).parent):
+        raise HistoryStartupError(interrupted)
     before = look_before_start(settings)
     store = build(settings)
     record_start(store, settings, before)
@@ -389,8 +399,14 @@ def segments_missing(store: HistoryStore) -> str | None:
 
 
 def _require_start_over_possible(store: HistoryStore) -> None:
+    from history_service import restore_marker
     from history_service.startup import HistoryStartupError
 
+    folders = (restore_marker.config_folder(), store.file_path.parent)
+    if interrupted := restore_marker.notice("admin", *folders):
+        raise StartOverRefused(interrupted)
+    if restore_marker.has_marker(*folders):
+        raise StartOverRefused(str(restore_marker.RestoreRunning()))
     live = live_history(store)
     if store.read_collection_pause()[0]:
         raise StartOverRefused("History is paused because its database was damaged. Restore a backup with History.")

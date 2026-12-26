@@ -8,7 +8,6 @@ import os
 import secrets
 import sqlite3
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +58,7 @@ from admin_service.route_support import (
     quantastor_request_node_host_map,
     reload_app_settings,
     resolve_saved_secondary_secret,
+    restore_marker_present,
     run_file_export_worker,
     serialize_live_enclosures,
     serialize_profiles,
@@ -133,7 +133,7 @@ from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService, ne
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
-from history_service import backup_capacity
+from history_service import backup_capacity, work_folders
 from history_service.startup import HistoryStartupError
 
 
@@ -1629,9 +1629,13 @@ def build_router(admin_settings: Any) -> APIRouter:
                 payload = {**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."}
         # The scheduler knows its backups. Without it, the status files and the database still show a lost History (#2059).
         payload = dict(payload)
-        loss = payload.pop("lost_history", None) or await asyncio.to_thread(
-            known_loss, get_history_store(), get_history_settings()
-        )
+        scheduler_loss = payload.pop("lost_history", None)
+        if await asyncio.to_thread(restore_marker_present):
+            loss = None
+        else:
+            loss = scheduler_loss or await asyncio.to_thread(
+                known_loss, get_history_store(), get_history_settings()
+            )
         problems = [*(payload.get("problems") or []), *([describe(loss)] if loss is not None else [])]
         return JSONResponse({**payload, "problems": problems, "can_start_over": can_start_over(loss)})
 
@@ -1772,7 +1776,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             )
             client = get_backup_scheduler_client()
             try:
-                workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-admin-catalog-"))
+                workspace = work_folders.make("truenas-jbod-ui-admin-catalog-")
             except OSError as exc:
                 if _is_storage_capacity_error(exc):
                     raise HTTPException(

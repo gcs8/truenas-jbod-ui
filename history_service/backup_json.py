@@ -13,10 +13,11 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+
+from history_service import work_folders
 
 JSON_STREAM_CHUNK_CHARS = 64 * 1024
 MAX_JSON_KEY_CHARS = 64 * 1024
@@ -63,7 +64,7 @@ class _DiskBackedDuplicateKeyTracker:
 
     def __enter__(self) -> "_DiskBackedDuplicateKeyTracker":
         try:
-            self.root = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-json-keys-"))
+            self.root = work_folders.make("truenas-jbod-ui-json-keys-")
             self.root.chmod(0o700)
             database_path = self.root / "keys.sqlite3"
             descriptor = os.open(

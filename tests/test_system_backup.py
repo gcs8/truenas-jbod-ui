@@ -106,6 +106,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         self.log_path = self.temp_dir / "app.log"
         self.history_db_path = self.temp_dir / "history.db"
         self.history_backup_dir = self.temp_dir / "history-backups"
+        self.enterContext(patch.dict(os.environ, APP_CONFIG_PATH=str(self.config_path)))
         self.ssh_dir = self.temp_dir / "ssh"
         self.tls_dir = self.temp_dir / "tls"
         self.known_hosts_path = self.temp_dir / "known_hosts"
@@ -6633,16 +6634,14 @@ sys.stdout.flush()
         try:
             with (
                 patch(
-                    "history_service.system_backup.tempfile.mkdtemp",
-                    return_value=str(workspace),
+                    "history_service.system_backup.work_folders.make",
+                    return_value=workspace,
                 ) as allocate_workspace,
                 self.assertRaisesRegex(ValueError, "ZIP archive"),
             ):
                 self.backup_service.import_bundle_from_file(archive_path)
 
-            allocate_workspace.assert_called_once_with(
-                prefix="truenas-jbod-ui-file-import-"
-            )
+            allocate_workspace.assert_called_once_with("truenas-jbod-ui-file-import-")
             self.assertFalse(workspace.exists())
             self.assertTrue(unrelated_workspace.exists())
         finally:

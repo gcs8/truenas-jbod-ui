@@ -67,7 +67,7 @@ from app.services.system_setup import (
     setup_requirements_for_platform,
 )
 from app.services.parsers import normalize_text
-from history_service import backup_capacity
+from history_service import backup_capacity, restore_marker, work_folders
 from history_service.config import get_history_settings
 from history_service.store import HistoryStore
 from history_service.system_backup import (
@@ -451,11 +451,10 @@ async def _run_retained_staging_io(
 
 
 def _open_private_upload_file(workspace_parent: Path | None, workspace_prefix: str) -> tuple[Path, int]:
-    workspace = Path(
-        tempfile.mkdtemp(
-            prefix=workspace_prefix,
-            dir=str(workspace_parent) if workspace_parent is not None else None,
-        )
+    workspace = (
+        work_folders.make(workspace_prefix)
+        if workspace_parent is None
+        else Path(tempfile.mkdtemp(prefix=workspace_prefix, dir=str(workspace_parent)))
     )
     archive_path = workspace / "bundle.archive"
     try:
@@ -640,6 +639,28 @@ def validate_admin_public_origin(admin_settings: AdminSettings) -> None:
         )
 
 
+def interrupted_restore_notice() -> str | None:
+    return restore_marker.notice("admin", *_restore_marker_folders())
+
+
+def restore_marker_present() -> bool:
+    return restore_marker.has_marker(*_restore_marker_folders())
+
+
+def _restore_marker_folders() -> tuple[Path, Path]:
+    return restore_marker.config_folder(), restore_marker.history_paths()[0].parent
+
+
+def clean_up_after_killed_jobs() -> None:
+    """At start-up: name an interrupted restore, and remove work folders nobody uses (#1967)."""
+    try:
+        if line := interrupted_restore_notice():
+            logger.error("%s", line)
+        restore_marker.remove_abandoned_work_folders(*_restore_marker_folders())
+    except Exception as exc:
+        logger.warning("Clean-up after killed backups and restores failed: %s", exc)
+
+
 def build_combined_shelf_history_warnings(history_settings: Any) -> list[dict[str, str]]:
     """History scopes still filed under a split combined shelf id (#1006).
 
@@ -698,6 +719,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "profiles": serialize_profiles(settings),
         "layout_slot_number_base": settings.layout.slot_number_base,
         "configuration_warnings": [
+            *({"code": "restore_interrupted", "message": line} for line in [interrupted_restore_notice()] if line),
             *build_unknown_config_key_warnings(settings),
             *build_profile_reference_warnings(settings),
             *combined_shelf_warnings,

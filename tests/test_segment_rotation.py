@@ -42,6 +42,10 @@ def _short_checkpoint_busy_wait():
 
 
 class LaterGenerationRotationRedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, APP_CONFIG_PATH=f"{config}/config.yaml"))
+
     @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "requires Linux descriptor accounting")
     def test_row_counts_close_connections_on_repeated_success_and_error_without_gc(self) -> None:
         rotation = self._rotation_module()

@@ -18,6 +18,7 @@ from admin_service.route_support import (
     _request_origin_allowed,
     _shutdown_after_ttl,
     admin_error_response,
+    clean_up_after_killed_jobs,
     cross_origin_rejection_detail,
     get_esxi_host_prep_service,
     get_release_status_service,
@@ -64,6 +65,7 @@ def create_app() -> FastAPI:
     async def lifespan(_: FastAPI):
         shutdown_task: asyncio.Task[None] | None = None
         release_task: asyncio.Task[None] | None = None
+        await asyncio.to_thread(clean_up_after_killed_jobs)
         try:
             cleanup_summary = await asyncio.to_thread(
                 get_esxi_host_prep_service().prune_stale_packages

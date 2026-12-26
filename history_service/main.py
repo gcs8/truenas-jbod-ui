@@ -55,6 +55,7 @@ from history_service.operation_bounds import (
     count_history_rows,
     normalize_since_utc,
 )
+from history_service import restore_marker
 from history_service.refresh_auth import (
     ManualRefreshAdmission,
     authorize_refresh_request,
@@ -107,7 +108,7 @@ SEGMENT_CATALOG_UNREADABLE_REASON = (
 
 def _configured_history_directory() -> Path:
     """Where history lives, resolved for the operator line without creating it."""
-    configured = os.getenv("HISTORY_SQLITE_PATH")
+    configured = (os.getenv("HISTORY_SQLITE_PATH") or "").strip()
     if configured:
         return Path(configured).parent
     return Path(HistorySettings().sqlite_path).parent
@@ -553,6 +554,23 @@ app = FastAPI(title=settings.app_name, version=__version__, lifespan=lifespan)
 install_error_replies(app)
 
 
+def interrupted_restore_reason() -> str | None:
+    """What to do about an interrupted restore, also one since this process started (#1967)."""
+    same = str(startup_failure_reason).startswith(restore_marker.SUMMARY)
+    if interrupted := restore_marker.notice("history", _configured_history_directory()):
+        return interrupted if same or not startup_failure_reason else f"{interrupted} {startup_failure_reason}"
+    if same:
+        return restore_marker.REPAIRED
+    return None
+
+
+@app.exception_handler(HistoryStartupError)
+async def history_storage_stopped(request: Request, exc: HistoryStartupError) -> Response:
+    if request.url.path == "/":
+        return HTMLResponse(restore_marker.page(exc.reason), status_code=503)
+    return error_reply(exc.reason, 503)
+
+
 @app.exception_handler(HistoryStorageUnavailableError)
 @app.exception_handler(sqlite3.Error)
 async def history_storage_unavailable(request: Request, exc: Exception) -> JSONResponse:
@@ -567,6 +585,8 @@ install_metrics(app, service_name="enclosure-history", version=__version__)
 async def _refuse_while_storage_is_unavailable(request: Request, call_next):
     """Answer 503 everywhere but the probes while the store could not open."""
     if store is None and request.url.path not in {"/healthz", "/livez", "/metrics"}:
+        if reason := await asyncio.to_thread(interrupted_restore_reason):
+            return await history_storage_stopped(request, HistoryStartupError(reason))
         return error_reply(HISTORY_UNAVAILABLE_DETAIL, 503)
     return await call_next(request)
 
@@ -684,12 +704,13 @@ async def healthz() -> JSONResponse:
     ``down`` answers HTTP 503 for startup failure or persistent storage
     contention beyond the configured readiness grace period.
     """
-    if startup_failure_reason is not None or collector is None or store is None:
+    stopped_reason = await asyncio.to_thread(interrupted_restore_reason) or startup_failure_reason
+    if stopped_reason is not None or collector is None or store is None:
         return JSONResponse(
             {
                 "status": "down",
                 "detail": HISTORY_UNAVAILABLE_DETAIL,
-                "reason": startup_failure_reason,
+                "reason": stopped_reason,
             },
             status_code=503,
         )

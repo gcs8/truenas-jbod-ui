@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 from app.config_errors import ConfigurationError
 from app.env_values import env_log_level
@@ -9,6 +10,7 @@ from app.logging_config import configure_service_logging
 from history_service.backup_archive.errors import describe_error
 from history_service.config import HistorySettings, get_history_settings, load_scheduled_backup_settings
 from history_service.lost_history import describe, known_loss
+from history_service.restore_marker import config_folder, remove_abandoned_work_folders
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
@@ -46,6 +48,7 @@ def main() -> int:
         assert settings.passphrase_file is not None
         assert settings.app_gid is not None
         history_settings = get_history_settings()
+        remove_abandoned_work_folders(config_folder(), Path(history_settings.sqlite_path).parent)
         store = HistoryStore(
             history_settings.sqlite_path,
             recover_unreadable_database=False,

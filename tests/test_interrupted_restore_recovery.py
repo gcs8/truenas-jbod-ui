@@ -72,6 +72,8 @@ RECOVERY_COMMAND = REPOSITORY / "scripts" / "rotate_segmented_history.py"
 INCOMPLETE_STATE = "configuration-recovery-incomplete"
 INCOMPLETE_EXIT = 3
 BOUNDED_SECONDS = 15.0
+# The restore first leaves its two notes, one per folder (#1967).
+MARKER_RENAMES = 2
 
 
 def _tree_snapshot(root: Path) -> dict[str, tuple[str, str | None]]:
@@ -817,7 +819,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                             size = os.fstat(fd).st_size
                             assert size > 1
                             os.ftruncate(fd, 0 if event == "empty-write" else size // 2)
-                        kind = ("folder" if folder else "journal" if path == activation_pending_path(target.hot)
+                        kind = ("folder" if folder else "journal" if activation_pending_path(target.hot).name in path.name
                                 else "seal" if "import-seal" in path.name else "stage")
                         observed.write_text(kind)
                         os._exit(CRASH_EXIT)
@@ -973,6 +975,12 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                 break
             self.assertEqual(exit_code, CRASH_EXIT, f"rename {crash_after}")
             with self.subTest(crash_after_rename=crash_after):
+                if not activation_pending_path(target.hot).exists() and crash_after <= MARKER_RENAMES:
+                    # Only the notes that say a restore was interrupted exist
+                    # yet (#1967), so nothing was replaced.
+                    self.assertEqual(self._config_generation(target), "prior")
+                    self.assertEqual(self._history_generation(target), "prior")
+                    continue
                 if not activation_pending_path(target.hot).exists():
                     # The journal was already retired, so both sides hold the
                     # committed generation. Records still left in the folders

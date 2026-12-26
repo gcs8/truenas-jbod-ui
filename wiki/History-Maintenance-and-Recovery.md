@@ -240,6 +240,8 @@ need nothing more from the old files.
 If such a restore is interrupted, a `.pending` file stays next to the database
 and History does not start. Restore the backup again in Admin. That works in
 this state, keeps and lists the earlier files, and removes the `.pending` file.
+See "If a restore is interrupted" in
+[[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]].
 Do not delete it by hand: History could then start with an empty database.
 
 To recover, restore a full backup that includes History on the admin

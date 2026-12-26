@@ -928,11 +928,16 @@ an installation that kept an older Compose file with no role entries. Add
 `--apply` only after reviewing the reported state. A history-only restore keeps
 the version 1 journal and the history-container command unchanged; only a
 recovery run through the admin service also checks the configuration folders.
+Use the admin service also for a history-only restore that Admin or the main
+page still calls interrupted: only it can remove the note next to `config.yaml`
+(#1967).
 
 Clean up restore records left after an interrupted restore. A crash after the
 restore, or its recovery, removed the journal and before it removed the folder
 records leaves configuration and history in one generation and the records in
-place. Recovery then reports `configuration-recovery-incomplete` on every run
+place. Restoring the same backup again in Admin settles this case, and Admin says
+so while its note is there. Without the note, or to avoid another restore, use
+the steps below. Recovery then reports `configuration-recovery-incomplete` on every run
 and changes nothing, because without the journal it cannot tell these records
 from ones an edited journal left behind. To settle that case by hand:
 
@@ -983,8 +988,9 @@ Lines starting `leftover` name a staging or prior copy beside a listed file
 (`.<name>.restore-<transaction>` or `.<name>.previous-<transaction>`); a crash
 just before a record listed such a copy can leave one, and a crash during a
 record update can leave an unreadable `<record>.next-<transaction>`. Neither is
-live configuration and recovery leaves both for review; remove them by hand
-after step 6.
+live configuration. A recovery that runs through the admin service removes the
+ones the interrupted-restore note there belongs to (#1967); remove any others by
+hand after step 6.
 
 ```python
 # check-restore-records: list the restore records left in the configuration

@@ -100,10 +100,43 @@ Admin pause its own parts before a restore.
   that keeps the earlier files; the Backups page hides the path, so look in the
   Admin log there. Copy the folder before you recreate the container. If a
   restore fails for another reason and can't be undone, the Admin log names the
-  folder too.
+  folder too. From then on it counts as an interrupted restore, see below.
 
 Check the backup again before you retry. After a refused restore the page reads
 the container state again and offers what works now.
+
+**If a restore is interrupted** (a power cut, or Admin is killed), settings and
+history can be a mix of old and new. Admin, the main page and History then say
+so, name the earlier files that were kept, and say what to do. History stays
+closed, so nothing is added to the mix. It ends when you follow the advice:
+
+- Usually: restore the same backup again in Admin. Another backup works too if
+  it contains at least the same parts. Admin then removes the kept files.
+- With segmented History, if the restore had already begun to replace files: run
+  the command that Admin shows on the server. Admin can't do this step yet. The
+  command finishes the restore or puts the earlier state back, and says which.
+  If the message then asks for the same backup again, restore it.
+
+A History that is already open answers nothing until then, and opens again by
+itself. One that was started meanwhile says when it needs a restart.
+
+**One restore at a time.** If two Admin containers share the same folders, the
+second one refuses and asks you to wait. This needs file locks. On a share
+without them the second restore is not refused, and a running restore is
+reported as interrupted until it ends.
+
+**A file that is mounted on its own,** such as only `config.yaml`, can't be
+replaced. The restore then stops and nothing changes. Mount its folder instead.
+
+The note is a file named `.truenas-jbod-ui-restore-interrupted`, next to
+`config.yaml` and next to the History database. Delete both only if you have put
+the files right yourself, or finished the restore with an app version up to
+0.24.7, which doesn't know the note.
+
+Admin and the backup services also remove, when they start, the unencrypted work
+folders that a killed backup or restore left in their temporary folder. Folders
+in use, and the one an interrupted restore still needs, stay. A folder left by
+version 0.24.7 or older goes once it is a day old.
 
 ### Which backups this deployment accepts
 

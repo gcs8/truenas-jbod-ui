@@ -62,7 +62,7 @@
   </header>
 
   {% if system_notice %}
-  <p class="status-text" id="system-notice" role="status" data-tone="info">{{ system_notice }}</p>
+  <p class="status-text" id="system-notice" role="status" data-tone="{{ system_notice_tone }}">{{ system_notice }}</p>
   {% endif %}
 
   {% if snapshot_mode %}

@@ -95,7 +95,10 @@ def backup_archive_problems(path: str | Path | None = None) -> list[str]:
         problems.append(f"Backup grooming stopped: {_short(grooming.get('detail'))}")
     lost = payload.get("lost_history")
     if isinstance(lost, dict):
-        from history_service.lost_history import describe
+        from history_service import restore_marker
 
-        problems.append(describe(lost))
+        if not restore_marker.has_marker(restore_marker.config_folder()):
+            from history_service.lost_history import describe
+
+            problems.append(describe(lost))
     return problems

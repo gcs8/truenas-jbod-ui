@@ -1050,8 +1050,18 @@ class BackupScheduler:
         store = getattr(self.backup_service, "store", None)
         if store is None:
             return None
+        from history_service import restore_marker
+
         paths = self.paths
         try:
+            file_path = getattr(store, "file_path", None)
+            folders = (
+                (restore_marker.config_folder(), Path(file_path).parent)
+                if isinstance(file_path, (str, os.PathLike))
+                else (restore_marker.config_folder(),)
+            )
+            if restore_marker.has_marker(*folders):
+                return None
             live = live_history(store)
             if live.kind == "unknown":
                 return self._published_loss  # Not being able to look settles nothing.

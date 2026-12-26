@@ -31,6 +31,8 @@ class SimulatedRestoreCrash(BaseException):
 
 class SegmentedRestoreRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, APP_CONFIG_PATH=f"{config}/config.yaml"))
         self._import_roots_before = set(
             Path(tempfile.gettempdir()).glob("truenas-jbod-ui-import-*")
         )
