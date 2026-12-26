@@ -53,7 +53,43 @@ REPAIRED = "The interrupted restore is repaired. Restart History."
 MAX_BYTES = 1024 * 1024
 MAX_LISTED_FILES = 12
 _ID = re.compile(r"[0-9a-f]{32}")
+_MOUNTINFO = Path("/proc/self/mountinfo")
+_OCTAL = re.compile(r"\\([0-7]{3})")
 _held: dict[Path, int] = {}
+
+
+def _mount_points() -> tuple[Path, ...] | None:
+    try:
+        text = _MOUNTINFO.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+    return tuple(
+        Path(os.path.normpath(_OCTAL.sub(lambda m: chr(int(m.group(1), 8)), fields[4])))
+        for line in text.splitlines() if len(fields := line.split(" ")) > 4
+    )
+
+
+def _mounted_path(target: Path, mounts: Sequence[Path], *, directory: bool = True) -> Path | None:
+    candidates = tuple(dict.fromkeys((Path(os.path.abspath(target)), Path(os.path.realpath(target)))))
+    matches = [m for m in mounts if any(m == p or (directory and m.is_relative_to(p)) for p in candidates)]
+    if not matches:
+        return None
+    nearest = min(matches, key=lambda p: len(p.parts))
+    return candidates[0] if nearest in candidates else nearest
+
+
+def require_replaceable_targets(targets: Iterable[tuple[Path, str, str]], *, folders: Iterable[Path]) -> None:
+    """Refuse targets that are mount points before anything pauses or writes a marker (#2107)."""
+    if not (mounts := _mount_points()):
+        return
+    for target, kind, label in targets:
+        if (mounted := _mounted_path(target, mounts, directory=kind == "directory")) is None:
+            continue
+        folder = Path(os.path.abspath(target)).parent
+        interrupted = any(read(place) is not None for place in folders)
+        advice = f"Mount its parent folder ({folder}) instead" if kind == "directory" and mounted == Path(os.path.abspath(target)) else f"Mount its folder ({folder}) instead of the single file"
+        next_step = "then restore the same backup again" if interrupted else f"or restore a backup without {label}"
+        raise ValueError(f"{mounted} is mounted on its own and can't be replaced. {advice}, {next_step}. Nothing was changed.")
 
 
 class RestoreRunning(ValueError):
@@ -216,6 +252,12 @@ def describe(
         steps = "Open Admin and follow the steps it shows."  # Only Admin sees History's journal.
     else:
         steps = "Restore the same backup again." if role == "admin" else "Open Admin and restore the same backup again."
+        if attempts and (mounts := _mount_points()):
+            for target in (path for attempt in attempts for path in attempt.targets):
+                if (mounted := _mounted_path(target, mounts)) is not None:
+                    action = "restore the same backup again" if role == "admin" else "open Admin and restore the same backup again"
+                    steps = f"{mounted} is mounted on its own and can't be replaced. Mount {Path(os.path.abspath(target)).parent} instead, then {action}."
+                    break
         with suppress(OSError):
             steps = (recovery_steps(history, segments) if history else None) or steps
     when = f" ({attempts[0].started_at})" if attempts else ""
@@ -513,6 +555,7 @@ class RestoreMarker:
             self.interrupted = bool(found)
             self.earlier = max(found, key=len, default=())
             self._require_repairable()
+            self._require_writable(can_write=bool(self._claims))
         except BaseException:
             self.__exit__()
             raise
@@ -539,24 +582,36 @@ class RestoreMarker:
             if (held := _held.pop(folder / NAME, None)) is not None:
                 os.close(held)
 
+    def _require_writable(self, *, can_write: bool, warn: bool = True) -> None:
+        for folder, error in self._unusable.items():
+            if warn:
+                logger.warning("Could not save the restore marker in %s: %s", folder, error)
+            if not can_write or any(target.is_relative_to(folder) for target in self.targets):
+                raise ValueError(
+                    f"Admin can't write to {folder} ({error.strerror}), so an interrupted restore would go unnoticed. "
+                    "Check the folder's owner and free space. Nothing was changed."
+                ) from error
+
     def write(self, work_folder: Path) -> None:
         """Before the first change. Refuses the restore if no marker can be left where it is needed."""
+        self._require_writable(can_write=bool(self._claims), warn=False)
         started_at = f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}"
         attempt = Attempt(self.id, started_at, work_folder, self.groups, self.targets, self.history, self.segments)
         written = False
+        failed = False
         for folder in list(self._claims):
             try:
                 self._put(folder, (*self.earlier, attempt))
                 written = True
             except OSError as error:
                 self._unusable[folder] = error
-        for folder, error in self._unusable.items():
-            logger.warning("Could not save the restore marker in %s: %s", folder, error)
-            if not written or any(target.is_relative_to(folder) for target in self.targets):
-                raise ValueError(
-                    f"Admin can't write to {folder} ({error.strerror}), so an interrupted restore would go unnoticed. "
-                    "Check the folder's owner and free space. Nothing was changed."
-                ) from error
+                failed = True
+        if failed or not written:
+            try:
+                self._require_writable(can_write=written)
+            except ValueError:
+                self.undone()
+                raise
         # Without a journal these only stand in the way of the next recovery. A damaged marker has no ID.
         for key in [earlier.id for earlier in self.earlier] or (["-import-seal-"] if self.interrupted else []):
             _remove_named({target.parent for target in self.targets}, key, ("-import-seal-",))

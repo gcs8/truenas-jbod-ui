@@ -397,9 +397,16 @@ def _history_read_busy_response() -> JSONResponse:
 def read_collector_status(**options: bool) -> dict[str, object]:
     """The collector's status, and what to do if this database replaced a lost one (#2059)."""
     status = collector.status(**options)
-    if isinstance(status, dict) and status.get("history_recovery_required"):
-        loss = lost_history.known_loss(store, settings, own=True)
-        return status | {"history_lost_notice": lost_history.describe(loss) if loss is not None else None}
+    if (
+        isinstance(status, dict)
+        and status.get("history_recovery_required") is not None
+        and isinstance(getattr(store, "file_path", None), (str, os.PathLike))
+    ):
+        loss = lost_history.known_loss(store, settings, own=True, probe=bool(options.get("probe")))
+        if loss is not None:
+            return status | {"history_recovery_required": True, "history_lost_notice": lost_history.describe(loss)}
+        if status.get("history_recovery_required"):
+            return status | {"history_lost_notice": None}
     return status
 
 

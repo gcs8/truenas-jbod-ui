@@ -174,7 +174,8 @@ class Crawler {
       if (owner?.retiring && !owner.timedOut && owner.record.page === "history" && failure === "net::ERR_ABORTED"
           && request.method() === "GET" && request.resourceType() === "fetch" && !request.redirectedFrom?.()) {
         const url = new URL(request.url());
-        if (this.guard.serviceFor(url) === "history" && url.href === `${url.origin}/healthz`) return;
+        if (this.guard.serviceFor(url) === "history"
+            && ["/healthz", "/api/history/overview"].some((poll) => url.href === `${url.origin}${poll}`)) return;
       }
       const retirementAbort = owner?.retiring && owner.timedOut?.has(request) && /ERR_ABORTED/.test(failure);
       this.documentFinding(owner, "request-failed", "error", `${requestName(request)} ${failure}`,

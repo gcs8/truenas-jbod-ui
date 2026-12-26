@@ -304,7 +304,7 @@ from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
     INVENTORY_DEADLINE_MULTIPLIER,
     LocalServiceError,
-    TrueNASAPIBusyError,  # noqa: F401
+    TrueNASAPIBusyError,
     TrueNASAPIError,
     TrueNASRawData,
     TrueNASWebsocketClient,
@@ -7609,9 +7609,8 @@ class InventoryService(
 
         if api_summary is not None:
             transport, groups = self._smart_enrichment_plan(api_summary, slot_view, candidates)
-            if api_candidate and "smartctl-text" in groups and not (
-                core_payloads is not None and core_payloads[1] is _CORE_TEXT_ENRICHMENT_TIMED_OUT
-            ):
+            text_missed = core_payloads is not None and core_payloads[1] is _CORE_TEXT_ENRICHMENT_TIMED_OUT
+            if api_candidate and "smartctl-text" in groups and not text_missed:
                 try:
                     with perf_stage("smart.api.fetch_text_enrichment", candidate=api_candidate):
                         if core_payloads is not None and core_payloads[1] is not None:
@@ -7620,6 +7619,7 @@ class InventoryService(
                             enrichment_payload = await self._fetch_disk_smartctl_bounded(api_candidate, ["-x"])
                 except TrueNASAPIError as exc:
                     # The JSON summary stands; only its enrichment is missing.
+                    text_missed = True
                     self._smart_failed_bays.add(cache_key[:4])
                     log_failure(logger, "SMART API enrichment", exc, identifiers={"system": self.system.id})
                 else:
@@ -7640,6 +7640,10 @@ class InventoryService(
                     )
                 elif not api_summary.available:
                     api_summary.unavailable_reason = smart_failure_reason(ssh_error)
+            if text_missed and persisted is not None and persisted.available:
+                api_summary = self._merge_missing_smart_fields(
+                    api_summary, persisted.model_copy(update={"unread_fields": [], "message": None}),
+                )
             if api_summary.transport_protocol is None and transport != "unknown":
                 api_summary.transport_protocol = transport
 
@@ -7778,23 +7782,24 @@ class InventoryService(
                                         [candidates[0] for _slot, candidates, _future in text_selected],
                                         ["-x"], max_concurrency=permits, return_exceptions=True,
                                     )
+                                except TrueNASAPIBusyError as exc:
+                                    log_failure(logger, "SMART API enrichment", exc, identifiers={"system": self.system.id})
+                                    for item in text_selected:
+                                        self._smart_failed_bays.add(self._smart_cache_key(item[0])[:4])
+                                        payloads[item[2]] = (payloads[item[2]][0], _CORE_TEXT_ENRICHMENT_TIMED_OUT)
                                 except SMART_BATCH_TRANSPORT_ERRORS:
                                     pass
                                 else:
                                     for item, text in zip(text_selected, text_payloads):
                                         if isinstance(text, BaseException):
                                             self._smart_failed_bays.add(self._smart_cache_key(item[0])[:4])
-                                            if isinstance(text, TimeoutError):
-                                                timeout = self._smart_call_timeout_seconds()
-                                                log_failure(
-                                                    logger, "SMART API enrichment",
-                                                    LocalServiceError(
-                                                        f"SMART lookup for {_public_device_path(item[1][0])} timed out "
-                                                        f"after {timeout:g}s; the disk did not answer.",
-                                                        category="timeout", method="disk.smartctl",
-                                                    ),
-                                                    identifiers={"system": self.system.id},
+                                            if isinstance(text, (TimeoutError, TrueNASAPIBusyError)):
+                                                logged = text if isinstance(text, TrueNASAPIBusyError) else LocalServiceError(
+                                                    f"SMART lookup for {_public_device_path(item[1][0])} timed out "
+                                                    f"after {self._smart_call_timeout_seconds():g}s; the disk did not answer.",
+                                                    category="timeout", method="disk.smartctl",
                                                 )
+                                                log_failure(logger, "SMART API enrichment", logged, identifiers={"system": self.system.id})
                                                 payloads[item[2]] = (payloads[item[2]][0], _CORE_TEXT_ENRICHMENT_TIMED_OUT)
                                             # The JSON half of this slot stands;
                                             # only its enrichment is missing.
@@ -13869,7 +13874,7 @@ class InventoryService(
         if _profile_is_manual_only(frame.selected_profile):
             return DriveListCheck([], {}, None)  # Its bays take no disk from any list (#1068).
         views = [view for view in resolve_system_storage_views(
-            self.system, self.profile_registry, inferred_profile_id=frame.selected_profile.id) if view.enabled]
+            self.system, self.profile_registry, inferred_profile_id=frame.selected_profile.id) if storage_view_is_shown(view)]
         return DriveListCheck(
             disks, *args, **kwargs, views=views,
             shown_in_view=lambda disk: any(

@@ -32,6 +32,7 @@ from unittest.mock import Mock, patch
 
 from app.config import Settings
 from history_service import restore_marker, work_folders
+from history_service import store as store_module
 from history_service.config import HistorySettings, get_history_settings
 from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
 from history_service.segment_catalog import activation_pending_path
@@ -876,6 +877,472 @@ class KilledRestoreTests(unittest.TestCase):
         page = response.body.decode()
         self.assertIn("A restore was interrupted", page)
         self.assertRegex(page, r"\.config\.yaml\.previous-[0-9a-f]{32}")
+
+    def test_pre_change_refusals_keep_the_inspection_receipt(self) -> None:
+        from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from admin_service.services.maintenance import AdminMaintenanceService
+        from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
+
+        runtime = SimpleNamespace(require_restore_quiescence=lambda *_args, **_kwargs: None)
+
+        def run_with_receipt(
+            service: AdminMaintenanceService, receipts: BackupInspectionReceiptStore, archive: Path, receipt: str
+        ) -> dict[str, Any]:
+            admission = receipts.begin_admission(receipt, expected_encryption_mode="encrypted")
+            checked = ""
+
+            def use(*, check_only: bool = False) -> None:
+                receipts.consume_digest(
+                    receipt, checked, expected_encryption_mode="encrypted", admission=admission, check_only=check_only
+                )
+
+            def check(digest: str, _mode: str) -> None:
+                nonlocal checked
+                checked = digest
+                use(check_only=True)
+
+            try:
+                return service.import_bundle_from_file(
+                    archive, passphrase=PASSPHRASE, expected_encrypted=True, stop_services=False,
+                    confirm_unpaused=True, admission_callback=check, starting_callback=use,
+                )[0]
+            finally:
+                receipts.release_admission(admission)
+
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(case="busy_lock", kind=kind):
+                target = self.install(kind)
+                backup_service = target.service()
+                maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+                receipts = BackupInspectionReceiptStore()
+                archive = self.archives[kind]
+                digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+                receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+                with (
+                    history_write_lock(target.database, blocking=False),
+                    patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0),
+                    self.assertRaises(HistoryWriteLockBusy),
+                ):
+                    run_with_receipt(maintenance, receipts, archive, receipt)
+                # A health check holds the same lock for a moment: the restore waits for it.
+                health_check = history_write_lock(target.database, blocking=False)
+                health_check.__enter__()
+                waits: list[float] = []
+
+                def sleep(seconds: float) -> None:
+                    waits.append(seconds)
+                    if len(waits) == 3:
+                        health_check.__exit__(None, None, None)
+
+                with patch.object(store_module.time, "sleep", sleep):
+                    self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+                self.assertEqual(len(waits), 3)
+                with self.assertRaisesRegex(ValueError, "already used"):
+                    run_with_receipt(maintenance, receipts, archive, receipt)
+
+        with self.subTest(case="running_restore"):
+            target = self.install("ordinary")
+            backup_service = target.service()
+            maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+            receipts = BackupInspectionReceiptStore()
+            archive = self.archives["ordinary settings"]
+            digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+            receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+            with restore_marker.RestoreMarker(
+                config_folder=target.config, history=target.database, segments=None,
+                groups=("config_file",), targets=(target.config / "config.yaml",), labels={"config_file": "Config"},
+            ), self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                run_with_receipt(maintenance, receipts, archive, receipt)
+            self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+
+        with self.subTest(case="interrupted_restore_needs_history"):
+            target = self.install("ordinary")
+            backup_service = target.service()
+            maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+            receipts = BackupInspectionReceiptStore()
+            archive = self.archives["ordinary settings"]
+            digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+            receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+            with restore_marker.RestoreMarker(
+                config_folder=target.config, history=target.database, segments=None,
+                groups=("config_file", HISTORY_DB_KEY),
+                targets=(target.config / "config.yaml", target.database),
+                labels={"config_file": "Config", HISTORY_DB_KEY: "History"},
+            ) as marker:
+                marker.write(target.temp)
+            try:
+                with self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                    run_with_receipt(maintenance, receipts, archive, receipt)
+            finally:
+                for folder in (target.config, target.history):
+                    (folder / restore_marker.NAME).unlink(missing_ok=True)
+            self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+
+    def _run_with_receipt(
+        self,
+        maintenance: Any,
+        receipts: Any,
+        archive: Path,
+        receipt: str,
+        *,
+        stop_services: bool = False,
+        confirm_unpaused: bool = True,
+    ) -> dict[str, Any]:
+        admission = receipts.begin_admission(receipt, expected_encryption_mode="encrypted")
+        checked = ""
+
+        def use(*, check_only: bool = False) -> None:
+            receipts.consume_digest(
+                receipt, checked, expected_encryption_mode="encrypted", admission=admission, check_only=check_only
+            )
+
+        def check(found_digest: str, _mode: str) -> None:
+            nonlocal checked
+            checked = found_digest
+            use(check_only=True)
+
+        try:
+            return maintenance.import_bundle_from_file(
+                archive, passphrase=PASSPHRASE, expected_encrypted=True, stop_services=stop_services,
+                restart_services=stop_services, confirm_unpaused=confirm_unpaused,
+                admission_callback=check, starting_callback=use,
+            )[0]
+        finally:
+            receipts.release_admission(admission)
+
+    def _mountinfo_file(self, *paths: Path) -> Path:
+        def encode(path: Path) -> str:
+            text = os.path.normpath(str(path))
+            return text.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+
+        lines = ["31 1 252:0 / / rw,relatime shared:1 - ext4 /dev/root rw"]
+        for index, path in enumerate(paths, start=40):
+            lines.append(f"{index} 31 252:0 / {encode(path)} rw,relatime shared:{index} - ext4 /dev/root rw")
+        mountinfo = self.base / "mountinfo"
+        mountinfo.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return mountinfo
+
+    def test_single_mount_target_refuses_before_pause_receipt_and_marker(self) -> None:
+        from admin_service import main as admin_main, routes as admin_routes
+        from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from admin_service.services.maintenance import AdminMaintenanceService
+        from history_service.system_backup import KNOWN_HOSTS_KEY
+        from tests.test_admin_maintenance import FakeRuntimeService
+
+        # Mounted parent folders stay allowed for both ordinary and segmented restores.
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(case="mounted_parent_folders", kind=kind):
+                target = self.install(kind)
+                mountinfo = self._mountinfo_file(target.config, target.data, target.history)
+                with patch.object(restore_marker, "_MOUNTINFO", mountinfo):
+                    self.assertTrue(self.restore(target, kind)["ok"])
+                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+        # Unreadable mountinfo (Windows, macOS, restricted envs) goes on as today.
+        with self.subTest(case="unreadable_mountinfo"):
+            target = self.install("ordinary")
+            with patch.object(restore_marker, "_MOUNTINFO", self.base / "missing-mountinfo"):
+                self.assertTrue(self.restore(target, "ordinary")["ok"])
+
+        # Restoring without the mounted part succeeds.
+        with self.subTest(case="restore_without_mounted_part"):
+            target = self.install("ordinary")
+            mountinfo = self._mountinfo_file(target.config / "config.yaml")
+            with patch.object(restore_marker, "_MOUNTINFO", mountinfo):
+                self.assertTrue(self.restore(target, "ordinary history")["ok"])
+            self.assertEqual((target.settings_label(), target.history_label()), ("old", "new"))
+
+        # Every target kind mounted on its own (and a mounted file inside a target dir) is refused.
+        target = self.install("ordinary")
+        (target.config / "profiles.yaml").write_text("profiles: []\n", encoding="utf-8")
+        (target.data / "known_hosts").write_text("example.test ssh-ed25519 AAAA\n", encoding="utf-8")
+        full_with_all = target.service().export_bundle_to_file(
+            packaging="tar.zst", encrypt=True, passphrase=PASSPHRASE,
+            included_paths=[*default_backup_included_paths(), SSH_KEYS_KEY, TLS_TRUST_KEY, KNOWN_HOSTS_KEY],
+        )
+        all_archive = Path(shutil.copy(full_with_all.path, self.base / "all-targets.archive"))
+        full_with_all.cleanup()
+        cases = [
+            ("ordinary", all_archive, target.config / "config.yaml", target.config, "Config", True),
+            ("ordinary", all_archive, target.config / "runtime-overrides.yaml", target.config, "Runtime Overrides", True),
+            ("ordinary", all_archive, target.config / "profiles.yaml", target.config, "Profiles", True),
+            ("ordinary", all_archive, target.data / "own" / "bays.json", target.data / "own", "Mappings", True),
+            ("ordinary", all_archive, target.data / "known_hosts", target.data, "Known Hosts", True),
+            ("ordinary", all_archive, target.config / "ssh", target.config, "SSH Keys", False),
+            ("ordinary", all_archive, target.config / "ssh" / "old_key", target.config, "SSH Keys", True),
+            ("ordinary", all_archive, target.config / "tls", target.config, "TLS Trust", False),
+            ("ordinary", all_archive, target.database, target.history, "History DB", True),
+            ("segmented", self.archives["segmented"], target.history / "segments", target.history, "History DB", False),
+        ]
+        for kind, archive_path, mounted, expected_folder, label, is_file_mount in cases:
+            with self.subTest(kind=kind, mounted=mounted.name):
+                live = self.install(kind)
+                if archive_path == all_archive:
+                    (live.config / "profiles.yaml").write_text("profiles: []\n", encoding="utf-8")
+                    (live.data / "known_hosts").write_text("example.test ssh-ed25519 AAAA\n", encoding="utf-8")
+                mount_path = live.root / mounted.relative_to(target.root)
+                folder_path = live.root / expected_folder.relative_to(target.root)
+                mountinfo = self._mountinfo_file(mount_path)
+                called: list[str] = []
+                with (
+                    patch.object(restore_marker, "_MOUNTINFO", mountinfo),
+                    self.assertRaises(ValueError) as refused,
+                ):
+                    live.service().import_bundle_from_file(
+                        archive_path, passphrase=PASSPHRASE, starting_callback=lambda: called.append("started"),
+                    )
+                message = str(refused.exception)
+                self.assertIn(str(mount_path), message)
+                self.assertIn(str(folder_path), message)
+                if is_file_mount:
+                    self.assertIn("instead of the single file", message)
+                self.assertIn(f"without {label}", message)
+                self.assertIn("Nothing was changed.", message)
+                self.assertEqual(called, [])
+                self.assertEqual(live.leftovers(), [])
+                self.assertEqual(set(self.notices(live).values()), {None})
+
+        # Octal escapes (\040) and symlinked path resolution are handled cleanly.
+        with self.subTest(case="octal_escape_and_symlink"):
+            spaced = self.base / "my config"
+            spaced.mkdir(exist_ok=True)
+            cfg = spaced / "config.yaml"
+            cfg.write_text("app:\n  refresh_interval_seconds: 31\n", encoding="utf-8")
+            link = self.base / "link-config"
+            link.unlink(missing_ok=True)
+            link.symlink_to(spaced)
+            mountinfo = self._mountinfo_file(cfg)
+            self.assertIn(r"my\040config", mountinfo.read_text(encoding="utf-8"))
+            with patch.object(restore_marker, "_MOUNTINFO", mountinfo):
+                with self.assertRaisesRegex(ValueError, r"my config.*Nothing was changed"):
+                    restore_marker.require_replaceable_targets(
+                        [(cfg, "file", "Config")], folders=(spaced,),
+                    )
+                with self.assertRaisesRegex(ValueError, r"link-config.*Nothing was changed"):
+                    restore_marker.require_replaceable_targets(
+                        [(link / "config.yaml", "file", "Config")], folders=(spaced,),
+                    )
+
+        # AdminMaintenanceService refuses BEFORE pausing History/UI and keeps the receipt valid;
+        # Admin HTTP answers 400 (not 500) and keeps the receipt valid.
+        with self.subTest(case="admin_refusal_no_pause_receipt_kept"):
+            live = self.install("ordinary")
+            backup_service = live.service()
+            runtime = FakeRuntimeService(["ui", "history"])
+            maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+            receipts = BackupInspectionReceiptStore()
+            archive = self.archives["ordinary"]
+            digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+            receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+            mountinfo = self._mountinfo_file(live.config / "config.yaml")
+
+            with (
+                patch.object(restore_marker, "_MOUNTINFO", mountinfo),
+                self.assertRaisesRegex(ValueError, r"config\.yaml.*instead of the single file.*Nothing was changed"),
+            ):
+                self._run_with_receipt(maintenance, receipts, archive, receipt, stop_services=True, confirm_unpaused=False)
+            self.assertEqual(runtime.calls, [])
+            self.assertEqual(live.leftovers(), [])
+
+            # Admin HTTP route returns 400 (not 500) and preserves the receipt.
+            async def post_raw(path: str, payload: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
+                sent, status_code, chunks = False, 0, []
+
+                async def receive() -> dict[str, Any]:
+                    nonlocal sent
+                    body = payload if not sent else b""
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+
+                async def send(message: dict[str, Any]) -> None:
+                    nonlocal status_code
+                    if message["type"] == "http.response.start":
+                        status_code = int(message["status"])
+                    elif message["type"] == "http.response.body":
+                        chunks.append(message.get("body", b""))
+
+                scope = {
+                    "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                    "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+                    "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+                    "client": ("127.0.0.1", 12345), "server": ("test", 8082),
+                }
+                await admin_main.app(scope, receive, send)
+                return status_code, b"".join(chunks)
+
+            with (
+                patch.object(restore_marker, "_MOUNTINFO", mountinfo),
+                patch.object(admin_main, "_request_origin_allowed", return_value=True),
+                patch.object(admin_main, "_basic_auth_matches", return_value=True),
+                patch.object(admin_routes, "get_backup_receipt_store", return_value=receipts),
+                patch.object(admin_routes, "get_maintenance_service", return_value=maintenance),
+                patch.object(admin_routes, "get_backup_service", return_value=backup_service),
+            ):
+                status, body = asyncio.run(post_raw(
+                    "/api/admin/backup/import", archive.read_bytes(),
+                    {
+                        "origin": "http://test", "content-type": "application/octet-stream",
+                        "x-backup-passphrase": PASSPHRASE, "x-backup-expected-encryption": "encrypted",
+                        "x-backup-inspection-receipt": receipt,
+                    },
+                ))
+            self.assertEqual(status, 400)
+            detail = json.loads(body)["detail"]
+            self.assertIn(str(live.config / "config.yaml"), detail)
+            self.assertIn("Nothing was changed.", detail)
+            self.assertEqual(runtime.calls, [])
+
+            # Once the folder is mounted instead of the single file, the same receipt succeeds.
+            folder_mountinfo = self._mountinfo_file(live.config, live.history)
+            with patch.object(restore_marker, "_MOUNTINFO", folder_mountinfo):
+                self.assertTrue(
+                    self._run_with_receipt(maintenance, receipts, archive, receipt, stop_services=True, confirm_unpaused=False)["ok"]
+                )
+            self.assertEqual((live.settings_label(), live.history_label()), ("new", "new"))
+
+    def test_interrupted_note_with_single_mount_gives_way_out_without_circle(self) -> None:
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(kind=kind):
+                target = self.install(kind)
+                # Leave a note as an earlier build did when Admin was killed while staging (fault 1: no journal yet).
+                if kind == "ordinary":
+                    self.assertIsNotNone(self.killed(target, kind, 3))
+                else:
+                    self.assertIsNotNone(self.killed(target, kind, ".history.db.restore-", calls=("open",)))
+                self.assertTrue((target.config / restore_marker.NAME).exists())
+                self.assertTrue((target.history / restore_marker.NAME).exists())
+
+                mountinfo = self._mountinfo_file(target.config / "config.yaml")
+                with patch.object(restore_marker, "_MOUNTINFO", mountinfo):
+                    admin_notice = restore_marker.notice("admin", target.config, target.history) or ""
+                    self.assertIn("A restore was interrupted", admin_notice)
+                    self.assertIn(str(target.config / "config.yaml"), admin_notice)
+                    self.assertIn(str(target.config), admin_notice)
+                    self.assertIn("restore the same backup again", admin_notice)
+                    with self.assertRaises(ValueError) as refused:
+                        self.restore(target, kind)
+                    detail = str(refused.exception)
+                    self.assertIn(str(target.config / "config.yaml"), detail)
+                    self.assertIn(str(target.config), detail)
+                    self.assertIn("restore the same backup again", detail)
+                    self.assertIn("Nothing was changed.", detail)
+                    self.assertNotIn("without Config", detail)
+
+                # History notice names the mounted history file when history.db itself is mounted.
+                hist_mountinfo = self._mountinfo_file(target.database)
+                with patch.object(restore_marker, "_MOUNTINFO", hist_mountinfo):
+                    history_notice = restore_marker.notice("history", target.history) or ""
+                    self.assertIn(str(target.database), history_notice)
+                    self.assertIn(str(target.history), history_notice)
+                    self.assertIn("open Admin and restore the same backup again", history_notice)
+
+                # Mount the folder instead and follow the advised restore -> clean recovery.
+                folder_mountinfo = self._mountinfo_file(target.config, target.history)
+                with patch.object(restore_marker, "_MOUNTINFO", folder_mountinfo):
+                    self.assertTrue(self.restore(target, kind)["ok"])
+                restore_marker.remove_abandoned_work_folders(target.config, target.history)
+                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                self.assertEqual(target.leftovers(), [])
+                self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_readonly_config_folder_with_writable_history_leaves_no_marker_even_on_kill(self) -> None:
+        from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from admin_service.services.maintenance import AdminMaintenanceService
+
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(kind=kind):
+                target = self.install(kind)
+                target.config.chmod(0o555)
+                try:
+                    # Run in a child, refuse, assert no marker was ever placed in history, then SIGKILL immediately.
+                    read_end, write_end = os.pipe()
+                    child = os.fork()
+                    if child == 0:  # pragma: no cover - runs only in the child
+                        try:
+                            marker_written: list[str] = []
+                            real_replace = os.replace
+
+                            def spy_replace(src: Any, dst: Any) -> None:
+                                if Path(dst).name == restore_marker.NAME:
+                                    marker_written.append(str(dst))
+                                real_replace(src, dst)
+
+                            with patch.object(os, "replace", spy_replace):
+                                try:
+                                    self.restore(target, kind)
+                                    payload = {"refused": False, "error": "", "written": marker_written}
+                                except ValueError as exc:
+                                    payload = {"refused": True, "error": str(exc), "written": marker_written}
+                            os.write(write_end, json.dumps(payload).encode())
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        except BaseException as exc:
+                            os.write(write_end, json.dumps({"refused": False, "error": repr(exc), "written": []}).encode())
+                            os._exit(REFUSED)
+                    os.close(write_end)
+                    with os.fdopen(read_end) as pipe:
+                        outcome = json.loads(pipe.read())
+                    _, status = os.waitpid(child, 0)
+                    self.assertTrue(os.WIFSIGNALED(status), outcome)
+                    self.assertTrue(outcome["refused"], outcome)
+                    self.assertIn("Nothing was changed.", outcome["error"])
+                    self.assertEqual(outcome["written"], [])
+                    self.assertFalse((target.history / restore_marker.NAME).exists())
+                    self.assertEqual(target.leftovers(), [])
+                    self.assertEqual(set(self.notices(target).values()), {None})
+
+                    # History-only restore still works while config folder is read-only.
+                    self.assertTrue(self.restore(target, f"{kind} history")["ok"])
+                    self.assertEqual((target.settings_label(), target.history_label()), ("old", "new"))
+                    self.assertEqual(set(self.notices(target).values()), {None})
+                finally:
+                    target.config.chmod(0o755)
+
+        # Receipt stays valid when refused for read-only config folder, and mid-write failure cleans up folder 1.
+        with self.subTest(case="receipt_kept_and_mid_write_rollback"):
+            target = self.install("ordinary")
+            backup_service = target.service()
+            runtime = SimpleNamespace(require_restore_quiescence=lambda *_a, **_k: None)
+            maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+            receipts = BackupInspectionReceiptStore()
+            archive = self.archives["ordinary"]
+            digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+            receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+
+            target.config.chmod(0o555)
+            try:
+                with self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                    self._run_with_receipt(maintenance, receipts, archive, receipt)
+            finally:
+                target.config.chmod(0o755)
+            self.assertFalse((target.history / restore_marker.NAME).exists())
+            self.assertTrue(self._run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+
+            # Mid-write failure on the second folder cleans up the first folder inside write().
+            target2 = self.install("ordinary")
+            real_put = restore_marker.RestoreMarker._put
+            calls = 0
+
+            def fail_second(marker_self: Any, folder: Path, attempts: Any) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                real_put(marker_self, folder, attempts)
+
+            with (
+                patch.object(restore_marker.RestoreMarker, "_put", fail_second),
+                restore_marker.RestoreMarker(
+                    config_folder=target2.config, history=target2.database, segments=None,
+                    groups=("config_file", HISTORY_DB_KEY),
+                    targets=(target2.config / "config.yaml", target2.database),
+                    labels={"config_file": "Config", HISTORY_DB_KEY: "History DB"},
+                ) as marker,
+            ):
+                with self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                    marker.write(target2.temp)
+                self.assertFalse((target2.config / restore_marker.NAME).exists())
+                self.assertFalse((target2.history / restore_marker.NAME).exists())
+            self.assertEqual(set(self.notices(target2).values()), {None})
 
 
 class RepositoryConfigFolderTests(unittest.TestCase):

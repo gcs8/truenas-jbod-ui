@@ -813,7 +813,7 @@ class _MiddlewareCallDispatcher:
     def __init__(self, ws: ClientConnection, *, limiter: MiddlewareCallLimiter | None = None) -> None:
         self.ws = ws
         self._limiter = limiter
-        self._pending: dict[Any, tuple[str, asyncio.Future[Any]]] = {}
+        self._pending: dict[Any, tuple[str, asyncio.Future[Any], list[Any] | None]] = {}
         # Calls the client stopped waiting for after sending them. The
         # middleware keeps running them, so each keeps its limiter slot until
         # its reply arrives or this connection closes (#1072).
@@ -879,7 +879,7 @@ class _MiddlewareCallDispatcher:
         request_id = self._next_request_id()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
-        self._pending[request_id] = (method, future)
+        self._pending[request_id] = (method, future, unanswered)
         payload = self._build_payload(request_id, method, params)
         logger.debug("Calling TrueNAS websocket method %s", method)
         try:
@@ -931,18 +931,19 @@ class _MiddlewareCallDispatcher:
         if not isinstance(request_id, str):
             return
         self._release_orphan(request_id)
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        method, future, unanswered = pending
+        if unanswered:
+            unanswered.clear()
         if message.get("msg") != "result":
             # A reply that answers a pending call with any other message kind
             # is unusable; settle the call now, as the single-call reader
             # does, instead of leaving it pending (#1313).
-            pending = self._pending.get(request_id)
-            if pending is not None and not pending[1].done():
-                pending[1].set_exception(unusable_reply_error(pending[0]))
+            if not future.done():
+                future.set_exception(unusable_reply_error(method))
             return
-        pending = self._pending.get(request_id)
-        if pending is None:
-            return
-        method, future = pending
         if future.done():
             return
         if "error" in message:
@@ -959,7 +960,7 @@ class _MiddlewareCallDispatcher:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            for _method, future in self._pending.values():
+            for _method, future, _unanswered in self._pending.values():
                 if not future.done():
                     future.set_exception(exc)
             raise
@@ -1003,7 +1004,9 @@ class _JsonRpcCallDispatcher(_MiddlewareCallDispatcher):
         pending = self._pending.get(request_id)
         if pending is None:
             return
-        method, future = pending
+        method, future, unanswered = pending
+        if unanswered:
+            unanswered.clear()
         if future.done():
             return
         error = message.get("error")
