@@ -12,7 +12,10 @@
 //   - a route is added, removed, or its handler source changes without the
 //     manifest being updated (the fingerprint is the reviewed handler text),
 //   - a route path is not a string literal (it cannot be reviewed statically),
-//   - a browser script calls an /api/ path that no manifest route matches.
+//   - a browser script calls an /api/ path that no manifest route matches,
+//   - a route has a reading class although the app itself guards it as a write
+//     or a sign-in, or it is a POST, PUT, PATCH or DELETE that is not in
+//     READING_NON_GET.
 //
 // Classes, from harmless to never:
 //   read            GET that reads app state or app-cached appliance data
@@ -42,6 +45,38 @@ const DECLARABLE = {
   led: new Set(["led"]),
   forbidden: new Set(),
 };
+
+const READING_CLASSES = new Set(["read", "read-post", "read-heavy", "appliance-load"]);
+
+// #1120: a class in the manifest is typed by hand, and a reading class lets a
+// live crawl send the request. The app's own code has to agree. The main UI
+// puts one of these dependencies on every route that writes or signs in
+// (tests/test_read_ui_auth.py holds it to that).
+const APP_GUARD_RE = /\brequire_read_ui_(?:mutation_authorization|basic_credentials)\b/;
+// Guarded like a write, but it only asks for the state of a running sync.
+const GUARDED_READS = new Set(["ui GET /api/systems/{system_id}/disk-inventory-sync"]);
+// The requests that only read although they are not GET. Any other one is a
+// change. Read the handler and what it calls before you add a route here.
+const READING_NON_GET = new Set([
+  "ui POST /api/slots/smart-batch",
+  "ui POST /api/storage-views/{view_id}/slots/smart-batch",
+  "ui POST /api/history/scopes/bundle",
+  "ui POST /api/export/enclosure-snapshot",
+  "ui POST /api/export/enclosure-snapshot/estimate",
+  "history POST /api/history/scopes/bundle",
+  "admin POST /api/admin/system-setup/sudoers-preview",
+  "admin POST /api/admin/system-setup/quantastor-nodes",
+  "admin POST /api/admin/tls/inspect",
+]);
+
+// Why `cls` cannot be right for a scanned route, or null.
+function classProblem(route, cls) {
+  const key = routeKey(route);
+  if (!READING_CLASSES.has(cls)) return null;
+  if (route.appGuard && !GUARDED_READS.has(key)) return `route ${key} is classed ${cls}, but the app guards it as a write or a sign-in (${route.file}:${route.line})`;
+  if (route.method !== "GET" && !READING_NON_GET.has(key)) return `route ${key} is classed ${cls}, but a ${route.method} counts as a change unless READING_NON_GET in qa/ui-crawl/routes.js names it`;
+  return null;
+}
 
 // Query booleans exactly as FastAPI/Pydantic 2 read them (bool query fields):
 // case-insensitive; anything else is a 422. FastAPI reads the last of
@@ -129,6 +164,7 @@ function scanRouteSource(relPath, source, service) {
     routes.push({
       service, method: verb, path: literal, pathExpr: literal === null ? m[5] : undefined,
       file: relPath, line: line + 1, fingerprint: fingerprint(block), boolParams,
+      appGuard: APP_GUARD_RE.test(block),
     });
   }
   if (/\.add_api_route\(|\.add_route\(/.test(source)) problems.push(`${relPath}: add_api_route/add_route is not scanned; declare routes with decorators`);
@@ -192,6 +228,8 @@ function checkManifest(scanned, manifest) {
     if (entry.fingerprint !== route.fingerprint) {
       problems.push(`route ${key} changed (${route.file}:${route.line}, fingerprint ${route.fingerprint}, reviewed ${entry.fingerprint}); re-review its class and update the fingerprint`);
     }
+    const wrongClass = classProblem(route, entry.class);
+    if (wrongClass) problems.push(wrongClass);
     // #1120: a forced-refresh flag must raise the class (no undeclared bypass).
     for (const name of (route.boolParams || []).filter((param) => FORCE_PARAMS.includes(param))) {
       if (!(entry.query_classes || {})[name]) problems.push(`route ${key} takes a \`${name}\` flag; declare it in query_classes (appliance-load)`);

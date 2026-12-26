@@ -104,8 +104,8 @@ function summarize(records, extra = {}) {
   };
 }
 
-function writeReport(outDir, { meta, records, actuations = [], guardLog = [], stats = {}, ledCleanup = null, problems = [] }) {
-  const safety = evaluateGate({ actuations, stats, records, ledCleanup, problems });
+function writeReport(outDir, { meta, records, actuations = [], guardLog = [], stats = {}, problems = [] }) {
+  const safety = evaluateGate({ actuations, stats, records, problems });
   const summary = summarize(records, { blockedRequests: (stats.blocked || []).length, writesAdmitted: (stats.writes || []).length, safety: safety.status });
   const groups = groupFindings(records);
   const doc = { meta, summary, safety, actuations, stats, guard: guardLog, groups: groups.map(({ examples, ...rest }) => ({ ...rest, examples })), records };
@@ -182,7 +182,7 @@ function renderHtml(doc) {
     sections.push(`<section class="state"><h3>${escapeHtml(record.state)} <small>${escapeHtml(record.safety)} &middot; ${escapeHtml(record.status)}${record.reason ? ` &middot; ${escapeHtml(record.reason)}` : ""}${errorCount ? ` &middot; <span class="bad">${errorCount} new errors</span>` : ""}</small></h3>${record.findings.length ? groupRefs(record.findings) : ""}${widths}</section>`);
   }
   const safetyHtml = safety
-    ? `<h2>Safety gate: <span class="${safety.status === "ok" ? "ok" : "bad"}">${escapeHtml(safety.status)}</span></h2>${safety.failures && safety.failures.length ? `<ul>${safety.failures.map((f) => `<li class="bad">${escapeHtml(f)}</li>`).join("")}</ul>` : ""}${safety.ledCleanup ? `<p>Identify cleanup: ${escapeHtml(JSON.stringify(safety.ledCleanup))}</p>` : ""}`
+    ? `<h2>Safety gate: <span class="${safety.status === "ok" ? "ok" : "bad"}">${escapeHtml(safety.status)}</span></h2>${safety.failures && safety.failures.length ? `<ul>${safety.failures.map((f) => `<li class="bad">${escapeHtml(f)}</li>`).join("")}</ul>` : ""}`
     : "";
   return `<!doctype html><html><head><meta charset="utf-8"><title>UI coverage crawl</title><style>
 body{font:14px system-ui,sans-serif;margin:16px;background:#111;color:#ddd}a{color:#8cf}code{color:#fc8}
@@ -215,7 +215,7 @@ ${sections.join("\n")}
 // a merge problem: the merged gate fails and the CLI exits non-zero.
 function mergeReports(outDir, runDirs) {
   fs.mkdirSync(outDir, { recursive: true });
-  const merged = { records: [], actuations: [], guardLog: [], stats: { blocked: [], writes: [], applianceLoads: [], routeErrors: [] }, runs: [], problems: [], ledCleanups: [] };
+  const merged = { records: [], actuations: [], guardLog: [], stats: { blocked: [], writes: [], applianceLoads: [], routeErrors: [] }, runs: [], problems: [] };
   for (const dir of runDirs) {
     let doc;
     try {
@@ -239,16 +239,14 @@ function mergeReports(outDir, runDirs) {
     merged.guardLog.push(...(doc.guard || []));
     for (const key of Object.keys(merged.stats)) merged.stats[key].push(...((doc.stats || {})[key] || []));
     if (doc.safety && doc.safety.status !== "ok" && doc.safety.status !== "crawl-errors") merged.problems.push(`run ${prefix}: safety ${doc.safety.status}`);
-    if (doc.safety && doc.safety.ledCleanup) merged.ledCleanups.push(doc.safety.ledCleanup);
     merged.runs.push({ dir: prefix, meta: doc.meta || {}, summary: doc.summary, safety: doc.safety ? doc.safety.status : null });
   }
   if (!merged.runs.length) merged.problems.push("no chunk report was merged");
   const starts = merged.runs.map((run) => run.meta.started).filter(Boolean).sort();
   const ends = merged.runs.map((run) => run.meta.finished).filter(Boolean).sort();
-  const ledCleanup = merged.ledCleanups.length ? { ok: merged.ledCleanups.every((c) => c.ok !== false), runs: merged.ledCleanups.length } : null;
   const summary = writeReport(outDir, {
     meta: { mode: "merged", label: `${merged.runs.length} runs`, started: starts[0] || "", finished: ends[ends.length - 1] || "", widths: [...new Set(merged.runs.flatMap((run) => run.meta.widths || []))], runs: merged.runs.map((run) => ({ dir: run.dir, meta: run.meta, safety: run.safety })) },
-    records: merged.records, actuations: merged.actuations, guardLog: merged.guardLog, stats: merged.stats, ledCleanup, problems: merged.problems,
+    records: merged.records, actuations: merged.actuations, guardLog: merged.guardLog, stats: merged.stats, problems: merged.problems,
   });
   return { summary, problems: merged.problems };
 }
