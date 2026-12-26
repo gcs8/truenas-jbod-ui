@@ -39,6 +39,7 @@ class CoreAppliance(FakeMiddleware):
         self.failing: set[str] = set()
         self.slow_text: set[str] = set()
         self.busy_text = False
+        self.passed = True
         self.text_reply: str | None = None
         self.asked: list[str] = []
         self.asked_calls: list[tuple[str, tuple[str, ...]]] = []
@@ -68,7 +69,7 @@ class CoreAppliance(FakeMiddleware):
                 await self._reply(ws, message, jsonrpc, result=self.text_reply)
                 return
             await self._reply(ws, message, jsonrpc, **({"result": json.dumps({
-                "smart_status": {"passed": True}, "power_on_time": {"hours": 321}, "temperature": {"current": 31},
+                "smart_status": {"passed": self.passed}, "power_on_time": {"hours": 321}, "temperature": {"current": 31},
                 "device": {"protocol": "SCSI"}, "serial_number": f"SANITIZED-{int(name[2:]):02d}",
             })} if known else {"error": {"error": 14, "reason": "synthetic"}}))
             return
@@ -116,7 +117,8 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         )
         self.service._run_ssh_commands = AsyncMock(return_value=[])
         self.over_ssh = self.service._fetch_smart_summary_over_ssh = AsyncMock(
-            return_value=(SmartSummaryView(available=True, power_on_hours=1), None))
+            # A new answer each time: the service adds to it.
+            side_effect=lambda *_args, **_options: (SmartSummaryView(available=True, power_on_hours=1), None))
         await self.read()
         self.appliance.asked.clear()
 
@@ -332,12 +334,15 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
             "Read Cache is:        Enabled\n"
             "Writeback Cache is:   Disabled\n"
         )
+        self.appliance.passed = False
         self.make_old()
         first = await self.read(bypass_negative_cache=True)
+        self.assertEqual({item.summary.smart_health_status for item in first}, {"FAILED"})
         self.assertTrue(all(item.summary.read_cache_enabled is True for item in first))
         self.assertTrue(all(item.summary.writeback_cache_enabled is False for item in first))
 
         self.appliance.busy_text = True
+        self.appliance.passed = True
         self.appliance.asked_calls.clear()
         self.make_old()
         with patch.object(
@@ -347,6 +352,7 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(single_fetch.await_count, 0)
         x_calls = [call for call in self.appliance.asked_calls if call[1] == ("-x",)]
         self.assertLessEqual(len(x_calls), self.service.truenas_client.call_limiter.limit)
+        self.assertEqual({item.summary.smart_health_status for item in items}, {"PASSED"})  # not what was saved
         self.assertEqual([item.summary.power_on_hours for item in items], [321] * DISKS)
         self.assertTrue(all(item.summary.read_cache_enabled is True for item in items))
         self.assertTrue(all(item.summary.writeback_cache_enabled is False for item in items))
