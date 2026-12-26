@@ -7,8 +7,7 @@
 //
 //   exit 0  ok                 every actuation ended in a safe status, no
 //                              request was blocked, every admitted write
-//                              belongs to an actuation, identify cleanup (if
-//                              any) verified off, and no state errored.
+//                              belongs to an actuation, and no state errored.
 //   exit 1  crawl-errors       safety held, but states, captures or checkers
 //                              errored (coverage is incomplete; review first).
 //   exit 2  safety-failed      a revert, verify, semantic store check or
@@ -19,12 +18,14 @@
 //                              live crawl's target discovery failed or it
 //                              selected or executed no state (nothing was
 //                              exercised, so nothing was shown safe).
-//   exit 3  cleanup-uncertain  an identify light could not be verified off.
+//   exit 3  cleanup-uncertain  an earlier crawler's record of a light or a
+//                              write is still there (leftovers.js); nothing
+//                              was crawled.
 
 const SAFE_ACTUATION = new Set(["done", "no-write", "not-applicable", "skipped", "listed", "previewed"]);
 const EXIT = { ok: 0, "crawl-errors": 1, "safety-failed": 2, "cleanup-uncertain": 3 };
 
-function evaluateGate({ actuations = [], stats = {}, records = [], ledCleanup = null, problems = [] } = {}) {
+function evaluateGate({ actuations = [], stats = {}, records = [], problems = [] } = {}) {
   const failures = [];
   for (const actuation of actuations) {
     if (!SAFE_ACTUATION.has(actuation.status)) {
@@ -39,7 +40,6 @@ function evaluateGate({ actuations = [], stats = {}, records = [], ledCleanup = 
     if (!/^(GET|HEAD) /.test(error)) failures.push(`request routing error: ${error}`);
   }
   failures.push(...problems);
-  const cleanupFailed = ledCleanup && ledCleanup.ok === false;
   // A state that errored, or whose capture or checker failed, left no evidence.
   const EXECUTION_FAILURES = new Set(["state-error", "capture-error", "check-error"]);
   const crawlErrors = [];
@@ -51,8 +51,7 @@ function evaluateGate({ actuations = [], stats = {}, records = [], ledCleanup = 
   let status = "ok";
   if (crawlErrors.length) status = "crawl-errors";
   if (failures.length) status = "safety-failed";
-  if (cleanupFailed) status = "cleanup-uncertain";
-  return { status, exitCode: EXIT[status], failures, crawlErrors, ledCleanup };
+  return { status, exitCode: EXIT[status], failures, crawlErrors };
 }
 
 module.exports = { evaluateGate, SAFE_ACTUATION, EXIT };
