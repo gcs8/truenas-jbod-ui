@@ -415,13 +415,10 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
             TrueNASConfig(api_user="admin", api_password="secret", platform="quantastor")
         )
 
-        with patch.object(
-            QuantastorRESTClient,
-            "_request_json",
-            lambda self, endpoint, params=None: responses[endpoint],
-        ):
-            with self.assertRaisesRegex(TrueNASAPIError, "physicalDiskEnum returned no usable rows"):
-                await client.fetch_all()
+        # Never undone: the other reads can still be starting when the required one has failed.
+        client._request_json = lambda endpoint, params=None: responses[endpoint]
+        with self.assertRaisesRegex(TrueNASAPIError, "physicalDiskEnum returned no usable rows"):
+            await client.fetch_all()
 
     def test_empty_pool_exemption_rejects_malformed_collection_payloads(self) -> None:
         client = QuantastorRESTClient(

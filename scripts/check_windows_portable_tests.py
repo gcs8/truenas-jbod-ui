@@ -29,7 +29,7 @@ BOOTSTRAP = """
 import os, sys, unittest
 sys.modules["fcntl"] = None
 for name in ("O_DIRECTORY", "O_NOFOLLOW"):
-    delattr(os, name)
+    vars(os).pop(name, None)  # Windows itself has neither.
 unittest.main(module=None, argv=["unittest", "-v", sys.argv[1]])
 """
 RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)

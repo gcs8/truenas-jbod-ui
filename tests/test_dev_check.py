@@ -386,6 +386,7 @@ class DevCheckPlanTests(unittest.TestCase):
         modules = {
             "sample_at_import": (head + "import fcntl\n" + body.format("pass"), "fcntl"),
             "sample_in_a_test": (head + body.format("import fcntl"), "fcntl"),
+            "sample_flag": ("import os\nFLAG = os.O_DIRECTORY\n" + head + body.format("pass"), "O_DIRECTORY"),
             "sample_empty": (head, "ran no test|NO TESTS RAN"),
             "sample_portable": (head + body.format("pass"), ""),
         }
