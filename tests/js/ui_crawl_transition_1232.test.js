@@ -414,6 +414,28 @@ test("a hanging GET times out on its owner and a late retirement abort stays the
     && text === "GET /api/inventory net::ERR_ABORTED" && detail?.during === "document-retirement"), "the late retirement abort must be visible on its owner");
 });
 
+test("only the History page's own polls may be aborted by leaving it", async (t) => {
+  const { crawler, start, finish } = await requestCrawler(t);
+  const record = crawler.beginDocument(HISTORY, stateById("history.default"));
+  const abort = (pathname, method = "GET") => {
+    const request = {
+      method: () => method, url: () => `${ORIGINS.history}${pathname}`, resourceType: () => "fetch",
+      timing: () => ({ responseEnd: 10 }), failure: () => ({ errorText: "net::ERR_ABORTED" }),
+    };
+    const before = record.findings.length;
+    start(request);
+    finish(request, true);
+    return record.findings.length - before;
+  };
+  for (const poll of ["/healthz", "/api/history/overview"]) {
+    assert.equal(abort(poll), 1, `${poll} aborted on the live page is a failure`);
+  }
+  crawler.document.retiring = true;
+  for (const poll of ["/healthz", "/api/history/overview"]) assert.equal(abort(poll), 0, poll);
+  assert.equal(abort("/api/history/overview", "POST"), 1);
+  assert.equal(abort("/api/history/events"), 1);
+});
+
 test("a live SMART batch abort is blocking even when the next state never starts", async (t) => {
   const { crawler, requests, finish } = await requestCrawler(t, { pathname: SMART_BATCH });
   const record = crawler.crawlState(MAIN, stateById("main.default"));
