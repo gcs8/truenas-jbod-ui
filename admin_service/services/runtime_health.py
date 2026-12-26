@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import socket
 import threading
 import time
 from contextlib import closing
@@ -19,6 +20,8 @@ from admin_service.services.backup_scheduler_client import BackupSchedulerClient
 
 
 _MAX_BODY = 16 * 1024
+# History's /healthz lists its skipped shelves, unlike the short /livez.
+_MAX_HISTORY_BODY = 256 * 1024
 _TIMEOUT = "Health check timed out."
 # A slow DNS lookup can outlive the socket timeout. Limit each service
 # separately and never queue work behind a previous refresh.
@@ -58,7 +61,7 @@ class _DeadlineResponse(http.client.HTTPResponse):
         self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, deadline))
 
 
-def _probe(url: str, timeout: float) -> dict[str, Any]:
+def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any]:
     started = time.monotonic()
     deadline = started + timeout
     try:
@@ -82,9 +85,9 @@ def _probe(url: str, timeout: float) -> dict[str, Any]:
             connection.request("GET", path, headers={"Accept": "application/json"})
             with connection.getresponse() as response:
                 status = response.status
-                if status == 200 and (response.length or 0) > _MAX_BODY:
+                if status == 200 and (response.length or 0) > max_body:
                     return {"status_text": "Health response was too large."}
-                body = response.read(_MAX_BODY + 1) if status == 200 else b""
+                body = response.read(max_body + 1) if status == 200 else b""
                 _remaining(deadline)
                 if status == 200 and response.length:
                     return {"status_text": "Health response was incomplete."}
@@ -102,7 +105,7 @@ def _probe(url: str, timeout: float) -> dict[str, Any]:
         result["status_text"] = "Health check redirected. Configure a direct URL."
     elif status != 200:
         result["status_text"] = f"Unexpected health response (HTTP {status})."
-    elif len(body) > _MAX_BODY:
+    elif len(body) > max_body:
         result["status_text"] = "Health response was too large."
     else:
         result["status_text"] = "Health response did not confirm the service is up."
@@ -115,7 +118,36 @@ def _probe(url: str, timeout: float) -> dict[str, Any]:
             version = payload.get("version")
             if isinstance(version, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,79}", version):
                 result["running_version"] = version
+        elif isinstance(payload, dict) and payload.get("status") == "degraded":
+            result["problem"] = str(payload.get("detail") or "").strip()
     return result
+
+
+def port_answers(url: str, timeout: float) -> bool:
+    """Whether anything accepts a connection there. A hung service still does."""
+    try:
+        endpoint = urlsplit(url.strip())
+        if not endpoint.hostname:
+            return False
+        port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+        with socket.create_connection((endpoint.hostname, port), timeout=timeout):
+            return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+def history_problem(livez_url: str, timeout: float) -> str | None:
+    """Why History calls itself degraded, or None. /livez only says that it runs (#1914)."""
+    base = livez_url.strip().removesuffix("/livez")
+    if base == livez_url.strip():
+        return None
+    return _probe(f"{base}/healthz", timeout, _MAX_HISTORY_BODY).get("problem") or None
+
+
+def with_history_problem(status_text: str, livez_url: str, timeout: float) -> str:
+    """The state of the service itself, and what History says about its own work."""
+    problem = history_problem(livez_url, timeout)
+    return f"{status_text.rstrip('.')}. History reports a problem: {problem}" if problem else status_text
 
 
 def _probe_scheduler(deadline: float) -> dict[str, Any]:
@@ -123,7 +155,10 @@ def _probe_scheduler(deadline: float) -> dict[str, Any]:
     try:
         response = BackupSchedulerClient().request("GET", "/internal/healthz", deadline=deadline)
     except (SchedulerUnavailableError, RecursionError):
-        return {"status_text": "Could not verify the backup scheduler over its socket."}
+        return {
+            "label": "Not running or not reachable",
+            "status_text": "Could not verify the backup scheduler over its socket.",
+        }
     result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
     if response.status == 200 and isinstance(response.payload, dict) and response.payload.get("status") == "ok":
         result.update(status="up", status_text="Health check passed.")
@@ -137,8 +172,10 @@ def _probe_scheduler(deadline: float) -> dict[str, Any]:
 def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
     try:
         result.update(_probe_scheduler(deadline) if key == "backup-scheduler" else _probe(url, _remaining(deadline)))
+        if key == "history" and result.get("status") == "up":
+            result["status_text"] = with_history_problem(result.get("status_text", ""), url, _remaining(deadline))
     except TimeoutError:
-        result["status_text"] = _TIMEOUT
+        result.setdefault("status_text", _TIMEOUT)
     finally:
         _slots[key].release()
 
@@ -178,12 +215,12 @@ def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[s
         observation = observations[key]
         if worker := probes.get(key):
             worker.join(max(0, deadline - time.monotonic()))
-            if worker.is_alive():
+            if worker.is_alive() and "status" not in observation:
                 observation = {"status_text": _TIMEOUT}
         status = observation.get("status", "unknown")
         cards.append({
             "key": key, "label": meta["label"], "description": meta["description"],
-            "status": status, "lifecycle_state": status, "lifecycle_label": status.title(),
+            "status": status, "lifecycle_state": status, "lifecycle_label": observation.get("label") or status.title(),
             "status_text": observation.get("status_text", "Could not verify service health."),
             "running": None, "running_version": observation.get("running_version"),
             "response_ms": observation.get("response_ms"),

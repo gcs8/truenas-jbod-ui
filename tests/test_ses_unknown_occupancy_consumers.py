@@ -284,7 +284,6 @@ OCCUPANCY_READ_ALLOWLIST = {
     ("app/services/inventory.py", "InventoryService._slot_detail_entry_matches"): (1, "cache admission; an unread bay admits no cached disk"),
     ("app/services/inventory.py", "InventoryService._smart_disk_identity"): (1, "SMART cache key; an unread bay has no disk identity"),
     ("app/static/app.js", "candidateSlotsForSmartPrefetch"): (1, "SMART prefetch admission"),
-    ("app/static/app.js", "ensureHeatmapData"): (1, "SMART prefetch admission for storage-view tiles"),
     ("app/static/app.js", "heatmapEntryOccupied"): (1, "heatmap scoring admission; declines an unread bay, draws no label"),
     ("app/static/app.js", "sendLedAction"): (1, "repairs an old saved state from raw evidence; raw unknown stays unknown"),
     ("app/static/app.js", "smartDiskIdentity"): (2, "SMART cache identity"),
@@ -476,8 +475,10 @@ class FleetAlertEvidenceTests(unittest.TestCase):
         self.assertEqual(statuses[0]["last_max_temperature_celsius"], 61)
         for status in statuses[1:]:
             self.assertEqual(status["scopes"], ["enc-b"])
-            # A is in no configured scope: its failure and its 61 C are gone.
-            self.assertEqual(status["last_smart_failure_evidence_disks"], 0)
+            # A's shelf is not listed any more: its 61 C is gone. That is not a
+            # reading of its bays, so its failure stays, with its date (#2063).
+            self.assertEqual(status["last_smart_failure_evidence_disks"], 1)
+            self.assertEqual(status["last_smart_failure_unread_at"], statuses[0]["last_smart_failure_evidence_at"])
             # B was not read again: it keeps only its own last reading.
             self.assertEqual(status["last_max_temperature_celsius"], 35)
             self.assertEqual(status["last_smart_failure_evidence_at"], statuses[0]["last_smart_failure_evidence_at"])
@@ -502,9 +503,10 @@ class FleetAlertEvidenceTests(unittest.TestCase):
         first = {"enc-a": (KNOWN_PRESENT(), FAILED_HOT), "enc-b": (self.disk_b(), PASSED_COOL)}
         later = {"enc-b": (self.disk_b(), PASSED_COOL)}
         statuses = self.run_passes([first, later])
-        self.assertEqual(statuses[1]["last_smart_failure_evidence_disks"], 0)
+        # The shelf may be off or gone; nothing read its failed disk again (#2063).
+        self.assertEqual(statuses[1]["last_smart_failure_evidence_disks"], 1)
         self.assertEqual(statuses[1]["last_max_temperature_celsius"], 35)
-        self.assertGreater(statuses[1]["last_smart_failure_evidence_at"], statuses[0]["last_smart_failure_evidence_at"])
+        self.assertEqual(statuses[1]["last_smart_failure_evidence_at"], statuses[0]["last_smart_failure_evidence_at"])
 
 
 def _snapshot(*slots: SlotView, rows: list[list[int | None]] | None = None) -> InventorySnapshot:

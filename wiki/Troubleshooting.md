@@ -486,6 +486,21 @@ Check whether:
 - `smartctl` sudo is allowed
 - `nvme-cli` sudo is allowed for Linux NVMe enhancement
 
+## SMART Status says "no clear result"
+
+The disk's health text is neither a pass nor a failure the app knows. The text
+in brackets is what the disk or the platform reported, for example
+`UNKNOWN!`, `STANDBY` or a temperature warning. Such a disk isn't shown as
+healthy and isn't counted as failed. To see more, run `smartctl -x` on the
+host for that disk.
+
+`FAILED` with a text in brackets is a failed disk, and the text is what the
+source that reported the failure said.
+
+If a disk is read from two sources, for example QuantaStor and `smartctl` over
+SSH, a failure from either one counts. Otherwise the page shows what the first
+source said.
+
 ## The history button is missing
 
 The UI reports `History is off (not listed in COMPOSE_PROFILES)` when the

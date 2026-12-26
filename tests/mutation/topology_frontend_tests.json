@@ -15,6 +15,7 @@
    "tests/js/fabric_topology_model.test.js",
    "tests/js/fabric_topology_node_names.test.js",
    "tests/js/fabric_topology_own_evidence.test.js",
+   "tests/js/fabric_topology_path_evidence.test.js",
    "tests/js/fabric_topology_presence.test.js",
    "tests/js/fabric_topology_surfaces.test.js",
    "tests/js/fabric_topology_unread_evidence.test.js",

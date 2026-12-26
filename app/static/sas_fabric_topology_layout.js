@@ -1596,8 +1596,8 @@ const LEGEND = {
     "is-plain-link": ["line", "link between a host, source, device and enclosure (no lane data kept)"],
     "is-bundle": ["line", "bay bundle: the count of enclosure-to-bay links it carries"],
     "is-bus": ["line", "expander bus: each bay's port stands on the bus of the expander it is attached to"],
-    "flag-critical": ["flag", "critical: a wiring check's finding (listed above the drawing)"],
-    "flag-warning": ["flag", "warning: a wiring check's finding (listed above the drawing)"],
+    "flag-critical": ["flag", "critical: a check's finding (listed above the drawing)"],
+    "flag-warning": ["flag", "warning: a check's finding (listed above the drawing)"],
     "is-on-path": ["line", "traced path (hover, focus, search or pin)"],
     "mark-parent-unknown": ["mark", "parent link not reported"],
     "mark-not-read": ["mark", "dashed band: not read (not collected, or the read failed), or read, but its completeness not reported"],
@@ -1606,7 +1606,7 @@ const LEGEND = {
     "bay-unknown": ["bay", "occupancy not read"],
     "path-active": ["shape", "path active (filled circle)"],
     "path-standby": ["shape", "path passive or standby (ring)"],
-    "path-fault": ["shape", "path failed (cross)"],
+    "path-fault": ["shape", "path failed, offline or degraded (cross)"],
     "path-missing": ["shape", "path missing (open square)"],
     "path-mapped": ["shape", "mapped by SES, no path state (diamond)"],
     "path-unmapped": ["shape", "no SES mapping (open diamond)"],
@@ -1616,9 +1616,38 @@ const LEGEND = {
     "path-more": ["text", "+N: more paths than the cell can draw; the cell's name lists every path"],
   };
 
+// The multipath layer's own words for a path (FreeBSD GEOM: ACTIVE, READ,
+// PASSIVE, FAIL, LOST) and the words other sources use for the same. A word
+// not here is "other": it is drawn, and no check grades it.
+const PATH_STATE_TONES = {
+    active: "active",
+    online: "active",
+    optimal: "active",
+    read: "active",
+    passive: "standby",
+    standby: "standby",
+    fail: "fault",
+    failed: "fault",
+    fault: "fault",
+    faulted: "fault",
+    offline: "fault",
+    degraded: "fault",
+    unavail: "fault",
+    unavailable: "fault",
+    missing: "missing",
+    lost: "missing",
+    removed: "missing",
+    unknown: "unknown",
+    [context.STATE_UNREAD]: "unknown",
+    mapped: "mapped",
+    unmapped: "unmapped",
+    present: "member",
+    mixed: "member",
+  };
+
 function pathTone(state, basis = "") {
     if (basis === context.MEMBER_HEALTH) return "member";
-    return context.own(context.PATH_STATE_TONES, String(state || "").toLowerCase()) || "other";
+    return context.own(PATH_STATE_TONES, String(state || "").toLowerCase()) || "other";
   }
 
 function markShape(tone, cx, cy, state) {
@@ -2057,7 +2086,8 @@ function renderChecks(model, openEvidencePanels) {
       + linesHtml(check.lines, check.disclosures)
       + linesHtml(check.notes, check.noteDisclosures, noteHtml)
       + "</div></li>").join("");
-    return `<section class="fabric-topology-checks" aria-label="Wiring checks"><h3 class="fabric-topology-checks-title">Wiring checks <span class="subtle">${count("critical")} critical · ${count("warning")} warning · ${count("not_read")} not read · ${count("pass")} pass</span></h3><ul>${rows}</ul></section>`;
+    const heading = model.checks.some((check) => check.id.startsWith("disk-health")) ? "Wiring and disk checks" : "Wiring checks";
+    return `<section class="fabric-topology-checks" aria-label="${heading}"><h3 class="fabric-topology-checks-title">${heading} <span class="subtle">${count("critical")} critical · ${count("warning")} warning · ${count("not_read")} not read · ${count("pass")} pass</span></h3><ul>${rows}</ul></section>`;
   }
 
 function renderTopology(model, view = {}) {

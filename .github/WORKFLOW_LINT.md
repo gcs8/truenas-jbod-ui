@@ -59,7 +59,7 @@ workflow. Unknown fields, duplicate JSON keys or identities, malformed reports,
 scanner errors, severity/exit mismatches, new findings and stale entries fail.
 Changes anywhere in an accepted workflow require fresh review. Binding only
 the `pull_request_target` trigger line would not catch a newly added checkout
-or executable step elsewhere in the labeler.
+or executable step elsewhere in that workflow.
 
 The current dispositions are:
 
@@ -67,11 +67,6 @@ The current dispositions are:
   pins version 10.9.8 and disables lifecycle scripts, but is not integrity-locked.
   Its low-severity package-resolution risk remains accepted for this exact
   audit-only step. This is not described as a false positive.
-- `dangerous-triggers` in `pr-labels.yml`, line 12. The labeler needs its
-  intentional label-write token but never checks out or runs pull-request
-  code. The title and number enter through environment variables and label
-  names come from a fixed mapping. The full workflow hash protects that review
-  boundary. The scanner's high severity is preserved in the baseline.
 - `dangerous-triggers` in `test-removal.yml`, line 4. The read-only job
   compares Git objects without a candidate checkout, using only the helper
   extracted at the workflow revision. It evaluates neither candidate tests

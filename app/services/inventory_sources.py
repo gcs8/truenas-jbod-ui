@@ -605,6 +605,9 @@ class InventorySourceCollectionMixin:
             summary = SmartSummaryView.model_validate(
                 parse_esxcli_smart_get(result.stdout, logical_block_size)
             )
+            if raw_drive.get("virtual_drive_names"):
+                # ESXi sees the RAID volume here; its health is not this disk's (#2072).
+                summary.smart_health_status = summary.smart_health_words = None
             if summary.available:
                 return summary
         return None
@@ -651,7 +654,8 @@ class InventorySourceCollectionMixin:
             if item.local_failure is not None or not fallback:
                 return None
             plugin = not fallback.startswith("esxcli ")
-            if item.exit_code != 127 and not (plugin and vib_read and item.exit_code == 1):
+            left_behind = item.exit_code == 0  # An old binary ran; see _resolve_esxi_storcli_forms.
+            if item.exit_code != 127 and not (vib_read and (left_behind or plugin and item.exit_code == 1)):
                 return None
         if any(driver in packages for driver in ("lsi-mr3", "megaraid", "lsuv2-lsiv2-drivers-plugin")):
             return "perccli_installed" if "perccli" in packages else "confirmed"
@@ -1089,16 +1093,26 @@ class InventorySourceCollectionMixin:
             dropped.update(id(result) for result in attempts if result is not keep)
             if self._storcli_answered(keep):
                 self._esxi_storcli_swapped = keep.command not in self.system.ssh.commands
-        if self._esxi_storcli_swapped and not any(
-            self._storcli_answered(result) for attempts in reads.values() for result in attempts
-        ) and any(
+        package_gone = any(
             result.ok
             and canonicalize_ssh_command(result.command) == "esxcli software vib list"
             and "storcli" not in result.stdout.lower()
             for result in command_results
+        )
+        if self._esxi_storcli_swapped and package_gone and not any(
+            self._storcli_answered(result) for attempts in reads.values() for result in attempts
         ):
             self._esxi_storcli_swapped = False
-        return [result for result in command_results if id(result) not in dropped]
+        kept = [result for result in command_results if id(result) not in dropped]
+        if not package_gone:
+            return kept
+        # A binary left behind by a removed package can exit 0 without a drive list. That is no answer (#1918).
+        return [
+            replace(result, ok=False)
+            if result.ok and esxi_storcli_fallback_command(result.command) and not self._storcli_answered(result)
+            else result
+            for result in kept
+        ]
 
     @staticmethod
     def _dedupe_unseen_ssh_commands(

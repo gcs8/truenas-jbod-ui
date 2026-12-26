@@ -335,6 +335,64 @@ migration.migrate_segmented_history(source=Path(sys.argv[1]), segments_directory
                     self.assertEqual(self._tree_snapshot(segments), before)
                     self.assertEqual(source.read_bytes(), hot)
 
+    def test_quarantine_works_under_a_setgid_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "segments"
+            parent.mkdir()
+            try:
+                parent.chmod(0o2770)
+            except PermissionError:
+                self.skipTest("Cannot set setgid on the folder")
+            if not parent.stat().st_mode & stat.S_ISGID:
+                self.skipTest("Filesystem did not retain setgid")
+            parked, copied = parent / "parked", parent / "copied"
+            parked.write_bytes(b"park")
+            copied.write_bytes(b"copy")
+            segment_migration.quarantine.park(parked, parked.lstat())
+            segment_migration.quarantine.save_copy(copied, parent, label="copied", evidence=copied.lstat())
+            folder = parent / ".migration-quarantine"
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o2700)
+            self.assertFalse(parked.exists())
+            self.assertEqual(sorted(path.read_bytes() for path in folder.iterdir()), [b"copy", b"park"])
+
+    def test_replacement_folder_is_checked_before_and_after_it_is_opened(self) -> None:
+        open_folder = HistoryStore._open_private_cleanup_directory
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "staging"
+            folder.mkdir()
+
+            def set_mode(mode: int) -> None:
+                try:
+                    folder.chmod(mode)
+                except PermissionError:
+                    self.skipTest("Cannot set this mode")
+                if stat.S_IMODE(folder.stat().st_mode) != mode:
+                    self.skipTest("Filesystem did not retain this mode")
+
+            for mode in (0o2770, 0o3700, 0o6700):
+                with self.subTest(mode=oct(mode)):
+                    set_mode(mode)
+                    with self.assertRaisesRegex(ValueError, "non-private"):
+                        open_folder(folder)
+            with self.subTest("another owner"):
+                set_mode(0o2700)
+                with patch("history_service.store.os.geteuid", return_value=os.geteuid() + 1):
+                    with self.assertRaisesRegex(ValueError, "foreign"):
+                        open_folder(folder)
+
+            folder.chmod(0o700)
+            real_open = os.open
+
+            def open_after_chmod(*args: object, **kwargs: object) -> int:
+                folder.chmod(0o770)
+                return real_open(*args, **kwargs)
+
+            with patch("history_service.store.os.open", side_effect=open_after_chmod):
+                with self.assertRaisesRegex(ValueError, "non-private"):
+                    open_folder(folder)
+            folder.chmod(0o700)
+            os.close(open_folder(folder))
+
     def test_quarantine_ignores_atime_but_checks_nanosecond_identity(self) -> None:
         for key in ("st_atime_ns", "st_mtime_ns", "st_ctime_ns"):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:

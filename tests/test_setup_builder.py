@@ -74,6 +74,7 @@ class SetupBuilderTests(unittest.TestCase):
         self.assertEqual(env['APP_PUBLIC_ORIGIN'], 'https://ui.example.test' if mask == 7
                          else 'http://' + ('docker-host.invalid' if mask & 1 else '127.0.0.1') + ':8080')
         if mask & 2:
+            self.assertEqual(env['ADMIN_AUTO_STOP_SECONDS'], '0')  # released Compose files may default to an hour
             self.assertEqual(env['ADMIN_PUBLIC_ORIGIN'], 'http://' + ('docker-host.invalid' if mask == 7 else '127.0.0.1') + ':8082')
         expected = {'enclosure-ui'} | {f'enclosure-{p}' for i, p in enumerate(('history','admin','backup-scheduler')) if mask & (1 << i)}
         self.assertEqual(set(compose['services']), expected)

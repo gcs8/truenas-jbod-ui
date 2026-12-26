@@ -90,6 +90,7 @@ from app.services.disk_sync_status import (
     _parse_disk_inventory_sync_job as _parse_disk_inventory_sync_job,
     _parse_disk_inventory_sync_job_id,
 )
+from app.services.esxi_bays import bay_of_card_drive, note_card_drive, storcli_virtual_drive_metadata
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
 from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
 from app.services.inventory_ssh_failures import (
@@ -167,6 +168,7 @@ from app.services.storage_views import (
     printed_bay_of_shelf,
     resolve_storage_view_profile,
     resolve_system_storage_views,
+    storage_view_is_shown,
     storage_view_profile_is_pinned,
     storage_view_slot_label,
     storage_view_slot_size,
@@ -182,6 +184,7 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
+from app.services.disk_health import health_is_bad, without_denied_faults
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -560,7 +563,7 @@ SMART_SUMMARY_UNREAD_FIELD = "unread_fields"
 SMART_SUMMARY_VALUE_FIELDS = tuple(
     field_name
     for field_name in SmartSummaryView.model_fields
-    if field_name not in {"available", "message", "unavailable_since", "unavailable_reason",
+    if field_name not in {"available", "message", "unavailable_since", "unavailable_reason", "smart_health_words",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
 OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
@@ -3794,11 +3797,7 @@ class InventoryService(
                     and active_inputs[4] == source_generation)
 
         saved_order = () if ignore_saved_order else tuple(self.system.view_order)
-        view_counts = [
-            (view.id, view.matched_count)
-            for view in runtime_views
-            if view.enabled and view.render.show_in_main_ui is not False
-        ]
+        view_counts = [(view.id, view.matched_count) for view in runtime_views if storage_view_is_shown(view)]
         # Auto-bound and profile-inferred views resolve against the active
         # enclosure, so their counts (and the HA preference) belong in the key.
         order_context = (
@@ -4028,8 +4027,7 @@ class InventoryService(
                         )
                     )
                 except UnknownEnclosureError:
-                    shown_in_main_ui = storage_view.enabled and storage_view.render.show_in_main_ui is not False
-                    if not tolerate_hidden_view_targets or shown_in_main_ui:
+                    if not tolerate_hidden_view_targets or storage_view_is_shown(storage_view):
                         raise
                     continue
             if target_system_id not in candidate_payloads_by_target:
@@ -4265,11 +4263,7 @@ class InventoryService(
                 rendered.setdefault((scope, slot.slot), (slot, node_of(option_id)))
         for view in runtime.views:
             # The same views the main page lists (_filter_storage_view_runtime).
-            if (
-                view.source != "inventory_binding"
-                or view.enabled is False
-                or view.render.show_in_main_ui is False
-            ):
+            if view.source != "inventory_binding" or not storage_view_is_shown(view):
                 continue
             view_node = node_of(view.binding.target_system_id or default_snapshot.selected_enclosure_id)
             if not in_pair(view_node):
@@ -4567,6 +4561,9 @@ class InventoryService(
         ses_snapshots_by_view_id: dict[str, InventorySnapshot] | None = None,
     ) -> list[StorageViewRuntimeView]:
         claimed_candidate_ids: set[str] = set()
+        # A view that is not shown takes no drive from one that is (#1983). Its
+        # own slots stay as its place in the order gives them, so History sees no change.
+        hidden_claims: set[str] = set()
         runtime_views: list[StorageViewRuntimeView] = []
         ses_snapshots = ses_snapshots_by_view_id or {}
         for storage_view in storage_views:
@@ -4581,13 +4578,17 @@ class InventoryService(
 
             target_system_id = self._storage_view_target_system_id(storage_view, snapshot)
             target_snapshot = snapshots_by_target.get(target_system_id, snapshot)
+            shown = storage_view_is_shown(storage_view)
+            claims = claimed_candidate_ids if shown else claimed_candidate_ids | hidden_claims
             runtime_view = self._build_candidate_storage_view_runtime(
                 storage_view,
                 target_snapshot,
                 candidate_payloads_by_target.get(target_system_id, []),
-                claimed_candidate_ids,
+                claims,
                 target_system_id=target_system_id,
             )
+            if not shown:
+                hidden_claims |= claims
             runtime_views.append(runtime_view)
         return runtime_views
 
@@ -9160,6 +9161,8 @@ class InventoryService(
                 )
                 pool_member = self._lookup_zpool_member(disk, disk.device_name, gptid, ssh_data, api_topology_members)
             serialized = self._serialize_storage_view_candidate(disk, pool_member=pool_member)
+            if disk.raw.get("platform") == "esxi":
+                serialized["snapshot_slot"] = bay_of_card_drive(snapshot.slots, disk)
             if snapshot.selected_enclosure_label:
                 serialized["storage_system_label"] = snapshot.selected_enclosure_label
             candidate_key = self._candidate_identity_key(serialized)
@@ -9595,7 +9598,8 @@ class InventoryService(
             if disk is None and not bmc_enclosure_mismatch and isinstance(bmc_slot_number, int):
                 disk = disks_by_bmc_slot.get(bmc_slot_number)
 
-            if disk is None and not bmc_enclosure_mismatch:
+            # The layout's own number is not the card's where the layout names BMC numbers (#1981).
+            if bmc_slot_number is None and slot not in bmc_slot_hints.values():
                 disk = disks_by_slot.get((selected_option.id, slot)) or disks_by_slot.get((None, slot))
             if manual_only:
                 # A layout with an unvalidated bay order (#1068) takes no disk
@@ -9658,12 +9662,12 @@ class InventoryService(
                     selected_option.id,
                     mapping,
                     disks_by_key,
-                    {} if bmc_enclosure_mismatch else disks_by_slot,
+                    {},
                     {},
                     raw_slot_status,
                     ssh_data,
                     manual_only=_profile_is_manual_only(frame.selected_profile),
-                    allow_slot_fallback=not bmc_enclosure_mismatch,
+                    allow_slot_fallback=bmc_slot_number is None,
                 )
                 disk = resolution.disk
                 if disk is not None:
@@ -9712,6 +9716,7 @@ class InventoryService(
                 api_topology_members=esxi_topology_members,
                 api_enclosure_ids=set(),
             )
+            note_card_drive(slot_view, disk)
             _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member")
             if bmc_disk is not None:
                 note_other_disk(slot_view, "bmc", [bmc_disk], disk)
@@ -12321,9 +12326,6 @@ class InventoryService(
         slot_logical_block_size = self._unsigned_block_size(slot_view.logical_block_size)
         slot_physical_block_size = self._unsigned_block_size(slot_view.physical_block_size)
         form_factor = normalize_text(raw_disk.get("formFactor") or raw_disk.get("diskFormFactor"))
-        smart_health_status = normalize_text(raw_disk.get("smartHealthTest"))
-        if smart_health_status and smart_health_status.startswith("[") and smart_health_status.endswith("]"):
-            smart_health_status = smart_health_status[1:-1].strip() or smart_health_status
         transport_protocol = (
             normalize_text(raw_disk.get("transportType") or raw_disk.get("protocol") or raw_disk.get("mediaInterface"))
             or ("SAS" if normalize_text(raw_disk.get("sasAddress")) else None)
@@ -12332,7 +12334,7 @@ class InventoryService(
         summary = SmartSummaryView(
             available=True,
             temperature_c=temperature_c,
-            smart_health_status=smart_health_status,
+            smart_health_status=normalize_text(raw_disk.get("smartHealthTest")),
             power_on_hours=power_on_hours,
             power_on_days=(power_on_hours // 24) if isinstance(power_on_hours, int) else None,
             logical_block_size=(
@@ -14545,43 +14547,13 @@ class InventoryService(
             return "FAULT"
         return text.upper()
 
-    @staticmethod
-    def _storcli_virtual_drive_metadata_for_slots(
-        virtual_drives: list[dict[str, Any]],
-    ) -> dict[tuple[str | None, str], dict[str, list[str]]]:
-        metadata_by_slot: dict[tuple[str | None, str], dict[str, list[str]]] = {}
-        for virtual_drive in virtual_drives:
-            name = normalize_text(virtual_drive.get("name")) or (
-                f"VD{virtual_drive.get('vd_id')}" if virtual_drive.get("vd_id") is not None else "Virtual Drive"
-            )
-            raid_level = normalize_text(virtual_drive.get("raid"))
-            controller_id = normalize_text(virtual_drive.get("controller_id"))
-            for physical_drive in virtual_drive.get("physical_drives") or []:
-                if not isinstance(physical_drive, dict):
-                    continue
-                slot_key = normalize_text(physical_drive.get("slot_key"))
-                if not slot_key:
-                    continue
-                physical_controller_id = (
-                    normalize_text(physical_drive.get("controller_id")) or controller_id
-                )
-                metadata = metadata_by_slot.setdefault(
-                    (physical_controller_id, slot_key),
-                    {"names": [], "raid_levels": []},
-                )
-                if name not in metadata["names"]:
-                    metadata["names"].append(name)
-                if raid_level and raid_level not in metadata["raid_levels"]:
-                    metadata["raid_levels"].append(raid_level)
-        return metadata_by_slot
-
     def _build_esxi_disk_records(
         self,
         ssh_data: ParsedSSHData,
         *,
         enclosure_id: str | None = None,
     ) -> list[DiskRecord]:
-        vd_metadata_by_slot = self._storcli_virtual_drive_metadata_for_slots(
+        vd_metadata_by_slot = storcli_virtual_drive_metadata(
             ssh_data.esxi_storcli_virtual_drives
         )
         storage_devices_by_key = self._build_esxi_storage_device_index(ssh_data)
@@ -15910,7 +15882,7 @@ class InventoryService(
             )
             if not identify_active and slot in ssh_data.unifi_led_states:
                 identify_active = ssh_data.unifi_led_states[slot]
-        faulty = self._haystack_contains(status_haystack, "fault") or self._health_is_bad(
+        faulty = self._haystack_contains(without_denied_faults(status_haystack), "fault") or self._health_is_bad(
             disk.health if disk else None,
             zpool.health if zpool else None,
             normalize_text(raw_slot_status.get("status")),
@@ -17788,6 +17760,7 @@ class InventoryService(
         primary: SmartSummaryView,
         supplement: SmartSummaryView,
     ) -> SmartSummaryView:
+        primary.add_smart_health(supplement)
         for field_name in (*SMART_SUMMARY_VALUE_FIELDS, *SMART_SUMMARY_READ_METADATA_FIELDS):
             if getattr(primary, field_name) is None and getattr(supplement, field_name) is not None:
                 setattr(primary, field_name, getattr(supplement, field_name))
@@ -17831,17 +17804,7 @@ class InventoryService(
 
     @staticmethod
     def _health_is_bad(*values: str | None) -> bool:
-        bad_keywords = ("fault", "degrad", "fail", "unavail", "offline", "removed", "critical")
-        for value in values:
-            if not value:
-                continue
-            # SES reports "Noncritical" as a distinct informational code; the
-            # bare substring scan used to read it as critical (a Dell EN-8435A
-            # shelf reports Noncritical on every populated bay).
-            lowered = value.lower().replace("noncritical", "non-crit-code")
-            if any(keyword in lowered for keyword in bad_keywords):
-                return True
-        return False
+        return health_is_bad(*values)
 
 
 _inventory_sources.bind_facade(sys.modules[__name__])

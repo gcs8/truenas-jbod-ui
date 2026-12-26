@@ -42,6 +42,7 @@ from history_service.backup_archive.policy import (
     TARGETS_ENV,
     ConfigClassPolicy,
     FullClassPolicy,
+    env_policy_value,
     policy_from_section,
 )
 from history_service.backup_archive.settings import PROVIDERS, ArchiveTargetSettings
@@ -142,8 +143,7 @@ def _secret_file_state(value: Any, config_dir: Path) -> dict[str, Any]:
 def _env_locks(environ: Mapping[str, str]) -> tuple[dict[str, dict[str, str]], str | None]:
     locks: dict[str, dict[str, str]] = {"config": {}, "full": {}}
     for env_name, (class_name, field_name) in ENV_POLICY_OVERRIDES.items():
-        raw = environ.get(env_name)
-        if raw is not None and raw != "":
+        if env_policy_value(environ, env_name) is not None:
             locks[class_name][field_name] = env_name
     raw_targets = environ.get(TARGETS_ENV)
     targets_lock = TARGETS_ENV if raw_targets is not None and raw_targets.strip() else None

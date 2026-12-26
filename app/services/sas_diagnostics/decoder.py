@@ -22,6 +22,7 @@ from app.services.sas_diagnostics.scsi import (
     decode_scsi_cdb_message,
     decode_scsi_sense_event,
     decode_scsi_status_value,
+    parse_asc_ascq,
 )
 
 
@@ -42,6 +43,9 @@ SCSI_STATUS_SEVERITIES = {
     "TASK ABORTED": "error",
 }
 
+# A host changed a setting of the disk: mode or log parameters, or its clock.
+HARMLESS_UNIT_ATTENTIONS = frozenset({(0x2A, 0x01), (0x2A, 0x02), (0x2A, 0x10)})
+
 FREEBSD_ERRNO_SOURCE = {
     "name": "FreeBSD intro(2) errno list",
     "url": "https://man.freebsd.org/cgi/man.cgi?apropos=0&manpath=freebsd&query=intro&sektion=2",
@@ -56,6 +60,7 @@ def new_mpr_event_summary() -> dict[str, Any]:
     return {
         "event_count": 0,
         "error_count": 0,
+        "warning_count": 0,
         "retry_count": 0,
         "sense_count": 0,
         "ioc_terminated_count": 0,
@@ -186,7 +191,8 @@ def make_decoded_event_record(event: dict[str, Any], *, event_id: str, sequence:
     if not record.get("label"):
         record["label"] = event.get("reason") or event.get("message") or "Kernel event"
     if record.get("event_type") == "scsi_sense" and record.get("family") in FAULT_FAMILY_SEVERITIES:
-        record["severity"] = fault_family_severity(str(record["family"]))
+        harmless = event.get("sense_key") == "UNIT ATTENTION" and parse_asc_ascq(event.get("asc")) in HARMLESS_UNIT_ATTENTIONS
+        record["severity"] = "info" if harmless else fault_family_severity(str(record["family"]))
     if record.get("event_type") == "scsi_status":
         status = str(decoded.get("scsi_status") or "").upper()
         record["severity"] = SCSI_STATUS_SEVERITIES.get(status, record["severity"])
@@ -233,6 +239,8 @@ def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], rec
     summary["event_count"] += 1
     if record.get("severity") == "error":
         summary["error_count"] += 1
+    elif record.get("severity") == "warning":
+        summary["warning_count"] += 1
     event_type = str(event.get("event_type") or "message")
     if event_type == "retry":
         summary["retry_count"] += 1
@@ -300,6 +308,7 @@ def finalize_mpr_event_summary(summary: dict[str, Any]) -> dict[str, Any]:
     return {
         "event_count": summary["event_count"],
         "error_count": summary["error_count"],
+        "warning_count": summary["warning_count"],
         "retry_count": summary["retry_count"],
         "sense_count": summary["sense_count"],
         "ioc_terminated_count": summary["ioc_terminated_count"],
@@ -517,4 +526,8 @@ def _mpr_operator_summary(summary: dict[str, Any], primary_fault: dict[str, Any]
             scope += f" +{len(targets) - 4}"
     if primary_fault:
         return f"{primary_fault['label']}{scope}: {summary['error_count']} errors, {summary['retry_count']} retries"
-    return f"Kernel reported {summary['event_count']} MPR/CAM events{scope}"
+    # Without an error the warnings are what there is to look at.
+    kind = "error" if summary["error_count"] else "warning"
+    count = summary[f"{kind}_count"]
+    faults = f": {count} {kind}{'' if count == 1 else 's'}" if count else ""
+    return f"Kernel reported {summary['event_count']} MPR/CAM events{scope}{faults}"

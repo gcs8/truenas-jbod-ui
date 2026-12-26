@@ -745,6 +745,7 @@ SMARTCTL_UNREAD_CASES = {
 SMARTCTL_FIELDS_WITHOUT_UNREAD_CASE = {
     "available", "message", "unread_fields",
     "namespace_nguid",  # always None in smartctl JSON; id-ns reads it
+    "smart_health_words",  # the reason beside smart_health_status, never a reading
     "sas_ports", "sata_phy_events",  # collections with their own per-row admission
 }
 

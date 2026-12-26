@@ -57,15 +57,24 @@ control, both `Restore from backup` and `Restore` in the backup library verify
 that writers are stopped. By default Admin stops both the main UI and History
 in any state other than `created`, `exited`, `dead` or `removing` (including a
 container in a restart loop) and starts only the ones that were active before
-afterwards. A missing container does not block a restore. Leave both options
-checked for normal restores.
+afterwards. Leave both options checked for normal restores.
+
+If Docker lists no main UI or History container under the name Admin expects,
+Admin checks whether something still answers at that service's health URL. If so,
+the restore is refused and names the setting to correct
+(`ADMIN_CONTAINER_UI_NAME` or `ADMIN_CONTAINER_HISTORY_NAME`); you can also stop
+that container yourself. If nothing answers, a service that isn't installed
+doesn't block the restore. If Admin finds neither of them, it asks for the same
+extra confirmation as without Docker control.
+
 If you clear the pause option, stop the writers yourself first. Admin checks
 Docker again before replacing data, even with `stop_services=false`, and an
 extra confirmation never replaces stopping a running service that Docker
 reports. Check the container names, including History if deployed. Don't run
 other writers or start containers from outside Admin during a restore. If a
-stop or check fails, verify which services are running and inspect the backup
-again before retrying.
+stop or check fails, verify which services are running and try again. A refusal
+before data is replaced does not use up the inspection receipt. In Admin, press
+**Check backup** or **Restore from backup** again.
 
 **Without Docker control (Kubernetes, no socket, denied or unresponsive socket,
 a folder at that path, or none of the configured containers known):** Both
@@ -160,8 +169,6 @@ a separate backup UID, use the prepared non-root overlay and the explicit setup
 below. A separate UID cannot access a `root:root 0700` history directory just by
 adding a group. Changing only the producer's group also leaves old root-owned
 files inaccessible. Neither is an automatic upgrade repair.
-
-The admin application default for automatic stop is `0`. The supplied Compose files set the separately launched Admin service default to `3600` seconds.
 
 A scheduled backup that includes `history_db` uses the encrypted `.tar.zst.enc` stream format by default, including segmented history, or encrypted `.7z` when `BACKUP_FULL_ARCHIVE_FORMAT=7z` (see "Full backup archive format"). A backup without `history_db` uses the native encrypted `.tar.zst.enc` envelope. The restore path accepts every format, including `.7z` backups made by earlier versions.
 
@@ -574,9 +581,23 @@ If an FTP download breaks after it starts (for example because the file is
 larger than recorded, the local write fails, or the data channel closes
 uncleanly), the scheduler drops that connection. The next command signs in
 again with the same security settings and folder, restoring data encryption for
-FTPS. S3 readback reports a connection, incomplete-stream, clock-skew, or
-sign-in failure for the location, not as evidence that a particular object is
+FTPS. The same happens when the server ends the session (reply 421). S3
+readback reports a connection, incomplete-stream, clock-skew, sign-in, account,
+or bucket failure for the location, not as evidence that a particular object is
 missing.
+
+If the connection to a target is lost while a clean-up deletes a copy there, the
+clean-up leaves that target alone for the rest of the run and goes on with the
+others. The next clean-up tries again.
+
+If a `filesystem` target's folder has been on a disk of its own and is later on
+the app's disk, that disk probably isn't mounted. The scheduler then stops
+copying and cleaning up there and says so on the Backups page and in `/healthz`,
+instead of filling the server's own disk with copies that look like offsite
+ones. Mount the disk and restart the backup scheduler. A new, empty disk in the
+same place works without further steps. To keep copies on the app's disk on
+purpose, change the target's folder. The scheduler can't notice a disk that it
+has never seen mounted, or a folder that falls back to a third disk.
 
 A `filesystem` target must be a different place from the local archive
 (`BACKUP_ARCHIVE_DIR`, `/app/backups/archive` by default). The scheduler refuses
@@ -815,9 +836,11 @@ so. The next remote fetch deletes such a directory when it belongs to the
 scheduler's account, no running fetch holds it, and it holds only the fetched
 file and the marker its fetch wrote. An empty directory, or anything else, is
 left in place and counted by reason in the scheduler log. While four or more
-of these directories are left, Verify and download of remote copies are
-refused before anything is downloaded, with the count in the answer
+of these directories that aren't empty are left, Verify and download of remote
+copies are refused before anything is downloaded, with the count in the answer
 (`not_read` for Verify); remove them from the state directory to continue.
+Empty ones hold no copy and never block a download. Earlier versions left them
+behind when the state directory was on NFS or an older ZFS.
 
 The state directory must be a real directory (not a link) owned by the
 scheduler's account and not writable by other accounts; otherwise Verify and
@@ -832,8 +855,8 @@ Use `Debug Bundle` to capture selected local state for support inspection. It cr
 
 Choose the scrubbing controls before capture:
 
-- `Scrub obvious secrets` removes recognized secret values and keeps locked secret paths disabled.
-- `Scrub disk identifiers` masks recognized disk identifiers.
+- `Remove passwords and keys` removes recognized secret values and keeps locked secret paths disabled.
+- `Remove disk serial numbers` replaces serial numbers, WWN, LUN and GPT IDs, SAS addresses and multipath names with the same alias in every file, also inside notes; bundles made by v0.24.8 or earlier can still hold these values, and `debug/README.txt` lists what a search can't find, so look through every bundle before you share it.
 
 Scrubbing is bounded. Inspect the archive before sharing it. Do not include private keys, trust material, or unreviewed logs unless the recipient needs them and you intend to disclose them.
 

@@ -6,7 +6,7 @@
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
     splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
-    slugify, splitDelimitedLines,
+    slugify, splitDelimitedLines, buildSequentialLayout, storageViewKindLabel,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   } = globalThis.AdminProfileModel;
@@ -39,7 +39,7 @@
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
     get restoreWithoutDocker() {
-      return !this.runtime?.available;
+      return !this.runtime?.available || this.runtime.can_pause_writers === false;
     },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
@@ -303,6 +303,7 @@
     setupEsxiHostPrepInstallButton: document.getElementById("setup-esxi-host-prep-install-button"),
     setupEsxiHostPrepResult: document.getElementById("setup-esxi-host-prep-result"),
     setupEsxiHostPrepDetail: document.getElementById("setup-esxi-host-prep-detail"),
+    setupEsxiHostPrepOutcome: document.getElementById("setup-esxi-host-prep-outcome"),
     setupSshCommands: document.getElementById("setup-ssh-commands"),
     setupSshCommandsNote: document.getElementById("setup-ssh-commands-note"),
     setupLoadRecommendedButton: document.getElementById("setup-load-recommended-button"),
@@ -696,7 +697,10 @@
   }
 
   function describeAutoStopDuration() {
-    const seconds = Number(state.admin.auto_stop_seconds) > 0 ? Number(state.admin.auto_stop_seconds) : 3600;
+    const seconds = Number(state.admin.auto_stop_seconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return "";
+    }
     if (seconds % 3600 === 0) {
       const hours = seconds / 3600;
       return hours === 1 ? "1 hour" : `${hours} hours`;
@@ -723,8 +727,9 @@
       } else {
         const command = document.createElement("code");
         command.textContent = ADMIN_START_COMMAND;
+        const duration = describeAutoStopDuration();
         elements.sessionBanner.replaceChildren(
-          `Admin has stopped (it stops itself after ${describeAutoStopDuration()}). To start it again run `,
+          `Admin has stopped${duration ? ` (it stops itself after ${duration})` : ""}. To start it again run `,
           command,
           ", then reload this page."
         );
@@ -1083,7 +1088,8 @@
     }
     const runtime = state.runtime || {};
     const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
-    const canControl = runtime.available === true && runtime.mode !== "kubernetes";
+    const managed = state.admin?.config_managed === true;
+    const canControl = runtime.available === true && runtime.mode !== "kubernetes" && !managed;
     for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
       toggle?.closest(".toggle-group")?.classList.toggle("hidden", !canControl);
     }
@@ -1097,6 +1103,8 @@
       ].filter(Boolean).join(" · ");
       detail = "Managed by Kubernetes. Restart or update services through your deployment.";
       if (identity) detail += ` ${identity}`;
+    } else if (managed) {
+      detail = "This installation is managed outside Admin. Start, stop and restart services where it is managed.";
     } else if (canControl) {
       detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
@@ -1416,8 +1424,7 @@
   }
 
   // Mirrors the server's API credential authority (platform, host, user, TLS
-  // settings). An empty bundle path or verify-as name keeps the saved value on
-  // save, so it is not a change here either.
+  // settings). Clearing the certificate file or verify-as name is a change too.
   function apiCredentialSettingsChanged(system) {
     if (!system) {
       return false;
@@ -1428,8 +1435,8 @@
       apiEndpointIdentity(elements.setupTruenasHost?.value),
       text(elements.setupApiUser?.value),
       Boolean(elements.setupVerifySsl?.checked),
-      text(elements.setupTlsCaBundlePath?.value) || text(system.tls_ca_bundle_path),
-      text(collectTlsServerName()) || text(system.tls_server_name),
+      text(elements.setupTlsCaBundlePath?.value),
+      text(collectTlsServerName()),
     ];
     const saved = [
       text(system.platform || "core").toLowerCase(),
@@ -3142,14 +3149,6 @@
     return getSelectedStorageView();
   }
 
-  function buildSequentialLayout(rows, columns, slotCount) {
-    // Top-down, left-to-right numbering with every row padded to the full width.
-    const safeColumns = Math.max(1, Number(columns) || 1);
-    return buildRectangularProfileLayout(rows, safeColumns, slotCount, "row-major-top").map((row) =>
-      row.concat(Array.from({ length: safeColumns - row.length }, () => null))
-    );
-  }
-
   function storageViewProfile(storageView, { fallbackToPinned = true } = {}) {
     const explicitProfile = getProfileById(storageView?.profile_id);
     if (explicitProfile) {
@@ -3171,13 +3170,6 @@
       return template.slot_layout;
     }
     return buildSequentialLayout(template?.rows || 1, template?.columns || 1, template?.slot_count || 1);
-  }
-
-  function storageViewKindLabel(storageView) {
-    if (storageView?.kind === "ses_enclosure") {
-      return "Saved Chassis View";
-    }
-    return "Virtual Storage View";
   }
 
   function storageViewSlotLabel(storageView, slotValue) {
@@ -5136,13 +5128,23 @@
   }
 
   function describeEsxiHostPrepInstall(result) {
-    const verification = result?.verification?.summary || result?.verification;
+    const verification = result?.verification?.summary?.detail || "";
     return [
       result?.remote_path ? `Copied to ${result.remote_path}.` : "",
-      result?.install_ok === false ? "The install command failed." : "",
-      typeof verification === "string" && verification ? verification : "",
+      (result?.detail || "").includes(verification) ? "" : verification, // The main message can name it already.
       result?.cleanup_result?.ok === false ? `Remote cleanup failed (${result.cleanup_result.reason || "unknown"}; exit ${result.cleanup_result.exit_code ?? "unknown"}).` : "",
     ].filter(Boolean).join(" ");
+  }
+
+  // What the last upload or install did. The hint and file details above it follow the
+  // file picker and never replace it; only the next action or another system does.
+  function showEsxiHostPrepOutcome(text, tone = "", banner = text) {
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = text;
+    }
+    if (tone) {
+      setBanner(banner, tone);
+    }
   }
 
   function renderEsxiHostPrepPackages(preferredToken = state.selectedEsxiHostPrepToken || "") {
@@ -5157,6 +5159,9 @@
       elements.setupEsxiHostPrepPackageSelect.innerHTML = '<option value="">No staged ESXi packages yet</option>';
       elements.setupEsxiHostPrepPackageSelect.value = "";
       state.selectedEsxiHostPrepToken = "";
+      if (elements.setupEsxiHostPrepDetail) {
+        elements.setupEsxiHostPrepDetail.textContent = "";
+      }
       return;
     }
     const selectedToken = packages.some((item) => item.token === preferredToken)
@@ -5211,11 +5216,8 @@
       elements.setupEsxiHostPrepInstallButton.disabled = !sshEnabled || !packages.length;
     }
     if (elements.setupEsxiHostPrepResult) {
-      if (!sshEnabled) {
-        elements.setupEsxiHostPrepResult.textContent = "Turn on SSH first.";
-      } else if (!packages.length) {
-        elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
-      }
+      const ready = packages.length ? "Press Install on host when you are ready." : "Upload a .zip or .vib first.";
+      elements.setupEsxiHostPrepResult.textContent = sshEnabled ? ready : "Turn on SSH first.";
     }
   }
 
@@ -5571,6 +5573,9 @@
     if (elements.setupEsxiHostPrepResult) {
       elements.setupEsxiHostPrepResult.textContent = "Upload a .zip or .vib first.";
     }
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
+    }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
@@ -5732,8 +5737,8 @@
     if (elements.setupEsxiHostPrepFileLabel) {
       elements.setupEsxiHostPrepFileLabel.textContent = "No file selected";
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = "";
+    if (elements.setupEsxiHostPrepOutcome) {
+      elements.setupEsxiHostPrepOutcome.textContent = "";
     }
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
@@ -5807,9 +5812,9 @@
         preserve: preserveRedactedSecrets,
       }),
       verify_ssl: Boolean(elements.setupVerifySsl?.checked),
-      tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() || null,
+      tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() ?? null,
       tls_pin_leaf: draftPinsLeaf(),
-      tls_server_name: collectTlsServerName() || null,
+      tls_server_name: elements.setupTlsServerName?.value?.trim() ?? null,
       enclosure_filter: elements.setupEnclosureFilter?.value?.trim() || null,
       ssh_enabled: sshEnabled,
       ssh_host: sshHost,
@@ -5907,7 +5912,7 @@
     const platform = elements.setupPlatform?.value || "core";
     const saved = state.loadedSystemId ? getSystemById(state.loadedSystemId) : null;
     const savedPath = saved?.tls_ca_bundle_path?.trim();
-    const path = elements.setupTlsCaBundlePath?.value?.trim() || savedPath;
+    const path = elements.setupTlsCaBundlePath?.value?.trim() ?? savedPath;
     return Boolean(path && elements.setupVerifySsl?.checked
       && ["core", "scale", "quantastor"].includes(platform)
       && (!saved || saved.platform === platform)
@@ -6036,7 +6041,8 @@
         validateResult: validHaNodesResult,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          system_id: setupPayload.system_id,
+          system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+          new_system: !setupPayload.replace_existing,
           truenas_host: setupPayload.truenas_host,
           api_user: setupPayload.api_user,
           api_password: setupPayload.api_password,
@@ -6142,6 +6148,7 @@
     return {
       platform: setupPayload.platform,
       system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+      new_system: !setupPayload.replace_existing,
       host: bootstrapHost,
       port: setupPayload.ssh_port || 22,
       bootstrap_user: elements.setupBootstrapUser?.value?.trim() || "root",
@@ -6188,7 +6195,8 @@
     }
     const requestedTimeout = Number(setupPayload.ssh_timeout_seconds) || 15;
     return {
-      system_id: setupPayload.system_id,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+      new_system: !setupPayload.replace_existing,
       host: setupPayload.ssh_host,
       port: setupPayload.ssh_port || 22,
       user: setupPayload.ssh_user,
@@ -6201,9 +6209,14 @@
   }
 
   async function readJsonResponse(response, signal) {
+    // A proxy in front of Admin can refuse a request in its own words (#1863).
+    const refused = response.status >= 400;
+    const plainText = refused && /^text\/plain\b/i.test(response.headers?.get?.("Content-Type") || "");
+    let refusal = "";
     let payload;
     try {
-      payload = await response.json();
+      if (plainText) refusal = (await response.text()).replace(/\s+/g, " ").trim().slice(0, 300);
+      else payload = await response.json();
     } catch (_) {
       payload = null;
     }
@@ -6213,7 +6226,9 @@
     if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Object.keys(payload).length) {
       const rawId = validatedRequestId(response.headers?.get?.("X-Request-ID"));
       const requestId = rawId ? ` (request id ${rawId})` : "";
-      const error = new Error(`Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
+      const error = new Error(refused
+        ? `HTTP ${response.status}${refusal ? ` (${refusal})` : " without a readable reason"}. If a proxy in front of Admin sent this, ask the person who runs it.${requestId}`
+        : `Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
       error.requestId = requestId;
       throw error;
     }
@@ -6698,6 +6713,8 @@
   }
 
   const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+  // The longest copy to an ESXi host; esxi_host_prep.py stops it after the same time.
+  const ESXI_TRANSFER_TIMEOUT_MS = 15 * 60 * 1000;
   // Backup and debug downloads and restore uploads move whole archives and may
   // stop and restart containers, so they get a long limit instead of 60 s.
   const BACKUP_TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
@@ -6820,9 +6837,7 @@
     if (elements.setupEsxiHostPrepUploadButton) {
       elements.setupEsxiHostPrepUploadButton.disabled = true;
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = `Uploading ${file.name} into the admin host-prep temp area...`;
-    }
+    showEsxiHostPrepOutcome(`Uploading ${file.name} into the admin host-prep temp area...`);
     try {
       const arrayBuffer = await file.arrayBuffer();
       const response = await fetchJson(
@@ -6831,6 +6846,7 @@
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
           body: arrayBuffer,
+          timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
         }
       );
       state.esxiHostPrep = {
@@ -6845,19 +6861,10 @@
       if (elements.setupEsxiHostPrepFileLabel) {
         elements.setupEsxiHostPrepFileLabel.textContent = response.package?.filename || file.name;
       }
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `Uploaded ${response.package?.filename || file.name}. Press Install on host when you are ready.`;
-      }
-      if (elements.setupEsxiHostPrepDetail) {
-        elements.setupEsxiHostPrepDetail.textContent = describeStagedPackage(response.package);
-      }
       syncEsxiHostPrepFields();
-      setBanner(`Uploaded ${response.package?.filename || file.name}.`, "success");
+      showEsxiHostPrepOutcome(`Uploaded ${response.package?.filename || file.name}.`, "success");
     } catch (error) {
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `ESXi package upload failed: ${error.message || error}`;
-      }
-      setBanner(`ESXi package upload failed: ${error.message || error}`, "error");
+      showEsxiHostPrepOutcome(`ESXi package upload failed: ${error.message || error}`, "error");
     } finally {
       if (elements.setupEsxiHostPrepUploadButton) {
         elements.setupEsxiHostPrepUploadButton.disabled = Boolean(state.sessionStopped);
@@ -6870,48 +6877,42 @@
     try {
       payload = collectEsxiHostPrepInstallPayload();
     } catch (error) {
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = error.message || String(error);
-      }
-      setBanner(error.message || String(error), "error");
+      showEsxiHostPrepOutcome(error.message || String(error), "error");
       return;
     }
-    const selectedPackage = getSelectedEsxiHostPrepPackage();
+    const filename = getSelectedEsxiHostPrepPackage()?.filename || "the staged package";
     if (elements.setupEsxiHostPrepInstallButton) {
       elements.setupEsxiHostPrepInstallButton.disabled = true;
     }
-    if (elements.setupEsxiHostPrepResult) {
-      elements.setupEsxiHostPrepResult.textContent = `Uploading ${selectedPackage?.filename || "the staged package"} to ${payload.host} and running the ESXi install command...`;
-    }
+    showEsxiHostPrepOutcome(`Uploading ${filename} to ${payload.host} and running the ESXi install command...`);
     try {
       const result = await fetchJson("/api/admin/esxi-host-prep/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        // Longer than every step on the host together (connect, clear, copy, install, verify, clean up).
+        timeoutMs: ESXI_TRANSFER_TIMEOUT_MS + 8 * payload.timeout_seconds * 1000,
       });
       state.esxiHostPrep = {
         ...(state.esxiHostPrep || {}),
         staged_packages: Array.isArray(result.packages) ? result.packages : currentStagedEsxiHostPrepPackages(),
       };
-      renderEsxiHostPrepPackages(payload.upload_token);
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = result.detail || "ESXi host prep finished.";
-      }
-      if (elements.setupEsxiHostPrepDetail) {
-        elements.setupEsxiHostPrepDetail.textContent = describeEsxiHostPrepInstall(result);
-      }
-      syncEsxiHostPrepFields();
-      setBanner(result.detail || "ESXi host prep finished.", result.install_ok ? "success" : "error");
+      const detail = result.detail || "ESXi host prep finished.";
+      showEsxiHostPrepOutcome(
+        `${payload.host}: ${detail} ${describeEsxiHostPrepInstall(result)}`.trim(), result.install_ok ? "success" : "error", detail,
+      );
     } catch (error) {
       try {
         await refreshState({ quiet: true });
       } catch {
         // Keep the install error primary when the follow-up state refresh also fails.
       }
-      if (elements.setupEsxiHostPrepResult) {
-        elements.setupEsxiHostPrepResult.textContent = `ESXi host prep failed: ${error.message || error}`;
-      }
-      setBanner(`ESXi host prep failed: ${error.message || error}`, "error");
+      const unknown = `It is unknown whether ${filename} was installed on ${payload.host}. `
+        + `${error.timedOut ? "Admin did not answer in time." : error.message} `
+        + "Check the installed software on the host before you install it again.";
+      showEsxiHostPrepOutcome(
+        error.outcomeUnknown ? unknown : `ESXi host prep failed: ${error.message || error}`, "error",
+      );
     } finally {
       syncEsxiHostPrepFields();
     }
@@ -7006,11 +7007,7 @@
       setBanner("Enter the HTTPS host first.", "error");
       return;
     }
-    const existingPath = addMode
-      ? (elements.setupTlsCaBundlePath?.value?.trim()
-        || (typeof getSystemById === "function" ? getSystemById(state.loadedSystemId)?.tls_ca_bundle_path?.trim() : "")
-        || null)
-      : null;
+    const existingPath = addMode ? elements.setupTlsCaBundlePath?.value?.trim() || null : null;
     const owner = captureTlsEditorOperation("tls-trust-remote", host);
     if (elements.setupTrustRemoteTlsButton) {
       elements.setupTrustRemoteTlsButton.disabled = true;
@@ -7062,6 +7059,7 @@
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       syncApiSecretReentry();
+      const reentry = String(elements.setupApiSecretReentryNote?.textContent || "");
       const trusted = syncTlsTrustStatus(payload.validation || null);
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
@@ -7069,8 +7067,8 @@
           ? (addMode
             ? (payload.added === false
               ? `This server certificate is already in the pin file (${payload.certificate_count} pinned). Save changes to keep any other edits.`
-              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving.`)
-            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`)
+              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving. ${reentry}`.trim())
+            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving. ${reentry}`.trim())
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -7454,7 +7452,7 @@
     const containers = Array.isArray(state.runtime?.containers) ? state.runtime.containers : [];
     const label = containers.find((container) => container?.key === containerKey)?.label || containerKey;
     throw new Error(
-      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check the service status in your deployment or try again.`
+      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check \`docker compose ps\` or try again.`
     );
   }
 
@@ -7595,7 +7593,7 @@
       elements.backupExportResult.textContent = "Preparing backup bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
@@ -7674,7 +7672,7 @@
       elements.debugExportResult.textContent = "Preparing debug bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
@@ -8340,7 +8338,7 @@
       try {
         const saved = await fetchJson("/api/admin/ssh-keys/trust-host", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ host, port, system_id: systemId, action, fingerprint, previous_fingerprint: previous }),
+          body: JSON.stringify({ host, port, system_id: systemId, new_system: !systemId, action, fingerprint, previous_fingerprint: previous }),
           validateResult: (value) => value?.ok === true && value.action === action && value.fingerprint === fingerprint,
         });
         if (!owner.owns()) return;

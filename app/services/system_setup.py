@@ -7,12 +7,15 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ValidationError
 
 from app.config import (
     HANodeConfig,
+    PIN_NEEDS_HTTPS,
+    Settings,
     SSHConfig,
     TrueNASConfig,
     StorageViewBindingConfig,
@@ -297,6 +300,11 @@ def _preserved_known_hosts_path(config_path: str | Path, raw_system: Any) -> str
     if is_placeholder_known_hosts_path(configured, known_hosts_placeholder_paths(config_path)):
         return derived
     return str(configured)
+
+
+def new_system_known_hosts_path(settings: Settings) -> str | None:
+    """The trust file a system gets once ``save_system`` has added it, for the steps before that."""
+    return settings.loaded_known_hosts_path(_preserved_known_hosts_path(settings.config_file, None))
 
 
 def _legacy_sections(
@@ -695,14 +703,15 @@ class SystemSetupService:
                     and dialect_source.id == payload.clone_source_system_id and dialect_source.truenas.tls_pin_leaf):
                 source = dialect_source
             saved_tls_ca_bundle_path = source.truenas.tls_ca_bundle_path if source else None
+            # None keeps the saved value; an empty string clears it (#2077).
             tls_ca_bundle_path = (
-                kept_text(payload.tls_ca_bundle_path, saved_tls_ca_bundle_path)
+                kept_text(payload.tls_ca_bundle_path, saved_tls_ca_bundle_path) or None
                 if payload.tls_ca_bundle_path is not None
                 else saved_tls_ca_bundle_path
             )
             saved_tls_server_name = source.truenas.tls_server_name if source else None
             tls_server_name = (
-                kept_text(payload.tls_server_name, saved_tls_server_name)
+                kept_text(payload.tls_server_name, saved_tls_server_name) or None
                 if payload.tls_server_name is not None
                 else saved_tls_server_name
             )
@@ -715,6 +724,8 @@ class SystemSetupService:
                 and (source is None or source.truenas.platform == payload.platform)
                 and not (truenas_host or "").lower().startswith("http://")
             )
+            if tls_pin_leaf and "://" in (truenas_host or "") and urlsplit(truenas_host).scheme != "https":
+                raise ValueError(PIN_NEEDS_HTTPS)
             preserving_ssh_secret = any(
                 incoming == PRESERVE_SECRET_SENTINEL
                 for incoming in (payload.ssh_password, payload.ssh_sudo_password)

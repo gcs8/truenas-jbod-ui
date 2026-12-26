@@ -110,6 +110,43 @@ class QuantastorStorageViewClaimTests(unittest.TestCase):
             self.assertEqual(_occupied(result[0]), [("SANITIZED-QS-A", "sda")])
             self.assertEqual(_occupied(result[1]), [])
 
+    def test_a_view_that_is_not_shown_takes_no_drive_from_one_that_is(self) -> None:
+        # Views in saved order. S is shown, H hidden from the main page, D disabled.
+        cases = [
+            # name, (kind, saved drives), drawn drives per view
+            ("disabled first", [("D", "AB"), ("S", "AB")], ["AB", "AB"]),
+            ("hidden first", [("H", "AB"), ("S", "AB")], ["AB", "AB"]),
+            ("hidden last", [("S", "AB"), ("H", "AB")], ["AB", ""]),
+            ("some drives shared", [("H", "AB"), ("S", "BC")], ["AB", "BC"]),
+            ("two not shown", [("H", "AB"), ("D", "AB"), ("S", "AB")], ["AB", "", "AB"]),
+            ("not shown between two shown", [("S", "A"), ("H", "AB"), ("S", "AB")], ["A", "B", "B"]),
+            ("all shown", [("S", "AB"), ("S", "BC")], ["AB", "C"]),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = _service(temp_dir)
+            snapshot = _snapshot(service, "node-a")
+            candidates = _candidates(service, "node-a", [
+                {"id": f"disk-{letter}", "storageSystemId": "node-a", "devicePath": f"/dev/sd{letter.lower()}",
+                 "serialNumber": f"SANITIZED-QS-{letter}", "size": 4096}
+                for letter in "ABC"
+            ])
+            for name, saved, drawn in cases:
+                with self.subTest(name):
+                    views = []
+                    for index, (kind, letters) in enumerate(saved):
+                        view = _view(f"view-{index}", node_id="node-a", mode="serial",
+                                     serials=[f"SANITIZED-QS-{letter}" for letter in letters])
+                        view.enabled = kind != "D"
+                        view.render.show_in_main_ui = kind != "H"
+                        views.append(view)
+                    result = service._serialize_storage_views_runtime(
+                        snapshot, views, {"node-a": snapshot}, {"node-a": candidates},
+                    )
+                    self.assertEqual([view.id for view in result], [view.id for view in views])
+                    self.assertEqual(
+                        ["".join((serial or "?")[-1] for serial, _name in _occupied(view)) for view in result], drawn,
+                    )
+
     def test_serial_less_disk_is_claimed_by_its_persistent_candidate_id(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             service = _service(temp_dir)

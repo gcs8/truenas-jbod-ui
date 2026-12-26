@@ -2283,6 +2283,11 @@ class S3TargetTests(_TempCase):
                 "ExpiredToken",
                 "ExpiredTokenException",
                 "RequestTimeTooSkewed",
+                "InvalidSecurity",
+                "NotSignedUp",
+                "AccountProblem",
+                "AllAccessDisabled",
+                "NoSuchBucket",
                 "NoSuchKey",
                 "AccessDenied",
             ):
@@ -2295,7 +2300,9 @@ class S3TargetTests(_TempCase):
                     with self.assertRaises(expected) as caught:
                         target.get("full/a", self.tmp / "out")
                     self.assertNotIsInstance(caught.exception, FileNotFoundError)
-                    if expected is ConnectionError:
+                    if code in {"AccountProblem", "AllAccessDisabled", "NoSuchBucket"}:
+                        self.assertEqual(str(caught.exception), "S3 archive account or bucket cannot be used.")
+                    elif expected is ConnectionError:
                         self.assertEqual(str(caught.exception), "S3 archive sign-in failed.")
 
     def test_s3_read_connection_failure_in_request_or_body(self) -> None:

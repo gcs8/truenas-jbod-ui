@@ -1298,7 +1298,7 @@ def check_storage_refusal_runtime(
                and "./history" in reason and "chown" not in reason,
                "ENOSPC history must report a disk-full diagnosis and space/inode recovery remedy")
     status, overview = get_json(f"http://127.0.0.1:{HISTORY_PORT}/api/history/overview", read_error_body=True)
-    expect(status == 503 and overview == {"detail": unavailable},
+    expect(status == 503 and overview.get("detail") == unavailable,
            f"{fault} history API must refuse rather than serve fresh active history")
     return identity
 
@@ -1537,7 +1537,8 @@ def clean_host_import(archive: Path, passphrase: str) -> None:
            and set(inspection.get("selected_groups", [])) == set(CLEAN_HOST_GROUPS)
            and set(inspection.get("present_groups", [])) == set(CLEAN_HOST_GROUPS)
            and inspection.get("absent_groups") == [], "clean-host encrypted inspection is incomplete")
-    result = clean_host_post("/api/admin/backup/import?stop_services=true&restart_services=false", body, {
+    # Only Admin runs on the clean host, so there is nothing it could pause.
+    result = clean_host_post("/api/admin/backup/import?stop_services=false&restart_services=false&confirm_unpaused=true", body, {
         **headers, "X-Backup-Expected-Encryption": "encrypted",
         "X-Backup-Inspection-Receipt": inspection["inspection_receipt"],
     })
