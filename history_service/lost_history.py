@@ -169,12 +169,12 @@ def _look(path: Path) -> Iterator[sqlite3.Connection]:
         yield connection
 
 
-def live_history(store: HistoryStore, *, own: bool = False) -> LiveHistory:
+def live_history(store: HistoryStore, *, own: bool = False, probe: bool = False) -> LiveHistory:
     """Look at the live database. Only History itself (``own``) may open it in the ordinary way."""
     try:
         if not store.file_path.lstat().st_size:
             return LiveHistory("unknown")
-        with store._readonly_connection(timeout=1) if own else _look(store.file_path) as connection:
+        with store._readonly_connection(timeout=0 if probe else 1) if own else _look(store.file_path) as connection:
             if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                 return LiveHistory("missing")  # A file that nothing has set up, as after its folder was emptied.
             marks = _marks(connection)
@@ -307,16 +307,18 @@ def can_start_over(loss: Mapping[str, Any] | None) -> bool:
     return loss is not None and not loss.get("blocked") and not loss.get("unreadable")
 
 
-def known_loss(store: HistoryStore, settings: HistorySettings, *, own: bool = False) -> dict[str, Any] | None:
+def known_loss(
+    store: HistoryStore, settings: HistorySettings, *, own: bool = False, probe: bool = False
+) -> dict[str, Any] | None:
     """The rule, with what the status files and folders of this service show."""
     from history_service import restore_marker
 
     folders = (store.file_path.parent,) if own else (restore_marker.config_folder(), store.file_path.parent)
     if restore_marker.has_marker(*folders):
         return None
-    live = live_history(store, own=own)
-    if own and live.kind == "unknown":
-        return None  # History reports that itself.
+    live = live_history(store, own=own, probe=probe)
+    if (own and live.kind == "unknown") or live.kind == "set aside" or (live.kind == "fine" and live.started_at is None):
+        return None
     return find_loss(store, live, recorded_backups(settings), _own_copies(settings))
 
 

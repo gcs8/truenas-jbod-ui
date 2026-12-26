@@ -12,7 +12,7 @@ from admin_service.services.runtime_control import DockerRuntimeError, reserve_r
 from app.models.domain import DebugBundleExportRequest, SystemBackupExportRequest
 from history_service import work_folders
 from history_service.backup_capacity import require_space
-from history_service.system_backup import DEBUG_STATE_KEY
+from history_service.system_backup import DEBUG_STATE_KEY, SystemBackupService
 
 logger = logging.getLogger(__name__)
 
@@ -431,13 +431,17 @@ class AdminMaintenanceService:
                         stopped,
                         confirm_unpaused=confirm_unpaused,
                     )
-                    if starting_callback is not None:
+                    extra: dict[str, Any] = {}
+                    if isinstance(self.backup_service, SystemBackupService):
+                        extra["starting_callback"] = starting_callback
+                    elif starting_callback is not None:
                         starting_callback()
                     return self.backup_service.import_bundle_from_file(
                         snapshot,
                         passphrase=passphrase,
                         expected_encrypted=expected_encrypted,
                         preflighted_archive_sha256=preflighted_digest,
+                        **extra,
                     )
 
                 return self._run_with_quiesced_services(

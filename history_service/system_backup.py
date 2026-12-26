@@ -98,7 +98,7 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock, history_write_lock
+from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock
 from history_service.recovery import end_pause_after_restore
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
@@ -129,6 +129,7 @@ from history_service.store import (
     VALIDATED_MEMBER_CHANGED_MESSAGE,
     HistoryStore,
     ImportCountError,
+    patient_history_write_lock,
     require_bounded_restored_timestamps,
     require_restorable_schema_version,
     validated_import_counts,
@@ -3338,6 +3339,7 @@ class SystemBackupService:
         passphrase: str | None = None,
         expected_encrypted: bool | None = None,
         preflighted_archive_sha256: str | None = None,
+        starting_callback: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Import an archive file.
 
@@ -3351,19 +3353,16 @@ class SystemBackupService:
             self._read_archive_file(Path(archive_path), passphrase=passphrase),
             expected_encrypted=expected_encrypted,
             preflighted_archive_sha256=preflighted_archive_sha256,
+            starting_callback=starting_callback,
         ))
 
     def _import_parsed_bundle(
         self,
-        parsed: tuple[
-            dict[str, Any],
-            dict[str, ExtractedMember],
-            ArchivePackaging,
-            dict[str, Any],
-        ],
+        parsed: tuple[dict[str, Any], dict[str, ExtractedMember], ArchivePackaging, dict[str, Any]],
         *,
         expected_encrypted: bool | None = None,
         preflighted_archive_sha256: str | None = None,
+        starting_callback: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         manifest, extracted, detected_packaging, archive_meta = parsed
         cleanup_root = archive_meta.pop("_cleanup_root", None)
@@ -3398,22 +3397,24 @@ class SystemBackupService:
                 if segmented_restore
                 else None
             )
-            lock_context = (
-                history_write_lock(self.store.file_path, blocking=False)
-                if segmented_restore
-                else nullcontext()
+            history_group = group_entries.get(HISTORY_DB_KEY)
+            restoring_history = (
+                self._manifest_group_selected(history_group) and self._manifest_group_present(history_group)
             )
+            lock_context = patient_history_write_lock(self.store.file_path) if segmented_restore else nullcontext()
             marker: tuple[Path, dict[str, Any]] | None = None
             try:
                 with self._restore_marker(manifest, group_entries, restore_destinations) as notice, lock_context:
+                    if restoring_history and not segmented_restore and self.store.file_path.parent.exists():
+                        with patient_history_write_lock(self.store.file_path):
+                            pass
                     transaction = _ImportActivationTransaction(
-                        extracted,
-                        history_store=self.store,
-                        validated_members=validated_members,
-                        restore_id=notice.id,
+                        extracted, history_store=self.store, validated_members=validated_members, restore_id=notice.id
                     )
                     try:
                         with transaction:
+                            if starting_callback is not None:
+                                starting_callback()
                             notice.write(transaction.root)
                             if segmented_activation is not None:
                                 generation = manifest.get("generation")

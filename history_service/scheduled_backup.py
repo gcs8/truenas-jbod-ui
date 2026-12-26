@@ -239,6 +239,7 @@ class ScheduledBackupRunner:
         rotation: Callable[..., Any] | None = None,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
         before_publish: Callable[[Path, Path], None] | None = None,
+        count_contents: Callable[[Any], frozenset[str] | None] | None = None,
     ) -> None:
         self.backup_service = backup_service
         self.destination_dir = Path(destination_dir)
@@ -256,6 +257,7 @@ class ScheduledBackupRunner:
         self.last_contents: frozenset[str] | None = None
         self.last_history_started_at: str | None = None
         self.before_publish = before_publish
+        self._count_contents = count_contents
         # Passed in, because the main UI imports this module only to read the status.
         if self.apply_retention and rotation is None:
             raise ValueError("Scheduled backup retention needs the one-shot rotation.")
@@ -649,6 +651,20 @@ class ScheduledBackupRunner:
             if not identity_mismatch:
                 temporary.unlink(missing_ok=True)
 
+    def _status_absent_groups(self, absent_groups: list[str], filename: str) -> list[str]:
+        absent = list(absent_groups)
+        history_counts = getattr(self._rotation, "history_counts", None)
+        if (
+            "history_db" in self.included_groups
+            and "history_db" not in absent
+            and (
+                (self.last_contents is not None and "history_db" not in self.last_contents)
+                or (callable(history_counts) and not history_counts(filename))
+            )
+        ):
+            absent.append("history_db")
+        return absent
+
     def run_once(self) -> dict[str, Any]:
         self._ensure_directories()
         attempted_at = self._now()
@@ -680,13 +696,15 @@ class ScheduledBackupRunner:
                 )
                 manifest = getattr(artifact, "manifest", None)
                 self.last_manifest = manifest if isinstance(manifest, dict) else None
+                if self._count_contents is not None:
+                    self.last_contents = self._count_contents(self)
                 status.update({
                     "success_count": int(status.get("success_count") or 0) + 1,
                     "last_success_at": attempted_at.isoformat(),
                     "last_size_bytes": size_bytes,
                     "last_sha256": digest,
                     "last_artifact_name": filename,
-                    "last_absent_groups": absent_groups,
+                    "last_absent_groups": self._status_absent_groups(absent_groups, filename),
                     "last_retention_removed": 0,
                     "last_error_code": None,
                 })
@@ -696,6 +714,7 @@ class ScheduledBackupRunner:
                     status["last_retention_removed"] = self._rotation.run(
                         passphrase, filename, size_bytes, digest, attempted_at
                     )
+                    status["last_absent_groups"] = self._status_absent_groups(absent_groups, filename)
                     try:
                         self._write_status(status)
                     except (OSError, ValueError) as exc:

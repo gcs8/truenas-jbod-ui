@@ -1757,6 +1757,27 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 self._both_jobs(success=False)
             self.assertTrue(good.is_file())
 
+    def test_invalid_app_log_level_reports_one_line_configuration_error_in_both_backup_jobs(self) -> None:
+        import subprocess
+        import sys
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {"APP_LOG_LEVEL": "NOISE"}
+        for module, code in (("history_service.scheduled_backup_main", 1), ("history_service.backup_scheduler.main", 2)):
+            with self.subTest(module=module):
+                done = subprocess.run(
+                    [sys.executable, "-m", module],
+                    cwd=Path(__file__).resolve().parents[1],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                combined = (done.stdout + done.stderr).strip()
+                self.assertEqual(done.returncode, code, combined)
+                self.assertNotIn("Traceback", combined)
+                self.assertEqual(len(combined.splitlines()), 1, combined)
+                self.assertIn("Configuration error: APP_LOG_LEVEL in .env must be one of", combined)
+
 
 if __name__ == "__main__":
     unittest.main()
