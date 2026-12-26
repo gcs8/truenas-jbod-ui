@@ -301,6 +301,7 @@ from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_hos
 from app.services.tls_context import TlsLeafChanged, certificate_verification_failure_reason  # noqa: F401
 from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
+    INVENTORY_DEADLINE_MULTIPLIER,
     LocalServiceError,
     TrueNASAPIBusyError,  # noqa: F401
     TrueNASAPIError,
@@ -1974,10 +1975,11 @@ class InventoryService(
         self._core_grid_reservation_lock = asyncio.Lock()
         # CORE background reads run no wider than the appliance's request slots:
         # the time a read waits for a slot counts against its own time limit.
-        self._smart_background_semaphore = asyncio.Semaphore(
-            min(self._smart_operation_limit, role_max_concurrent_calls(system.truenas))
-            if system.truenas.platform == "core" else self._smart_operation_limit
+        self._smart_background_semaphore = (
+            asyncio.Semaphore(max(1, min(self._smart_operation_limit, role_max_concurrent_calls(system.truenas))))
+            if system.truenas.platform == "core" else None
         )
+        self._core_api_inventory_tasks: set[asyncio.Task[Any]] = set()
         # Bays with a failed disk.smartctl call since the last summary line.
         self._smart_failed_bays: set[tuple] = set()
         self._source_bundle: InventorySourceBundle | None = None
@@ -5716,6 +5718,25 @@ class InventoryService(
 
         task.add_done_callback(_cleanup)
 
+    async def _wait_for_core_inventory_read(self, deadline: float) -> None:
+        while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+            running = [t for t in (*self._core_api_inventory_tasks, *self._snapshot_refresh_tasks.values()) if not t.done()]
+            if self._source_bundle_refresh_task is not None and not self._source_bundle_refresh_task.done():
+                running.append(self._source_bundle_refresh_task)
+            if not running:
+                break
+            if (await asyncio.wait(running, timeout=remaining))[1]:
+                return
+        if isinstance(self.truenas_client, TrueNASWebsocketClient) and (
+            cooldown := self.truenas_client.call_limiter.cooldown_remaining()
+        ) > 0 and (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+            await asyncio.sleep(min(cooldown, remaining))
+
+    def _smart_background_refresh_needed(self, key: SmartCacheKey, token: SmartCacheGenerationToken) -> bool:
+        return self._smart_request_is_current(key, token) and not (
+            key in self._smart_cache and utcnow() < self._smart_cache_until.get(key, datetime.min.replace(tzinfo=timezone.utc))
+        )
+
     async def _background_refresh_smart_summary(
         self,
         cache_key: SmartCacheKey,
@@ -5724,17 +5745,24 @@ class InventoryService(
     ) -> None:
         token = _smart_detail_batch.set(None)
         try:
-            # The request that found this reading old usually found the inventory
-            # old too. That read asks for the state of every disk and can hold
-            # all request slots longer than one SMART call may take.
-            if running := [task for task in self._snapshot_refresh_tasks.values() if not task.done()]:
-                await asyncio.wait(running)
-            async with self._smart_background_semaphore:
-                await self._get_slot_smart_summary_for_slot_view(
-                    slot_view,
-                    allow_stale_cache=False,
-                    expected_generation=generation_token,
-                )
+            if (semaphore := self._smart_background_semaphore) is not None:
+                deadline = asyncio.get_running_loop().time() + INVENTORY_DEADLINE_MULTIPLIER * self._smart_call_timeout_seconds()
+                await self._wait_for_core_inventory_read(deadline)
+                if not self._smart_background_refresh_needed(cache_key, generation_token):
+                    return
+                async with semaphore:
+                    if not self._smart_background_refresh_needed(cache_key, generation_token):
+                        return
+                    await self._wait_for_core_inventory_read(deadline)
+                    await self._get_slot_smart_summary_for_slot_view(
+                        slot_view, allow_stale_cache=False, expected_generation=generation_token,
+                    )
+                return
+            await self._get_slot_smart_summary_for_slot_view(
+                slot_view,
+                allow_stale_cache=False,
+                expected_generation=generation_token,
+            )
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
             log_failure(logger, "Background SMART refresh", exc, level=logging.ERROR)
         finally:
