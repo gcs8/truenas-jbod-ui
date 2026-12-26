@@ -7,11 +7,11 @@ Previous release tag: `v0.24.8`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-Status: **Draft release preparation only.** Prepared on branch `release/v0.24.9-prep` from `main` at `bb88b70a1f858987e93699fde7589ba809754ced`. Version bump, changelog fragment collection, public demo rebuild, screenshots, QA host runs, tag, GHCR publication, and production deployment have not run yet.
+Status: **Draft release preparation only.** Prepared on branch `release/v0.24.9-prep` from `main` at `bb88b70a1f858987e93699fde7589ba809754ced`. The version bump and the changelog collection are part of this freeze. Public demo rebuild, screenshots, QA host runs, tag, GHCR publication, and production deployment have not run yet.
 
 Changelog coverage: pass (31 PRs)
 
-On `main` at `bb88b70a1f858987e93699fde7589ba809754ced`, 33 PRs have merged since tag `v0.24.8` (`f2078c3650e14d1ecfbaf2df403c982a9a9d612e`): 31 PRs with changelog fragments, 1 CI PR labelled `no-changelog` (#2118), and 1 v0.24.8 publication closeout PR labelled `no-changelog` (#2111). Once the freeze PR merges, rerun `check_release_changelog_coverage.py` against the final `## v0.24.9 - YYYY-MM-DD` section and update the count above.
+On `main` at `bb88b70a1f858987e93699fde7589ba809754ced`, 33 PRs have merged since tag `v0.24.8` (`f2078c3650e14d1ecfbaf2df403c982a9a9d612e`): 31 PRs with changelog fragments, 1 CI PR labelled `no-changelog` (#2118), and 1 v0.24.8 publication closeout PR labelled `no-changelog` (#2111). `check_release_changelog_coverage.py` passed against the `## v0.24.9 - 2026-12-26` section.
 
 ## Scope (32 v0.24.9 changes)
 
@@ -48,7 +48,7 @@ All 32 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | Draft prep only on `release/v0.24.9-prep` from `main` `bb88b70a1f858987e93699fde7589ba809754ced`. Version bump (`0.24.8` to `0.24.9`), changelog fragment collection, and final freeze PR have not run yet. | Blocked | |
+| Scope and branch | yes | Draft prep only on `release/v0.24.9-prep` from `main` `bb88b70a1f858987e93699fde7589ba809754ced`. The freeze PR #2127 carries the version bump and the collected changelog; its final checks and merge are pending. | Blocked | |
 | Python unit and syntax gates | yes | Pending final freeze commit CI run on Python 3.12 and 3.14, CodeQL, and Windows QA portable test run. | Blocked | |
 | JavaScript syntax gates | yes | Pending final freeze commit CI run for JS syntax, npm lock, Node unit tests, and topology mutation suites. | Blocked | |
 | Docker build and health gates | yes | Pending final freeze commit candidate image build on Linux QA, OCI revision verification, package minimums, and container/upgrade smokes. | Blocked | |

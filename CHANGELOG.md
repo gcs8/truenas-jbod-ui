@@ -31,6 +31,316 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.9 - 2026-12-26
+
+### Highlights
+
+- **Remove disk serial numbers** now replaces disk identifiers everywhere in debug bundles; bundles created by v0.24.7 or v0.24.8 could still leak them. Refs #2110.
+- Admin keeps running by default (`ADMIN_AUTO_STOP_SECONDS=0`), and new opt-in `UI_READ_ONLY` and `ADMIN_CONFIG_SOURCE=managed` modes support read-only displays and externally managed setups. Refs #2119, #1932.
+- SMART failure texts such as `FAILED!`, `BAD` and SAS failure predictions count as failed disks and turn the bay red, and History remembers failed disks across unread bays and restarts. Refs #2086, #2129, #2069.
+- Lost History folders keep earlier backups safe and warn until you restore or start over, and interrupted restores warn across every page and keep History closed. Refs #2088, #2101.
+- QuantaStor, Proxmox, ESXi, BMC, Storage Fabric, saved views, SSH, and backup targets handle partial or interrupted reads cleanly instead of hiding disks or misreporting health. Refs #2089, #2091, #2114, #2115.
+
+### Upgrade notes
+
+- **Debug bundles from v0.24.7 and v0.24.8:** bundles created with those versions could still hold real serial numbers, disk IDs and device names even when **Remove disk serial numbers** was on. Treat already-shared bundles from those versions accordingly. Fixed in v0.24.9: inspect every new bundle before sharing, and check `debug/README.txt` for values a search cannot find. Refs #2110.
+- **Admin keeps running by default.** The Compose files no longer stop it after an
+  hour. A value of `ADMIN_AUTO_STOP_SECONDS` in `.env` still counts, and an `.env`
+  copied from an older `.env.example` contains `3600`: set `0` to keep Admin
+  running, or a number of seconds to stop it by itself. Admin has no login by
+  default, so anyone who can reach its port can use it while it runs. Restrict the
+  port, set the timer or turn on Basic sign-in (#2119).
+- **Read-only display and managed Admin (opt-in):** `UI_READ_ONLY=true` makes the main UI refuse every change (also after sign-in) and hide edit controls and **Refresh Now**; `ADMIN_CONFIG_SOURCE=managed` makes Admin refuse settings edits, restores and container controls. Both are off by default; older Compose files do not forward them. Refs #1932.
+- **Failed disks:** SMART health texts such as `FAILED!` and SAS failure predictions now count as failed disks (including on QuantaStor and Proxmox), and History keeps failed disks across unread bays and restarts. Unrecognized texts show as `no clear result` and no longer clear a failure. Check the new **Failed disks** line on the History page. Refs #2086, #2069.
+- **Lost History and interrupted restores:** if the History folder is suddenly empty, earlier backups stay protected and the app says **"The earlier History is gone"** until you mount the folder, restore or choose **Start over**. Interrupted restores warn across Admin, the main page and History and keep History closed. Older Compose files lack the `./backup-status` mount on Admin; copy it from the current `docker-compose.yml` so Admin can see backup status. Refs #2088, #2101.
+- **Other behaviour changes:** disabled or hidden saved views no longer take disks from shown views (#2094); Storage Fabric's healthy chip now reads `STORAGE DATA LOADED` instead of `STORAGE OK` and turns red for critical Topology checks (#2091); unmounted `filesystem` backup target disks stop copies and degrade `/healthz` (#2114); missing or unreadable configured backup status files report `Backup status unavailable` on UI `/healthz` and `truenas_jbod_ui_backup_status_available` on `/metrics` (#2122).
+- QuantaStor: check the API chip after the upgrade. If it stays `partial`, the
+  warning names the request that fails. History goes on if the bays are complete
+  without it, for example because the enclosure names every disk over SSH.
+  Otherwise a second warning says that History waits. Then let the API user read
+  that request in QuantaStor. For `hwDiskEnum`, you can also turn on SSH, so that
+  the app reads the same list with `qs`. See #1962 (#2089).
+- `APP_CACHE_TTL` and `APP_REFRESH_INTERVAL` are now commented out in
+  `.env.example`. If you copied the whole file, delete both lines from your `.env`
+  to reuse appliance answers for 60 seconds again and to edit all fields of
+  Admin's Timing panel. If you turned the update check off in `config.yaml`, also
+  set `RELEASE_CHECK_ENABLED=false` in `.env`: History reads only that (#2117).
+- Admin now keeps uploaded ESXi packages in the folder `esxi-packages` inside
+  `ADMIN_HOST_PREP_TEMP_DIR` and moves existing ones there. After going back to
+  v0.24.8 or earlier, remove that folder, or Admin refuses new ESXi package uploads (#2115).
+- **Scripts that restore through the Admin API:** if Docker lists neither the main
+  UI nor History under the names Admin knows, a restore now needs
+  `confirm_unpaused=true` (#2119).
+- **Going back to v0.24.8:** start the v0.24.8 image and restore the encrypted FULL backup taken before the update (v0.24.8 refuses backups written by v0.24.9). Everything recorded or changed since that backup is lost. If you switch back without restoring, v0.24.8 loses v0.24.9 protections (debug bundle scrubbing leaks serials again, `UI_READ_ONLY` and `ADMIN_CONFIG_SOURCE` are ignored, failed disks are forgotten on restart, lost-History protection and interrupted-restore notices are gone). Finish any interrupted restore first (or delete both `.truenas-jbod-ui-restore-interrupted` marker files if finished under v0.24.8, #2101), and remove `esxi-packages` as noted above (#2115).
+
+### Security
+
+- Made `Remove disk serial numbers` reliable for debug bundles. Serial numbers,
+  WWN, LUN and GPT IDs, SAS addresses and multipath names are now replaced
+  everywhere in a bundle, also in the history of replaced disks, the settings of
+  saved views, notes and labels. Bundles made by earlier releases can still hold
+  these values, so look through a bundle before you share it. The README in the
+  bundle lists what the search can't find (#2110).
+
+### Added
+
+- Added two settings for installations that are changed somewhere else, both off
+  by default. `UI_READ_ONLY=true` makes the main UI refuse every change (also
+  after sign-in) and hide the change buttons and **Refresh Now**, while reading
+  and History go on. `ADMIN_CONFIG_SOURCE=managed` makes Admin refuse to change
+  settings, restore a backup or control containers, and say that changes must be
+  made outside Admin (#1932).
+- Added `APP_SSH_CONNECT_WAIT_SECONDS` (`app.ssh_connect_wait_seconds`, 1 to 30)
+  for SSH connections over slow links on Linux. Without it the wait stays at 1.5
+  or 2.5 seconds (#2116).
+
+### Changed
+
+- API errors of the main UI, Admin and History now share one shape: `ok`, `detail`
+  and `request_id`. Existing fields and status codes stay the same (#2117).
+
+### Fixed
+
+- Made Admin explain a refused save. A settings folder that Admin cannot write to
+  is named at the top of the page and in the answer, instead of a general server
+  error, and a refusal from a proxy shows its status and text instead of
+  "Invalid JSON response" (#1932).
+- Kept one hanging or slow Proxmox node from hiding the disks of the other nodes.
+  Up to eight nodes are now read at the same time, within the same time limit as
+  before. A node that Proxmox reports as offline, or that does not answer its
+  status request, is no longer asked for its disks, and a warning says so (#2030).
+- Kept counting a disk as failed when it can no longer be read, also after History
+  restarts with an update; before, health then said OK with no failed disks.
+  History now remembers each failed disk itself, wherever it moves, until it is
+  read healthy, is pulled or replaced, or its system is removed. A word without a
+  clear result, such as `STANDBY`, no longer ends a failure. Health and a new
+  `Failed disks` line on the History page say when the result was read; see #2063 (#2069).
+- Kept every TrueNAS request slot during a very long busy spell. After 1,024 busy
+  replies in a row, each further one took a slot until a restart. A reply that
+  arrived just as the app stopped waiting no longer keeps its slot either (#2079).
+- Updated `scripts/update_immutable_deployment.py` rollback recovery to run one
+  bounded `docker compose up -d --force-recreate --no-deps` for an untouched,
+  healthy pre-update container with its recorded nonzero restart count while
+  keeping the zero-restart gate and refusing any new restart; see #2003. Updated
+  `scripts/prepare_nonroot_bind_mounts.py` to apply mode `0640` to files under
+  `config/ssh` so configured SSH private keys stay healthy, and to roll back
+  touched entries inside the writer fence on `KeyboardInterrupt`, report any
+  unrestored paths, and exit with status 130; see #2005 (#2080).
+- Kept each system's data apart in Admin. A new system, or one whose System ID was
+  changed, no longer lists, adds or saves another system's shelves and drives, a
+  shelf of the last system no longer shows up or hides layouts while the next one
+  loads, and a layout copy keeps the bay order of the layout that was loaded (#2081).
+- Fixed saving systems in Admin. A new system can be saved again without "already
+  exists". Typed keys and passwords leave the form once they are saved, and a
+  changed System ID says which ones stay with the old system and asks before
+  saving without them. "Create a new key" no longer saves without a key or with
+  another system's key. The SCALE setup text now says to create the user in
+  TrueNAS first (#2081).
+- Returned the newest events and readings from segmented History even when its
+  files are not in time order or their ranges overlap. Before, a page, the heat
+  map or an export could show older readings as the latest; see #2043 (#2083).
+- Kept one-year and "All" history reads over several enclosures from failing when
+  the first one was slow. An export now continues when History is busy or answers
+  with an error, and the saved copy says that history was unavailable; see #1988 (#2083).
+- **Check setup** now finds a new Linux or QuantaStor account that would get
+  admin rights, a sudo older than 1.9.10 on a host without supported disks, and a
+  host without `useradd`, before anything is created. If account setup still
+  stops halfway, it removes the account, home folder, key and sudo rules it
+  created in that run and names anything it left, with the command to remove it.
+  It never removes what was there before. Account setup on TrueNAS SCALE 23.10
+  now works for an account that has no SSH key yet (#2084).
+- Showed a bay numbered by the BMC as Unknown, not Empty, until a complete disk list
+  was read. On ESXi and IPMI systems a failed or partial BMC read could show
+  occupied bays as Empty, and History could record their disks as removed. A
+  warning now names the unread bays and what is missing, and the disks that fit no
+  bay in the layout. A disk assigned by hand keeps its state and SMART details
+  there; see #1979 (#2085).
+- Counted the disks of bays that are read through the BMC. The page summary of
+  IPMI systems, and of ESXi systems whose disks only the BMC reports, said 0 disks
+  beside occupied bays; see #2039 (#2085).
+- Signed out of the Supermicro BMC web page after every inventory refresh, status
+  light read and light change, also after an error. Sessions left open could keep a
+  person from signing in to the BMC; see #2042 (#2085).
+- Counted a disk as failed when its health text is smartctl's `FAILED!` or a SAS
+  failure prediction, also on QuantaStor and Proxmox. Such a disk was missing from
+  the failed-disk count, the metric and the alert. Its page shows `FAILED` with
+  the original text, and calls a text the app does not know `no clear result`. A
+  failure from either of two sources counts (#2086).
+- If the History folder was suddenly empty, for example because a drive wasn't
+  mounted, the app took it for a first start, and after a few nights the good
+  backups were deleted. The backups that have the earlier History, and History's
+  own older copies, now stay until someone decides. History, the Backups page and
+  health say that it is gone and name the newest backup that has it. Admin can
+  restore that backup, or start over with the new History (#2088).
+- Stopped QuantaStor bays from turning Empty when a request to the appliance failed
+  or its answer was damaged. Bays that may hold a disk are now unknown, the API
+  chip says `partial`, and a warning names the request. History waits only while
+  such a request leaves something open, so it no longer records these disks as
+  removed. See #1962 (#2089).
+- Named every configured QuantaStor node that can't be read over SSH, also when
+  another node still gives the bays. Turning a locate light off is no longer
+  confirmed while a node is unread. Saving a bay assignment now also says when the
+  light may still be on. See #1985 (#2089).
+- Read SMART data in a saved QuantaStor chassis view, and in its offline copy, from
+  the node that owns the bays, whichever node the page is on. While a node is down,
+  its partner is no longer asked for a disk that it didn't report. See #1986 (#2089).
+- Showed measured link errors in Storage Fabric even when another counter of the
+  same PHY was not read, and named the counter that was not. A PHY that two
+  controllers see now reads the same in the summary, the detail and the bay; see
+  #1997 (#2090).
+- Stopped counting normal TrueNAS CORE controller messages, such as the firmware
+  line at start-up, as errors in Storage Fabric. Only messages known to be normal
+  are silent. A disk that is gone (`Device Not Present`, `Invalidating pack`) is
+  an error, and any other message is at least a warning. Every list shows the same
+  severity for an event; see #2040 (#2090).
+- Kept the errors of other disks out of a disk's `Fault Evidence` in Storage
+  Fabric. A disk without kernel events says so, and events of its controller sit in
+  a separate box that names the controller and the affected disks. The `Disk path`
+  shortcut names the open bay; see #2012 (#2090).
+- Printed the target numbers of an HBA in Storage Fabric as the kernel reports
+  them. On a shelf that counts its bays from 1 they were one too high; see #2068 (#2090).
+- Loaded Storage Fabric for systems whose BMC reports a second disk controller. The
+  BMC now also shows controller number 0 instead of a general name; see #1996 (#2090).
+- Fixed Storage Fabric calling storage good when it was not. The Topology checks
+  now flag a path that is offline, lost or degraded, name the bays by their
+  printed numbers, and show a faulty disk as a disk problem and not a path
+  problem. A disk passes only when its source reports a health the app knows to
+  be good and the enclosure reports no fault for it. A disk whose health was not
+  read is counted as not read. A disputed handle names the HBA that reported it,
+  and Disk Path names the expander that the disk's own port is on. The status
+  chip now says `STORAGE DATA LOADED` where it said `STORAGE OK`, and turns red
+  with the number of critical checks, on a saved offline copy too (#2091).
+- Fixed saved views that showed data of another bay or no disk at all. When a view
+  loses a slot, the bay with the same number no longer takes its place, and
+  History, SMART notes and the assignment form stay with the disk that was
+  clicked. A disabled or hidden view no longer keeps its disks from a view that is
+  shown. A view that was wrongly empty gets its disks after the update, and its
+  History records them as new there (#2094).
+- Stopped showing a green "No disks are reported" for a Proxmox node, a QuantaStor
+  system or a BMC whose disks couldn't be read. The page now says that they
+  couldn't be read (#2094).
+- Stopped keeping "the inventory is still refreshing" as SMART data. The page asks
+  again a few times and at the next refresh, and an older reading shows when it was
+  taken. With automatic refresh off it asks once more after a minute; after that a
+  click, a hover or Refresh reads the disk. A busy server is no longer asked for the
+  other disks of the same round. Opening a saved view no longer drops SMART reads
+  that are running, and the heat map reads all disks of a saved chassis view (#2094).
+- If a restore is interrupted, for example by a power cut, Admin, the main page and
+  History now say so, name the earlier files that were kept, and say what to do.
+  History waits, and the app no longer looks like a new installation. Unencrypted
+  work folders that a killed backup or restore left behind are removed when Admin
+  or a backup service starts (#2101).
+- Screen readers now announce the names of the opening view order, the layout
+  previews, the cache timing and the History refresh actions as groups, and say
+  "not counted yet" for a History count that has no value (#2112).
+- Backup clean-up goes on with the other places when the connection to an FTP,
+  SFTP, SMB, NFS or S3 target is lost during a delete. Copies are no longer
+  written to the app's own disk when the disk of a `filesystem` target isn't
+  mounted; the Backups page says so instead. Downloads of remote copies no longer
+  stop after four uses when the backup state folder is on NFS or an older ZFS (#2114).
+- An encrypted 7z backup no longer fails when one of its files is empty, which
+  also affected settings backups. Stored metadata records of deleted backups no
+  longer build up towards the size limit, and the Backups page no longer shows
+  changes that could not be saved to disk (#2114).
+- Placed only the drive with a bay's own number in ESXi bays that the BMC numbers.
+  The "FatTwin Rear 2" layout and custom layouts with other numbers could show the
+  front drives in the rear bays, or one drive in two bays, and a saved view could
+  show the SMART details and history of another drive; see #1981 (#2115).
+- Showed the RAID card's SMART details for a disk assigned by hand on ESXi, also on
+  layouts that are filled by hand only; see #1980 (#2115).
+- Fixed the StorCLI installation on ESXi hosts from Admin. A backup or an unfinished
+  upload no longer blocks the next upload, a host that never finishes its answer no
+  longer holds Admin, an install without an answer is reported as unknown, and the
+  result stays on the page; see #2004 (#2115).
+- Kept reporting a missing StorCLI on ESXi when a removed package left its old
+  binary behind; see #1918 (#2115).
+- Said which ESXi host lost StorCLI, how many known disks can't be read there, when
+  they were last read and what helps. History showed only that collection was partial;
+  see #1918 (#2115).
+- SSH reads and account setup now fail less often and say why. Two controller
+  reads on a TrueNAS CORE host no longer collide when two systems spell its
+  address differently, and a read that Admin keeps busy is repeated. A locate
+  press no longer fails because the kept SSH connection had died, and a disk sync
+  still runs when background reads used up the connection limit. Opening SMART
+  details for one bay now names a bad CA file, a lost connection or a full data
+  directory instead of showing a general error. Account setup names the reason
+  TrueNAS SCALE refused an account, and a shelf that did not answer in time (#2116).
+- Read each `.env` setting the same way in the main UI, Admin, History and both
+  backup jobs. A blank `APP_LOG_LEVEL` no longer stops Admin, History or a backup
+  job, and a wrong value gets the same message everywhere, with the name of the
+  setting and what it allows. `BACKUP_CONFIG_ENABLED=y` now also makes the main UI
+  and Admin record changes for the backup scheduler (#2117).
+- The one-shot backup job names the missing or wrong setting in its log instead of
+  only `ValidationError`, and warns when `SCHEDULED_BACKUP_ENABLED` is misspelled.
+  Both backup jobs now include files that `PATH_*` or `APP_CONFIG_PATH` in `.env`
+  moved; take the new Compose file for this (#2117).
+- **System Setup** in the main UI opens `ADMIN_PUBLIC_ORIGIN` when the page was
+  opened at the host name in `APP_PUBLIC_ORIGIN`, instead of port 8082 of that
+  host. `ADMIN_PUBLIC_URL` still wins when it is set (#2117).
+- Refused a restore while the main UI or History runs in a container that Admin
+  doesn't know, and named the setting to correct. If Admin finds neither of them,
+  it now asks first. A restore refused before data changes no longer uses up the
+  backup check (#2119).
+- Made it possible to turn certificate pinning off in Admin by emptying the
+  certificate file, for example after moving to a public certificate. Pinning a
+  system saved with another scheme than `https://` now names the cause, and Admin
+  says right after pinning that the API key must be entered again (#2119).
+- Stopped the setup of a system that isn't saved yet from reading or changing the
+  SSH trust file of a saved system with the same host name. ESXi preparation and
+  QuantaStor node search now use the trust file of the selected system (#2119).
+- Kept the reason and the health check result apart in Admin's debug bundles when
+  the container state is unknown, and showed a scheduler that isn't used as **Not
+  running or not reachable** (#2119).
+- Kept every scheduled History reading. A pass that started a fraction of a second
+  faster than the last one skipped its readings and left a gap of ten minutes. The
+  first pass after a restart also waits longer for SMART readings instead of
+  failing (#2120).
+- Let a second copy of History wait up to 30 seconds for the folder when it
+  starts. If the folder stays locked, the log says so in one sentence (#2120).
+- Made FULL backups work with SQLite older than 3.43, for example on Debian 12. If
+  the check of a backup itself fails, the message no longer says that History is
+  damaged (#2120).
+- Kept the deadline of segmented History that waits for a FULL backup across
+  restarts, so health reports it. The History card in Admin now shows why History
+  is degraded (#2120).
+- Reported unavailable backup status in UI health and Prometheus metrics when
+  configured status files were missing or unreadable (#2122).
+- History no longer throws away a whole collection pass because a health check
+  held the database lock at the moment it wanted to save. It now waits up to three
+  seconds for the lock. A migration or restore still stops it (#2125).
+- On TrueNAS CORE, background SMART reads now wait for the app's running inventory
+  read instead of timing out behind it, and a detail request that just timed out
+  is not repeated at once in the same batch. Warnings about failed SMART calls now
+  name the system and count the disks (#2126).
+- Showed disks that report `BAD` or a SAS predicted failure as failed on the main
+  page, in saved views, and in Storage Fabric Topology instead of healthy,
+  stopped the SCSI `5d/ff` test message from turning a healthy bay red, kept
+  TrueNAS WebSocket request slots from stalling when a reply arrived right at the
+  timeout, and stopped a busy TrueNAS CORE SMART detail batch from repeating
+  per-disk requests while keeping previously known disk details (#2129).
+- A restore can't replace `config.yaml` or another file or folder that is mounted
+  into the container on its own. Admin now refuses such a restore before anything
+  changes, names the path and says what to mount instead. Before, it answered with
+  a server error, and a restore that was cut off could leave History closed (#2131).
+
+### Performance
+
+- Refreshes of the same enclosure that arrive while a refresh is reading the
+  appliance now share that read, also from other tabs and from History. Five
+  presses caused five full reads before. A refresh after a bay assignment, a
+  Locate light press or a disk sync still waits for a new read (#2079).
+
+### Internal
+
+- The UI coverage crawler only reads from a real system. Lights and writes work on its synthetic fixture alone, so a crawl that is killed leaves nothing switched on or changed, and a live start names anything an older crawler left behind. A route can no longer be classed as a read when the app guards it as a write, and an Admin crawl limited with `--systems` reads one of those systems (#2113).
+- Python tests can no longer reach another machine: a connection or name lookup
+  outside loopback fails the test and names the target. The privacy check also
+  refuses host names of the maintainer's own network, and the remaining ones were
+  replaced by documentation names and addresses (#2116).
+- Closed four unreleased v0.24.9 integration seams across History, backup status,
+  restore receipts, and backup CLI log-level validation; see #2088, #2101, #2117,
+  #2119, and #2120 (#2128).
+
 ## v0.24.8 - 2026-12-23
 
 ### Highlights
