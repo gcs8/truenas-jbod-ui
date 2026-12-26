@@ -73,6 +73,19 @@ class DiskHealthTests(unittest.TestCase):
             self.assertIsNone(smart_health_result(test_sense), test_sense)
             self.assertEqual((_grade(test_sense), InventoryService._health_is_bad(test_sense)), ("unknown", False), test_sense)
 
+    def test_unknown_unmatched_bay_is_not_read_unless_enclosure_reports_a_fault(self) -> None:
+        unknown_ok = SlotView(
+            slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+            state=SlotState.unknown, non_identify_state="unknown", health="OK", raw_status={"status": "OK"},
+        )
+        self.assertEqual(disk_health(unknown_ok, "quantastor"), {"health_grade": "not_read", "health_text": ""})
+        lit_unknown = unknown_ok.model_copy(update={"state": SlotState.identify})
+        self.assertEqual(disk_health(lit_unknown, "quantastor"), {"health_grade": "not_read", "health_text": ""})
+        self.assertEqual(_grade("Critical", state=SlotState.unknown), "critical")
+        self.assertEqual(_grade("OK", state=SlotState.unknown, ses_fault_sensed=True), "critical")
+        self.assertEqual(_grade("OK (0x51 0x00 0x00 0x40)", state=SlotState.unknown), "critical")
+        self.assertEqual(_grade("OK", state=SlotState.unknown, ses_predicted_failure=True), "warning")
+
 
 if __name__ == "__main__":
     unittest.main()

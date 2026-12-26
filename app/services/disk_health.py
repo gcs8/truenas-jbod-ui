@@ -105,6 +105,6 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
             return {"health_grade": grade, "health_text": ", ".join(words)}
     if (slot.non_identify_state or slot.state) == SlotState.fault:
         return {"health_grade": "warning", "health_text": "fault in the bay view"}
-    if not found:
+    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive):
         return {"health_grade": "not_read", "health_text": ""}
     return dict(zip(("health_grade", "health_text"), found[0]))
