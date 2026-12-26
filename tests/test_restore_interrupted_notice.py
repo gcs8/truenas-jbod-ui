@@ -877,6 +877,90 @@ class KilledRestoreTests(unittest.TestCase):
         self.assertIn("A restore was interrupted", page)
         self.assertRegex(page, r"\.config\.yaml\.previous-[0-9a-f]{32}")
 
+    def test_pre_change_refusals_keep_the_inspection_receipt(self) -> None:
+        from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from admin_service.services.maintenance import AdminMaintenanceService
+        from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
+
+        runtime = SimpleNamespace(require_restore_quiescence=lambda *_args, **_kwargs: None)
+
+        def run_with_receipt(
+            service: AdminMaintenanceService, receipts: BackupInspectionReceiptStore, archive: Path, receipt: str
+        ) -> dict[str, Any]:
+            admission = receipts.begin_admission(receipt, expected_encryption_mode="encrypted")
+            checked = ""
+
+            def use(*, check_only: bool = False) -> None:
+                receipts.consume_digest(
+                    receipt, checked, expected_encryption_mode="encrypted", admission=admission, check_only=check_only
+                )
+
+            def check(digest: str, _mode: str) -> None:
+                nonlocal checked
+                checked = digest
+                use(check_only=True)
+
+            try:
+                return service.import_bundle_from_file(
+                    archive, passphrase=PASSPHRASE, expected_encrypted=True, stop_services=False,
+                    confirm_unpaused=True, admission_callback=check, starting_callback=use,
+                )[0]
+            finally:
+                receipts.release_admission(admission)
+
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(case="busy_lock", kind=kind):
+                target = self.install(kind)
+                backup_service = target.service()
+                maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+                receipts = BackupInspectionReceiptStore()
+                archive = self.archives[kind]
+                digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+                receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+                with history_write_lock(target.database, blocking=False), self.assertRaises(HistoryWriteLockBusy):
+                    run_with_receipt(maintenance, receipts, archive, receipt)
+                self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+                with self.assertRaisesRegex(ValueError, "already used"):
+                    run_with_receipt(maintenance, receipts, archive, receipt)
+
+        with self.subTest(case="running_restore"):
+            target = self.install("ordinary")
+            backup_service = target.service()
+            maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+            receipts = BackupInspectionReceiptStore()
+            archive = self.archives["ordinary settings"]
+            digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+            receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+            with restore_marker.RestoreMarker(
+                config_folder=target.config, history=target.database, segments=None,
+                groups=("config_file",), targets=(target.config / "config.yaml",), labels={"config_file": "Config"},
+            ), self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                run_with_receipt(maintenance, receipts, archive, receipt)
+            self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+
+        with self.subTest(case="interrupted_restore_needs_history"):
+            target = self.install("ordinary")
+            backup_service = target.service()
+            maintenance = AdminMaintenanceService(backup_service, runtime, clean_backup_targets=("ui", "history"))
+            receipts = BackupInspectionReceiptStore()
+            archive = self.archives["ordinary settings"]
+            digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
+            receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
+            with restore_marker.RestoreMarker(
+                config_folder=target.config, history=target.database, segments=None,
+                groups=("config_file", HISTORY_DB_KEY),
+                targets=(target.config / "config.yaml", target.database),
+                labels={"config_file": "Config", HISTORY_DB_KEY: "History"},
+            ) as marker:
+                marker.write(target.temp)
+            try:
+                with self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                    run_with_receipt(maintenance, receipts, archive, receipt)
+            finally:
+                for folder in (target.config, target.history):
+                    (folder / restore_marker.NAME).unlink(missing_ok=True)
+            self.assertTrue(run_with_receipt(maintenance, receipts, archive, receipt)["ok"])
+
 
 class RepositoryConfigFolderTests(unittest.TestCase):
     def test_the_test_runner_refuses_a_restore_into_the_checkout(self) -> None:
