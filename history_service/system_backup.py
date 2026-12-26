@@ -122,7 +122,7 @@ from history_service.segmented_restore import (
     write_restore_journal,
 )
 from history_service.restore_damaged_history import DamagedHistory, rollback_copy
-from history_service.restore_marker import RestoreMarker, sibling as restore_sibling
+from history_service.restore_marker import RestoreMarker, require_replaceable_targets, sibling as restore_sibling
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     SQLITE_CONNECT_TIMEOUT_SECONDS,
@@ -3597,6 +3597,10 @@ class SystemBackupService:
                     f"Live restore target {destination.target_path} collides with the history database."
                 )
         self._validate_restore_destination_graph(active_destinations)
+        require_replaceable_targets(
+            ((d.target_path, d.expected_kind, BACKUP_GROUP_METADATA.get(d.group_key, BACKUP_GROUP_METADATA[HISTORY_DB_KEY])["label"]) for d in active_destinations),
+            folders=(Path(trusted_settings.config_file).parent, self.store.file_path.parent),
+        )
         return destinations
 
     def _validate_imported_restore_path_settings(
@@ -3676,14 +3680,9 @@ class SystemBackupService:
                 destination.target_path,
                 expected_kind=destination.expected_kind,
             )
-            journal_key = _ImportActivationTransaction._journal_key(
-                destination.target_path
-            )
+            journal_key = _ImportActivationTransaction._journal_key(destination.target_path)
             for existing_group, existing_key in validated:
-                if _ImportActivationTransaction._journal_paths_overlap(
-                    journal_key,
-                    existing_key,
-                ):
+                if _ImportActivationTransaction._journal_paths_overlap(journal_key, existing_key):
                     raise ValueError(
                         "Live restore target graph contains overlapping destinations "
                         f"for {existing_group} and {destination.group_key}."

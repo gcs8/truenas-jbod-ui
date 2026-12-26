@@ -125,8 +125,11 @@ second one refuses and asks you to wait. This needs file locks. On a share
 without them the second restore is not refused, and a running restore is
 reported as interrupted until it ends.
 
-**A file that is mounted on its own,** such as only `config.yaml`, can't be
-replaced. The restore then stops and nothing changes. Mount its folder instead.
+**A file or target folder mounted on its own,** such as only `config.yaml`,
+`config/ssh`, `config/tls`, `history.db` or `history/segments`, can't be
+replaced. Restore refuses it before pausing services, changing files or writing
+the interrupted-restore note, names the path, and leaves the inspection receipt
+valid. Mount its folder instead, or restore a backup without that part.
 
 The note is a file named `.truenas-jbod-ui-restore-interrupted`, next to
 `config.yaml` and next to the History database. Delete both only if you have put
