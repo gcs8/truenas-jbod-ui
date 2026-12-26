@@ -131,12 +131,12 @@ replaced. The restore then stops and nothing changes. Mount its folder instead.
 The note is a file named `.truenas-jbod-ui-restore-interrupted`, next to
 `config.yaml` and next to the History database. Delete both only if you have put
 the files right yourself, or finished the restore with an app version up to
-0.24.7, which doesn't know the note.
+0.24.8, which doesn't know the note.
 
 Admin and the backup services also remove, when they start, the unencrypted work
 folders that a killed backup or restore left in their temporary folder. Folders
 in use, and the one an interrupted restore still needs, stay. A folder left by
-version 0.24.7 or older goes once it is a day old.
+version 0.24.8 or older goes once it is a day old.
 
 ### Which backups this deployment accepts
 
