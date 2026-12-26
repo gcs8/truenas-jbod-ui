@@ -407,15 +407,13 @@ def history_write_lock(file_path: Path, *, blocking: bool):
 @contextmanager
 def patient_history_write_lock(file_path: Path) -> Iterator[None]:
     """The write lock, after a short wait for whoever holds it only for a moment."""
-    from history_service.migration_lock import HistoryWriteLockBusy
-
     deadline = time.monotonic() + WRITE_LOCK_PATIENCE_SECONDS
     with ExitStack() as stack:
         while True:
             try:
                 stack.enter_context(history_write_lock(file_path, blocking=False))
                 break
-            except HistoryWriteLockBusy:
+            except sqlite3.OperationalError:  # HistoryWriteLockBusy; its module needs fcntl
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.02)
