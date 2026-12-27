@@ -373,6 +373,7 @@ class _BMCHTTPSHandler(HTTPSHandler):
 
 class SupermicroBMCService:
     def __init__(self, config: BMCConfig) -> None:
+        self._lit: dict[tuple[int, tuple[int, str | None]], int] = {}  # Drive number that each bay was lit with.
         self.config = config
         self.base_url = _normalize_bmc_host(config.host)
         self._basic_auth_header = {
@@ -442,8 +443,39 @@ class SupermicroBMCService:
                 raise LocalServiceError("Supermicro BMC UID control did not confirm success.", category="response_invalid")
             return self._read_uid_status(opener, csrf)
 
-    def set_drive_identify(self, controller_id: int, physical_index: int, active: bool) -> None:
+    def _current_drive_index(
+        self, opener: Any, csrf: str | None, controller_id: int, physical_index: int, bay: tuple[int, str | None],
+    ) -> int:
+        """Where this controller lists the drive of ``bay`` now. A rescan can renumber the list; the bay stays."""
+        root = self._post_web_xml(
+            opener, csrf, "/cgi/ipmi.cgi", {"op": "Get_BrcmStorCtrlPhyDrvInfo.XML", "r": f"({int(controller_id)},0)"},
+        )
+        hdd_info = root.find("HDDInfo")
+        if hdd_info is None:
+            raise LocalServiceError("The BMC didn't return its drive list. Try again.", category="response_invalid")
+        drives = (self._parse_web_drive_node(controller_id, index, node)
+                  for index, node in enumerate(hdd_info.findall("HDD")[:BMC_MAX_DRIVES_PER_CONTROLLER]))
+        found = [drive.physical_index for drive in drives if drive and (drive.slot_number, drive.enclosure_id) == bay]
+        if physical_index in found:
+            return physical_index
+        if len(found) != 1:
+            raise LocalServiceError(
+                "The BMC no longer lists exactly one drive in this bay. Refresh and try again.", category="response_invalid")
+        return found[0]
+
+    def set_drive_identify(
+        self, controller_id: int, physical_index: int, active: bool, *, bay: tuple[int, str | None] | None = None,
+    ) -> None:
         with self._web_session() as (opener, csrf):
+            if bay is not None:
+                try:
+                    physical_index = self._current_drive_index(opener, csrf, controller_id, physical_index, bay)
+                except TrueNASAPIError as exc:
+                    if active:
+                        exc.not_dispatched = True
+                        raise
+                    # A light must always go off again: use the number it was turned on with.
+                    physical_index = self._lit.get((controller_id, bay), physical_index)
             root = self._post_web_xml(
                 opener,
                 csrf,
@@ -457,6 +489,8 @@ class SupermicroBMCService:
             result = root.find("RESULT")
             if result is None or normalize_text(result.get("STATUS")) != "SUCCESS":
                 raise LocalServiceError("Supermicro BMC drive identify request did not return success.", category="response_invalid")
+            if bay is not None and active:
+                self._lit[controller_id, bay] = physical_index
 
     def _populate_redfish_inventory(self, inventory: BMCInventory) -> None:
         system_path = "/redfish/v1/Systems/1"

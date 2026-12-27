@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from app.config import Settings, StorageViewConfig, SystemConfig, TrueNASConfig
-from app.models.domain import EnclosureOption, InventorySnapshot, SlotView, SourceStatus
+from app.models.domain import EnclosureOption, InventorySnapshot, LedAction, SlotView, SourceStatus
 from app.route_support import build_health_payload
 from app.services.inventory import InventoryService, UnknownEnclosureError
 from app.services.inventory_snapshot_reads import InventoryDiscoveryUnavailable, health_snapshot, inventory_reply
@@ -27,6 +27,7 @@ from app.services.inventory_sources import InventorySourceBundle, ParsedSSHData,
 from app.services.mapping_store import MappingStore
 from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailStore
+from app.services.truenas_ws import TrueNASAPIError
 
 SHELF = "synthetic-shelf"
 READ_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -259,6 +260,76 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(UnknownEnclosureError):
                     await service.get_snapshot(selected_enclosure_id="shelf-d")
                 self.assertEqual(list(service._canonical_enclosure_options), ["shelf-a"])
+    async def test_a_light_never_goes_to_another_shelf(self) -> None:
+        def shelf(service: InventoryService, name: str, **update: object) -> InventorySnapshot:
+            snapshot = trusted_snapshot(service).model_copy(deep=True, update={"selected_enclosure_id": name, **update})
+            snapshot.enclosures = [EnclosureOption(id=item, label=item, slot_count=1) for item in ("shelf-a", "shelf-b")]
+            bay = snapshot.slots[0]
+            bay.enclosure_id, bay.led_supported, bay.led_backend = name, True, "api"
+            return snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # The default shelf left the cache, another one is still there. A request names no shelf.
+            service = build_service(temp_dir, "core")
+            service._canonical_default_enclosure_id = "shelf-a"
+            service._cache["shelf-b"] = shelf(service, "shelf-b")
+            service._build_snapshot = AsyncMock(return_value=shelf(service, "shelf-a"))
+            self.assertIsNone(service._resolve_led_slot(0, None))
+            service.truenas_client = AsyncMock()
+            await service.set_slot_led(0, LedAction.identify, None, invalidate_snapshot=False)
+            self.assertEqual(service.truenas_client.set_slot_status.await_args.args[0], "shelf-a")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # An incomplete read of one shelf comes back with the other one.
+            service = build_service(temp_dir, "quantastor")
+            service._build_snapshot = AsyncMock(
+                return_value=shelf(service, "shelf-b", platform_context={"topology_complete": False}))
+            await service.get_snapshot(selected_enclosure_id="shelf-a")
+            self.assertIsNone(service._resolve_led_slot(0, "shelf-a"))
+            self.assertEqual(service._resolve_led_slot(0, "shelf-b").enclosure_id, "shelf-b")
+
+            # The same read during a press: this shelf's light needs a new read first, and the other shelf comes back.
+            unchecked = shelf(service, "shelf-a")
+            unchecked.slots[0].led_backend = "quantastor_sg_ses"
+            service._remember_led_snapshot("shelf-a", unchecked)
+            service._set_slot_led_over_ssh = AsyncMock()
+            service.truenas_client = AsyncMock()
+            for asked in ("shelf-a", None):
+                service._canonical_default_enclosure_id = "shelf-a"
+                with self.subTest(asked=asked), self.assertRaisesRegex(TrueNASAPIError, "couldn't be read"):
+                    await service.set_slot_led(0, LedAction.identify, asked, invalidate_snapshot=False)
+            service._set_slot_led_over_ssh.assert_not_awaited()
+            service.truenas_client.set_slot_status.assert_not_awaited()
+
+            # The default moves to the other shelf. A request without a shelf goes there.
+            service._canonical_default_enclosure_id = "shelf-b"
+            self.assertEqual(service._resolve_led_slot(0, None).enclosure_id, "shelf-b")
+
+    async def test_an_old_bmc_disk_list_lights_no_bay_but_still_clears_one(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = build_service(temp_dir, "ipmi")
+            good, failed = (SourceStatus(enabled=True, ok=ok, message="Synthetic BMC read.") for ok in (True, False))
+            trusted = trusted_snapshot(service)
+            trusted.sources = {"bmc": good}
+            bay = trusted.slots[0]
+            bay.led_supported, bay.led_backend = True, "supermicro_bmc"
+            bay.raw_status = {"bmc_controller_id": 0, "bmc_physical_index": 4}
+            seed_expired(service, trusted)
+            service._remember_led_snapshot(SHELF, trusted)
+            service.bmc_service = AsyncMock()
+            service._run_bmc_drive_identify = AsyncMock()
+            service._build_snapshot = AsyncMock(
+                return_value=incomplete_snapshot(service).model_copy(update={"sources": {"bmc": failed}}))
+            with self.assertRaisesRegex(TrueNASAPIError, "could light another bay"):
+                await service.set_slot_led(0, LedAction.identify, SHELF, invalidate_snapshot=False)
+            service._run_bmc_drive_identify.assert_not_awaited()
+            await service.set_slot_led(0, LedAction.clear, SHELF, invalidate_snapshot=False)
+            service._run_bmc_drive_identify.assert_awaited_once_with(0, 4, False)
+
+            service._cache_until[SHELF] = READ_AT
+            service._build_snapshot.return_value = trusted
+            await service.set_slot_led(0, LedAction.identify, SHELF, invalidate_snapshot=False)
+            service._run_bmc_drive_identify.assert_awaited_with(0, 4, True)
 
     async def test_unexpected_background_failure_is_not_a_healthy_read(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -61,6 +61,7 @@ class InventoryLedDispatchMixin:
         controller_id: int,
         physical_index: int,
         active: bool,
+        bay: tuple[int, str | None] | None = None,
     ) -> None:
         bmc_service = self.bmc_service
         assert bmc_service is not None
@@ -82,7 +83,7 @@ class InventoryLedDispatchMixin:
         def run_identify() -> None:
             if cancel_before_dispatch.is_set():
                 return
-            bmc_service.set_drive_identify(controller_id, physical_index, active)
+            bmc_service.set_drive_identify(controller_id, physical_index, active, **({"bay": bay} if bay else {}))
 
         async def worker() -> None:
             if cancel_before_dispatch.is_set():
