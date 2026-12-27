@@ -1277,9 +1277,7 @@
               <span class="runtime-behavior-owner">${escapeHtml(ownerLabel)}</span>
             </span>
             <input
-              type="number"
-              step="1"
-              inputmode="numeric"
+              ${field.type === "url" ? 'type="url"' : 'type="number" step="1" inputmode="numeric"'}
               data-runtime-behavior-key="${escapeHtml(key)}"
               value="${escapeHtml(field.value ?? "")}"
               ${minAttr}
@@ -1311,7 +1309,10 @@
     elements.runtimeBehaviorFields
       ?.querySelectorAll("input[data-runtime-behavior-key]:not(:disabled)")
       .forEach((input) => {
-        values[input.dataset.runtimeBehaviorKey || ""] = input.value;
+        const key = input.dataset.runtimeBehaviorKey || "";
+        if (input.type === "url" && input.value === input.defaultValue
+            && !state.configurationWarnings.some((warning) => warning.key === key)) return;
+        values[key] = input.value;
       });
     delete values[""];
     return values;
@@ -1335,17 +1336,21 @@
         body: JSON.stringify({ values }),
       });
       const fields = payload.runtime_behavior?.fields;
-      // The backend returns all loaded timing keys, integer effective values,
-      // and boolean ownership flags. Env-owned values need not fit write limits.
-      const expectedKeys = new Set((state.runtimeBehavior?.fields || []).map((field) => field.key));
+      // Match each field to the type in the loaded form, including read-only fields.
+      const expectedKeys = new Map((state.runtimeBehavior?.fields || []).map((field) => [field.key, field.type]));
       if (!Array.isArray(fields) || !fields.length || fields.length !== expectedKeys.size
           || new Set(fields.map((field) => field?.key)).size !== expectedKeys.size
           || !fields.every((field) => field && typeof field.key === "string"
-            && expectedKeys.has(field.key) && Number.isInteger(field.value)
+            && expectedKeys.has(field.key) && (expectedKeys.get(field.key) === "url"
+              ? typeof field.value === "string" : Number.isInteger(field.value))
             && typeof field.writable === "boolean")) {
         throw new Error("Invalid timing save response.");
       }
       state.runtimeBehavior = payload.runtime_behavior;
+      if (state.configurationWarnings?.some((w) => w.code === "admin_address")) {
+        state.configurationWarnings = state.configurationWarnings.filter((w) => w.code !== "admin_address" || !(w.key in values));
+        renderConfigurationWarnings();
+      }
       state.runtime = payload.runtime || state.runtime;
       state.runtimeBehaviorBaseline = state.runtimeBehavior.fields;
       state.runtimeBehaviorSaving = false;
@@ -1358,7 +1363,7 @@
       setBanner(detail, "success");
     } catch (error) {
       const message = [400, 422].includes(error.status)
-        ? `Timing rejected: ${error.message} Your changes are still in the form.`
+        ? `Settings rejected: ${error.message} Your changes are still in the form.`
         : "Timing save outcome is unknown. It may already have been saved. Your changes are still in the form; check the saved timing before saving again."
           + (error.requestId || "");
       if (elements.runtimeBehaviorResult) {
