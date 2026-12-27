@@ -7,6 +7,7 @@ renamed, never copied or deleted, and the incoming database takes its place.
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import re
 import shutil
@@ -78,13 +79,14 @@ def _code(error: sqlite3.Error) -> int:
     return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF
 
 
-def _reports_damage(connection: sqlite3.Connection) -> bool:
+def _reports_damage(connection: sqlite3.Connection, *, snapshot: bool = True) -> bool:
     from history_service.store import count_oversized_restored_timestamps
 
     try:
         result = str(connection.execute("PRAGMA quick_check(1)").fetchone()[0])
         # The rollback snapshot scans these. quick_check can miss what stops it.
-        count_oversized_restored_timestamps(connection)
+        if snapshot:
+            count_oversized_restored_timestamps(connection)
     except UnicodeDecodeError:
         return True
     except sqlite3.Error as error:
@@ -147,6 +149,23 @@ def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
     return False
 
 
+def _segmented_check(main: Path, scratch: Path, present: list[Path]) -> bool:
+    wal = Path(f"{main}-wal")
+    if Path(f"{main}-journal") not in present and (wal not in present or not wal.stat().st_size):
+        # Nothing to replay. No rollback snapshot or second timestamp scan.
+        with closing(sqlite3.connect(main.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            return _reports_damage(db, snapshot=False)
+    needed = sum(path.stat().st_size for path in present if path != Path(f"{main}-shm"))
+    if shutil.disk_usage(scratch).free >= needed:
+        try:
+            return _is_damaged(main, scratch, strict=True)
+        except OSError as error:
+            if error.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+                raise
+    logging.getLogger(__name__).warning("No space for the History check copy. Trying the live checkpoint instead.")
+    return False
+
+
 def segmented_damage(store: HistoryStore, scratch: Path) -> DamagedHistory | None:
     """Under the writer lock, before a checkpoint can change the evidence."""
     main = store.file_path
@@ -155,7 +174,7 @@ def segmented_damage(store: HistoryStore, scratch: Path) -> DamagedHistory | Non
         if _is_special(path) or path.lstat().st_nlink != 1:
             raise ValueError(f"History needs a single-link regular file: {path.name}.")
     checked = main.lstat() if main in present else None
-    if pending_restore(main) or (checked is not None and _is_damaged(main, scratch, strict=True)):
+    if pending_restore(main) or (checked is not None and _segmented_check(main, scratch, present)):
         return DamagedHistory(store, checked)
     return None
 

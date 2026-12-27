@@ -402,6 +402,41 @@ os._exit(0)
         self.assertEqual(rows(target.database), ["last write"])
         self.assertEqual(list(target.history.glob("*.damaged-before-restore-*")), [])
 
+    def test_segmented_clean_stop_needs_no_space_for_a_hot_copy(self) -> None:
+        copy = shutil.copyfile
+        for empty_wal in (False, True):
+            with self.subTest(empty_wal=empty_wal):
+                target = self.install("segmented")
+                if empty_wal:
+                    with closing(sqlite3.connect(target.database)) as db:
+                        db.execute("PRAGMA journal_mode=WAL")
+                    Path(f"{target.database}-wal").touch()
+
+                def no_hot_copy(source, destination, **kwargs):
+                    self.assertNotEqual(Path(source), target.database)
+                    return copy(source, destination, **kwargs)
+
+                with patch.object(shutil, "copyfile", no_hot_copy):
+                    result = self.restore(target, "segmented")
+                self.assertEqual(result["set_aside_history_files"], [])
+                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+    def test_segmented_restore_checkpoints_a_wal_when_the_copy_runs_out_of_space(self) -> None:
+        target = self.install("segmented")
+        self.leave_wal(target)
+        copy = shutil.copyfile
+
+        def full(source, destination, **kwargs):
+            if Path(source) == target.database:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return copy(source, destination, **kwargs)
+
+        with patch.object(shutil, "copyfile", full), self.assertLogs(level="WARNING") as logs:
+            result = self.restore(target, "segmented")
+        self.assertIn("checkpoint", " ".join(logs.output).lower())
+        self.assertEqual(result["set_aside_history_files"], [])
+        self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
     def test_segmented_recovery_keeps_the_damaged_set_named_until_retry(self) -> None:
         target = self.install("segmented")
         self.leave_wal(target)
