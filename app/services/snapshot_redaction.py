@@ -3,12 +3,15 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from functools import lru_cache
 from ipaddress import ip_address
 from typing import Any
 from urllib.parse import urlsplit
 
 from app.models.domain import InventorySnapshot
+import app.services.profile_registry as profile_registry
+from app.services.identifier_search import _PLACEHOLDERS, IdentifierSearch, _lower
 
 
 # Locate whole address candidates; ip_address validates them before masking.
@@ -35,25 +38,43 @@ ADDRESS_TRAILING_COLON_FOLLOW_PATTERN = re.compile(r"\s+[A-Za-z0-9]")
 FQDN_CONTINUATION_PATTERN = r"(?:\.[A-Za-z0-9-]+)*"
 _ModelDumpCache = dict[int, tuple[Any, dict[str, Any]]]
 _CompiledTokenRule = tuple[str, str, bool, bool, bool, Callable[[re.Match[str]], str]]
-SERIAL_PATH_KEYS = {"serial", "serial_hint"}
-PARTIAL_ID_PATH_KEYS = {
-    "gptid",
-    "logical_unit_id",
-    "lunid",
-    "sas_address",
-    "attached_sas_address",
-    "sas_address_hint",
-    "transport_address",
-    "wwn",
-    "namespace_eui64",
-    "namespace_nguid",
-    "uuid",
-    "partuuid",
-    "enclosure_identifier",
+# Which field holds what, by the end of its name. Raw rows say serialNumber, bmc_serial or "Serial Number".
+FIELD_KINDS = (
+    ("serial", re.compile(r"serial(?:s|hint|num|number|no)?$")),
+    ("partial_id", re.compile(
+        r"(?:gptid|logicalunitid|(?<!serial)lunid|sasaddress|transportaddress|wwn|wwid|eui64|guid|uuid|scsiid|naa|vpd83id"
+        r"|(?:enclosure|target)identifier)(?:hint)?$")),
+    ("host", re.compile(r"(?:hosts?|hostname|hostaddress|hostsbysystemid)$")),
+    ("system", re.compile(
+        r"(?:systemids?|systemlabel|clusterid|clusternodeids|clusternodelabels|peerlabels|selectedviewid|selectedviewlabel"
+        r"|masterlabel|presentedbylabel|poolownerlabel|fenceownerlabel|pooldevicenodelabel|visibleonlabels)$")),
+)
+# These decide how the page is drawn. A name in them is that of a layout, never of a system or disk.
+LAYOUT_FIELDS = {
+    "template_id", "face_style", "face_variant", "latch_edge", "bay_size", "platform",
+    "selected_system_platform",
 }
+# The profile of an unknown shelf is named after the shelf and shows its system, so only these IDs stay.
+BUILT_IN_PROFILES = {value for name, value in vars(profile_registry).items() if name.endswith("_PROFILE_ID")}
+# In a device name every known serial number counts, also a short one or a word.
+DEVICE_NAME = re.compile(
+    r"(?:diskid/disk-|(?:ata|scsi|nvme|usb)-|t10\.|mpath-|(?:multipath|mapper)/|\{\$?serial(?:_lunid)?\}\$?)[^\s,;()'\"|]+", re.IGNORECASE)
+DEVICE_NAME_FIELDS = {"serial_lunid", "Inquiry Data"}
+SHORTEST_SERIAL = 5
+SEARCHED_FIELDS = (
+    "slot_label", "device_name", "serial", "model", "gptid", "logical_unit_id", "pool_name", "vdev_name", "vdev_class",
+    "sas_address", "enclosure_name", "enclosure_label", "notes",
+)
+_DISK_EVENTS = {"slot_identity_changed", "slot_multipath_changed"}
 
 
-class SnapshotRedactor:
+def _item_path(owner: dict[Any, Any], key: Any, path: tuple[Any, ...]) -> tuple[Any, ...]:
+    """The path of an entry. A row of {"label": "Serial Number", "value": ...} counts as a field of that name."""
+    label = owner.get("label") if key == "value" else None
+    return path + (label if isinstance(label, str) else key,)
+
+
+class SnapshotRedactor(IdentifierSearch):
     def __init__(
         self,
         snapshot: InventorySnapshot,
@@ -64,8 +85,8 @@ class SnapshotRedactor:
         configured_hostnames: list[str] | None = None,
         _precomputed_snapshot_dumps: _ModelDumpCache | None = None,
     ) -> None:
-        self.serial_values: list[str] = []
-        self.partial_identifier_values: list[str] = []
+        super().__init__()
+        self._serials_by_start: dict[str, dict[int, set[str]]] | None = None
         self._precomputed_snapshot_dumps: _ModelDumpCache = _precomputed_snapshot_dumps or {}
         self._token_replacements: list[tuple[str, str]] = []
         self._token_pattern_cache: dict[tuple[str, bool, bool], re.Pattern[str]] = {}
@@ -92,8 +113,8 @@ class SnapshotRedactor:
             smart_summary_cache,
             *(extra_payloads or []),
         ]
-        for payload in payloads:
-            self._collect_identifier_reservations(payload)
+        names = [found for payload in payloads for found in self._learn_payload(payload)]
+        self.raw_identifier_reservations.update(text.casefold() for _, text, _ in names)
         self.system_aliases = self._build_system_aliases(
             alias_snapshots,
             self.raw_identifier_reservations,
@@ -103,10 +124,11 @@ class SnapshotRedactor:
             self.raw_identifier_reservations,
         )
         self._add_configured_hostname_aliases(snapshot)
-        for payload in payloads:
-            self._collect_known_values(payload)
-        distinct_serials = {re.sub(r"\s+", "", value.strip()).upper() for value in self.serial_values}
-        self.serial_suffix_counts = Counter(self._serial_suffix(value) for value in distinct_serials if self._serial_suffix(value))
+        for bucket, text, value in names:
+            aliases, prefix = (self.system_aliases, "host") if bucket == "system" else (self.enclosure_aliases, "enc")
+            self._alias_for_identifier(text, aliases, prefix, value)
+        distinct_serials = {re.sub(r"\s+", "", text).upper() for _, text, kind in self._known.values() if kind == "serial"}
+        self.serial_suffix_counts = Counter(value[-4:] for value in distinct_serials)
         self.token_replacements = self._build_token_replacements()
 
     def _dump_snapshot(self, snapshot: InventorySnapshot) -> dict[str, Any]:
@@ -137,14 +159,30 @@ class SnapshotRedactor:
         return InventorySnapshot.model_validate(redacted)
 
     def redact_history_cache(self, history_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        return self.redact_object(history_cache)
+        # The exporter builds the outer keys again from the masked entries.
+        return {key: self.redact_object(entry, (key,)) for key, entry in history_cache.items()}
 
     def redact_smart_summary_cache(self, smart_summary_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return self.redact_object(smart_summary_cache)
 
     def redact_object(self, value: Any, path: tuple[Any, ...] = ()) -> Any:
         if isinstance(value, dict):
-            return {key: self.redact_object(item, path + (key,)) for key, item in value.items()}
+            if (event_type := value.get("event_type")) in _DISK_EVENTS:
+                value = value | {
+                    name: self._event_value(event_type, value.get(name), self._mask_event_part)
+                    for name in ("previous_value", "current_value") if name in value
+                }
+            redacted: dict[Any, Any] = {}
+            for key, item in value.items():
+                new_key = key
+                if isinstance(key, str):
+                    new_key = self._redact_string(key, ("system_id",)) if self._is_system_map(path) else self.sweep_text(key)
+                while new_key in redacted:  # Two identifiers with one mask: keep both entries.
+                    new_key = f"{new_key}-2"
+                redacted[new_key] = item if self._draws_the_page(key, item, path) else self.redact_object(item, _item_path(value, key, path))
+            if redacted.get("search_text"):
+                redacted["search_text"] = self._search_text(redacted)
+            return redacted
         if isinstance(value, list):
             return [self.redact_object(item, path + (index,)) for index, item in enumerate(value)]
         if isinstance(value, str):
@@ -152,6 +190,64 @@ class SnapshotRedactor:
                 return self._redact_details_json(value, path)
             return self._redact_string(value, path)
         return value
+
+    @staticmethod
+    def _draws_the_page(key: Any, item: Any, path: tuple[Any, ...]) -> bool:
+        return key in LAYOUT_FIELDS or (
+            isinstance(item, str) and item in BUILT_IN_PROFILES
+            and (key == "profile_id" or (key == "id" and path[-1:] == ("selected_profile",))))
+
+    def _sweep_device_names(self, text: str, field: Any) -> str:
+        if self._serials_by_start is None:
+            self._serials_by_start = {}
+            for plain, (_, _, kind) in self._known.items():
+                if kind == "serial" and len(plain) >= SHORTEST_SERIAL and plain not in _PLACEHOLDERS and plain not in self._models:
+                    self._serials_by_start.setdefault(plain[:SHORTEST_SERIAL], {}).setdefault(len(plain), set()).add(plain)
+
+        def sweep(match: re.Match[str]) -> str:
+            name, lowered, parts, end, position = match[0], _lower(match[0]), [], 0, 0
+            while position <= len(name) - SHORTEST_SERIAL:
+                by_length = self._serials_by_start.get(lowered[position:position + SHORTEST_SERIAL], {})
+                found = [lowered[position:position + length] for length, serials in by_length.items()
+                         if lowered[position:position + length] in serials]
+                if found:
+                    plain = max(found, key=len)
+                    parts += name[end:position], self._alias(plain)
+                    end = position = position + len(plain)
+                else:
+                    position += 1
+            return "".join((*parts, name[end:]))
+
+        return re.sub(r"(?s).+", sweep, text) if field in DEVICE_NAME_FIELDS else DEVICE_NAME.sub(sweep, text)
+
+    def _how_to_find(self, plain: str) -> bool | None:
+        # A serial number of letters only may be a word, such as DEGRADED. Then only disk fields hide it.
+        return None if plain.isalpha() else super()._how_to_find(plain)
+
+    def _alias(self, key: str) -> str:
+        if key not in self._aliases:
+            _, text, kind = self._known[key]
+            start = text.lower().find(key)
+            bare = text[start:start + len(key)] if start >= 0 else key
+            self._aliases[key] = self._mask_serial(text) if kind == "serial" else self._mask_partial_identifier(bare)
+        return self._aliases[key]
+
+    def _mask_field(self, bucket: str, value: str) -> str:
+        *_, kind = self._known.get(self._key("gptid", value), (bucket,))
+        return self._mask_serial(value) if "serial" in (bucket, kind) else self._mask_partial_identifier(value)
+
+    def _mask_event_part(self, kind: str, value: str) -> str:
+        return value if kind == "device" else self._redact_string(value, ("serial" if kind == "serial" else "gptid",))
+
+    @staticmethod
+    def _search_text(slot: dict[str, Any]) -> str:
+        """What the page searches in, from the masked fields, so that a visible ending still finds the bay."""
+        multipath, raw = slot.get("multipath") or {}, slot.get("raw_status") or {}
+        texts = [slot.get(name) for name in SEARCHED_FIELDS]
+        texts += raw.get("sas_device_type"), raw.get("transport_address"), multipath.get("device_name")
+        for member in multipath.get("members") or []:
+            texts += member.get("device_name"), member.get("state"), member.get("controller_label")
+        return " ".join(text for text in texts if isinstance(text, str) and text).lower()
 
     def _redact_details_json(self, value: str, path: tuple[Any, ...]) -> str:
         # SlotEvent producers JSON-encode changes; the browser decodes them.
@@ -161,104 +257,91 @@ class SnapshotRedactor:
         except json.JSONDecodeError:
             return self._redact_string(value, path)
 
-        def redact_text(item: Any) -> Any:
+        def redact_text(item: Any, around: tuple[str, ...] = ()) -> Any:
             # This field previously received general text replacement, including
             # keys, not path-based serial masking or identifier alias minting.
-            # Keep that policy and do not parse arbitrary nested string values.
+            # Keep that policy except for the old and new value of a changed
+            # field, and do not parse arbitrary nested string values.
             if isinstance(item, dict):
-                return {self._redact_string(key, ()): redact_text(child) for key, child in item.items()}
+                return {self._redact_string(key, ()): redact_text(child, (*around, key)) for key, child in item.items()}
             if isinstance(item, list):
                 return [redact_text(child) for child in item]
             if isinstance(item, str):
-                return self._redact_string(item, ())
+                return self._redact_string(item, around if around[-1:] in {("previous",), ("current",)} else ())
             return item
 
         redacted = redact_text(parsed)
         return value if redacted == parsed else json.dumps(redacted)
 
-    def _collect_known_values(self, value: Any, path: tuple[Any, ...] = ()) -> None:
-        if isinstance(value, dict):
+    def _strings_in(self, value: Any, path: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], str]]:
+        if isinstance(value, str):
+            yield path, value
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                yield from self._strings_in(item, path + (index,))
+        elif isinstance(value, dict):
+            if self._is_system_map(path):
+                yield from ((("system_id",), key) for key in value)
             for key, item in value.items():
-                next_path = path + (key,)
+                if self._draws_the_page(key, item, path):
+                    continue
                 if key == "details_json" and isinstance(item, str):
                     try:
-                        parsed = json.loads(item)
+                        yield from self._strings_in(json.loads(item), path + (key,))
                     except json.JSONDecodeError:
-                        parsed = None
-                    if parsed is not None:
-                        self._collect_known_values(parsed, next_path + ("parsed",))
-                self._collect_known_values(item, next_path)
-            return
-        if isinstance(value, list):
-            for index, item in enumerate(value):
-                self._collect_known_values(item, path + (index,))
-            return
-        if not isinstance(value, str):
-            return
+                        pass
+                yield from self._strings_in(item, _item_path(value, key, path))
+            if value.get("event_type") in _DISK_EVENTS:
+                found: list[tuple[str, str]] = []
+                for name in ("previous_value", "current_value"):
+                    self._event_value(value["event_type"], value.get(name), lambda *part: found.append(part) or part[1])
+                yield from (((kind,), text) for kind, text in found)
 
-        bucket = self._classify_path(path)
-        normalized = value.strip()
-        if not normalized:
-            return
-        if self._is_zero_identifier_sentinel(normalized):
-            return
-        if bucket == "system":
-            self._alias_for_identifier(normalized, self.system_aliases, "host", value)
-        elif bucket == "enclosure":
-            self._alias_for_identifier(normalized, self.enclosure_aliases, "enc", value)
-        elif len(normalized) < 5:
-            return
-        elif bucket == "serial":
-            self.serial_values.append(normalized)
-        elif bucket == "partial_id":
-            self.partial_identifier_values.append(normalized)
+    def _learn_payload(self, payload: Any) -> Iterator[tuple[str, str, str]]:
+        """Learn the disks of a payload, and give the names of its systems and shelves."""
+        for path, value in self._strings_in(payload):
+            text = value.strip()
+            if not text or self._is_zero_identifier_sentinel(text):
+                continue
+            bucket, field = self._bucket(path, text), path[-1] if path else None
+            if bucket in {"system", "enclosure"}:
+                yield bucket, text, value
+            elif bucket is not None:
+                self._learn("serial" if bucket == "serial" else "gptid", text)
+            elif field == "disk_identity_key":
+                self._learn("disk_identity_key", text)
+            else:
+                self._learn_name(str(field), text)
+                self._learn_from_text(f"{{serial_lunid}}{text}" if field == "serial_lunid" else text)
+                if field == "serial_lunid" and "_" in text:  # Also with a short serial number.
+                    for kind, part in zip(("serial", "gptid"), text.rsplit("_", 1), strict=True):
+                        self._learn(kind, part.strip())
 
-    def _collect_identifier_reservations(self, value: Any, path: tuple[Any, ...] = ()) -> None:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                next_path = path + (key,)
-                if key == "details_json" and isinstance(item, str):
-                    try:
-                        parsed = json.loads(item)
-                    except json.JSONDecodeError:
-                        parsed = None
-                    if parsed is not None:
-                        self._collect_identifier_reservations(parsed, next_path + ("parsed",))
-                self._collect_identifier_reservations(item, next_path)
-            return
-        if isinstance(value, list):
-            for index, item in enumerate(value):
-                self._collect_identifier_reservations(item, path + (index,))
-            return
-        if not isinstance(value, str):
-            return
-        normalized = value.strip()
-        if not normalized or self._is_zero_identifier_sentinel(normalized):
-            return
-        bucket = self._classify_path(path)
-        if bucket in {"system", "enclosure"}:
-            self.raw_identifier_reservations.add(normalized.casefold())
+    @staticmethod
+    def _is_system_map(path: tuple[Any, ...]) -> bool:
+        return bool(path) and str(path[-1]).endswith("_by_system_id")
 
-    def _classify_path(self, path: tuple[Any, ...]) -> str | None:
+    def _bucket(self, path: tuple[Any, ...], text: str) -> str | None:
+        bucket = self._classify_path(path[-3:])
+        if bucket == "host":
+            return None if text == "localhost" or IP_ADDRESS_PATTERN.search(text) else "system"
+        return bucket
+
+    @staticmethod
+    @lru_cache(maxsize=65536)
+    def _classify_path(path: tuple[Any, ...]) -> str | None:
         if not path:
             return None
         leaf = str(path[-1]).lower()
         parent = str(path[-2]).lower() if len(path) >= 2 else ""
         grandparent = str(path[-3]).lower() if len(path) >= 3 else ""
 
-        if leaf in SERIAL_PATH_KEYS or parent == "serials":
-            return "serial"
-        if leaf in PARTIAL_ID_PATH_KEYS:
-            return "partial_id"
-        if leaf in {
-            "selected_system_id",
-            "selected_system_label",
-            "system_id",
-            "system_label",
-            "target_system_id",
-            "target_system_label",
-        }:
-            return "system"
+        # An entry of a list, a change in an event and a node's own entry are named by what is around them.
+        inner = isinstance(path[-1], int) or leaf in {"previous", "current"} or parent.endswith("hosts_by_system_id")
+        name = re.sub(r"[^a-z0-9]", "", parent if inner else leaf)
+        for bucket, pattern in FIELD_KINDS:
+            if pattern.search(name):
+                return bucket
         if (
             leaf
             in {
@@ -266,6 +349,7 @@ class SnapshotRedactor:
                 "selected_enclosure_label",
                 "selected_enclosure_name",
                 "enclosure_id",
+                "enclosure_key",
                 "enclosure_label",
                 "enclosure_name",
                 "backing_enclosure_id",
@@ -297,6 +381,9 @@ class SnapshotRedactor:
                 groups.append([system.id, system.label])
             if snapshot.selected_system_id or snapshot.selected_system_label:
                 groups.append([snapshot.selected_system_id or "", snapshot.selected_system_label or ""])
+            nodes = [snapshot.platform_context.get(name) for name in ("cluster_node_ids", "cluster_node_labels")]
+            if all(isinstance(names, list) for names in nodes):
+                groups.extend([str(node_id), str(label)] for node_id, label in zip(*nodes, strict=False))
         return cls._build_group_aliases(groups, "host", reserved_alias_values)
 
     @classmethod
@@ -441,14 +528,10 @@ class SnapshotRedactor:
 
     def _build_token_replacements(self) -> list[tuple[str, str]]:
         replacements: dict[str, str] = {}
-        for value, alias in self.system_aliases.items():
+        for value, alias in (*self.system_aliases.items(), *self.enclosure_aliases.items()):
             replacements[value] = alias
-        for value, alias in self.enclosure_aliases.items():
-            replacements[value] = alias
-        for value in self.serial_values:
-            replacements[value] = self._mask_serial(value)
-        for value in self.partial_identifier_values:
-            replacements[value] = self._mask_partial_identifier(value)
+            if self._key("gptid", value) not in self._known:  # Disks go first, so a name with a serial number in it is masked by now.
+                replacements[self.sweep_text(value)] = alias
         return sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
 
     @staticmethod
@@ -589,17 +672,19 @@ class SnapshotRedactor:
         if not normalized:
             return value
 
-        bucket = self._classify_path(path)
+        bucket = self._bucket(path, normalized)
         if bucket == "system":
             return self._alias_for_identifier(normalized, self.system_aliases, "host", value)
         if bucket == "enclosure":
             return self._alias_for_identifier(normalized, self.enclosure_aliases, "enc", value)
-        if bucket == "serial":
-            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_serial(normalized)
-        if bucket == "partial_id":
-            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_partial_identifier(normalized)
+        if bucket is not None:
+            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_field(bucket, normalized)
+        if path and path[-1] == "disk_identity_key" and normalized.count("|") == 2:
+            parts = zip(normalized.split("|"), ("serial", "", "gptid"), strict=True)
+            return "|".join(self._redact_string(part, (kind,)) for part, kind in parts).lower()
 
-        redacted = value
+        # Whole IDs first: a short serial number must not break one of them apart.
+        redacted = self._sweep_device_names(self.sweep_text(value), path[-1] if path else None)
         prefilter, token_rules, has_configured = self._get_compiled_token_plan()
         if prefilter is None or prefilter.search(redacted) is not None:
             redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
@@ -726,11 +811,6 @@ class SnapshotRedactor:
             return int(ip_address(normalized)) == 0
         except ValueError:
             return bool(ZERO_DELIMITED_SENTINEL_PATTERN.fullmatch(normalized))
-
-    @staticmethod
-    def _serial_suffix(value: str) -> str:
-        cleaned = re.sub(r"\s+", "", value.strip())
-        return cleaned[-4:].upper() if cleaned else ""
 
     def _mask_serial(self, value: str) -> str:
         cleaned = re.sub(r"\s+", "", value.strip())

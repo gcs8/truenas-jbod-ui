@@ -30,6 +30,7 @@ PUBLIC_DEMO_INPUT_PATHS: tuple[Path, ...] = tuple(
             Path("app/services/profile_registry.py"),
             Path("app/services/public_demo_fixture.py"),
             Path("app/services/snapshot_export.py"),
+            Path("app/services/identifier_search.py"),
             Path("app/services/snapshot_redaction.py"),
             Path("app/services/storage_view_templates.py"),
             Path("app/services/storage_view_bays.py"),
