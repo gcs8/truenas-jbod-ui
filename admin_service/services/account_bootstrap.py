@@ -10,7 +10,7 @@ from typing import Callable
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
-from admin_service.services.linux_account import CREATE, PLANNED_GROUPS, UNDO, setup_notes
+from admin_service.services.linux_account import CREATE, KEY_CHECK, KEY_PREPARE, KEY_RUN, PLANNED_GROUPS, UNDO, setup_notes
 from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_grant_warning, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
@@ -62,9 +62,7 @@ if seen and None not in seen:
 print(json.dumps(update, separators=(",", ":")))
 """
 
-_LINUX_KEYS = r"""mkdir -p "$ssh_dir"
-chmod 700 "$ssh_dir"
-touch "$authorized_keys_path"
+_LINUX_KEYS = KEY_PREPARE + r"""
 present=$(TNJ_PUBLIC_KEY="$pubkey" awk '
     BEGIN { split(ENVIRON["TNJ_PUBLIC_KEY"], key) }
     /^[ \t]*#/ { next }
@@ -87,8 +85,17 @@ elif [ "$present" = 0 ]; then
     printf '%s\n' "$pubkey" >> "$authorized_keys_path"
 fi
 chmod 600 "$authorized_keys_path"
-primary_group=$(id -gn "$svc_user" 2>/dev/null || echo "$svc_user")
-chown -R "$svc_user":"$primary_group" "$ssh_dir" 2>/dev/null || chown -R "$svc_user" "$ssh_dir"
+if [ -n "${replace:-}" ]; then
+    if [ "$replace" != "$ssh_dir" ]; then chmod 700 "$ssh_dir"; fi
+    backup=$replace.before-tnj-$(date +%s)-$$
+    if [ "$original" != "$pending" ]; then mv -nT "$replace" "$pending"; [ ! -e "$replace" ]; fi
+    mv -nT "$staged" "$replace"; [ ! -e "$staged" ]
+    mv -nT "$pending" "$backup" && [ ! -e "$pending" ] || backup=$pending
+    echo "TNJ_KEY_SAVED=${backup#"$home_dir/"}"
+    authorized_keys_path=$ssh_dir/authorized_keys
+fi
+if command -v restorecon >/dev/null; then restorecon "$ssh_dir" "$authorized_keys_path" 2>/dev/null || :; fi
+trap - EXIT HUP INT TERM PIPE
 """
 
 PUBLIC_KEY_PREFIXES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-", "sk-ssh-")
@@ -142,6 +149,10 @@ _BOOTSTRAP_REFUSALS = {
         "The service account doesn't exist and this host has no useradd command to create it. "
         "Install useradd or create the account yourself, then retry."
     ),
+    "key_runner": "Cannot install ~/.ssh/authorized_keys as the service account. Install runuser or su and retry.",
+    "key_home": "Give the service account access to its home folder (~). If ~ is a link, make sure root owns the link.",
+    "key_directory": "Use a real ~/.ssh folder owned by the service account, not a link. Check its permissions and retry.",
+    "key_file": "Use a regular ~/.ssh/authorized_keys file owned by the service account, not a link. Then retry.",
     "account_create_failed": (
         "The host could not create the service account. Check that the username and a group with the same name are free, then retry."
     ),
@@ -225,6 +236,7 @@ _BOOTSTRAP_REFUSALS = {
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
     "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade sudo where available (1.9.10 or newer) and rerun setup.",
     "sudo_no_devices": "No supported devices were found for exact sudo rules. Check device access and retry.",
+    "sudo_file_type": "Check the truenas-jbod-ui file in sudoers.d. Use a regular file instead of a link or folder.",
     "sudo_fragment_invalid": "Unable to verify sudo policy: the requested fragment failed validation.",
     "sudo_fragment_unconfirmed": (
         "Unable to verify sudo policy: the installed file is not confirmed in the default policy; inspect it manually."
@@ -715,7 +727,10 @@ class ServiceAccountBootstrapService:
             lines.extend(['if [ -n "$svc_id" ]; then', "pubkey='ssh-ed25519 check'", "midclt_payload={}", *self._merge_key_lines(), "fi"])
         return "\n".join([
             "set -eu", f"svc_user={shlex.quote(user)}", "check_host() {", *lines,
-            'echo "TNJ_ACCOUNT=$account"', "}", "check_host </dev/null", "",
+            'echo "TNJ_ACCOUNT=$account"',
+            *([KEY_RUN, 'if [ "$account" = present ]; then key_step check ' + shlex.quote(KEY_CHECK) + '; fi']
+              if payload.platform in {"linux", "quantastor"} else []),
+            "}", "check_host </dev/null", "",
         ])
 
     @staticmethod
@@ -795,6 +810,10 @@ class ServiceAccountBootstrapService:
             {"middleware": "Pass: sudo through TrueNAS middleware", "includedir": "Pass: sudo includedir writable or creatable",
              "skipped": "Sudo rules: not requested"}[sudo_path],
         ])
+        if check_only and "TNJ_KEY_HOME" in markers:
+            detail += "\nSetup will create any missing home folders and give the service account its .ssh folder."
+        if check_only and "TNJ_KEY_COPY" in markers:
+            detail += "\nSetup will save the root-owned SSH folder or key file beside its replacement and copy readable keys."
         if check_only and service_key:
             detail = f"Service key: {service_key}\n{detail}"
         row: dict[str, object] = {
@@ -870,6 +889,12 @@ class ServiceAccountBootstrapService:
                            "Check that shelf, then run setup again.")
             if payload.platform in {"linux", "quantastor"}:
                 detail += grant_notes(result.stdout, after_setup=True)
+        saved = re.search(r"(?m)^TNJ_KEY_SAVED=(\.ssh(?:/authorized_keys)?\.before-tnj-(?:\d{1,12}-\d{1,10}|pending))$", result.stdout)
+        if saved:
+            detail += f"\nSaved the original at ~/{saved[1]}."
+            if "TNJ_KEY_UNREADABLE" in result.stdout.splitlines():
+                detail += " The service account could not read the old keys, so setup did not copy them. "\
+                          "They did not work for SSH either. If they limited this app's key, for example with from=, add that again."
         if restricted:
             detail += (
                 "\nWarning: service login may be restricted by existing SSH key options. "
@@ -1054,10 +1079,7 @@ class ServiceAccountBootstrapService:
                 # install its key before sudo has evaluated the actual identity.
                 'export LC_ALL=C; sudo_mode=exact', EFFECTIVE,
                 'effective_grants; require_dedicated',
-                "home_dir=$(awk -F: -v user=\"$svc_user\" '$1 == user { print $6 }' /etc/passwd | head -n1)",
-                "if [ -z \"$home_dir\" ]; then",
-                "  home_dir=\"/home/$svc_user\"",
-                "fi",
+                KEY_RUN,
             ]
         script_lines = [
             *account_lines,
@@ -1079,10 +1101,8 @@ class ServiceAccountBootstrapService:
             # Last of all: a setup that stops earlier never leaves a key behind.
             script_lines.extend([
                 "install_key() {",
-                '  [ -e "$authorized_keys_path" ] || [ -L "$authorized_keys_path" ] || keys_new=1',
-                "  key_step=1",
-                '  make_dirs "$ssh_dir"',
-                _LINUX_KEYS + "}",
+                "  key_step install " + shlex.quote(KEY_CHECK + _LINUX_KEYS),
+                "}",
             ])
         script_lines.append('if [ "$install_sudo" = "1" ]; then')
         if middleware:
@@ -1437,6 +1457,8 @@ print(str(user["id"]) + ":" + home)
             "    fi",
             "  done",
             f"  [ -n \"$sudoers_dir\" ] || {_refusal_command('sudo_includedir_missing')}",
+            '  target="$sudoers_dir/truenas-jbod-ui-$svc_user"',
+            '  [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || ' + _refusal_command("sudo_file_type"),
             # LC_ALL=C. Compare numeric components, including patch levels.
             # A newer front end cannot add regex support to an older plugin.
             r"""  banner=$(timeout 3 sudo -V 2>/dev/null) || banner=
@@ -1608,7 +1630,7 @@ done""",
             '  scan_grants',
             '  if [ -f "$sudoers_path" ]; then save_fragment "$sudoers_path"; fi',
             "  trap 'set +e; rm -f \"$sudoers_path\" || echo \"TNJ_LEFT=sudo_file:$sudoers_path\"; finish_policy' EXIT",
-            '  mv "$temp_sudoers_path" "$sudoers_path"',
+            '  mv -T "$temp_sudoers_path" "$sudoers_path"',
             "  check_sudo_policy",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',
             f"    {_refusal_command('sudo_fragment_unconfirmed')}",

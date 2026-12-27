@@ -113,6 +113,7 @@ CROSS_PACKAGE_IMPORTS: dict[tuple[str, str], tuple[str, ...]] = {
         "history_service/backup_scheduler/main.py",
         "history_service/collector.py",
         "history_service/config.py",
+        "history_service/debug_scrubber.py",
         "history_service/domain.py",
         "history_service/main.py",
         "history_service/refresh_auth.py",
