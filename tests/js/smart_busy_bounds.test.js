@@ -70,7 +70,7 @@ function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Inf
     SMART_SUMMARY_CACHE_TTL_MS: TTL_MS, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, SMART_BATCH_REQUEST_TIMEOUT_MS: 60000,
     SMART_BUSY_PAUSE_MS: Number(APP_SOURCE.match(/const SMART_BUSY_PAUSE_MS = (\d+);/)?.[1]),
     SMART_PREFETCH_DELAY_MS: 120, SMART_PREFETCH_STRATEGY: strategy, SMART_PREFETCH_SINGLE_THRESHOLD: 128, SMART_PREFETCH_CHUNK_SIZE: 24,
-    SMART_PREFETCH_BATCH_CONCURRENCY: 2, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 12, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
+    STORAGE_VIEW_SMART_READS: 3, SMART_PREFETCH_BATCH_CONCURRENCY: 2, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 12, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
     getSmartCacheKey: (slot) => slot?.serial ?? null, getPreloadedSmartSummariesForEnclosureId: () => ({}), currentLiveEnclosureId: () => "enc",
     getStorageViewSmartCacheKey: (owner, slot) => `${owner.id}|${slot.slot_index}`, getSelectedStorageViewRuntime: () => (state.selectedStorageViewRuntimeId === view?.id ? view : null),
     getLiveBackedStorageViewSlot: () => null, getSelectedStorageViewRuntimeSlot: () => null, getSlotById: () => null, buildSelectionParams: () => new URLSearchParams(),

@@ -46,6 +46,7 @@
   const BUSY_READ_RETRY_LIMIT = 3;
   const BUSY_READ_RETRY_MAX_DELAY_MS = 10000;
   const SMART_BUSY_PAUSE_MS = 60000;
+  const STORAGE_VIEW_SMART_READS = 3;
   const SMART_PREFETCH_BATCH_CONCURRENCY = Math.max(1, Number(bootstrap.smartPrefetchBatchConcurrency) || 2);
   // A SMART summary read that has not answered by this deadline is aborted and
   // releases its bay (#1161). Storage Fabric uses the same deadline
@@ -6459,7 +6460,8 @@
     };
     // One slot goes first: a server that is still refreshing gives all of them the same answer.
     if (waiting.length) await readNext();
-    await Promise.all(Array.from({ length: SMART_PREFETCH_BATCH_CONCURRENCY }, async () => {
+    // With two follow-ups running, a browser's sixth connection stays free for Locate.
+    await Promise.all(Array.from({ length: STORAGE_VIEW_SMART_READS }, async () => {
       while (waiting.length && isCurrent()) await readNext();
     }));
     run.done = true;

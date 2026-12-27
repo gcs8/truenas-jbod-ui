@@ -284,7 +284,7 @@ test("Locate light press never waits behind 24 saved-view slots with Heat Map on
   const ctx = load(["readStorageViewSmart", "ensureStorageViewSmartSummary", "readBusySmartLater", "fetchJson"], {
     AbortController, URLSearchParams, encodeURIComponent, document: { hidden: false },
     window: { requestAnimationFrame: (cb) => cb(), setTimeout, clearTimeout },
-    SMART_PREFETCH_BATCH_CONCURRENCY: 2, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 12, SMART_BUSY_PAUSE_MS: 60000,
+    STORAGE_VIEW_SMART_READS: 3, SMART_PREFETCH_BATCH_CONCURRENCY: 2, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 12, SMART_BUSY_PAUSE_MS: 60000,
     paintSmartBays: () => {}, renderSummary: () => {}, renderSearchSummary: () => {},
     scheduleHeatmapTileOverlayRefresh: () => {}, refreshGridTileAriaLabel: () => {},
     slotAccessibleName: () => "", buildStorageViewRuntimeTooltip: () => "",
@@ -317,10 +317,11 @@ test("Locate light press never waits behind 24 saved-view slots with Heat Map on
   ctx.state.selectedStorageViewRuntimeId = "v24";
   const runPromise = ctx.readStorageViewSmart(view, [...view.slots]);
   for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  const smartOpen = peakOpen;
   await ctx.fetchJson("/api/slots/0/led", { method: "POST" });
   assert.equal(ledWaitMs, 0, "Locate light press must not queue behind HTTP/1.1 SMART connections");
   assert.ok(peakPickups <= 2, `background pickups capped at 2 (got ${peakPickups})`);
-  assert.ok(peakOpen < 6, `HTTP/1.1 connections stayed under 6 (got ${peakOpen})`);
+  assert.equal(smartOpen, 5, "three reads and two pickups leave the sixth connection free");
   await runPromise;
   for (let i = 0; i < 40; i++) {
     while (releasePickups.length) releasePickups.shift()();
