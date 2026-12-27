@@ -538,31 +538,21 @@ class ScheduledBackupRunner:
         passphrase: str,
     ) -> tuple[int, str, list[str]]:
         require_space(target.parent, source.stat().st_size, "Scheduled backup")
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         descriptor: int | None = None
         identity_mismatch = False
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            for _ in range(8):
-                temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-                descriptor = os.open(temporary, flags, 0o600)
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    os.close(descriptor)
-                    descriptor = None
-                    continue
-                except OSError:
-                    pass  # Keep working where file locks are unavailable.
-                try:
-                    if os.path.samestat(os.fstat(descriptor), temporary.lstat()):
-                        break
-                except FileNotFoundError:
-                    pass
-                os.close(descriptor)
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with source.open("rb") as input_stream, os.fdopen(descriptor, "wb") as output_stream:
                 descriptor = None
-            else:
-                raise RuntimeError("Scheduled backup temporary file could not be locked.")
-            with source.open("rb") as input_stream, os.fdopen(os.dup(descriptor), "wb") as output_stream:
                 shutil.copyfileobj(input_stream, output_stream, length=_COPY_CHUNK_BYTES)
                 output_stream.flush()
                 os.fsync(output_stream.fileno())
@@ -656,12 +646,10 @@ class ScheduledBackupRunner:
             absent_groups = preflight.get("absent_groups", []) if isinstance(preflight, dict) else []
             return size_bytes, digest.hexdigest(), list(absent_groups)
         finally:
-            try:
-                if descriptor is not None and not identity_mismatch:
-                    temporary.unlink(missing_ok=True)
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
+            if descriptor is not None:
+                os.close(descriptor)
+            if not identity_mismatch:
+                temporary.unlink(missing_ok=True)
 
     def _status_absent_groups(self, absent_groups: list[str], filename: str) -> list[str]:
         absent = list(absent_groups)

@@ -1392,66 +1392,47 @@ class AbandonedWorkFolderTests(unittest.TestCase):
             self.assertEqual([path for path in stay if not path.exists()], [])
             shutil.rmtree(held)
 
-    def test_abandoned_backup_files_respect_locks_names_ownership_and_nfs(self) -> None:
-        import fcntl
-
+    def test_unfinished_backups_go_only_after_a_day(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            final = root / "jbod-scheduled-backup-20261226T000000Z-1234abcd.tar.zst.enc"
-            final.write_bytes(b"finished-backup")
-            abandoned = root / f".{final.name}.{'a' * 32}.tmp"
-            abandoned.write_bytes(b"x" * 120)
-            linked_final = root / f".{final.name}.{'b' * 32}.tmp"
-            os.link(final, linked_final)
-            active = root / f".{final.name}.{'c' * 32}.tmp"
-            active.write_bytes(b"writing")
-            kept = root / f".{final.name}.{'d' * 32}.tmp"
-            kept.write_bytes(b"pending-intent")
-            foreign_tmp = root / "notes.tmp"
-            foreign_tmp.write_bytes(b"user-file")
-            other_target = root / "other-link.bin"
-            other_target.write_bytes(b"other")
-            foreign_link = root / f".{final.name}.{'e' * 32}.tmp"
-            os.link(other_target, foreign_link)
-            symlink = root / f".{final.name}.{'f' * 32}.tmp"
-            symlink.symlink_to(final)
-            active_fd = os.open(active, os.O_RDWR)
-            try:
-                fcntl.flock(active_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with self.assertLogs(work_folders.logger, level="INFO") as logs:
-                    count, total = work_folders.remove_abandoned_backups(root, keep={kept.name})
-            finally:
-                os.close(active_fd)
-            self.assertEqual((count, total), (2, 120 + len(b"finished-backup")))
-            self.assertFalse(abandoned.exists())
-            self.assertFalse(linked_final.exists())
-            self.assertEqual(final.read_bytes(), b"finished-backup")
-            self.assertEqual(final.stat().st_nlink, 1)
-            for path in (active, kept, foreign_tmp, other_target, foreign_link, symlink):
+            now = time.time()
+            old = now - work_folders.UNLOCKED_KEEP_SECONDS - 60
+            future = now + 3600
+            full = "jbod-scheduled-backup-20261226T000000Z-1234abcd.tar.zst.enc"
+            cfg = "jbod-scheduled-backup-20261226T000000Z-5678ef01.7z"
+            go = [
+                (root / f".{full}.{'a' * 32}.tmp", b"x" * 120),
+                (root / f".{cfg}.{'b' * 32}.tmp", b"c" * 30),
+                (root / f"{full}.partial", b"p" * 50),
+                (root / f"{cfg}.partial", b"q" * 20),
+            ]
+            for path, data in go:
+                path.write_bytes(data)
+                os.utime(path, (old, old))
+            fresh = root / f".{full}.{'c' * 32}.tmp"
+            fresh.write_bytes(b"fresh")
+            fut = root / f".{full}.{'d' * 32}.tmp"
+            fut.write_bytes(b"future")
+            os.utime(fut, (future, future))
+            foreign = root / "notes.tmp"
+            foreign.write_bytes(b"foreign")
+            os.utime(foreign, (old, old))
+            finished = root / full
+            finished.write_bytes(b"finished")
+            os.utime(finished, (old, old))
+            pending = root / f".{full}.{'e' * 32}.tmp"
+            pending.write_bytes(b"pending")
+            os.utime(pending, (old, old))
+            link = root / f".{full}.{'f' * 32}.tmp"
+            link.symlink_to(finished)
+            with self.assertLogs(work_folders.logger, level="INFO") as logs:
+                result = work_folders.remove_abandoned_backups(root, keep={pending.name})
+            self.assertEqual(result, (4, 220))
+            self.assertEqual([p for p, _ in go if p.exists()], [])
+            for path in (fresh, fut, foreign, finished, pending, link):
                 self.assertTrue(path.exists() or path.is_symlink(), path)
-            joined = "\n".join(logs.output)
-            self.assertIn("Removed 2 unfinished backup files (135 bytes)", joined)
-            self.assertIn("Left 2 unfinished backup files", joined)
-            self.assertIn("ownership could not be decided", joined)
-
-            # On NFS or nolock mounts, locks may lie: leave unfinished files untouched and warn.
-            partial = root / "jbod-scheduled-backup-20261226T000000Z-1234abcd.tar.zst.enc.partial"
-            partial.write_bytes(b"p" * 44)
-            fake_mountinfo = root / "mountinfo"
-            real_root = Path(os.path.realpath(root))
-            for fstype, opts in (("nfs4", "rw,vers=4.2"), ("ext4", "rw,nolock")):
-                fake_mountinfo.write_text(f"42 1 0:42 / {real_root} rw - {fstype} srv:/exp {opts}\n", encoding="utf-8")
-                with (
-                    patch.object(work_folders, "_MOUNTINFO", fake_mountinfo),
-                    self.assertLogs(work_folders.logger, level="WARNING") as warn_logs,
-                ):
-                    self.assertEqual(work_folders.remove_abandoned_backups(root, partials=True), (0, 0))
-                self.assertTrue(partial.exists())
-                self.assertIn("44 bytes", "\n".join(warn_logs.output))
-                self.assertIn(fstype, "\n".join(warn_logs.output))
-            # On a trusted local filesystem, the abandoned .partial is removed.
-            self.assertEqual(work_folders.remove_abandoned_backups(root, partials=True), (1, 44))
-            self.assertFalse(partial.exists())
+            self.assertEqual(finished.read_bytes(), b"finished")
+            self.assertIn("Removed 4 unfinished backup files (220 bytes)", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

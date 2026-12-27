@@ -608,21 +608,17 @@ class BackupScheduler:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
 
     def _clean_abandoned_backups(self) -> None:
-        keep: dict[str, set[str]] = {}
-        for record in self._pending_publications():
-            if isinstance(name := (self._metadata_snapshot(record.artifact_id).get("publication") or {}).get("temporary_name"), str):
-                keep.setdefault(record.backup_class, set()).add(name)
+        keep = {n for m in self._metadata_snapshot().values()
+                if isinstance(p := m.get("publication"), dict) and isinstance(n := p.get("temporary_name"), str)}
         for cls in BACKUP_CLASSES:
-            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep.get(cls, ()))
-        for target in self.policy.enabled_targets():
-            if target.settings.provider != "filesystem":
-                continue
+            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep)
+        for target in (t for t in self.policy.enabled_targets() if t.settings.provider == "filesystem"):
             try:
                 self._target_disks().require(target)
                 validate_filesystem_target_roots((target,), self.paths.local_dir)
                 for cls in BACKUP_CLASSES:
-                    work_folders.remove_abandoned_backups(Path(os.path.realpath(target.settings.root)) / cls, partials=True)
-            except Exception as exc:  # noqa: BLE001 - an unavailable target must not stop startup
+                    work_folders.remove_abandoned_backups(Path(os.path.realpath(target.settings.root)) / cls)
+            except Exception as exc:  # noqa: BLE001 - an unavailable target must not stop startup or a backup
                 logger.warning("Could not check unfinished backup files on %s (%s).", target.target_id, type(exc).__name__)
 
     def _load_status(self) -> None:
@@ -943,6 +939,8 @@ class BackupScheduler:
         self, backup_class: str, change_ids: tuple[str, ...],
         snapshot: Mapping[str, Any] | None = None,
     ) -> ArtifactRecord:
+        if backup_class == "full":
+            self._clean_abandoned_backups()
         started = self._clock()
         artifact_id = new_artifact_id()
         try:
