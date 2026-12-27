@@ -205,7 +205,7 @@ test("restore confirmation shows the older-version note before the replace warni
   const noteIndex = withNote.indexOf(
     "This backup was made by v0.22.2; settings and history will be brought up to date during restore."
   );
-  const replaceIndex = withNote.indexOf("Restoring replaces all current settings");
+  const replaceIndex = withNote.indexOf("Restoring replaces the selected settings");
   assert.ok(noteIndex >= 0, "the version note must appear");
   assert.ok(replaceIndex > noteIndex, "the version note must come before the replace warning");
   assert.equal(
@@ -219,7 +219,7 @@ test("restore confirmation shows the older-version note before the replace warni
   assert.equal(
     withoutNote,
     `${describeBackupInspection(baseInspection)}\n\n` +
-      "Restoring replaces all current settings, mappings and history with this backup. Continue?"
+      "Restoring replaces the selected settings, mappings and history. Populated SSH and TLS folders are kept whole, not merged. Existing host pins stay in place. Continue?"
   );
 });
 

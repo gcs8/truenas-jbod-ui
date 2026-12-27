@@ -76,6 +76,7 @@ from history_service import backup_capacity, restore_marker, work_folders
 from history_service.config import get_history_settings
 from history_service.store import HistoryStore
 from history_service.system_backup import (
+    SENSITIVE_GROUP_KEYS,
     SystemBackupService,
     default_backup_included_paths,
     default_debug_included_paths,
@@ -761,7 +762,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
             "restart_services": True,
             "import_stop_services": True,
             "import_restart_services": True,
-            "included_paths": default_backup_included_paths(),
+            "included_paths": [*default_backup_included_paths(), *sorted(SENSITIVE_GROUP_KEYS)],
             "debug_packaging": "tar.zst",
             "debug_stop_services": False,
             "debug_restart_services": True,

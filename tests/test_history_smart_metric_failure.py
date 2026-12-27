@@ -1001,6 +1001,246 @@ class SmartMetricFailureTests(unittest.TestCase):
         self.assertNotEqual(self.collector.last_fast_metrics_at, stale)
         self.assertNotEqual(self.collector.last_slow_metrics_at, stale)
 
+    def test_healthy_default_intervals_over_one_hour_collect_every_temperature_sample(self) -> None:
+        from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
+        from app.models.domain import InventorySnapshot, SlotView
+        from app.services.ssh_probe import SSHCommandResult
+        from tests.inventory_fixtures import build_inventory_service
+
+        for platform, device in (("scale", "sda"), ("linux", "sda"), ("core", "nvd7")):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+                store = HistoryStore(str(Path(directory) / "history.db"))
+                store.create_backup = MagicMock(return_value=None)  # type: ignore[method-assign]
+                collector = HistoryCollector(
+                    HistorySettings(
+                        sqlite_path=str(Path(directory) / "history.db"),
+                        backup_dir=str(Path(directory) / "backups"),
+                        startup_grace_seconds=0,
+                        release_check_enabled=False,
+                    ),
+                    store,
+                )
+                collector._run_retention_if_due = MagicMock()  # type: ignore[method-assign]
+                scope = _scope(f"sys-{platform}", "enc-a", device)
+                collector._enumerate_scopes = AsyncMock(return_value=[scope])  # type: ignore[method-assign]
+                system = SystemConfig(
+                    id=scope.system_id,
+                    truenas=TrueNASConfig.model_validate({"platform": platform}),
+                    ssh=SSHConfig(enabled=platform != "core", host="host.example.test"),
+                )
+                api = AsyncMock()
+                temp = {"value": 40}
+
+                def smart_json() -> str:
+                    return json.dumps({
+                        "serial_number": f"SERIAL-{device}",
+                        "device": {"name": f"/dev/{device}", "protocol": "NVMe" if platform == "core" else "SCSI"},
+                        "smart_status": {"passed": True},
+                        "temperature": {"current": temp["value"]},
+                        "power_on_time": {"hours": 1200},
+                    })
+
+                api.smartctl_batch.side_effect = lambda disks, args, **kw: [smart_json() for _ in disks]
+                api.fetch_disk_smartctl.side_effect = lambda *_a, **_kw: smart_json()
+                service = build_inventory_service(
+                    Settings(), system, api,
+                    MagicMock(run_command=AsyncMock(side_effect=lambda cmd: SSHCommandResult(cmd, True, stdout=smart_json()))),
+                    directory,
+                )
+                slot = SlotView(
+                    slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                    serial=f"SERIAL-{device}", enclosure_id=scope.enclosure_id,
+                    device_name=device, smart_device_names=[device], temperature_c=40,
+                )
+                service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+                    slots=[slot], refresh_interval_seconds=30, selected_enclosure_id=scope.enclosure_id,
+                ))
+                now = {"t": datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)}
+
+                async def run_hour() -> None:
+                    async def fetch_batch(path: str, *, params: dict[str, Any] | None = None, body: str, **_kw: Any) -> dict[str, Any]:
+                        fresh = (params or {}).get("fresh") == "true"
+                        items = await service.get_slot_smart_summaries(
+                            json.loads(body)["slots"], scope.enclosure_id,
+                            allow_stale_cache=not fresh, bypass_negative_cache=fresh,
+                        )
+                        return {"summaries": [item.model_dump(mode="json") for item in items]}
+
+                    collector._fetch_json = AsyncMock(side_effect=fetch_batch)  # type: ignore[method-assign]
+                    for tick in range(13):
+                        now["t"] = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc) + timedelta(minutes=5 * tick)
+                        temp["value"] = 40 + (tick % 4)
+                        await collector.run_once(include_due_intervals=True)
+                        # Let any healthy background SMART refresh finish 1 s after the tick.
+                        now["t"] += timedelta(seconds=1)
+                        pending = [task for task in service._smart_refresh_tasks.values() if not task.done()]
+                        if pending:
+                            await asyncio.gather(*pending)
+
+                with (
+                    patch("app.services.inventory.utcnow", side_effect=lambda: now["t"]),
+                    patch("app.models.domain.utcnow", side_effect=lambda: now["t"]),
+                    patch("app.services.slot_detail_store.utcnow", side_effect=lambda: now["t"]),
+                    patch("history_service.collector.utcnow", side_effect=lambda: now["t"]),
+                    patch("history_service.domain.utcnow", side_effect=lambda: now["t"]),
+                ):
+                    asyncio.run(run_hour())
+
+                bundle = store.get_slot_history_bundle(
+                    scope.system_id, scope.enclosure_id, 0,
+                    metric_limits={"temperature_c": 32, "power_on_hours": 8},
+                )
+                self.assertEqual(bundle["sample_counts"]["temperature_c"], 13)
+                self.assertIsNotNone(bundle["latest_values"]["temperature_c"])
+                self.assertNotIn("temperature_c", bundle.get("metric_observations") or {})
+
+    def test_fifty_minute_outage_keeps_unavailable_state_debt_across_restart_until_recovery(self) -> None:
+        from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
+        from app.models.domain import InventorySnapshot, SlotView
+        from app.services.snapshot_export import SnapshotExportService
+        from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
+        from tests.inventory_fixtures import build_inventory_service
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = HistoryStore(str(Path(directory) / "history.db"))
+            store.create_backup = MagicMock(return_value=None)  # type: ignore[method-assign]
+            collector = HistoryCollector(
+                HistorySettings(
+                    sqlite_path=str(Path(directory) / "history.db"),
+                    backup_dir=str(Path(directory) / "backups"),
+                    startup_grace_seconds=0,
+                    release_check_enabled=False,
+                ),
+                store,
+            )
+            collector._run_retention_if_due = MagicMock()  # type: ignore[method-assign]
+            scope = _scope("sys-linux", "enc-a", "sda")
+            collector._enumerate_scopes = AsyncMock(return_value=[scope])  # type: ignore[method-assign]
+            system = SystemConfig(
+                id=scope.system_id,
+                truenas=TrueNASConfig.model_validate({"platform": "linux"}),
+                ssh=SSHConfig(enabled=True, host="host.example.test"),
+            )
+            slot = SlotView(
+                slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                serial="SERIAL-sda", enclosure_id=scope.enclosure_id,
+                device_name="sda", smart_device_names=["sda"],
+            )
+            state = {"down": False, "temp": 41, "poh": 1200}
+
+            def make_service():
+                async def run_cmd(cmd: str) -> SSHCommandResult:
+                    if state["down"]:
+                        return SSHCommandResult(cmd, False, exit_code=1, local_failure=SSHLocalFailure("timeout"))
+                    return SSHCommandResult(cmd, True, stdout=json.dumps({
+                        "serial_number": "SERIAL-sda",
+                        "device": {"name": "/dev/sda", "protocol": "SCSI"},
+                        "smart_status": {"passed": True},
+                        "temperature": {"current": state["temp"]},
+                        "power_on_time": {"hours": state["poh"]},
+                    }))
+
+                svc = build_inventory_service(
+                    Settings(), system, AsyncMock(), MagicMock(run_command=AsyncMock(side_effect=run_cmd)), directory,
+                )
+                svc.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+                    slots=[slot], refresh_interval_seconds=30, selected_enclosure_id=scope.enclosure_id,
+                ))
+                return svc
+
+            holder = {"svc": make_service()}
+            now = {"t": datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)}
+
+            async def run_outage() -> None:
+                async def fetch_batch(path: str, *, params: dict[str, Any] | None = None, body: str, **_kw: Any) -> dict[str, Any]:
+                    fresh = (params or {}).get("fresh") == "true"
+                    items = await holder["svc"].get_slot_smart_summaries(
+                        json.loads(body)["slots"], scope.enclosure_id,
+                        allow_stale_cache=not fresh, bypass_negative_cache=fresh,
+                    )
+                    return {"summaries": [item.model_dump(mode="json") for item in items]}
+
+                collector._fetch_json = AsyncMock(side_effect=fetch_batch)  # type: ignore[method-assign]
+
+                async def drain_bg() -> None:
+                    pending = [t for t in holder["svc"]._smart_refresh_tasks.values() if not t.done()]
+                    if pending:
+                        await asyncio.gather(*pending)
+
+                # t=0: initial healthy read.
+                await collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False)
+                first_cached = next(iter(holder["svc"]._smart_cache.values()))
+                self.assertEqual(collector.last_max_temperature_celsius, 41.0)
+
+                # t=5m: outage starts, a failed fresh read marks the kept cache entry, and fast debt is pending.
+                now["t"] += timedelta(minutes=5, seconds=5)
+                state["down"] = True
+                collector._set_pending_smart_metric_bays((scope.system_id, scope.enclosure_id), {0: frozenset({"fast"})})
+                await holder["svc"].get_slot_smart_summary(0, scope.enclosure_id, bypass_negative_cache=True)
+
+                # Live page still gets the dated reading with unavailable_since and no unavailable_reason.
+                live_page = await holder["svc"].get_slot_smart_summary(0, scope.enclosure_id, allow_stale_cache=True)
+                self.assertEqual(live_page.smart_health_status, "PASSED")
+                self.assertEqual(live_page.health_read_at, first_cached.health_read_at)
+                self.assertIsNotNone(live_page.unavailable_since)
+                self.assertIsNone(live_page.unavailable_reason)
+
+                # 50 minutes of 5-minute fast passes during the outage, with a server restart in the middle.
+                for step in range(1, 11):
+                    now["t"] = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc) + timedelta(minutes=5 * step + 5)
+                    if step == 5:
+                        holder["svc"] = make_service()
+                    await collector.run_once(force_fast=True, force_slow=False, include_due_intervals=True)
+                    await drain_bg()
+                    bundle = store.get_slot_history_bundle(
+                        scope.system_id, scope.enclosure_id, 0,
+                        metric_limits={"temperature_c": 32, "power_on_hours": 8},
+                    )
+                    self.assertEqual(bundle["sample_counts"]["temperature_c"], 1)
+                    self.assertEqual(bundle["metric_observations"]["temperature_c"]["state"], "unavailable")
+                    self.assertEqual([s["value"] for s in bundle["metrics"]["temperature_c"]], [41])
+                    self.assertEqual(collector.last_max_temperature_celsius, 41.0)
+                    self.assertEqual(
+                        collector._pending_smart_metric_bays.get((scope.system_id, scope.enclosure_id)),
+                        {0: frozenset({"fast"})},
+                    )
+                    self.assertEqual(collector.degraded_reason(), PARTIAL_FAILURE_REASON)
+                    exported = SnapshotExportService._build_exported_history_entry(
+                        bundle, bundle["metrics"], bundle["events"],
+                    )
+                    self.assertIsNone(exported["latest_values"]["temperature_c"])
+
+                # Recovery: first good read replaces the kept reading, clears the mark, debt, and observation.
+                state["down"] = False
+                state["temp"] = 44
+                state["poh"] = 1201
+                now["t"] += timedelta(minutes=5)
+                await collector.run_once(force_fast=True, force_slow=True, include_due_intervals=True)
+                await drain_bg()
+                bundle = store.get_slot_history_bundle(
+                    scope.system_id, scope.enclosure_id, 0,
+                    metric_limits={"temperature_c": 32, "power_on_hours": 8},
+                )
+                self.assertEqual(bundle["sample_counts"]["temperature_c"], 2)
+                self.assertEqual(bundle["latest_values"]["temperature_c"], 44)
+                self.assertNotIn("temperature_c", bundle.get("metric_observations") or {})
+                self.assertEqual(collector._pending_smart_metric_bays, {})
+                self.assertIsNone(collector.degraded_reason())
+                # Next stale hit after recovery has no unavailable_since.
+                now["t"] += timedelta(minutes=6)
+                with patch.object(holder["svc"], "_schedule_background_smart_refresh"):
+                    post = await holder["svc"].get_slot_smart_summary(0, scope.enclosure_id, allow_stale_cache=True)
+                self.assertIsNone(post.unavailable_since)
+
+            with (
+                patch("app.services.inventory.utcnow", side_effect=lambda: now["t"]),
+                patch("app.models.domain.utcnow", side_effect=lambda: now["t"]),
+                patch("app.services.slot_detail_store.utcnow", side_effect=lambda: now["t"]),
+                patch("history_service.collector.utcnow", side_effect=lambda: now["t"]),
+                patch("history_service.domain.utcnow", side_effect=lambda: now["t"]),
+            ):
+                asyncio.run(run_outage())
+
 
 if __name__ == "__main__":
     unittest.main()

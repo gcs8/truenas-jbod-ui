@@ -242,12 +242,13 @@ class PolicyTests(unittest.TestCase):
         guide = (REPO_ROOT / "wiki" / "Backup-Restore-and-Debug-Bundles.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn(
-            '  full:\n    enabled: true\n    schedule: "0 3 * * *"\n'
-            "    archive_format: tar.zst  # default; 7z for older app versions, see "
-            '"Full backup archive format"\n    local_keep: 14',
-            guide,
-        )
+        example = guide.split("```yaml\nbackups:\n", 1)[1].split("```", 1)[0]
+        full = yaml.safe_load(example)["full"]
+        self.assertTrue(full["enabled"])
+        self.assertIs(full["include_keys"], True)
+        self.assertEqual(full["schedule"], "0 3 * * *")
+        self.assertEqual(full["archive_format"], "tar.zst")
+        self.assertEqual(full["local_keep"], 14)
 
     def test_yaml_and_env_overrides(self) -> None:
         self.write({
@@ -603,7 +604,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
         first, _, alias, targets = self.remote_pair()
         alias.unlink()
         alias.symlink_to(first, target_is_directory=True)
-        for root in (first, alias):
+        for root in (first, alias, f"{first}/./   ", f"{first} "):
             with self.subTest(root=root):
                 duplicate = {**targets[1], "root": str(root)}
                 with self.assertRaisesRegex(ConfigurationError, "same physical root"):
@@ -1676,6 +1677,15 @@ class CapturedConfigSchedulerTests(SchedulerTestBase):
             signal.alarm(2)
             with self.assertRaises(ConfigurationError):
                 load_backup_policy(path, {})
+            from history_service.backup_archive.editor import PolicyEditError, load_editor_view
+            from history_service.backup_archive.target_disk import TargetDisks
+
+            signal.alarm(2)
+            with self.assertRaises(PolicyEditError):
+                load_editor_view(path, {})
+            path.rename(self.root / "target-disks.json")
+            signal.alarm(2)
+            self.assertEqual(TargetDisks(self.root)._load(), {})
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
@@ -3064,11 +3074,11 @@ class SchedulerTests(SchedulerTestBase):
             "enabled", "debounce_seconds", "max_delay_seconds", "local_keep", "remote_keep",
             "remote_max_age_days", "pending_changes", "last_run"})
         self.assertEqual(set(library["classes"]["full"]), {
-            "enabled", "schedule", "next_run_at", "local_keep", "remote_keep", "remote_max_age_days", "last_run"})
+            "enabled", "schedule", "next_run_at", "local_keep", "remote_keep", "remote_max_age_days", "last_run", "include_keys"})
         self.assertEqual(set(library["targets"][0]), {"id", "label", "provider", "transport_encrypted", "enabled", "last_run"})
         artifact_keys = {"id", "backup_class", "location", "created_at", "size", "sha256", "verified", "restorable",
                          "state", "preserved", "preserve_reason", "preserved_by", "change_count", "app_version",
-                         "upload_check", "last_verify"}
+                         "upload_check", "last_verify", "key_groups"}
         for artifact in library["artifacts"]:
             self.assertEqual(set(artifact), artifact_keys)
             self.assertNotIn("/", artifact["id"])

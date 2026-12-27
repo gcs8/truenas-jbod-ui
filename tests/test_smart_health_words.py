@@ -149,6 +149,64 @@ class SmartHealthWordsTests(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_pickup_returns_negative_cache_error_when_background_refresh_fails(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from app.models.domain import InventorySnapshot
+
+        async def check():
+            service = _service("linux")
+            slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                            enclosure_id="front", device_name="nvme0n1", serial="SANITIZED-A")
+            service._cache["front"] = InventorySnapshot(slots=[slot], selected_enclosure_id="front", refresh_interval_seconds=30)
+            at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            with patch("app.services.inventory.utcnow", return_value=at):
+                service._store_smart_summary_cache(slot, json_summary(smart_status={"passed": True}))
+            now = at + timedelta(seconds=330)
+            err = "SMART data collection over SSH failed: connection timed out."
+            with (patch("app.services.inventory.utcnow", return_value=now), patch("app.models.domain.utcnow", return_value=now),
+                  patch.object(service, "_load_uncached_smart_summary") as read):
+                async def fail_refresh(slot_view, *, cache_key, generation_token, **_kwargs):
+                    failed = SmartSummaryView(available=False, message=err)
+                    service._admit_smart_summary_to_saved_row(
+                        slot_view, failed, expected_generation=generation_token, cache_key=cache_key,
+                    )
+                    return failed
+                read.side_effect = fail_refresh
+                stale = await service._get_slot_smart_summary_for_slot_view(slot, allow_stale_cache=True)
+                self.assertTrue(stale.refresh_pending)
+                results = await service.pick_up_smart([0], "front")
+                self.assertEqual(len(results), 1)
+                self.assertFalse(results[0].summary.available)
+                self.assertEqual(results[0].summary.message, err)
+
+        asyncio.run(check())
+
+    def test_background_cleanup_clears_refresh_pending_on_replacement_entry(self) -> None:
+        async def check():
+            service = _service("linux")
+            slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                            enclosure_id="front", device_name="nvme0n1", serial="SANITIZED-A")
+            key = service._smart_cache_key(slot)
+            first = json_summary(smart_status={"passed": True})
+            second = json_summary(smart_status={"passed": True})
+            service._smart_cache[key] = first
+            gate = asyncio.Event()
+
+            async def slow_refresh(*_args, **_kwargs):
+                await gate.wait()
+
+            with patch.object(service, "_background_refresh_smart_summary", side_effect=slow_refresh):
+                service._schedule_background_smart_refresh(key, slot)
+                service._smart_cache[key] = second
+                service._schedule_background_smart_refresh(key, slot)
+                self.assertTrue(second.refresh_pending)
+                gate.set()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertFalse(second.refresh_pending)
+
+        asyncio.run(check())
+
     def test_every_failure_sentence_of_smartctl_is_failed_with_and_without_its_code(self) -> None:
         for sentence in FAILURE_SENTENCES:
             for words in (sentence, sentence.upper(), f"{sentence} [asc=5d, ascq=10]"):

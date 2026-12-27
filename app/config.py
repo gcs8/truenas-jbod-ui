@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
 import types
@@ -1021,7 +1022,7 @@ _BACKUP_CLASS_KEYS = frozenset({"enabled", "local_keep", "remote_keep", "remote_
 BACKUPS_SECTION_KEYS: dict[str, frozenset[str]] = {
     "": frozenset({"config", "full", "targets"}),
     "config": _BACKUP_CLASS_KEYS | {"debounce_seconds", "max_delay_seconds"},
-    "full": _BACKUP_CLASS_KEYS | {"schedule", "archive_format"},
+    "full": _BACKUP_CLASS_KEYS | {"schedule", "archive_format", "include_keys"},
     "targets": frozenset(
         {
             "target_id", "provider", "root", "hostname", "port", "username", "password_file",
@@ -1215,6 +1216,18 @@ def _set_path_value(target: dict[str, Any], path: tuple[str, ...], value: Any) -
 _YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
+def open_config_fd(name: str, flags: int) -> int:
+    """Allow projected config links, but only read regular files."""
+    fd = os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("The configuration must be a regular file.")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _load_yaml_document(
     path: Path,
     read_yaml_file: Callable[[Path], bytes | None] | None = None,
@@ -1229,7 +1242,7 @@ def _load_yaml_document(
         return None if content is None else (yaml.load(content.decode("utf-8"), Loader=_YAML_SAFE_LOADER) or {})
     if not path.exists():
         return None
-    with path.open("r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8", opener=open_config_fd) as handle:
         return yaml.load(handle, Loader=_YAML_SAFE_LOADER) or {}
 
 
