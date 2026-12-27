@@ -604,7 +604,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
         first, _, alias, targets = self.remote_pair()
         alias.unlink()
         alias.symlink_to(first, target_is_directory=True)
-        for root in (first, alias):
+        for root in (first, alias, f"{first}/./   ", f"{first} "):
             with self.subTest(root=root):
                 duplicate = {**targets[1], "root": str(root)}
                 with self.assertRaisesRegex(ConfigurationError, "same physical root"):
@@ -1677,6 +1677,15 @@ class CapturedConfigSchedulerTests(SchedulerTestBase):
             signal.alarm(2)
             with self.assertRaises(ConfigurationError):
                 load_backup_policy(path, {})
+            from history_service.backup_archive.editor import PolicyEditError, load_editor_view
+            from history_service.backup_archive.target_disk import TargetDisks
+
+            signal.alarm(2)
+            with self.assertRaises(PolicyEditError):
+                load_editor_view(path, {})
+            path.rename(self.root / "target-disks.json")
+            signal.alarm(2)
+            self.assertEqual(TargetDisks(self.root)._load(), {})
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)

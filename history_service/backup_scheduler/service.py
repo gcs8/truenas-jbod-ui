@@ -664,6 +664,15 @@ class BackupScheduler:
             verified_full = self._validated_verified_full_receipt(payload.get("verified_full"))
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
+        runs = self._status["targets"]
+        previous = {key for key, run in runs.items() if isinstance(run, dict) and run.get("duplicate_of")}
+        for key in previous:
+            del runs[key]
+        for target in self.policy.targets:
+            if target.duplicate_of:
+                detail = f"Choose another folder for {target.target_id} or disable it. It shares a folder with {target.duplicate_of}."
+                run = RunRecord(_iso(self._clock()) or "", False, detail)
+                runs[target.target_id] = {**run.as_dict(), "duplicate_of": target.duplicate_of}
         if self.policy.full.enabled:
             persisted = payload.get("full_schedule") if isinstance(payload, dict) else None
             same = isinstance(persisted, dict) and persisted.get("enabled") is True and persisted.get("schedule") == self.policy.full.schedule
@@ -679,6 +688,7 @@ class BackupScheduler:
             return
         if (
             payload is None
+            or previous or any(t.duplicate_of for t in self.policy.targets)
             or ("verified_full" in payload and "verified_full" not in self._status)
             or payload.get("full_schedule") != self._full_schedule_payload()
             or payload.get("config_enabled") != self.policy.config.enabled
@@ -734,8 +744,8 @@ class BackupScheduler:
                         **(self._status["targets"].get(target.target_id) or {}),
                         "label": target.label,
                     }
-                    for target in self.policy.enabled_targets()
-                    if self._status["targets"].get(target.target_id)
+                    for target in self.policy.targets
+                    if target.enabled and self._status["targets"].get(target.target_id)
                 },
             }
             if self._status.get("grooming"):
@@ -1426,6 +1436,8 @@ class BackupScheduler:
         # Recheck immediately before every operation. This catches a symlink or
         # bind-visible alias introduced after startup, before copy or retention
         # receives a second catalog identity for local bytes.
+        if target.duplicate_of:
+            raise ConnectionError(f"Choose a different folder from {target.duplicate_of}.")
         peers = (target,)
         if target.settings.provider == "filesystem":
             validate_filesystem_target_roots((target,), self.paths.local_dir)
@@ -1569,12 +1581,15 @@ class BackupScheduler:
 
     def retention_rules(self) -> list[RetentionRule]:
         rules: list[RetentionRule] = []
+        shared = {t.duplicate_of for t in self.policy.targets if t.duplicate_of and t.target_id in self.catalog.locations()}
         for backup_class in BACKUP_CLASSES:
             class_policy = self.policy.class_policy(backup_class)
             rules.append(RetentionRule(backup_class, LOCAL_LOCATION, keep_count=class_policy.local_keep))
             if class_policy.remote_keep is None and class_policy.remote_max_age_days is None:
                 continue
             for target in self.policy.enabled_targets():
+                if target.target_id in shared:  # The other catalogue may still protect these same files.
+                    continue
                 rules.append(
                     RetentionRule(
                         backup_class,

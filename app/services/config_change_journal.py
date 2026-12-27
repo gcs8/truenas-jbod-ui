@@ -51,6 +51,7 @@ def _yaml_backups_section() -> dict | None:
     """``backups`` from config.yaml, re-read only when the file changes."""
 
     import yaml
+    from app.config import open_config_fd
 
     path = Path(env_text("APP_CONFIG_PATH", "/app/config/config.yaml"))
     try:
@@ -61,7 +62,7 @@ def _yaml_backups_section() -> dict | None:
     cached = _yaml_cache.get(str(path))
     if cached is not None and cached[0] == key:
         return cached[1]
-    with path.open("r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8", opener=open_config_fd) as handle:
         loaded = yaml.safe_load(handle) or {}
     section = loaded.get("backups") if isinstance(loaded, dict) else None
     section = section if isinstance(section, dict) else None

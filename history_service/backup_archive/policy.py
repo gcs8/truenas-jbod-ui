@@ -42,7 +42,7 @@ import json
 import logging
 import os
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -160,6 +160,7 @@ class ArchiveTarget:
     settings: ArchiveTargetSettings
     label: str
     enabled: bool = True
+    duplicate_of: str = ""
 
     @property
     def target_id(self) -> str:
@@ -180,7 +181,7 @@ class BackupPolicy:
         return self.config if backup_class == "config" else self.full
 
     def enabled_targets(self) -> tuple[ArchiveTarget, ...]:
-        return tuple(target for target in self.targets if target.enabled)
+        return tuple(target for target in self.targets if target.enabled and not target.duplicate_of)
 
     def target(self, target_id: str) -> ArchiveTarget | None:
         return next((target for target in self.targets if target.target_id == target_id), None)
@@ -199,16 +200,19 @@ def validate_filesystem_target_roots(
     local_archive_root: str | os.PathLike[str],
     *,
     allow_unavailable: bool = False,
-) -> None:
+    loaded_spellings: dict[str, str] | None = None,
+) -> dict[str, str]:
     """Refuse local overlap and same-physical-root remote target identities.
 
     With ``allow_unavailable`` (startup and config saves), a root that cannot
-    be inspected right now is logged and skipped. A proven overlap is still an
-    error. The check before every target operation passes ``False``, so an
+    be inspected right now is logged and skipped. Only the loader passes raw
+    spellings to collect later aliases instead of rejecting the policy.
+    The check before every target operation passes ``False``, so an
     uninspectable target is refused there instead of stopping every backup.
     """
 
     problems: list[str] = []
+    duplicates: dict[str, str] = {}
     seen_roots: list[tuple[str, set[tuple[tuple[int, int], tuple[str, ...]]]]] = []
     for target in targets:
         if target.settings.provider != "filesystem":
@@ -221,6 +225,10 @@ def validate_filesystem_target_roots(
             anchors = set(_directory_anchors(target.settings.root, label="Filesystem archive target root"))
             for other_id, other_anchors in seen_roots:
                 if anchors & other_anchors:
+                    # Existing policies can spell one folder two ways. Only the first may write there.
+                    if loaded_spellings and loaded_spellings[other_id] != loaded_spellings[target.target_id]:
+                        duplicates.setdefault(target.target_id, other_id)
+                        continue
                     problems.append(
                         f"Filesystem archive targets {other_id!r} and {target.target_id!r} "
                         "must not use the same physical root."
@@ -246,6 +254,7 @@ def validate_filesystem_target_roots(
             )
     if problems:
         raise ConfigurationError(problems)
+    return duplicates
 
 
 def config_backups_enabled_from_environment(yaml_backups: Mapping[str, Any] | None = None) -> bool:
@@ -287,7 +296,7 @@ def load_backup_policy(
 
     env = os.environ if environ is None else environ
     path = Path(config_path or (env.get("APP_CONFIG_PATH") or "").strip() or "/app/config/config.yaml")
-    return policy_from_section(_read_backups_section(path), source=str(path), environ=env)
+    return policy_from_section(_read_backups_section(path), source=str(path), environ=env, loading=True)
 
 
 def env_policy_value(env: Mapping[str, str], env_name: str) -> str | None:
@@ -306,6 +315,7 @@ def policy_from_section(
     *,
     source: str,
     environ: Mapping[str, str],
+    loading: bool = False,
 ) -> BackupPolicy:
     """Validate one ``backups`` mapping (plus environment overrides) into a policy.
 
@@ -353,13 +363,13 @@ def policy_from_section(
         problems = describe_validation_error(exc, resolve_location=resolve, default_source=path)
         raise ConfigurationError(problems) from None
     targets = _parse_targets(parsed.targets, targets_source)
-    policy = BackupPolicy(config=parsed.config, full=parsed.full, targets=targets)
-    validate_filesystem_target_roots(
-        policy.enabled_targets(),
-        local_archive_root_from_environment(env),
-        allow_unavailable=True,
+    duplicates = validate_filesystem_target_roots(
+        (t for t in targets if t.enabled), local_archive_root_from_environment(env), allow_unavailable=True,
+        loaded_spellings={row["target_id"]: row["root"] for row in parsed.targets} if loading else None,
     )
-    return policy
+    if duplicates:
+        targets = tuple(replace(t, duplicate_of=duplicates.get(t.target_id, "")) for t in targets)
+    return BackupPolicy(config=parsed.config, full=parsed.full, targets=targets)
 
 
 def _parse_targets(items: list[Any], source: str) -> tuple[ArchiveTarget, ...]:

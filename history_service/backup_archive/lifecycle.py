@@ -36,6 +36,7 @@ from .catalog import (
 )
 from .contents import CONFIG_GROUP, HISTORY_GROUP
 from .errors import describe_error
+from .transport import ArchiveTransportError, LocalDirectoryTarget
 
 DEFAULT_UNVERIFIED_GRACE = timedelta(hours=24)
 DEFAULT_ACTOR = "lifecycle"
@@ -82,7 +83,7 @@ class GroomableTarget(Protocol):
     ``delete`` may either return quietly (the transport targets in
     ``transport.py`` are idempotent) or raise ``FileNotFoundError`` when the
     object is already gone; only the latter is reported as ``already_missing``.
-    Connection and timeout errors make that location unavailable. Any other
+    Transport and timeout errors make that location unavailable. Any other
     exception is treated as unexpected and stops ``apply``.
     """
 
@@ -388,8 +389,8 @@ class LifecycleManager:
         """Delete what ``plan`` lists, as far as the rule and fresh reads still allow it.
 
         Each location is checked first, then the copies are deleted one by one,
-        oldest first. A copy that fails its check leaves the others alone, a lost
-        connection ends its location, and any other error while deleting ends
+        oldest first. A copy that fails its check leaves the others alone, a
+        transport error ends its location, and any other error while deleting ends
         the run.
         """
         clock = now or (lambda: datetime.now(timezone.utc))
@@ -422,7 +423,7 @@ class LifecycleManager:
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                 run.blocked[location] = describe_error(exc)
                 run.refuse(item, run.blocked[location])
-                return isinstance(exc, (ConnectionError, TimeoutError))
+                return isinstance(exc, (ConnectionError, TimeoutError, ArchiveTransportError))
         elif item.kind == "unverified" and read != _MATCH and not (
             # Damaged or gone, and nothing newer has what it had: no later run can settle that.
             item.irreplaceable and read in (_MISMATCH, _MISSING, _STILL_BAD)
@@ -558,7 +559,10 @@ class LifecycleManager:
         self.catalog.claim_deletion(record, actor=actor, now=clock(), witnesses=item.witnesses)
         gone = run.reads.get(record.artifact_id) == _MISSING
         try:
-            if not gone:
+            if not gone and isinstance(target, LocalDirectoryTarget):
+                matched = {w.name: (w.size, w.sha256) for w in item.witnesses if run.reads.get(w.artifact_id) == _MATCH}
+                target.delete(record.name, keepers=matched)
+            elif not gone:
                 target.delete(record.name)
         except FileNotFoundError:
             gone = True

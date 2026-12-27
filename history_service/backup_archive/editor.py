@@ -35,7 +35,7 @@ from typing import Any, get_args
 import yaml
 
 from app.compose_profiles import kubernetes_runtime
-from app.config import validate_settings_document
+from app.config import open_config_fd, validate_settings_document
 from app.config_errors import ConfigurationError
 from history_service.backup_archive.policy import (
     ENV_POLICY_OVERRIDES,
@@ -106,9 +106,12 @@ def _revision(raw: bytes) -> str:
 
 def _read_config(config_path: Path) -> tuple[dict[str, Any], bytes]:
     try:
-        raw = config_path.read_bytes()
+        with open(config_path, "rb", opener=open_config_fd) as handle:
+            raw = handle.read()
     except FileNotFoundError:
         return {}, b""
+    except ValueError as exc:
+        raise PolicyEditError([str(exc)]) from exc
     loaded = yaml.safe_load(raw.decode("utf-8")) or {}
     if not isinstance(loaded, dict):
         raise PolicyEditError([f"{config_path.name} must contain a YAML mapping."])

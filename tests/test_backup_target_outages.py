@@ -238,6 +238,73 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                     refusal.start, refusal.stop, lambda: [key.removeprefix("b/") for key in client.objects], message,
                 )
 
+    def test_same_folder_twice_leaves_the_first_and_other_destinations_running(self):
+        from history_service.backup_archive.editor import PolicyEditError, apply_editor_change, load_editor_view
+        from history_service.backup_archive.policy import ConfigurationError, load_backup_policy
+
+        self.open_target = transport.open_target
+        first = {**TARGET, "root": str(self.away)}
+        second = {**first, "target_id": "second", "label": "Second", "root": f"{self.away}/./   "}
+        other = {**first, "target_id": "third", "root": str(self.root / "third")}
+        classes = {"config": {"enabled": True}, "full": {"enabled": True}}
+        scheduler = self.make({**classes, "targets": [first, second, other]})
+        status = json.loads(self._paths.status_file.read_text())
+        self.assertFalse(status["targets"]["second"]["ok"])
+        self.assertTrue(any(f.code == "target_degraded" and "Second" in f.message for f in scheduler.health_findings()))
+        self.assertIn("folder", scheduler.library()["targets"][1]["last_run"]["detail"])
+        for backup_class in classes:
+            record = scheduler.run_now(backup_class)
+            for folder in (self._paths.local_dir, self.away, self.root / "third"):
+                self.assertTrue((folder / record.name).is_file())
+        self.assertEqual(scheduler.catalog.list(location="second"), [])
+        config = self.root / "config.yaml"
+        view = load_editor_view(config, {})
+        with self.assertRaisesRegex(PolicyEditError, "same physical root"):
+            apply_editor_change(config, {"revision": view["revision"]}, {}, write_lock=contextlib.nullcontext())
+        with self.assertRaisesRegex(ConfigurationError, "same physical root"):
+            load_backup_policy(config, {"BACKUP_TARGETS_JSON": json.dumps([first, {**second, "root": first["root"]}])})
+        scheduler.close()
+        corrected = self.make({**classes, "targets": [first, {**second, "root": str(self.root / "new")}, other]})
+        self.assertNotIn("target_degraded", [f.code for f in corrected.health_findings()])
+
+    def test_remount_while_the_next_destination_is_read(self):
+        self.open_target = transport.open_target
+        other = self.root / "other"
+        scheduler = self.make({
+            "full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
+            "targets": [{**TARGET, "root": str(other)}, {**TARGET, "target_id": "away", "root": str(self.away)}],
+        })
+        scheduler.run_now("full")
+        get = transport.LocalDirectoryTarget.get
+        mounts = []
+
+        def read(target, name, *args, **kwargs):
+            result = get(target, name, *args, **kwargs)
+            if target._root == other:
+                mounts.append(self.away.rename(self.root / f"old-{len(mounts)}"))
+                shutil.copytree(mounts[-1], self.away)
+                if len(mounts) == 4:
+                    (self.away / name).unlink()
+            return result
+
+        with mock.patch.object(transport.LocalDirectoryTarget, "get", read):
+            for turn in range(1, 5):
+                self.now += timedelta(days=1)
+                previous = scheduler.catalog.list(location="away")[0]
+                scheduler.run_now("full")
+                self.assertEqual(len(mounts), turn)
+                self.assertEqual((self.away / previous.name).exists(), turn == 4)
+                self.assertEqual(scheduler.library()["grooming"]["ok"], turn != 4)
+                for location in ("local", "nas"):
+                    self.assertEqual(len(scheduler.catalog.list(location=location)), 1)
+
+    def test_folder_error_only_stops_its_own_destination(self):
+        target = transport.LocalDirectoryTarget(self.away)
+        self.opener = lambda settings: contextlib.nullcontext(target)
+        changed = mock.patch.object(target, "_delete", side_effect=transport.ArchiveTransportError("Folder changed."))
+        self.check({"provider": "filesystem", "root": str(self.away)}, changed.start, changed.stop,
+                   self.folder_files(self.away), "Folder changed.")
+
     def test_mounted_share(self) -> None:
         target = transport.LocalDirectoryTarget(self.away, provider="nfs")
         self.opener = lambda settings: contextlib.nullcontext(target)
