@@ -1310,8 +1310,7 @@
       ?.querySelectorAll("input[data-runtime-behavior-key]:not(:disabled)")
       .forEach((input) => {
         const key = input.dataset.runtimeBehaviorKey || "";
-        if (input.type === "url" && input.value === input.defaultValue
-            && !state.configurationWarnings.some((warning) => warning.key === key)) return;
+        if (key.startsWith("admin.") && input.value === input.defaultValue) return;
         values[key] = input.value;
       });
     delete values[""];

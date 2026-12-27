@@ -705,7 +705,9 @@ class AdminSurfaceConfig(BaseModel):
                 values[key] = _admin_address(values[key])
             except ValueError as exc:
                 values.pop(key)
-                message = f"{label} (admin.{key}) was ignored. Check Timing and Admin addresses. {exc}"
+                env = f"ADMIN_{key.upper()}"
+                where = f"{env} in .env" if env_is_set(env) else "Timing and Admin addresses"
+                message = f"{label} (admin.{key}) was ignored. Check {where}. {exc}"
                 warn_once(message)
                 warnings.append({"code": "admin_address", "key": f"admin.{key}", "message": message})
         result = handler(values)
@@ -1384,9 +1386,12 @@ def runtime_behavior_settings_payload(settings: Settings | None = None) -> dict[
             }
         )
     for key, label in ADMIN_ADDRESSES.items():
-        locked = env_is_set(f"ADMIN_{key.upper()}")
+        env = f"ADMIN_{key.upper()}"
+        locked = env_is_set(env)
+        source = env if locked else ("runtime-overrides.yaml" if _has_path(runtime_overrides, ("admin", key))
+                                     else "config.yaml" if _has_path(yaml_config, ("admin", key)) else "defaults")
         fields.append({
-            "key": f"admin.{key}", "label": label, "type": "url", "writable": not locked,
+            "key": f"admin.{key}", "label": label, "type": "url", "writable": not locked, "source": source,
             "value": getattr(effective_settings.admin, key) or "", "owner": ".env" if locked else "admin",
             "description": "Address the main UI checks." if key == "service_url" else "Where System Setup opens.",
         })
@@ -1462,7 +1467,10 @@ def _save_runtime_behavior_overrides(
         if field_name.startswith("admin.") and key in ADMIN_ADDRESSES:
             if env_is_set(f"ADMIN_{key.upper()}"):
                 raise ValueError(f"{ADMIN_ADDRESSES[key]} is set in the environment.")
-            runtime_overrides.setdefault("admin", {})[key] = _admin_address(raw_value)
+            try:
+                runtime_overrides.setdefault("admin", {})[key] = _admin_address(raw_value)
+            except ValueError as exc:
+                raise ValueError(f"{ADMIN_ADDRESSES[key]}: {exc}") from None
             continue
         metadata = RUNTIME_BEHAVIOR_APP_FIELDS.get(field_name)
         if metadata is None:

@@ -204,13 +204,16 @@ class EnvSettingsTests(unittest.TestCase):
             self.assertNotIn("user@", str(settings.admin.address_warnings))
             values = {"admin.service_url": "http://enclosure-admin:8002", "admin.public_url": "https://[2001:db8::1]/setup/"}
             for bad in ("https:///setup", "http://host:bad", "https://@example.test", "file:///setup"):
-                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Admin browser address"):
                     save_runtime_behavior_overrides(settings, {"admin.public_url": bad})
             fields = save_runtime_behavior_overrides(settings, values)["fields"]
             self.assertEqual({f["key"]: f["value"] for f in fields if f["key"] in values}, values)
+            self.assertEqual({f["source"] for f in fields if f["key"] in values}, {"runtime-overrides.yaml"})
             loaded = load_settings(create_directories=False)
             self.assertFalse(loaded.admin.address_warnings)
             self.assertEqual(loaded.admin.public_url, values["admin.public_url"])
+        with self.env(ADMIN_SERVICE_URL="not-an-address"):
+            self.assertIn(".env", load_settings(create_directories=False).admin.address_warnings[0]["message"])
         with self.env(ADMIN_SERVICE_URL="http://192.0.2.10:8002"):
             settings = load_settings(create_directories=False)
             self.assertEqual(settings.admin.service_url, "http://192.0.2.10:8002")

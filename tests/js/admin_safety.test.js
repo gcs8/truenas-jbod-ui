@@ -175,6 +175,20 @@ const timingKeys = ["refresh_interval_seconds", "snapshot_cache_ttl_seconds", "s
 function timingFields() {
   return timingKeys.map((key, index) => ({key, value: index ? 0 : 30, writable: index !== 4}));
 }
+test("a timing edit leaves untouched addresses and their warnings alone", () => {
+  const inputs = [
+    {dataset: {runtimeBehaviorKey: timingKeys[0]}, value: "45"},
+    {dataset: {runtimeBehaviorKey: "admin.service_url"}, type: "url", defaultValue: "", value: ""},
+    {dataset: {runtimeBehaviorKey: "admin.public_url"}, type: "text", defaultValue: "https://admin.example.test", value: "https://admin.example.test"},
+  ];
+  const state = {configurationWarnings: [{code: "admin_address", key: "admin.service_url"}]};
+  const elements = {runtimeBehaviorFields: {querySelectorAll: () => inputs}};
+  const {collectRuntimeBehaviorValues} = load(["collectRuntimeBehaviorValues"], {state, elements});
+  assert.deepEqual({...collectRuntimeBehaviorValues()}, {[timingKeys[0]]: "45"});
+  inputs[2].value = "";
+  assert.equal(collectRuntimeBehaviorValues()["admin.public_url"], "");
+});
+
 async function timingSaveProbe(response) {
   const original = {fields: timingFields()};
   const runtime = {containers: ["keep"]};
