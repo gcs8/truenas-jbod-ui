@@ -116,7 +116,7 @@ def _has_open_log(main: Path) -> bool:
     return False
 
 
-def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
+def _is_damaged(main: Path, scratch: Path, *, strict: bool = False, capture: DamagedHistory | None = None) -> bool:
     """Check a private copy for replay, or a stopped segmented database in place.
 
     History itself is only read, and no file appears next to it. The copy is
@@ -126,7 +126,12 @@ def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
     or if a running writer changes the files each time, the snapshot decides.
     """
     def state() -> dict[Path, tuple[int, int, int]]:
-        found = {path: path.lstat() for path in _present(main)}
+        if not strict:
+            found = {path: path.stat() for path in _present(main) if not path.name.endswith("-shm")}
+        else:
+            found = {path: path.lstat() for path in _present(main)}
+        if capture is not None:
+            capture.checked = found.get(main)  # The successful attempt's final stat.
         for path, info in found.items():
             if strict and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
                 raise ValueError(f"History needs a single-link regular file: {path.name}.")
@@ -171,21 +176,34 @@ def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
 def segmented_damage(store: HistoryStore, scratch: Path, checkpoint: Callable[[Path], None]) -> DamagedHistory | None:
     """Under the writer lock, before a checkpoint can change the evidence."""
     main = store.file_path
-    checked = main.lstat() if path_entry_exists(main) else None
-    if checked is None:
-        return DamagedHistory(store, None) if pending_restore(main) else None
+    damage = DamagedHistory(store, main.lstat() if path_entry_exists(main) else None, segmented=True)
+    if stem := _unfinished(main):
+        if damage.checked is None:
+            raise ValueError("The original History database is missing from an unfinished set-aside.")
+        damage.stem = str(stem)  # Resume the same group under this attempt's own rollback record.
+        return damage
+    if damage.checked is None:
+        return damage if pending_restore(main) else None
     try:
-        damaged = _is_damaged(main, scratch, strict=True)
+        damaged = _is_damaged(main, scratch, strict=True, capture=damage)
     except OSError as error:
         if error.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
             raise
         logging.getLogger(__name__).warning("No space for the History check copy. Trying the live checkpoint instead.")
         checkpoint(main)
-        checked = main.lstat()
-        damaged = _is_damaged(main, scratch, strict=True)
+        damaged = _is_damaged(main, scratch, strict=True, capture=damage)
         if damaged:
             logging.getLogger(__name__).warning("History is damaged. Its WAL was folded in before setting it aside.")
-    return DamagedHistory(store, checked) if damaged else None
+    return damage if damaged else None
+
+
+def _unfinished(main: Path) -> Path | None:
+    for record in main.parent.iterdir():
+        if _is_record(main, record.name):
+            stem = record.with_suffix("")
+            if (files := _present(stem)) and stem not in files:
+                return stem  # Sidecars move before the database.
+    return None
 
 
 def _pending_files(records: list[Path]) -> list[str]:
@@ -194,7 +212,9 @@ def _pending_files(records: list[Path]) -> list[str]:
 
 def finish_pending(main: Path, *, recovering: bool = False) -> list[str]:
     records = [p for p in main.parent.iterdir() if _is_record(main, p.name)]
-    if not records or (recovering and (_present(main) != [main] or _is_damaged(main, main.parent, strict=True))):
+    if not records or _unfinished(main) or (
+        recovering and (_present(main) != [main] or _is_damaged(main, main.parent, strict=True))
+    ):
         return []  # Never clear an incomplete recovery's startup fence.
     kept = _pending_files(records)
     for record in records:
@@ -248,7 +268,8 @@ class DamagedHistory:
     while files are moved; the next restore sets everything aside again.
     """
 
-    def __init__(self, store: HistoryStore, checked: os.stat_result | None) -> None:
+    def __init__(self, store: HistoryStore, checked: os.stat_result | None, *, segmented: bool = False) -> None:
+        self.segmented = segmented
         self.store = store
         self.main = store.file_path
         self.checked = checked
@@ -295,25 +316,26 @@ class DamagedHistory:
         if self.checked is not None:
             os.fchmod(descriptor, stat.S_IMODE(owner.st_mode))
         prepared = store._hash_private_publication_descriptor(descriptor)
-        self.set_aside(os.fstat(descriptor))
-        store._publish_replacement(
+        self.set_aside(os.fstat(descriptor), lambda: store._publish_replacement(
             path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
-        )
+        ))
 
-    def set_aside(self, candidate: os.stat_result) -> None:
+    def set_aside(self, candidate: os.stat_result, publish: Callable[[], None] | None = None) -> None:
         from history_service.store import RENAME_NOREPLACE
 
         store = self.store
         self.candidate = candidate
         store._require_no_pending_quarantine_intent(restoring=True)
         store._require_no_pending_lifecycle_markers()
-        if not _same(self.main, self.checked, unchanged=True):
+        if not _same(self.main, self.checked, unchanged=self.segmented):
             raise ValueError("The History database was replaced during the restore. Restore the backup again.")
         names = sorted(os.listdir(self.main.parent))
         self.earlier = [self.main.with_name(name) for name in names if _is_record(self.main, name)]
-        self.kept = _pending_files(self.earlier)
+        self.kept = _pending_files(self.earlier) if self.segmented else [
+            str(self.main.with_name(name)) for name in names
+            if self.earlier and name.startswith(self.main.name + _PREFIX) and not name.endswith(".pending")]
         for live in _present(self.main):
-            if _is_special(live):
+            if _is_special(live) or (self.segmented and live.lstat().st_nlink != 1):
                 raise ValueError(f"{live.name} is not a regular file. Remove it, then restore the backup again.")
         self._record_intent()
         try:
@@ -324,6 +346,8 @@ class DamagedHistory:
             self.cleared = True
             store._fsync_directory(self.main.parent)
             self._require_only()
+            if publish is not None:
+                publish()
         except OSError as error:
             if error.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
                 raise ValueError("History needs a filesystem that supports rename without overwriting.") from error
@@ -399,7 +423,3 @@ class DamagedHistory:
         # Earlier interrupted restores still need their record, or this one.
         if all(map(path_entry_exists, self.earlier)):
             self._clear()
-        else:  # A failed final sync may have removed the records naming earlier evidence.
-            for record in self.earlier:
-                if not path_entry_exists(record):
-                    store._publish_quarantine_intent(record)
