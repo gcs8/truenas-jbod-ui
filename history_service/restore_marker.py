@@ -499,7 +499,11 @@ def recovered(history: Path, settled: str | None, *, undone: bool, trusted: Iter
         attempts = max((_examine(folder) or () for folder in folders), key=len)
     except RestoreRunning:
         return
-    if not attempts or attempts[-1].id != settled:
+    from history_service.restore_damaged_history import pending_restore
+
+    # The journal never owns the damaged files. Keep naming them and advise
+    # a retry until Admin has installed a replacement and cleared .pending.
+    if not attempts or attempts[-1].id != settled or pending_restore(history):
         return
     places = {*trusted, *folders}
     _remove_named(places, attempts[-1].id, (".restore-", ".next-"))
