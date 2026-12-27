@@ -872,6 +872,7 @@ class SnapshotExportService:
                     base_live_enclosure_smart_summary_cache,
                     storage_view_dump,
                     base_storage_view_smart_summary_cache,
+                    self._dump_model_cached(sas_fabric, dump_cache) if sas_fabric is not None else {},
                 ],
                 _precomputed_snapshot_dumps=dump_cache,
             )
@@ -1051,6 +1052,8 @@ class SnapshotExportService:
                 if sas_fabric is not None
                 else None
             )
+            if redactor is not None:
+                sas_fabric_dump = redactor.redact_object(sas_fabric_dump)
             context_base = {
                 "request": request,
                 "sas_fabric_view_url": "#sas-fabric-panel",

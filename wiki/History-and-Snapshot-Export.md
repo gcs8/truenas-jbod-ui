@@ -126,12 +126,14 @@ The export is a self-contained HTML file. It opens without access to the live ap
 
 Enable `Redact sensitive IDs` to apply stable aliases such as `host-01` and `enc-01` to recognized system and enclosure names and IDs. The exporter also:
 
-- masks serial values to a short suffix, in capitals and in lower case, also for replaced disks in the history; searching for the visible suffix still finds the bay
+- masks serial values to a short suffix, in capitals and in lower case, inside device names such as `diskid/DISK-...p2`, and for replaced disks in the history; searching for the visible suffix still finds the bay
 - replaces the IDs and names of QuantaStor nodes
 - partially masks WWN, SAS, NAA, UUID, GPTID, LUN, transport, NGUID, and EUI-64 identifiers
 - masks IPv4 addresses while retaining the last octet
 - masks canonical, uncompressed IPv6 addresses while retaining the final groups
 - replaces configured hostnames where it recognizes them
+
+The layout profile stays as it is, because it decides how the page is drawn. If a shelf has the same name as its layout, that name stays readable there. A serial number that is an ordinary word or a number under 8 digits is masked in disk fields only.
 
 This is a bounded identifier scrub, not a complete privacy filter. Compressed IPv6 addresses and arbitrary free-form values may remain. The model, firmware, capacity, health, metrics, pool names, and unclassified text remain in the artifact. Review the exported file before sharing it.
 

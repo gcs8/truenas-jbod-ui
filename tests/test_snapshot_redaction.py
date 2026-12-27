@@ -16,7 +16,11 @@ from pydantic import BaseModel
 from app.config import Settings, SystemConfig, TrueNASConfig
 from app.models.domain import (
     EnclosureOption,
+    EnclosureProfileView,
     InventorySnapshot,
+    SasFabricLink,
+    SasFabricNode,
+    SasFabricSnapshot,
     SmartSummaryView,
     SlotView,
     StorageViewBindingRequest,
@@ -26,8 +30,9 @@ from app.models.domain import (
     SystemOption,
 )
 from app.route_support import templates
+from app.services.profile_registry import ProfileRegistry
 from app.services.snapshot_export import SnapshotExportService, collect_configured_hostnames
-from app.services.snapshot_redaction import SnapshotRedactor
+from app.services.snapshot_redaction import LAYOUT_FIELDS, SnapshotRedactor
 from history_service.domain import MetricSample, SlotStateRecord, build_slot_events, isoformat_utc
 from tests.test_snapshot_export import FakeHistoryBackend, build_request, build_snapshot
 
@@ -36,7 +41,6 @@ from tests.test_snapshot_export import FakeHistoryBackend, build_request, build_
 # name, see the *_NAMES lists in app/services/snapshot_redaction.py. If not, add it here.
 FIELDS_THAT_STAY = {
     "EnclosureOption": "profile_id",
-    "EnclosureProfileView": "id label eyebrow summary panel_title edge_label face_style latch_edge bay_size face_variant slot_hints",
     "InventorySnapshot": "selected_system_platform warnings stale_notice",
     "InventorySummary": "enclosure_source",
     "MetricSample": "slot_label metric_name device_name model state persistent_id_label",
@@ -110,6 +114,8 @@ class SharedCopyTests(unittest.TestCase):
         return model(**values)
 
     def value(self, annotation: typing.Any, name: str, stays: bool) -> typing.Any:
+        if name in LAYOUT_FIELDS and name != "selected_profile":
+            return None if annotation is not str and str not in typing.get_args(annotation) else "generic"
         origin, parts = typing.get_origin(annotation), typing.get_args(annotation)
         if annotation is str:
             if not stays:
@@ -141,7 +147,8 @@ class SharedCopyTests(unittest.TestCase):
         self.mentions = 0
         serial = self.mark("serial")
         first, second = self.mark("node"), self.mark("node")
-        snapshot = self.fill(InventorySnapshot, slots=[self.fill(SlotView)], layout_rows=[[0]])
+        profile = EnclosureProfileView(id="own-layout", label="Own layout", rows=1, columns=1, slot_layout=[[0]])
+        snapshot = self.fill(InventorySnapshot, slots=[self.fill(SlotView)], layout_rows=[[0]], selected_profile=profile)
         slot = snapshot.slots[0]
         slot.slot = 0
         snapshot.enclosures[0].slot_layout = [[0]]
@@ -188,13 +195,21 @@ class SharedCopyTests(unittest.TestCase):
                 slot.raw_status[f"note {text}"] += [f"wwn-0x{text.lower()}", f"scsi-3{text}", f"naa.{text}"]
         slot.search_text = " ".join(self.marks).lower()
 
+        smart = {"0": self.fill(SmartSummaryView).model_dump(mode="json")}
+        return self.finish(snapshot, packaging, [asdict(sample) | {"value": 30}], events, redact, smart, view), slot
+
+    @staticmethod
+    def finish(snapshot: InventorySnapshot, packaging: str, samples: list[typing.Any] | None = None,
+               events: list[dict[str, typing.Any]] | None = None, redact: bool = True, smart: typing.Any = None,
+               view: StorageViewRuntimePayload | None = None) -> str:
+        """The file name and everything in the finished file."""
         class Backend(FakeHistoryBackend):
             async def get_slot_history(self, *args: typing.Any) -> dict[str, object]:
                 payload = await super().get_slot_history(*args)
-                payload["metrics"]["temperature_c"] = [asdict(sample) | {"value": 30}]  # type: ignore[index]
-                return payload | {"events": events}
+                if samples:
+                    payload["metrics"]["temperature_c"] = samples  # type: ignore[index]
+                return payload | {"events": events or []}
 
-        smart = {"0": self.fill(SmartSummaryView).model_dump(mode="json")}
         copy = asyncio.run(SnapshotExportService(Settings(), Backend(), templates).build_enclosure_snapshot_export(  # type: ignore[arg-type]
             request=build_request(), snapshot=snapshot, smart_summary_cache=smart, storage_view_runtime=view,
             selected_slot=0, history_window_hours=24, io_chart_mode="total", redact_sensitive=redact, packaging=packaging))
@@ -205,7 +220,7 @@ class SharedCopyTests(unittest.TestCase):
                     text += name + archive.read(name).decode()
         else:
             text += copy.content.decode()
-        return text, slot
+        return text
 
     def left(self, text: str) -> dict[str, str]:
         text = text.lower()
@@ -222,6 +237,111 @@ class SharedCopyTests(unittest.TestCase):
         # The same search finds every mark in a copy that keeps them.
         text, _ = self.export("html", redact=False)
         self.assertEqual(self.left(text), self.marks)
+
+    def test_the_spellings_of_each_platform(self) -> None:
+        wwn, sas0, sas1, other, naa, eui, lun, gone, vmfs = (f"{start}{number * 7:0{size}x}" for number, (start, size) in enumerate((
+            ("5000c500aa11", 4), ("5000c500aa22", 4), ("5000c500aa33", 4), ("5000c500cc44", 4), ("6000c29099887766554433", 10),
+            ("002538890100", 4), ("5000c500dead", 4), ("5000c5001122", 4), ("5f1e8a3c9d8e7f6a1b2c", 12)), 1001))
+        uuid = f"{'550e8400'}-{'e29b'}-{'41d4'}-{'a716'}-{7007:012x}"
+        serial, card, single, retired = "SYNPD77553311", "SYNT10SER99887", "SYNONLYLUN88", "SYNOLD5566K45Z"
+        snapshot = build_snapshot()
+        slot = snapshot.slots[0]
+        slot.serial, slot.logical_unit_id, slot.gptid, slot.model = serial, f"0x{wwn}", f"gptid/{uuid}", "SYN16000NM"
+        encoded = f"    {retired}SYNTH".encode().hex()
+        uids = [f"vml.0200000000{wwn}483732343041", f"vml.0200000000{other}4453543136", f"vml.0100000000{encoded}"]
+        slot.smart_device_names = [f"naa.{wwn}", *uids]
+        slot.raw_status = {
+            "storcli_physical_drive": {"esxi_other_uids": ", ".join(uids), "storcli_physical_drive": {"detail": {
+                "SN": serial, "WWN": wwn.upper(), "SAS Address(0)": f"0x{sas0}", "SAS Address(1)": f"0x{sas1}",
+                "Inquiry Data": f"SYNTH   SYN16000NM002G   E004{serial}"}}},
+            "disk_raw": {"serial_lunid": f"{single}_{lun}"}, "namespace_eui64": f"eui.{eui}"}
+        slot.notes = (f"diskid/DISK-{serial}p2 diskid/DISK-{serial}s1 scsi-2{eui} {uuid.replace('-', '')} "
+                      f"{wwn[0]} {wwn[1:7]} {wwn[7:]} {':'.join(re.findall('..', wwn))} {single} {lun}")
+        snapshot.platform_context = {"details": {"sections": [{"title": "Local Device Context", "groups": [
+            {"title": f"Local NVMe Disk (naa.{naa})", "entries": [{"label": "Device", "value": f"naa.{naa}"}]},
+            {"title": f"Local ATA Disk (t10.ATA_____SYN8000NM0055________{card})", "entries": [
+                {"label": "Device", "value": f"t10.ATA_____SYN8000NM0055________{card}"},
+                {"label": "Mount Point", "value": f"/vmfs/volumes/{vmfs[:8]}-{vmfs[8:16]}-{vmfs[16:20]}-{vmfs[20:]}"}]}]}]}}
+        changes = {"multipath_device": {"label": "Multipath Device", "previous": f"mpath-{gone}", "current": None}}
+        events: list[dict[str, typing.Any]] = [
+            {"event_type": "slot_multipath_changed", "previous_value": f"mpath-{gone} / DEGRADED / active da0 / failed da1",
+             "current_value": "no multipath", "details_json": json.dumps(changes)},
+            {"event_type": "slot_identity_changed", "previous_value": retired, "current_value": serial, "details_json": "{}"}]
+        events = [event | {"observed_at": isoformat_utc()} for event in events]
+        identifiers = (serial, card, single, retired, wwn, sas0, sas1, other, naa, eui, lun, gone, vmfs, uuid.replace("-", ""),
+                       retired.encode().hex())
+        for packaging in ("html", "zip"):
+            for redact in (True, False):
+                with self.subTest(packaging, redact=redact):
+                    text = self.finish(snapshot, packaging, events=events, redact=redact)
+                    # Also in groups, with or without separators.
+                    plain = text.lower() + re.sub(r"(?<=[0-9a-f])[-: ](?=[0-9a-f])", "", text.lower())
+                    self.assertEqual({value for value in identifiers if value.lower() in plain}, set() if redact else {*identifiers})
+                    if redact:
+                        for shown in ("...3311", "...9887", "...UN88", "...K45Z", "SYN16000NM", " / DEGRADED / active da0 / failed da1"):
+                            self.assertIn(shown, text)
+
+    def test_a_storage_fabric_in_the_copy_is_masked_too(self) -> None:
+        serial, wwn = "SYNFABRIC4417", f"{'5000c500'}{4417:08x}"
+        fabric = SasFabricSnapshot(available=True, system_id="fabric-host-7", system_label="Fabric Host 7", nodes=[
+            SasFabricNode(id=f"disk:{serial}", kind="disk", label=serial.lower(), raw={"serial": serial, "sas_address": wwn}),
+            SasFabricNode(id=f"phy:{wwn}", kind="phy", label=f"0x{wwn.upper()}")],
+            links=[SasFabricLink(id="a", source=f"disk:{serial}", target=f"phy:{wwn}", kind="sas")])
+        for redact in (True, False):
+            rendered = asyncio.run(SnapshotExportService(Settings(), FakeHistoryBackend(), templates).build_enclosure_snapshot_html(  # type: ignore[arg-type]
+                request=build_request(), snapshot=build_snapshot(), sas_fabric=fabric, selected_slot=0, history_window_hours=None,
+                io_chart_mode="total", redact_sensitive=redact))
+            left = {text for text in (serial, wwn, "fabric-host-7", "fabric host 7") if text.lower() in rendered.html.lower()}
+            self.assertEqual(len(left), 0 if redact else 4)
+            if redact:
+                self.assertIn('"source": "disk:...4417", "target": "phy:5000...1141"', rendered.html)
+
+    def test_the_layout_never_changes(self) -> None:
+        profiles = ProfileRegistry(Settings())
+        for profile_id, name in (("supermicro-cse-946-top-60", "top-loader"), ("supermicro-cse-946-top-60", "cse-946"),
+                                 ("supermicro-cse-946-top-60", "supermicro"), ("ubiquiti-unvr-pro-front-7", "unvr-pro"),
+                                 ("supermicro-aoc-slg4-2h8m2", "supermicro-aoc-slg4-2h8m2")):
+            for serial in ("SUPERMICRO", "TOBEFILLEDBYOEM", "DEFAULTSTRING", profile_id.upper(), "20260101"):
+                with self.subTest(profile_id, name=name, serial=serial):
+                    snapshot = build_snapshot()
+                    snapshot.selected_profile = profile = profiles.get(profile_id)
+                    assert profile is not None
+                    snapshot.enclosures = [EnclosureOption(id=name, label=name, profile_id=profile_id)]
+                    snapshot.selected_enclosure_id = snapshot.selected_enclosure_label = name
+                    slot = snapshot.slots[0]
+                    slot.serial, slot.enclosure_id, slot.enclosure_label, slot.notes = serial, name, name, f"in shelf {name}"
+                    view = StorageViewRuntimePayload(views=[StorageViewRuntimeView(
+                        id="card", label="Card", kind="nvme_carrier", template_id=name, profile_id=profile_id, face_style=name,
+                        face_variant=name, latch_edge=name, bay_size=name, slot_layout=[[0]])])
+                    for packaging in ("html", "zip"):
+                        text = self.finish(snapshot, packaging, view=view)
+                        drawn = json.JSONDecoder().raw_decode(text.split("    snapshot: ", 1)[1])[0]
+                        shown = json.JSONDecoder().raw_decode(text.split("    storageViewsRuntime: ", 1)[1])[0]["views"][0]
+                        self.assertEqual(drawn["selected_profile"], profile.model_dump(mode="json"))
+                        self.assertEqual(drawn["enclosures"][0]["profile_id"], profile_id)
+                        self.assertEqual([shown[field] for field in ("profile_id", "template_id", "face_style", "face_variant",
+                                                                     "latch_edge", "bay_size")], [profile_id, *[name] * 5])
+                        self.assertEqual(drawn["selected_enclosure_id"], "enc-01")
+                        self.assertNotIn(f"in shelf {name}", drawn["slots"][0]["notes"])
+                        self.assertEqual(drawn["slots"][0]["serial"], f"...{serial[-4:]}")
+
+    def test_health_state_model_and_sentences_stay(self) -> None:
+        for serial in ("DEGRADED", "CRITICAL", "HEALTHY", "ONLINE", "SUPERMICRO", "FIRMWARE", "12345", "1234567", "SYN16000NM001G-2KK103"):
+            with self.subTest(serial):
+                snapshot = build_snapshot()
+                slot = snapshot.slots[0]
+                slot.serial, slot.model, slot.health = serial, "SYN16000NM001G-2KK103", serial
+                slot.notes = f"The {serial.lower()} disk {serial} of SUPERMICRO is healthy, 12345 hours, firmware is critical"
+                snapshot.warnings = [f"Pool tank is {serial}.", "SMART: 1234567 LBAs, DEGRADED"]
+                snapshot.selected_system_id = snapshot.selected_system_label = "core"
+                snapshot.selected_system_platform = "core"
+                for packaging in ("html", "zip"):
+                    drawn = json.JSONDecoder().raw_decode(self.finish(snapshot, packaging).split("    snapshot: ", 1)[1])[0]
+                    bay = drawn["slots"][0]
+                    self.assertEqual((bay["health"], bay["model"], bay["notes"], bay["state"]),
+                                     (serial, slot.model, slot.notes, slot.state.value))
+                    self.assertEqual(drawn["warnings"], snapshot.warnings)
+                    self.assertEqual((bay["serial"], drawn["selected_system_platform"]), (f"...{serial[-4:]}", "core"))
 
     def test_words_and_parts_of_words_stay(self) -> None:
         snapshot = build_snapshot()

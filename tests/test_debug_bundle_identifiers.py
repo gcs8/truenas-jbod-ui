@@ -122,7 +122,7 @@ COLUMNS_READ_BY_ROW = {
 # add it to the lists of DebugScrubber. If not, add it here.
 SETTINGS_WITHOUT_A_SECRET = {
     "AppConfig": "release_check_repo log_level",
-    "ArchiveTargetSettings": "target_id provider region mount_options",
+    "ArchiveTargetSettings": "target_id provider region",
     "EnclosureProfileConfig": (
         "id label eyebrow summary panel_title edge_label face_style latch_edge bay_size slot_hints face_variant"
     ),
@@ -406,7 +406,8 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 secrets.append(secret := f"Mark{len(secrets):03d}Zq")
                 child = {
                     "commands": f"sudo -n /usr/bin/qs disk-list --server=localhost,adm,{secret}",
-                    "service_url": f"https://user:{secret}@{secret}.example.test:8443/api?key={secret}",
+                    "service_url": f"https://user:{secret}@{secret}.example.test:8443/{secret}?key={secret}",
+                    "mount_options": f"vers=4.2,addr={secret}.example.test,ro",
                 }.get(name, f"/srv/{secret}/a.{secret}")
             payload[name] = [child] if "list[" in str(annotation) else {"1": child} if "dict[" in str(annotation) else child
         return payload
@@ -434,7 +435,10 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     self.assertEqual(config["systems"][0]["ssh"]["commands"], hidden)
                     self.assertEqual(state["systems"][0]["ssh"]["commands"], hidden)
                     self.assertEqual(state["systems"][0]["ssh"]["host"], config["systems"][0]["ssh"]["host"])
-                    self.assertEqual(config["backups"]["targets"][0]["provider"], "kept")
+                    target = config["backups"]["targets"][0]
+                    self.assertEqual(target["provider"], "kept")
+                    self.assertRegex(target["mount_options"], r"^vers=4\.2,addr=redacted-host-\d+\.invalid,ro$")
+                    self.assertRegex(config["history"]["service_url"], r"^https://redacted-host-\d+\.invalid:8443/redacted$")
             kept = self.export(scrub_secrets=False, scrub_disk_identifiers=False)
         self.assertEqual(yaml.safe_load((kept / "config/config.yaml").read_text()), payload)
         self.assertEqual(json.loads((kept / "debug/state.json").read_text())["systems"][0]["ssh"]["commands"], ssh["commands"])

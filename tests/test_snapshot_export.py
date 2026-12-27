@@ -3434,7 +3434,7 @@ class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _reference_redact_string(redactor: SnapshotRedactor, value: str) -> str:
         """Sequential per-token regex baseline for exact byte-for-byte parity checks."""
-        redacted = value
+        redacted = redactor.sweep_text(value)  # The shared search for serial numbers and IDs has its own tests.
         for original, replacement in redactor.token_replacements:
             if original.casefold() in redactor.configured_hostname_keys:
                 pattern = re.compile(
@@ -3522,8 +3522,9 @@ class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
     def test_long_serial_is_redacted_without_building_a_prefilter(self) -> None:
         serial = "SANITIZED-" + "x" * 512 + "1234"
         redactor = SnapshotRedactor(build_snapshot(), {"0": {"serial": serial}}, {})
-        with patch.object(redactor, "_build_trie_pattern", side_effect=AssertionError("oversized token entered trie")):
+        with patch.object(redactor, "_build_trie_pattern", wraps=redactor._build_trie_pattern) as trie:
             self.assertEqual(redactor.redact_object(f"replaced {serial}"), "replaced ...1234")
+        self.assertNotIn(serial, [token for call in trie.call_args_list for token in call.args[0]])
 
     def test_precompiled_redactor_invalidates_cache_on_dynamic_token_registration(self) -> None:
         redactor = SnapshotRedactor(build_snapshot(), {}, {})
