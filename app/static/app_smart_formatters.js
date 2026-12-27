@@ -428,6 +428,7 @@
   // The server turns every source's failure words into FAILED and keeps the
   // original words beside it. Words it does not know are no clear result.
   function formatSmartHealthStatusValue(smartEntry) {
+    if (smartEntry?.data?.retainedHealth === "failed" || (smartEntry?.data?.smartctl_exit_status & 24)) return "FAILED";
     const status = smartEntry?.data?.smart_health_status;
     const words = smartEntry?.data?.smart_health_words;
     if (status) {
@@ -599,7 +600,113 @@
     return Number.isFinite(numeric) ? numeric : null;
   }
 
+  // The request key may contain a path. A colour needs a shared disk ID, with no contradiction.
+  function canonicalLun(value, offline) {
+    if (typeof value !== "string" || /[^\x00-\x7f]/.test(value)) return "";
+    let lun = value.trim().toLowerCase().replace(/^(?:scsi-)?(?:wwn-)?(?:naa\.)?/, "");
+    if (offline && lun.includes("...")) return lun;
+    if (/^(?:none|null|na|n\/a|n\.a\.|unknown|unavailable|empty|default|unset|invalid|(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32})))$/.test(lun)) return "";
+    if (lun.startsWith("0x")) lun = /^0x[0-9a-f]{1,255}$/.test(lun) ? lun.slice(2) : "";
+    if (!/^[a-z0-9_+.-]{1,255}$/.test(lun)) return "";
+    lun = lun.replace(/^3(?=(?:[a-f0-9]{16}|[a-f0-9]{32})$)/, "");
+    // SMART readings come without hex padding, as the server's comparison allows.
+    return /^[a-f0-9]+$/.test(lun) ? lun.replace(/^0+(?=.)/, "") : lun;
+  }
+
+  function diskIds(disk, offline = false) {
+    const clean = (x) => String(x ?? "").trim().toLowerCase();
+    const usable = (x) => /^(?:unknown|none|n\/a|[0_]+|01234567(?:89abcdef)|123456789012|to be filled by o\.e\.m\.|(?:sd|hd|vd|xvd)[a-z]+\d*|(?:a?da|nvd|sg|dm-)\d+|nvme\d+(?:n\d+)?|mpx\..*|\/.*)$/.test(x) ? "" : x;
+    const id = clean(disk?.gptid);
+    const persistent = /^(?:wwn-|naa\.|eui\.|nvme-eui\.|scsi-3)?(?:0x)?[a-f\d]{16,32}$|^(?:gptid\/)?[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$|^diskid\/disk-.+/.test(id);
+    return [usable(clean(disk?.serial)), usable(canonicalLun(disk?.logical_unit_id, offline)),
+      persistent || (offline && id.includes("...")) ? usable(id) : ""];
+  }
+
+  function smartDiskId(disk) {
+    const ids = diskIds(disk);
+    return ids.some(Boolean) ? JSON.stringify(ids) : null;
+  }
+
+  function sameDisk(a, b, offline) {
+    const left = diskIds(a, offline), right = diskIds(b, offline);
+    return left.some((v, i) => v && right[i]) && left.every((v, i) => !v || !right[i] || v === right[i]);
+  }
+
+  const tick = () => globalThis.performance?.now() ?? Date.now();
+  const remaining = (data, capture) => 3600000 - (capture != null ? Date.parse(capture) - data.health_read_at
+    : data.health_age_ms + (data.received == null ? 0 : Math.max(0, tick() - data.received, Date.now() - data.receivedWall)));
+
+  // Only batch follow-ups use these two lanes. Interactive requests never wait here.
+  const pickups = [Promise.resolve(), Promise.resolve()];
+
+  // A follow-up has its own deadline from its start, not what waiting left of the
+  // first request's. If the page cancelled that request, the follow-up ends too.
+  function pickupSignal(first, timeoutMs) {
+    const cancel = new AbortController();
+    const follow = () => { if (first.reason?.name !== "TimeoutError") cancel.abort(first.reason); };
+    if (first?.aborted) follow();
+    else first?.addEventListener("abort", follow, { once: true });
+    const deadline = AbortSignal.timeout(timeoutMs);
+    return AbortSignal.any ? AbortSignal.any([cancel.signal, deadline]) : deadline;
+  }
+
+  // Only the server knows the age. Pick up the already running refresh once per response.
+  async function collectSmart(payload, request, signal) {
+    const rows = Array.isArray(payload?.summaries) ? payload.summaries.map(item => item.summary) : [payload];
+    if (!rows.some(d => d?.refresh_pending === true)) return payload;
+    const received = tick(), polledAt = Date.now();
+    if (globalThis.document?.hidden) return payload;
+    const pickup = async () => request(pickupSignal(signal, payload.summaries ? 30000 : 15000));
+    if (!payload.summaries) {
+      const fresh = await pickup().catch(() => null); // One selected bay: a person waits for it.
+      return { ...(mergeSmartReading({ ...payload, received, receivedWall: polledAt }, fresh) || payload), polledAt };
+    }
+    const fresh = pickups.shift().then(() => globalThis.document?.hidden ? null : pickup()).catch(() => null);
+    pickups.push(fresh.then(() => undefined));
+    const answers = fresh.then(batch => new Map((batch?.summaries || []).map(item => [item.slot, item.summary])));
+    for (const { slot, summary } of payload.summaries) summary.pickup = answers.then(map => map.get(slot));
+    return payload;
+  }
+
+  function result(data) {
+    if (!data?.available || !data.health_read_at || data.unavailable_reason || data.layout_bounds === "unavailable") return null;
+    if ((data.smartctl_exit_status & 24) || data.smart_health_status === "FAILED") return "failed";
+    if (data.unread_fields?.includes("smart_health_status") || (data.smartctl_exit_status & 3)) return null;
+    return /^(passed|pass|ok|healthy)$/i.test(data.smart_health_status) ? "passed" : null;
+  }
+
+  function mergeSmartReading(previous, next) {
+    if (next?.health_read_at && next.received == null) next = { ...next, received: tick(), receivedWall: Date.now() };
+    const old = previous?.retainedHealth || result(previous), incoming = next?.retainedHealth || result(next);
+    if (!old || !smartDiskId(previous) || (next?.health_read_at && !sameDisk(previous, next))) return next;
+    if (incoming && (next.health_read_at > previous.health_read_at
+        || (next.health_read_at === previous.health_read_at && incoming === "failed"))
+        && (incoming === "failed" || remaining(next) > 0)) return next;
+    const fields = next?.available && next.health_read_at >= previous.health_read_at ? next : previous;
+    const reason = !incoming && next && (next.message || (next.unread_fields?.includes("smart_health_status")
+      ? "Health not read" : next.smart_health_status || "Health not reported"));
+    const keptNote = reason ? `Latest SMART read: ${reason}` : previous.keptNote;
+    return { ...fields, keptNote, receivedWall: previous.receivedWall,
+      smart_health_status: previous.smart_health_status, smart_health_words: previous.smart_health_words,
+      health_read_at: previous.health_read_at, health_age_ms: previous.health_age_ms, received: previous.received,
+      retainedHealth: old, unread_fields: fields.unread_fields?.filter((field) => field !== "smart_health_status") };
+  }
+
+  function diskHealthView(slot, data, capture) {
+    const base = slot?.non_identify_state || slot?.state || "unknown";
+    const silent = base === "unknown" && (!slot?.health || /^(unknown!?|n\/a|noncritical)$/i.test(slot.health));
+    const word = data?.retainedHealth || result(data);
+    if (!word || slot?.identity_state === "unknown" || !sameDisk(slot, data, capture != null)) {
+      return { state: base, label: silent ? "Health not reported" : "" };
+    }
+    const failed = word === "failed", left = remaining(data, capture), label = `SMART ${word}`;
+    return { state: failed ? "fault" : silent && left > 0 ? "healthy" : base, at: data.health_read_at,
+      label: failed || left > 0 ? label : "Last SMART passed", badge: failed || (silent && left > 0) ? label : "",
+      expires: !failed && left > 0 ? left : null };
+  }
+
   return {
+    smartDiskId, mergeSmartReading, diskHealthView, collectSmart,
     ANNUALIZED_MIN_POWER_ON_HOURS, smartFieldNotRead, smartNotReadOr, formatTemperatureValue,
     formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
     formatSectorSizeValue, formatRotationValue, formatFormFactorValue, formatBooleanFlagValue, formatCacheFlagValue,

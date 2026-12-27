@@ -20,13 +20,14 @@ from datetime import (
     timedelta,  # noqa: F401  (kept importable here)
     timezone,  # noqa: F401  (kept importable here)
 )
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Header,
     Query,
     Request,
 )
@@ -1608,9 +1609,13 @@ def build_router() -> APIRouter:
         system_id: str | None = None,
         enclosure_id: str | None = None,
         fresh: bool = False,
+        smart_pickup: Annotated[bool, Header()] = False,
     ) -> SmartSummaryView:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        if smart_pickup:
+            hits = await service.pick_up_smart([slot], enclosure_id)
+            return hits[0].summary.live_reply() if hits else SmartSummaryView()
         if fresh:
             await ensure_slot_bounds(slot, service, enclosure_id)
             layout_bounds = "verified"
@@ -1638,7 +1643,7 @@ def build_router() -> APIRouter:
                 )
             return SmartSummaryView.model_validate(summary).model_copy(
                 update={"layout_bounds": layout_bounds}
-            )
+            ).live_reply()
         except SMART_READ_FAILURES as exc:
             raise _smart_read_http_exception(
                 exc, operation="SMART read", scope="bay", identifiers={"enclosure": enclosure_id},
@@ -1651,6 +1656,7 @@ def build_router() -> APIRouter:
         system_id: str | None = None,
         enclosure_id: str | None = None,
         fresh: bool = False,
+        smart_pickup: Annotated[bool, Header()] = False,
     ) -> SmartSummaryView:
         service = route_service(
             system_id,
@@ -1659,13 +1665,17 @@ def build_router() -> APIRouter:
             enclosure_id=enclosure_id,
         )
         try:
-            return await service.get_storage_view_slot_smart_summary(
+            if smart_pickup:
+                hits = await service.pick_up_smart([slot_index], enclosure_id, view_id)
+                return hits[0].summary.live_reply() if hits else SmartSummaryView()
+            summary = await service.get_storage_view_slot_smart_summary(
                 view_id,
                 slot_index,
                 selected_enclosure_id=enclosure_id,
                 allow_stale_cache=not fresh,
                 bypass_negative_cache=fresh,
             )
+            return summary.live_reply()
         except SMART_READ_FAILURES as exc:
             raise _smart_read_http_exception(
                 exc, operation="Storage-view SMART read", scope="bay", identifiers={"view": view_id},
@@ -1681,9 +1691,12 @@ def build_router() -> APIRouter:
         system_id: str | None = None,
         enclosure_id: str | None = None,
         fresh: bool = False,
+        smart_pickup: Annotated[bool, Header()] = False,
     ) -> SmartBatchResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        if smart_pickup:
+            return SmartBatchResponse(summaries=await service.pick_up_smart(payload.slots, enclosure_id))
         if fresh:
             layout_slots = await resolve_layout_slots(service, enclosure_id)
             layout_bounds = "verified"

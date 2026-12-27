@@ -568,6 +568,7 @@ SMART_SUMMARY_VALUE_FIELDS = tuple(
     field_name
     for field_name in SmartSummaryView.model_fields
     if field_name not in {"available", "message", "unavailable_since", "unavailable_reason", "smart_health_words",
+                          "health_read_at", "refresh_pending", "health_age_ms", "serial", "gptid",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
 OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
@@ -5700,6 +5701,8 @@ class InventoryService(
         return discovery_failure_reason(snapshot) is None
 
     def _schedule_background_smart_refresh(self, cache_key: SmartCacheKey, slot_view: SlotView) -> None:
+        if cached := self._smart_cache.get(cache_key):
+            cached.refresh_pending = True
         existing = self._smart_refresh_tasks.get(cache_key)
         if existing is not None and not existing.done():
             return
@@ -5720,6 +5723,8 @@ class InventoryService(
         def _cleanup(completed: asyncio.Task[None], *, key: SmartCacheKey = cache_key) -> None:
             if self._smart_refresh_tasks.get(key) is completed:
                 self._smart_refresh_tasks.pop(key, None)
+                if cached is not None and self._smart_cache.get(key) is cached:
+                    cached.refresh_pending = False
             self._log_failed_smart_bays()
             if completed.cancelled():
                 return
@@ -6910,6 +6915,33 @@ class InventoryService(
             )
         return cleared
 
+    async def pick_up_smart(self, slots: list[int], enclosure: str | None, view_id: str | None = None) -> list[SmartBatchItem]:
+        """Join a stale hit's existing refresh. Never start SMART, even after eviction."""
+        snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure, exact=True)
+        if snapshot is None or (enclosure and snapshot.selected_enclosure_id != enclosure):
+            return []
+        if view_id is not None:
+            if not slots or self._opening_order_inputs_for(snapshot) is None:
+                return []
+            runtime = await self.get_storage_view_runtime(snapshot=snapshot, cache_only=True, include_view_order=False)
+            view = next((v for v in runtime.views if v.id == view_id), None)
+            bay = next((s for s in view.slots if s.slot_index == slots[0]), None) if view else None
+            if not bay:
+                return []
+            if target := storage_view_live_bay(view, bay, enclosure):
+                return await self.pick_up_smart([target[0]], target[1])
+            selected = {slots[0]: self._build_slot_view_from_storage_view_runtime_slot(view, bay)}
+        else:
+            requested = set(slots)
+            selected = {s.slot: s for s in snapshot.slots if s.slot in requested}
+        keys = {n: self._smart_cache_key(s) for n, s in selected.items()}
+        generations = {key: self._smart_cache_generation_token(key) for key in keys.values()}
+        pending = {task for key in keys.values() if (task := self._smart_refresh_tasks.get(key))}
+        if pending:
+            await asyncio.wait(pending, timeout=28)
+        return [SmartBatchItem(slot=n, summary=answer) for n, key in keys.items()
+                if self._smart_request_is_current(key, generations[key]) and (answer := self._smart_cache.get(key))]
+
     def get_cached_slot_smart_summary_without_layout(
         self,
         slot: int,
@@ -7220,10 +7252,14 @@ class InventoryService(
         ):
             return False
         self._evict_expired_smart_cache_entries()
+        now = utcnow()
+        until = expires_at or now + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
+        if expires_at is None and summary.health_read_at is None and not summary.unavailable_reason:
+            summary.health_read_at = int(now.timestamp() * 1000)
+            summary.serial, summary.gptid = slot_view.serial, slot_view.gptid
+            summary.logical_unit_id = summary.logical_unit_id or slot_view.logical_unit_id
         self._smart_cache[cache_key] = summary
-        self._smart_cache_until[cache_key] = expires_at or (
-            utcnow() + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
-        )
+        self._smart_cache_until[cache_key] = until
         self._smart_negative_cache.pop(cache_key, None)
         return True
 

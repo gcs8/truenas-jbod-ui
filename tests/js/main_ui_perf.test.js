@@ -313,10 +313,75 @@ const SMART_PREFETCH_FUNCTIONS = [
   "isSmartEntryInFlight",
   "smartSummaryAgeMs",
   "getSmartSummaryEntry",
+  "slotOccupancy",
   "getSmartCacheKey",
   "smartDiskIdentity",
   "smartSnapshotMatchesSelection",
 ];
+
+test("two SMART-only disks keep dated health on the grid and saved view without crossing identities", () => {
+  const tools = require("../../app/static/app_smart_formatters.js");
+  const slots = [0, 1].map(slot => ({ slot, state: "unknown", present: true, device_name: `nvme${slot}n1`,
+    gptid: `/dev/nvme${slot}n1`, serial: `SANITIZED-N${slot}` }));
+  const snapshot = { slots, selected_system_id: "sys", selected_enclosure_id: "front" };
+  const state = { snapshot, smartSummaries: {}, smartSummaryGeneration: 1, selectedSlot: null };
+  const tiles = slots.map(({ slot }) => ({ dataset: { slot }, classList: { toggle(key, active) { this[key] = active; } } }));
+  let saved = null, aged = null, overlays = 0;
+  state.heatmap = { enabled: false };
+  const at = Date.now() - 10000;
+  const f = loadFunctions([...SMART_PREFETCH_FUNCTIONS, "pruneSmartSummaryCache", "paintSmartBays", "repaintAgedHealth", "getStorageViewSmartCacheKey",
+    "getStorageViewSmartSummaryEntry", "passesFilter", "heatmapSlotState"], {
+    state, AppSmartFormatters: tools, ...tools, SMART_SUMMARY_CACHE_TTL_MS: 300000, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000,
+    getSelectedStorageViewRuntime: () => saved, storageViewRuntimeSlotByIndex: (view, index) => view.slots[index],
+    getLiveBackedStorageViewSlot: () => null, getSlotById: i => slots[i], getPreloadedSmartSummariesForEnclosureId: () => ({}),
+    currentLiveEnclosureId: () => "front", currentHistoryReferenceTimestampMs: Date.now, formatTimestamp: String,
+    grid: { querySelectorAll: () => tiles }, window: { clearTimeout() {}, setTimeout(callback) { aged = callback; }, requestAnimationFrame() {} }, bayName() {},
+    renderSummary() {}, refreshHeatmapTileOverlays() { overlays += 1; },
+  });
+  const answer = (i, t, word) => ({ available: true, serial: slots[i].serial, smart_health_status: word,
+    health_read_at: at + t, health_age_ms: 0 });
+  const key = i => saved ? f.getStorageViewSmartCacheKey(saved, saved.slots[i]) : f.getSmartCacheKey(slots[i]);
+  const settle = (i, data, error) => f.settleSmartRead(key(i), f.startSmartRead(key(i)), data, error);
+  const badges = () => { f.paintSmartBays(); return tiles.map(t => t.dataset.smart); };
+  assert.deepEqual(badges(), [undefined, undefined]);
+  for (const i of [0, 1]) settle(i, answer(i, 1, "PASSED"));
+  assert.deepEqual(badges(), ["SMART passed", "SMART passed"]);
+  settle(0, null, new Error("timeout"));
+  assert.deepEqual(badges(), ["SMART passed", "SMART passed"]);
+  settle(0, answer(0, 2, "FAILED"));
+  state.smartSummaries[key(0)].requestedAt = 0;
+  Object.assign(slots[0], { device_name: "nvme3n1", gptid: "/dev/nvme3n1", health: "ONLINE", state: "healthy" });
+  f.pruneSmartSummaryCache();
+  const owner = f.startSmartRead(key(0));
+  assert.deepEqual(badges(), ["SMART failed", "SMART passed"]);
+  f.settleSmartRead(key(0), owner, null, new Error("refused"));
+  settle(0, answer(0, 1, "PASSED"));
+  settle(0, { ...answer(0, 3, null), temperature_c: 77 });
+  const smartEntry = f.getSmartSummaryEntry(slots[0]);
+  assert.equal(smartEntry.data.temperature_c, 77);
+  assert.equal(smartEntry.readAt, at + 2);
+  assert.equal(f.heatmapSlotState({ slot: slots[0], smartEntry }), "fault");
+  state.search = "failed";
+  assert.equal(f.passesFilter(slots[0]), true);
+  state.search = "";
+  slots[0].state = "fault";
+  settle(0, answer(0, 4, "PASSED"));
+  f.paintSmartBays();
+  assert.equal(tiles[0].classList["state-fault"], true);
+  slots[0].state = "unknown";
+  slots[0].serial = "SANITIZED-NEW";
+  f.pruneSmartSummaryCache();
+  assert.deepEqual(badges(), [undefined, "SMART passed"]);
+  saved = { id: "boot", slots: slots.map(s => ({ ...s, slot_index: s.slot, occupied: true, health: null })) };
+  settle(0, answer(0, 5, "FAILED"));
+  settle(1, answer(1, 5, "PASSED"));
+  assert.deepEqual(badges(), ["SMART failed", "SMART passed"]);
+  aged();
+  assert.equal(overlays, 0, "no heat map, nothing to refresh");
+  state.heatmap.enabled = true;
+  aged();
+  assert.equal(overlays, 1, "the Attention Score follows an expired pass");
+});
 
 function flushMicrotasks() {
   return new Promise((resolve) => setImmediate(resolve));

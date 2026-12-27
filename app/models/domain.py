@@ -261,6 +261,12 @@ class SataPhyEventView(BaseModel):
 
 class SmartSummaryView(BaseModel):
     available: bool = False
+    # Bound to the admitted read, not the later HTTP reply. Times are Unix milliseconds.
+    health_read_at: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    refresh_pending: bool = Field(default=False, exclude_if=lambda value: not value)
+    health_age_ms: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    serial: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    gptid: str | None = Field(default=None, exclude_if=lambda value: value is None)
     layout_bounds: Literal["verified", "unavailable"] | None = None
     unavailable_since: str | None = Field(default=None, exclude_if=lambda value: value is None)
     unavailable_reason: Literal["absent", "refused", "unavailable"] | None = Field(
@@ -335,6 +341,13 @@ class SmartSummaryView(BaseModel):
     unread_fields: list[str] = Field(default_factory=list)
     message: str | None = None
 
+    def live_reply(self) -> SmartSummaryView:
+        """Age is response metadata. Never add it to cached or exported readings."""
+        if self.health_read_at is None:
+            return self
+        age = max(0, int(utcnow().timestamp() * 1000) - self.health_read_at)
+        return self.model_copy(update={"health_age_ms": age})
+
     @model_validator(mode="after")
     def read_smart_health_words(self) -> SmartSummaryView:
         words = (self.smart_health_status or "").strip()
@@ -395,6 +408,9 @@ class SmartBatchItem(BaseModel):
 class SmartBatchResponse(BaseModel):
     summaries: list[SmartBatchItem] = Field(default_factory=list)
     layout_bounds: Literal["verified", "unavailable"] | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        self.summaries = [item.model_copy(update={"summary": item.summary.live_reply()}) for item in self.summaries]
 
 
 class SlotView(BaseModel):
