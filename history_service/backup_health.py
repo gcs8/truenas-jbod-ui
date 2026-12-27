@@ -158,7 +158,7 @@ def status_file_summary(
         archive = {"classes": {"full": run} if isinstance(run, dict) else {}, "full_schedule": {"enabled": bool(scheduler_full.get("enabled"))}}
     scheduled = read_scheduled_backup_status(scheduled_path) if scheduled_path else None
     findings = evaluate_backup_health(
-        archive=archive, scheduled=scheduled, archive_expected=False, scheduled_expected=False, restore_paused=restore_paused,
+        archive=archive, scheduled=scheduled, archive_expected=False, scheduled_expected=bool(scheduled_path), restore_paused=restore_paused,
     )
     warnings = [f.message for f in findings if f.code != "lost_history" and f.tone == "warning"]
     problems = [f.message for f in findings if f.code != "lost_history" and f.tone != "warning"]

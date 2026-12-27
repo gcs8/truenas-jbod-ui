@@ -684,8 +684,9 @@ that each hold half of the old one do not replace it.
   purpose, you can ignore it. The older copies and the notice stay until newer
   backups contain that file again.
 - **When backups fall behind, fail, or lose their last usable History copy,**
-  `/healthz`, the Backups page, and the Admin backup-scheduler card report it
-  from one shared rule. An enabled full backup class with no success for more
+  `/healthz` and the Backups page report it from one shared rule. The
+  backup-scheduler card in Admin covers the scheduler's own backups only, not a
+  failure of the separate one-shot job. An enabled full backup class with no success for more
   than one missed scheduled run plus a margin derived from its cron plan is
   shown as late (yellow) with the time since its last success; a new setup
   before its first run, a switched-off class, a restore pause, a host that
