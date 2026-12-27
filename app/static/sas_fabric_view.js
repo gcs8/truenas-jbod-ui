@@ -32,10 +32,7 @@
       title: "Storage Lanes",
       subtitle: "Each HBA in its own lane: paths, expanders, enclosures and the bays behind them.",
     },
-    impact: {
-      title: "Impact Map",
-      subtitle: "Start from a path, especially a degraded one, and see which bays, pools and vdevs it carries.",
-    },
+    impact: modeCopy.impact,
     trace: {
       title: "Physical Trace",
       subtitle: "Follow the selected component or bay through the host, HBA, path, expander, enclosure, and disk layers.",
@@ -481,6 +478,13 @@
 
   function buildFabricViewCopy(fabric, platformLabel) {
     const modeLabels = { lanes: "Storage Lanes", impact: "Impact Map", trace: "Physical Trace", disk: "Disk Path" };
+    const storageLaneStages = {
+      controller: "Source",
+      paths: "Storage Paths",
+      expanders: "Transport Detail",
+      enclosures: "Enclosures / Views",
+      bays: "Mapped Bays",
+    };
     const kind = fabricKind(fabric);
     const linuxSes = kind === "linux_ses";
     const linuxSas = linuxSes && fabric?.raw?.sas_transport_available === true;
@@ -636,13 +640,7 @@
           expanders: ["Transport Detail", "as reported by the platform"],
           enclosures: details.enclosures,
         },
-        laneStages: {
-          controller: "Source",
-          paths: "Storage Paths",
-          expanders: "Transport Detail",
-          enclosures: "Enclosures / Views",
-          bays: "Mapped Bays",
-        },
+        laneStages: storageLaneStages,
         hostControllerNoun: "source",
       };
     }
@@ -663,13 +661,7 @@
           expanders: ["Transport Detail", "not exposed"],
           enclosures: ["Enclosures", "platform inventory only"],
         },
-        laneStages: {
-          controller: "Source",
-          paths: "Storage Paths",
-          expanders: "Transport Detail",
-          enclosures: "Enclosures / Views",
-          bays: "Mapped Bays",
-        },
+        laneStages: storageLaneStages,
         hostControllerNoun: "source",
       };
     }
@@ -1049,7 +1041,7 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const { readUiAuth = false, ...requestOptions } = options;
+    const { readUiAuth = false, smartPickup = null, ...requestOptions } = options;
     const headers = { "Content-Type": "application/json", ...(requestOptions.headers || {}) };
     const requestHeaders = readUiAuth ? readUiAuthenticatedHeaders(url, headers) : headers;
     const response = await fetch(url, {
@@ -1080,7 +1072,7 @@
     }
     globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     if (!headers["Smart-Pickup"] && /\/slots\/(?:\d+\/smart|smart-batch)(?:\?|$)/.test(url) && globalThis.AppSmartFormatters?.collectSmart) {
-      return AppSmartFormatters.collectSmart(payload, (signal) => fetchJson(url, { ...options, signal, headers: { ...headers, "Smart-Pickup": "true" } }), options.signal);
+      return AppSmartFormatters.collectSmart(payload, (signal) => fetchJson(url, { ...requestOptions, readUiAuth, signal, headers: { ...headers, "Smart-Pickup": "true" } }), requestOptions.signal, smartPickup);
     }
     return payload;
   }
@@ -1577,8 +1569,7 @@
   // The SMART JSON reported a power-on time but in a form that could not be
   // read: say so instead of omitting it like an absent one.
   function smartPowerOnNotRead(summary) {
-    const unread = Array.isArray(summary?.unread_fields) ? summary.unread_fields : [];
-    return !formatSmartPowerOn(summary) && (unread.includes("power_on_hours") || unread.includes("power_on_days"));
+    return !formatSmartPowerOn(summary) && smartFieldNotRead(summary, "power_on_hours", "power_on_days");
   }
 
   function formatSmartPowerOnFact(summary) {
@@ -1694,7 +1685,13 @@
         if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = summary?.polledAt ?? Date.now();
         const next = summary || { available: false, message: "SMART detail returned an empty payload." };
-        state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
+        const shown = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
+        state.smartSummaries[key] = shown;
+        summary?.pickup?.then((fresh) => {
+          if (!fresh || state.smartSummaries[key] !== shown || smartCacheKey(slotNumber) !== key) return;
+          state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(shown, fresh) || fresh;
+          if (!state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) render(true);
+        });
       })
       .finally(() => {
         const accepted = stillCurrent();
@@ -3033,6 +3030,7 @@
     ];
     const factRows = renderDiskPathFactRows(visibleFacts.slice(0, 6));
     const detailRows = renderDiskPathFactRows(detailFacts);
+    const detailKey = `disk-path-card:${kind}:${nodeId || traceId || title || ""}`;
     return `
       <div class="disk-path-card-cell">
         <${tagName}${typeAttribute} class="disk-path-card status-${classToken(status)}${selected ? " is-selected" : ""} ${extra}" ${actionAttribute}${modeTargetAttribute}${titleAttribute}>
@@ -3042,9 +3040,9 @@
           ${factRows ? `<div class="disk-path-facts">${factRows}</div>` : ""}
         </${tagName}>
         ${detailRows ? `
-          <details class="disk-path-card-details">
+          <details class="disk-path-card-details"${state.openEvidencePanels.has(detailKey) ? " open" : ""}>
             <summary>More details (${detailFacts.length})</summary>
-            <div class="disk-path-facts">${detailRows}</div>
+            <div class="disk-path-facts" data-fabric-card-details="${escapeHtml(detailKey)}">${detailRows}</div>
           </details>
         ` : ""}
       </div>
@@ -3612,7 +3610,6 @@
     const smartSummary = smartSummaryForSlot(slotNumber);
     const bayState = smartSummary?.view?.state || slot?.non_identify_state || slot?.state;
     if (!state.offline && smartSummary?.view?.expires) {
-      window.clearTimeout(state.expiry);
       state.expiry = window.setTimeout(() => { if (!state.aliasEditObjectId) render(true); }, smartSummary.view.expires + 1);
     }
     const stateName = ["fault", "unknown"].includes(bayState) ? bayState
@@ -4590,6 +4587,8 @@
     renderFabricWritePolicyNotice();
     renderFabricReadUiAuth();
     if (state.mode === "topology" && state.fabric && state.fabric.available !== false) attachTopology();
+    window.clearTimeout?.(state.expiry);
+    state.expiry = null;
     renderMap(pageScroll);
     if (arguments[0] !== true) ensureSelectedSmartSummary(); // render(true) only repaints, it never reads SMART
     syncLocation();
@@ -4935,13 +4934,14 @@
     if (!details) {
       return;
     }
-    if (details.matches("[data-fabric-evidence-key]")) {
-      const key = details.dataset.fabricEvidenceKey || "";
-      if (details.open) {
-        state.openEvidencePanels.add(key);
-      } else {
-        state.openEvidencePanels.delete(key);
-      }
+    const evidenceKey = details.matches("[data-fabric-evidence-key]")
+      ? details.dataset.fabricEvidenceKey || ""
+      : details.classList?.contains?.("disk-path-card-details")
+        ? details.lastElementChild?.dataset?.fabricCardDetails || ""
+        : "";
+    if (evidenceKey) {
+      if (details.open) state.openEvidencePanels.add(evidenceKey);
+      else state.openEvidencePanels.delete(evidenceKey);
       return;
     }
     if (!details.matches("[data-fabric-diagnostic-table-key]")) {

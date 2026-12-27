@@ -600,25 +600,29 @@
     return Number.isFinite(numeric) ? numeric : null;
   }
 
+  const usable = (x) => /^(?:unknown|none|n\/a|[0_]+|01234567(?:89abcdef)?|123456789012|to be filled by o\.e\.m\.|(?:sd|hd|vd|xvd)[a-z]+\d*|(?:a?da|nvd|sg|dm-)\d+|nvme\d+(?:n\d+)?|mpx\..*|\/.*)$/.test(x) ? "" : x;
+
   // The request key may contain a path. A colour needs a shared disk ID, with no contradiction.
   function canonicalLun(value, offline) {
     if (typeof value !== "string" || /[^\x00-\x7f]/.test(value)) return "";
-    let lun = value.trim().toLowerCase().replace(/^(?:scsi-)?(?:wwn-)?(?:naa\.)?/, "");
-    if (offline && lun.includes("...")) return lun;
+    const raw = value.trim().toLowerCase();
+    let lun = raw.replace(/^(?:scsi-)?(?:wwn-)?(?:naa\.)?/, "");
+    if (offline && lun.includes("...")) return usable(lun);
     if (/^(?:none|null|na|n\/a|n\.a\.|unknown|unavailable|empty|default|unset|invalid|(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32})))$/.test(lun)) return "";
-    if (lun.startsWith("0x")) lun = /^0x[0-9a-f]{1,255}$/.test(lun) ? lun.slice(2) : "";
+    const hex = lun.startsWith("0x");
+    if (hex) lun = /^0x[0-9a-f]{1,255}$/.test(lun) ? lun.slice(2) : "";
     if (!/^[a-z0-9_+.-]{1,255}$/.test(lun)) return "";
     lun = lun.replace(/^3(?=(?:[a-f0-9]{16}|[a-f0-9]{32})$)/, "");
+    if ((!hex && raw === lun && !usable(lun)) || /^01234567(?:89abcdef)?$/.test(lun)) return "";
     // SMART readings come without hex padding, as the server's comparison allows.
     return /^[a-f0-9]+$/.test(lun) ? lun.replace(/^0+(?=.)/, "") : lun;
   }
 
   function diskIds(disk, offline = false) {
     const clean = (x) => String(x ?? "").trim().toLowerCase();
-    const usable = (x) => /^(?:unknown|none|n\/a|[0_]+|01234567(?:89abcdef)|123456789012|to be filled by o\.e\.m\.|(?:sd|hd|vd|xvd)[a-z]+\d*|(?:a?da|nvd|sg|dm-)\d+|nvme\d+(?:n\d+)?|mpx\..*|\/.*)$/.test(x) ? "" : x;
     const id = clean(disk?.gptid);
     const persistent = /^(?:wwn-|naa\.|eui\.|nvme-eui\.|scsi-3)?(?:0x)?[a-f\d]{16,32}$|^(?:gptid\/)?[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$|^diskid\/disk-.+/.test(id);
-    return [usable(clean(disk?.serial)), usable(canonicalLun(disk?.logical_unit_id, offline)),
+    return [usable(clean(disk?.serial)), canonicalLun(disk?.logical_unit_id, offline),
       persistent || (offline && id.includes("...")) ? usable(id) : ""];
   }
 
@@ -636,8 +640,9 @@
   const remaining = (data, capture) => 3600000 - (capture != null ? Date.parse(capture) - data.health_read_at
     : data.health_age_ms + (data.received == null ? 0 : Math.max(0, tick() - data.received, Date.now() - data.receivedWall)));
 
-  // Only batch follow-ups use these two lanes. Interactive requests never wait here.
-  const pickups = [Promise.resolve(), Promise.resolve()];
+  // At most two background pickups run across all kinds; a selected bay may use one more.
+  const pickupLanes = { bg: { active: 0, limit: 2, queue: [] }, fg: { active: 0, limit: 1, queue: [] } };
+  const cancelledSignal = (signal) => Boolean(signal?.aborted && signal.reason?.name !== "TimeoutError");
 
   // A follow-up has its own deadline from its start, not what waiting left of the
   // first request's. If the page cancelled that request, the follow-up ends too.
@@ -646,23 +651,42 @@
     const follow = () => { if (first.reason?.name !== "TimeoutError") cancel.abort(first.reason); };
     if (first?.aborted) follow();
     else first?.addEventListener("abort", follow, { once: true });
-    const deadline = AbortSignal.timeout(timeoutMs);
-    return AbortSignal.any ? AbortSignal.any([cancel.signal, deadline]) : deadline;
+    let timer = null;
+    const done = () => { if (timer !== null) clearTimeout(timer); first?.removeEventListener("abort", follow); };
+    if (AbortSignal.any) return { signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(timeoutMs)]), done };
+    const timeoutErr = () => (typeof DOMException === "function" ? new DOMException("signal timed out", "TimeoutError") : Object.assign(new Error("signal timed out"), { name: "TimeoutError" }));
+    if (!cancel.signal.aborted) timer = setTimeout(() => cancel.abort(timeoutErr()), timeoutMs);
+    return { signal: cancel.signal, done };
+  }
+
+  function drainPickups(lane) {
+    while (lane.active < lane.limit && lane.queue.length) {
+      const job = lane.queue.shift();
+      if (globalThis.document?.hidden || cancelledSignal(job.signal)) { job.resolve(null); continue; }
+      lane.active += 1;
+      const sig = pickupSignal(job.signal, job.timeoutMs);
+      Promise.resolve().then(() => job.request(sig.signal)).catch(() => null)
+        .finally(() => { sig.done(); lane.active -= 1; drainPickups(lane); }).then(job.resolve);
+    }
   }
 
   // Only the server knows the age. Pick up the already running refresh once per response.
-  async function collectSmart(payload, request, signal) {
-    const rows = Array.isArray(payload?.summaries) ? payload.summaries.map(item => item.summary) : [payload];
-    if (!rows.some(d => d?.refresh_pending === true)) return payload;
-    const received = tick(), polledAt = Date.now();
-    if (globalThis.document?.hidden) return payload;
-    const pickup = async () => request(pickupSignal(signal, payload.summaries ? 30000 : 15000));
-    if (!payload.summaries) {
-      const fresh = await pickup().catch(() => null); // One selected bay: a person waits for it.
-      return { ...(mergeSmartReading({ ...payload, received, receivedWall: polledAt }, fresh) || payload), polledAt };
+  async function collectSmart(payload, request, signal, options = null) {
+    const isBatch = Array.isArray(payload?.summaries), background = isBatch || Boolean(options?.background);
+    const kind = options?.kind || (isBatch ? "batch" : "view"), wave = options?.wave ?? null;
+    if (background && wave !== null) {
+      for (let i = pickupLanes.bg.queue.length - 1; i >= 0; i -= 1) {
+        if (pickupLanes.bg.queue[i].kind === kind && pickupLanes.bg.queue[i].wave !== wave) pickupLanes.bg.queue.splice(i, 1)[0].resolve(null);
+      }
     }
-    const fresh = pickups.shift().then(() => globalThis.document?.hidden ? null : pickup()).catch(() => null);
-    pickups.push(fresh.then(() => undefined));
+    const rows = isBatch ? payload.summaries.map(item => item.summary) : [payload];
+    if (!rows.some(d => d?.refresh_pending === true) || globalThis.document?.hidden || cancelledSignal(signal)) return payload;
+    const lane = background ? pickupLanes.bg : pickupLanes.fg;
+    const fresh = new Promise((resolve) => {
+      lane.queue.push({ kind, wave, signal, timeoutMs: isBatch ? 30000 : 15000, request, resolve });
+      drainPickups(lane);
+    });
+    if (!isBatch) { payload.pickup = fresh; return payload; }
     const answers = fresh.then(batch => new Map((batch?.summaries || []).map(item => [item.slot, item.summary])));
     for (const { slot, summary } of payload.summaries) summary.pickup = answers.then(map => map.get(slot));
     return payload;
@@ -684,7 +708,7 @@
         && (incoming === "failed" || remaining(next) > 0)) return next;
     const fields = next?.available && next.health_read_at >= previous.health_read_at ? next : previous;
     const reason = !incoming && next && (next.message || (next.unread_fields?.includes("smart_health_status")
-      ? "Health not read" : next.smart_health_status || "Health not reported"));
+      ? "Health not read" : next.smart_health_status || (next.available ? "Health not reported" : null)));
     const keptNote = reason ? `Latest SMART read: ${reason}` : previous.keptNote;
     return { ...fields, keptNote, receivedWall: previous.receivedWall,
       smart_health_status: previous.smart_health_status, smart_health_words: previous.smart_health_words,

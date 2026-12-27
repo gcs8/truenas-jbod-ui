@@ -1106,3 +1106,53 @@ test("an unfocused event sample keeps its horizontal offset across a re-render",
   assert.equal(rebuilt.scrollLeft, 180);
   assert.equal(page.focusLog.length, 0, "nothing is focused that was not focused before");
 });
+
+test("Storage Fabric renders a stale SMART reading at once and updates when pickup arrives", async () => {
+  const page = loadFabricPage({ controlled: true });
+  page.state.mode = "disk";
+  page.state.selectedTraceId = "bay:3";
+  page.state.selectedDiskTraceId = "bay:3";
+  page.render();
+  const initialReq = page.requests.find((r) => r.url.includes("/api/slots/3/smart") && !r.options.headers?.["Smart-Pickup"]);
+  assert.ok(initialReq, "initial SMART request sent");
+  const serial = page.fabric.snapshot.slots[3].serial;
+  initialReq.resolve({ available: true, serial, smart_health_status: "PASSED", temperature_c: 31, health_read_at: Date.now(), health_age_ms: 0, refresh_pending: true });
+  for (let i = 0; i < 4; i++) await new Promise(setImmediate);
+  const pickupReq = page.requests.find((r) => r.options.headers?.["Smart-Pickup"]);
+  assert.ok(pickupReq, "pickup request started");
+  const inspector = page.elements.get("fabric-inspector-body");
+  assert.match(inspector.innerHTML, /31 C/, "stale reading rendered before pickup resolves");
+  pickupReq.resolve({ available: true, serial, smart_health_status: "FAILED", temperature_c: 49, health_read_at: Date.now() + 1000, health_age_ms: 0, refresh_pending: false });
+  for (let i = 0; i < 4; i++) await new Promise(setImmediate);
+  assert.match(inspector.innerHTML, /49 C/, "inspector updates when pickup arrives");
+  assert.match(inspector.innerHTML, /SMART failed/, "updated health rendered");
+});
+
+test("Storage Fabric clears idle expiry timer and preserves open disk-path card details", () => {
+  const page = loadFabricPage({ controlled: true });
+  page.state.mode = "disk";
+  page.state.selectedTraceId = "bay:3";
+  page.state.selectedDiskTraceId = "bay:3";
+  const key = JSON.stringify(["demo", "enc-1", undefined, 3, JSON.stringify(["sanitized-0003", "", ""])]);
+  page.state.smartSummaries[key] = { available: true, serial: "SANITIZED-0003", smart_health_status: "PASSED", health_read_at: Date.now(), health_age_ms: 0 };
+  page.state.smartSummaryTimes[key] = Date.now();
+  page.render();
+  assert.notEqual(page.state.expiry, null, "expiring pass schedules expiry timer");
+  const mapPanel = page.elements.get("fabric-map-panel");
+  const cellMatch = mapPanel.innerHTML.match(/data-fabric-card-details="([^"]+)"/);
+  assert.ok(cellMatch, "disk-path card cell carries a details key");
+  const details = Object.assign(new page.HTMLDetailsElement(), {
+    open: true,
+    dataset: {},
+    classList: { contains: (cls) => cls === "disk-path-card-details" },
+    lastElementChild: { dataset: { fabricCardDetails: cellMatch[1] } },
+    matches: () => false,
+  });
+  page.handlers.get("toggle")({ target: details });
+  page.render(true);
+  assert.match(mapPanel.innerHTML, /<details class="disk-path-card-details" open>/, "disk-path card details stays open across render(true)");
+  page.state.mode = "topology";
+  page.state.selectedTraceId = null;
+  page.render(true);
+  assert.equal(page.state.expiry, null, "expiry timer resets to null when leaving expiring bay");
+});

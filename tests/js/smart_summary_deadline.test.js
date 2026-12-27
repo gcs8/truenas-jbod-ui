@@ -42,6 +42,7 @@ function load(names, bindings = {}) {
     refreshHoveredTooltip: () => {},
     renderDetail: () => {},
     refreshHeatmapTileOverlays: () => {},
+    scheduleHeatmapTileOverlayRefresh: () => {},
     getSmartCacheKey: (slot) => `system|enc|${slot.slot}`,
     getSelectedLiveSlot: () => null, waitMs: async () => {}, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
     ...bindings,
@@ -75,7 +76,7 @@ test("a slot failure in a successful batch explains the kept result", () => {
 test("batch pickups repaint Heat Map once, with every new measurement, only while shown", async () => {
   const paints = [];
   const page = load(["applySmartPrefetchPayload"], {
-    refreshHeatmapTileOverlays: () => paints.push(Object.values(page.state.smartSummaries).map(entry => entry.data.temperature_c)),
+    scheduleHeatmapTileOverlayRefresh: () => paints.push(Object.values(page.state.smartSummaries).map(entry => entry.data.temperature_c)),
   });
   const pickUp = async () => {
     const slots = [0, 1].map(slot => ({ slot, cacheKey: slot, owner: page.startSmartRead(slot) }));
@@ -211,4 +212,157 @@ test("Retry re-requests only a settled timeout, never an in-flight owner", () =>
   context.retryDetailSmartSummary();
   assert.deepEqual(calls, ["ensure"]);
   assert.equal(inFlight.requestedAt, 5);
+});
+
+test("single-bay and saved-view stale reads render at once and update when pickup arrives", async () => {
+  const tools = require("../../app/static/app_smart_formatters.js");
+  const detailStates = [];
+  const view = { id: "v1", slots: [{ slot_index: 2, serial: "SANITIZED-2" }] };
+  let releaseLive, releaseView;
+  const stale = (serial) => ({ available: true, serial, smart_health_status: "PASSED", temperature_c: 31, health_read_at: 10, health_age_ms: 0, refresh_pending: true });
+  const fresh = (serial) => ({ available: true, serial, smart_health_status: "FAILED", temperature_c: 44, health_read_at: 20, health_age_ms: 0, refresh_pending: false });
+  const ctx = load(["ensureSmartSummary", "ensureStorageViewSmartSummary", "fetchJson"], {
+    AbortController, AppSmartFormatters: tools, ...tools, URLSearchParams, encodeURIComponent,
+    window: { requestAnimationFrame: (cb) => cb(), setTimeout, clearTimeout },
+    document: { hidden: false },
+    paintSmartBays: () => {}, renderSummary: () => {}, renderSearchSummary: () => {},
+    scheduleHeatmapTileOverlayRefresh: () => {}, refreshGridTileAriaLabel: () => {},
+    slotAccessibleName: () => "", buildStorageViewRuntimeTooltip: () => "",
+    getLiveBackedStorageViewSlot: () => null, buildSelectionParams: () => new URLSearchParams(),
+    getStorageViewSmartCacheKey: (v, s) => `${v.id}|${s.slot_index}`,
+    getSelectedLiveSlot: () => ({ slot: 1 }),
+    renderDetail: () => {
+      const live = ctx.state.smartSummaries["system|enc|1"]?.data?.smart_health_status;
+      const sv = ctx.state.smartSummaries["v1|2"]?.data?.smart_health_status;
+      detailStates.push({ live, sv });
+    },
+    sendScopedRequest: (url, opts) => ctx.fetchJson(url, opts),
+    fetch: async (url, opts = {}) => {
+      const isPickup = Boolean(opts.headers?.["Smart-Pickup"]);
+      if (url.includes("/storage-views/")) {
+        if (!isPickup) return { ok: true, status: 200, headers: { get: () => null }, json: async () => stale("SANITIZED-2") };
+        return new Promise((resolve) => {
+          releaseView = () => resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => fresh("SANITIZED-2") });
+        });
+      }
+      if (!isPickup) return { ok: true, status: 200, headers: { get: () => null }, json: async () => stale("SANITIZED-1") };
+      return new Promise((resolve) => {
+        releaseLive = () => resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => fresh("SANITIZED-1") });
+      });
+    },
+  });
+  ctx.state.selectedStorageViewRuntimeId = "v1";
+  ctx.state.selectedSlot = 2;
+  await ctx.ensureSmartSummary({ slot: 1, serial: "SANITIZED-1" });
+  assert.equal(ctx.state.smartSummaries["system|enc|1"].data.smart_health_status, "PASSED", "live bay shows stale at once");
+  await new Promise(setImmediate);
+  assert.equal(typeof releaseLive, "function", "pickup is still pending");
+  releaseLive();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(ctx.state.smartSummaries["system|enc|1"].data.smart_health_status, "FAILED", "live bay updates when pickup arrives");
+
+  await ctx.ensureStorageViewSmartSummary(view, view.slots[0]);
+  assert.equal(ctx.state.smartSummaries["v1|2"].data.smart_health_status, "PASSED", "saved view shows stale at once");
+  await new Promise(setImmediate);
+  assert.equal(typeof releaseView, "function", "saved view pickup is still pending");
+  releaseView();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(ctx.state.smartSummaries["v1|2"].data.smart_health_status, "FAILED", "saved view updates when pickup arrives");
+  assert.ok(detailStates.some((s) => s.live === "PASSED") && detailStates.some((s) => s.live === "FAILED"));
+  assert.ok(detailStates.some((s) => s.sv === "PASSED") && detailStates.some((s) => s.sv === "FAILED"));
+});
+
+test("Locate light press never waits behind 24 saved-view slots with Heat Map on", async () => {
+  const view = { id: "v24", slots: Array.from({ length: 24 }, (_, slot_index) => ({ slot_index, serial: `SANITIZED-${slot_index}` })) };
+  let active = 0, peakOpen = 0, openPickups = 0, peakPickups = 0, ledWaitMs = -1;
+  const queue = [], releasePickups = [];
+  const acquire = () => active < 6 ? (++active, peakOpen = Math.max(peakOpen, active), Promise.resolve(0))
+    : new Promise((resolve) => queue.push(() => { active++; peakOpen = Math.max(peakOpen, active); resolve(1); }));
+  const release = () => { active--; if (queue.length && active < 6) queue.shift()(); };
+  const ctx = load(["readStorageViewSmart", "ensureStorageViewSmartSummary", "readBusySmartLater", "fetchJson"], {
+    AbortController, URLSearchParams, encodeURIComponent, document: { hidden: false },
+    window: { requestAnimationFrame: (cb) => cb(), setTimeout, clearTimeout },
+    SMART_PREFETCH_BATCH_CONCURRENCY: 2, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 12, SMART_BUSY_PAUSE_MS: 60000,
+    paintSmartBays: () => {}, renderSummary: () => {}, renderSearchSummary: () => {},
+    scheduleHeatmapTileOverlayRefresh: () => {}, refreshGridTileAriaLabel: () => {},
+    slotAccessibleName: () => "", buildStorageViewRuntimeTooltip: () => "",
+    getLiveBackedStorageViewSlot: () => null, buildSelectionParams: () => new URLSearchParams(),
+    getStorageViewSmartCacheKey: (v, s) => `${v.id}|${s.slot_index}`,
+    getSelectedStorageViewRuntime: () => view,
+    fetch: async (url, opts = {}) => {
+      const queued = await acquire();
+      const isPickup = Boolean(opts.headers?.["Smart-Pickup"]);
+      if (isPickup) { openPickups++; peakPickups = Math.max(peakPickups, openPickups); }
+      try {
+        if (url.endsWith("/led")) {
+          ledWaitMs = queued;
+          return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ok: true }) };
+        }
+        if (isPickup) {
+          await new Promise((resolve) => releasePickups.push(resolve));
+          return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ available: true, smart_health_status: "PASSED", temperature_c: 33, health_read_at: 20, health_age_ms: 0 }) };
+        }
+        await new Promise(setImmediate);
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ available: true, smart_health_status: "PASSED", temperature_c: 31, health_read_at: 10, health_age_ms: 0, refresh_pending: true }) };
+      } finally {
+        if (isPickup) openPickups--;
+        release();
+      }
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_smart_formatters.js"), "utf8"), ctx);
+  ctx.state.heatmap.enabled = true;
+  ctx.state.selectedStorageViewRuntimeId = "v24";
+  const runPromise = ctx.readStorageViewSmart(view, [...view.slots]);
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  await ctx.fetchJson("/api/slots/0/led", { method: "POST" });
+  assert.equal(ledWaitMs, 0, "Locate light press must not queue behind HTTP/1.1 SMART connections");
+  assert.ok(peakPickups <= 2, `background pickups capped at 2 (got ${peakPickups})`);
+  assert.ok(peakOpen < 6, `HTTP/1.1 connections stayed under 6 (got ${peakOpen})`);
+  await runPromise;
+  for (let i = 0; i < 40; i++) {
+    while (releasePickups.length) releasePickups.shift()();
+    await new Promise(setImmediate);
+  }
+});
+
+test("smartSummaryRequestSignal cancels without AbortSignal.any; pickup refreshes tooltip, search count, and clears idle healthTimer", async () => {
+  const noAny = { timeout: AbortSignal.timeout.bind(AbortSignal) };
+  const ctrl = new AbortController();
+  let tooltipCalls = 0, searchCalls = 0;
+  const page = load(["applySmartPrefetchPayload", "paintSmartBays"], {
+    AbortController, AbortSignal: noAny, DOMException,
+    window: { setTimeout, clearTimeout, requestAnimationFrame: (cb) => cb() },
+    grid: { querySelectorAll: () => [] },
+    getSelectedStorageViewRuntime: () => null,
+    paintSmartBays: () => {},
+    renderSummary: () => {},
+    renderSearchSummary: () => { searchCalls += 1; },
+    refreshHoveredTooltip: () => { tooltipCalls += 1; },
+  });
+  page.state.smartReadController = ctrl;
+  const sig = page.smartSummaryRequestSignal(5000);
+  assert.equal(sig.aborted, false);
+  ctrl.abort("switch");
+  assert.equal(sig.aborted, true, "cancellation works without AbortSignal.any");
+  page.state.hoveredSlot = 0;
+  page.state.search = "SMART";
+  const owner = page.startSmartRead("k0");
+  page.applySmartPrefetchPayload([{ slot: 0, cacheKey: "k0", owner }], {
+    summaries: [{ slot: 0, summary: { available: true, health_read_at: 10, health_age_ms: 0, pickup: Promise.resolve({ available: true, health_read_at: 20, health_age_ms: 0 }) } }],
+  });
+  await new Promise(setImmediate);
+  assert.equal(tooltipCalls, 1, "hovered bay tooltip refreshes on batch pickup");
+  assert.ok(searchCalls >= 1, "search summary updates on SMART settle rAF");
+  page.state.healthTimer = 99;
+  const page2 = load(["paintSmartBays"], {
+    window: { setTimeout, clearTimeout },
+    grid: { querySelectorAll: () => [] },
+    getSelectedStorageViewRuntime: () => null,
+  });
+  page2.state.healthTimer = 99;
+  page2.paintSmartBays();
+  assert.equal(page2.state.healthTimer, null, "idle healthTimer resets to null");
 });
