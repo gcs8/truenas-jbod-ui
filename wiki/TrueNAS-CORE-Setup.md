@@ -142,16 +142,11 @@ per-device commands.
 
 ### NVMe SMART
 
-CORE looks up the controller for each `nvd` disk when the app asks for SMART.
-If the API returns the reading, no SSH permission is needed. If that call
-fails, the app can use SSH to run `nvmecontrol nsid nvdN` and then `smartctl`
-on the controller it names. The disk and controller numbers can differ.
-Namespaces on one controller share its health and percentage used. The app
-shows neither if either serial number is missing or the two differ.
-
-For an older SSH account, **Check setup** in Admin reports whether the
-`/sbin/nvmecontrol ^nsid nvd[0-9]+$` rule is installed. To add it, run
-**Set up the user** again with sudo rules enabled. No write access is needed.
+The app reads `nvd` disks through the CORE API, not SSH. CORE finds the
+controller for the namespace. Its number can differ from the disk number.
+The app checks the SMART serial against the disk serial before showing
+health or wear. A timeout leaves the last clear health result with its
+original time. No new sudo permission is needed.
 
 ## 3. Configure the enriched system
 

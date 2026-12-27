@@ -396,7 +396,6 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
                 "/usr/sbin/sesutil show",
                 "/sbin/camcontrol devlist -v",
                 *account_bootstrap.CORE_SMARTCTL_SUDO_COMMANDS,
-                "/sbin/nvmecontrol ^nsid nvd[0-9]+$",
                 *account_bootstrap.CORE_MPRUTIL_SUDO_COMMANDS,
                 *account_bootstrap.CORE_DMIDECODE_SUDO_COMMANDS,
                 *account_bootstrap.CORE_MESSAGES_SUDO_COMMANDS,
@@ -1084,19 +1083,6 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         self.assertIn("TNJ_ACCOUNT=create", ready.stdout.splitlines())
         self.assertEqual(len(logged), 1)
 
-    def test_core_check_setup_distinguishes_old_and_current_nvme_grants(self):
-        row = {"id": 54, "home": SYNTHETIC_CORE_HOME, "sudo": True, "sudo_nopasswd": True}
-        for installed in (False, True):
-            commands = [c for c in SUDO_COMMANDS_BY_PLATFORM["core"] if installed or "nvmecontrol" not in c]
-            result, logged, _ = self.run_core_script(json.dumps([row | {"sudo_commands": commands}]), preflight=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(all(line.startswith("midclt call user.query ") for line in logged))
-            report = self.service._preflight_report(self.payload("core"), SSHCommandResult(
-                "check", True, stdout=result.stdout, exit_code=0), True)
-            self.assertTrue(report["ok"])
-            self.assertIn("nvmecontrol nsid", report["detail"])
-            self.assertEqual("not installed" in report["detail"], not installed)
-
     def test_core_failed_lookup_is_not_reported_as_excess_rights(self):
         row = {"id": 54, "home": SYNTHETIC_CORE_HOME}
         for rows, code in (
@@ -1733,8 +1719,6 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
 
 CORE_ABSENT_SMARTCTL_PREFIX = "/usr/sbin/smartctl "
 CORE_SMART_ALLOWED = (
-    "/sbin/nvmecontrol nsid nvd17",
-    "/usr/local/sbin/smartctl -x -j /dev/nvme2",
     "/usr/local/sbin/smartctl -x -j /dev/da0",
     "/usr/local/sbin/smartctl -x /dev/da92",
     "/usr/local/sbin/smartctl -x -j /dev/multipath/disk7",
@@ -1743,9 +1727,6 @@ CORE_SMART_ALLOWED = (
     "/usr/local/sbin/smartctl -x -j /dev/ada1",
 )
 CORE_SMART_REFUSED = (
-    "/sbin/nvmecontrol reset nvme2",
-    "/sbin/nvmecontrol nsid nvd7 extra",
-    "/sbin/nvmecontrol nsid nvd7p2",
     "/usr/local/sbin/smartctl -x -t long /dev/da0",
     "/usr/local/sbin/smartctl -x -s wcache,off /dev/da0",
     "/usr/local/sbin/smartctl -x -j /dev/da0 -t short",

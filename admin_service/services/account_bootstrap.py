@@ -316,7 +316,6 @@ CORE_SMARTCTL_DEVICE_PATTERN = (
     "(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?"
     "(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?"
 )
-CORE_NVME_NSID = "/sbin/nvmecontrol ^nsid nvd[0-9]+$"
 CORE_SMARTCTL_SUDO_COMMANDS = (
     f"/usr/local/sbin/smartctl ^-x -j {CORE_SMARTCTL_DEVICE_PATTERN}$",
     f"/usr/local/sbin/smartctl ^-x {CORE_SMARTCTL_DEVICE_PATTERN}$",
@@ -366,7 +365,6 @@ READ_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
         "/usr/sbin/sesutil show",
         "/sbin/camcontrol devlist -v",
         *CORE_SMARTCTL_SUDO_COMMANDS,
-        CORE_NVME_NSID,
         *CORE_MPRUTIL_SUDO_COMMANDS,
         *CORE_DMIDECODE_SUDO_COMMANDS,
         *CORE_MESSAGES_SUDO_COMMANDS,
@@ -408,7 +406,6 @@ WRITE_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
 SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
     "core": (
         *CORE_SMARTCTL_SUDO_COMMANDS,
-        CORE_NVME_NSID,
         *CORE_MPRUTIL_SUDO_COMMANDS,
         *CORE_DMIDECODE_SUDO_COMMANDS,
         *CORE_MESSAGES_SUDO_COMMANDS,
@@ -687,7 +684,6 @@ class ServiceAccountBootstrapService:
                 f'[ -n "$midclt_path" ] || {_refusal_command("core_midclt_missing")}',
                 f'svc_query={shlex.quote(query)}',
                 *self._core_account_query_lines(payload.install_sudo_rules),
-                'echo "TNJ_NVME=$nvme_grant"',
                 'pool_root=/mnt',
                 f'if [ -z "$svc_id" ]; then {missing}',
                 f'else case "$home_dir" in "$pool_root"/?*) ;; *) {_refusal_command("core_home_outside_mnt")} ;; esac; fi',
@@ -814,13 +810,6 @@ class ServiceAccountBootstrapService:
             {"middleware": "Pass: sudo through TrueNAS middleware", "includedir": "Pass: sudo includedir writable or creatable",
              "skipped": "Sudo rules: not requested"}[sudo_path],
         ])
-        if check_only and platform == "core":
-            if "TNJ_NVME=yes" in markers:
-                detail += "\nNVMe SMART over SSH: nvmecontrol nsid rule installed."
-            elif create or "TNJ_NVME=no" in markers:
-                detail += "\nNVMe SMART over SSH: nvmecontrol nsid rule not installed."
-                if payload.install_sudo_rules:
-                    detail += " Run Set up the user to add it."
         if check_only and "TNJ_KEY_HOME" in markers:
             detail += "\nSetup will create any missing home folders and give the service account its .ssh folder."
         if check_only and "TNJ_KEY_COPY" in markers:
@@ -1339,9 +1328,8 @@ if user["local"] is not True or user["builtin"] is not False:
     refuse("core_account_required")
 if not home.isprintable() or any(part in (".", "..") for part in home.split("/")):
     sys.exit(1)
-print(("yes" if user["sudo"] and nvme_rule in commands else "no") + ":" + str(user["id"]) + ":" + home)
+print(str(user["id"]) + ":" + home)
 """
-        parser = f"nvme_rule = {CORE_NVME_NSID!r}\n" + parser
         return [
             'svc_account=',
             f'if ! svc_user_json=$(midclt call user.query "$svc_query" {shlex.quote(options)}) || '
@@ -1350,8 +1338,6 @@ print(("yes" if user["sudo"] and nvme_rule in commands else "no") + ":" + str(us
             f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-core_account_unverified}}" >&2',
             '  exit 1',
             'fi',
-            'nvme_grant=${svc_account%%:*}',
-            'svc_account=${svc_account#*:}',
             'svc_id=${svc_account%%:*}',
             'home_dir=${svc_account#*:}',
         ]

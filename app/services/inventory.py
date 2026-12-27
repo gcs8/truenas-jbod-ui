@@ -568,7 +568,7 @@ SMART_SUMMARY_VALUE_FIELDS = tuple(
     field_name
     for field_name in SmartSummaryView.model_fields
     if field_name not in {"available", "message", "unavailable_since", "unavailable_reason", "smart_health_words",
-                          "health_read_at", "refresh_pending", "health_age_ms", "serial", "gptid",
+                          "health_read_at", "refresh_pending", "health_age_ms", "serial", "gptid", "retainedHealth",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
 OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
@@ -1974,6 +1974,10 @@ class InventoryService(
         self._smart_operation_limit = max(1, self.settings.app.smart_batch_max_concurrency)
         self._smart_operation_semaphore = asyncio.Semaphore(self._smart_operation_limit)
         self._core_grid_reservation_lock = asyncio.Lock()
+        # Queue per-disk sessions before starting their deadline, not during login or the read.
+        self._core_smart_calls = (
+            asyncio.Semaphore(role_max_concurrent_calls(system.truenas)) if system.truenas.platform == "core" else None
+        )
         # CORE background reads run no wider than the appliance's request slots:
         # the time a read waits for a slot counts against its own time limit.
         self._smart_background_semaphore = (
@@ -7283,11 +7287,16 @@ class InventoryService(
         expected_generation: SmartCacheGenerationToken,
         cache_key: SmartCacheKey,
     ) -> bool:
-        """Invalidate any RAM reading before publishing a newer unavailable observation."""
+        """A failed attempt does not refresh the cache deadline or the last verdict."""
         if not self._smart_request_is_current(cache_key, expected_generation):
             return False
+        if cache_key[5][0] in STRONG_SLOT_IDENTITY_FIELDS:
+            summary.keep_health(self._smart_cache.get(cache_key), slot_view)
         if summary.unavailable_reason or summary.available is False:
-            self._remove_smart_cache_keys([cache_key])
+            if summary.retainedHealth:
+                self._smart_cache[cache_key] = summary
+            else:
+                self._remove_smart_cache_keys([cache_key])
             return True
         return self._store_smart_summary_cache(slot_view, summary, expected_generation=expected_generation, cache_key=cache_key)
 
@@ -7658,14 +7667,21 @@ class InventoryService(
             except TrueNASAPIError as exc:
                 self._smart_failed_bays.add(cache_key[:4])
                 log_failure(logger, "SMART API collection", exc, identifiers={"system": self.system.id})
-                last_error = public_smart_failure_message(exc)
+                last_error = ("TrueNAS did not answer in time." if nvd and exc.category == "timeout"
+                              else public_smart_failure_message(exc))
                 reason = smart_failure_reason(exc)
                 continue
 
             if nvd:
                 api_summary = core_nvme.parse(payload, slot_view.serial)
+                if api_summary is None:
+                    last_error = "Health not reported"
+                    break
                 if not api_summary.available:
-                    return self._rejected_nvme_read(slot_view, api_summary, cache_key, generation_token)
+                    if self._smart_request_is_current(cache_key, generation_token):
+                        self._remove_smart_cache_keys([cache_key])
+                    api_summary.temperature_c = slot_view.temperature_c
+                    return api_summary
                 api_summary = self._merge_smart_summary(slot_view, api_summary)
             else:
                 api_summary = self._merge_smart_summary(
@@ -7725,17 +7741,12 @@ class InventoryService(
             self._observe_smart_summary_request("api-live")
             return api_summary
 
-        if self.system.ssh.enabled:
-            if nvd:
-                ssh_summary, ssh_error = await core_nvme.over_ssh(
-                    candidates[0], slot_view.serial, self._run_ssh_planned_commands, self._smartctl_ssh_failure,
-                )
-                if ssh_summary is not None and not ssh_summary.available:
-                    return self._rejected_nvme_read(slot_view, ssh_summary, cache_key, generation_token)
-            else:
-                ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
-                    candidates, device_type=smartctl_device_type, slot_view=slot_view,
-                )
+        if self.system.ssh.enabled and not nvd:
+            ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
+                candidates,
+                device_type=smartctl_device_type,
+                slot_view=slot_view,
+            )
             if ssh_summary is not None:
                 ssh_summary = self._merge_smart_summary(slot_view, ssh_summary)
                 if self._admit_smart_summary_to_saved_row(
@@ -7752,8 +7763,6 @@ class InventoryService(
             last_error = _smart_ssh_failure_public_message(ssh_error) if ssh_error else None
             if ssh_error:
                 _log_smart_ssh_failure(ssh_error)
-        elif nvd:
-            last_error = "CORE could not read NVMe SMART through the API. Enable SSH in Admin for a controller read."
 
         fallback = self._fallback_smart_summary(
             slot_view,
@@ -7762,14 +7771,6 @@ class InventoryService(
         cached_fallback = await merge_fallback(fallback, reason)
         self._observe_smart_summary_request("fallback")
         return cached_fallback or fallback
-
-    def _rejected_nvme_read(
-        self, slot: SlotView, summary: SmartSummaryView, key: SmartCacheKey, generation: SmartCacheGenerationToken,
-    ) -> SmartSummaryView:
-        if self._smart_request_is_current(key, generation):
-            self._remove_smart_cache_keys([key])
-        summary.temperature_c = slot.temperature_c
-        return summary
 
     def _smart_call_timeout_seconds(self) -> float:
         # One budget for every SMART middleware call. `smartctl_batch` already
@@ -7789,7 +7790,7 @@ class InventoryService(
         # fixed reason and leaves the rest of the grid intact.
         timeout = self._smart_call_timeout_seconds()
         try:
-            async with asyncio.timeout(timeout):
+            async with self._core_smart_calls or nullcontext(), asyncio.timeout(timeout):
                 return await self.truenas_client.fetch_disk_smartctl(candidate, args)
         except TimeoutError as exc:
             raise LocalServiceError(
@@ -7839,8 +7840,12 @@ class InventoryService(
                             text_selected = []
                             for item, payload in zip(selected, json_payloads):
                                 slot, candidates, future = item
-                                if core_nvme.NVD.fullmatch(candidates[0]) and isinstance(payload, (str, TrueNASAPIError)):
-                                    # Controller JSON is complete; never request namespace-ambiguous text.
+                                if core_nvme.NVD.fullmatch(candidates[0]) and isinstance(payload, (str, TrueNASAPIError, TimeoutError)):
+                                    # No retry of a controller read that can still be running on CORE.
+                                    if isinstance(payload, TimeoutError):
+                                        payload = LocalServiceError(
+                                            "TrueNAS did not answer in time.", category="timeout", method="disk.smartctl",
+                                        )
                                     payloads[future] = (payload, None)
                                     continue
                                 if isinstance(payload, BaseException):
@@ -8023,7 +8028,7 @@ class InventoryService(
         for candidate in candidates:
             # Remote inventory names are not trusted. Refuse oversized paths
             # before building commands or passing identifiers to log limiters.
-            if len(candidate) > 4096:
+            if len(candidate) > 4096 or re.fullmatch(r"(?:/dev/)?nvd[0-9]+", candidate):
                 continue
             device_path = candidate if candidate.startswith("/dev/") else f"/dev/{candidate}"
             if len(device_path.encode("utf-8", "surrogatepass")) > 4096:
