@@ -164,3 +164,72 @@ for (const guard of ["loading", "aliasEditObjectId", "newer request"]) {
     assert.equal(ui.timers.size, 0);
   });
 }
+
+test("refreshFabric retries a 503 with Retry-After and stops retrying on 404", async () => {
+  let now = NOW;
+  let serial = 0;
+  const timers = new Map();
+  const elements = new Map();
+  let calls = 0;
+  const fail = (status, retryAfter) => Object.assign(new Error(`HTTP ${status}`), { status, retryAfterSeconds: retryAfter });
+  const window = {
+    location: { search: "", pathname: "/sas-fabric", href: "http://localhost/sas-fabric" },
+    history: { replaceState() {} },
+    SAS_FABRIC_BOOTSTRAP: {
+      systemId: "demo-nas", enclosureId: "shelf-1",
+      snapshot: { last_updated: new Date(NOW).toISOString(), refresh_interval_seconds: 30, selected_system_id: "demo-nas", selected_enclosure_id: "shelf-1", enclosures: [] },
+      fabric: { available: true, traces: [], nodes: [], links: [], aliases: [], system_id: "demo-nas", enclosure_id: "shelf-1" },
+    },
+    setTimeout(callback, delay) { const id = ++serial; timers.set(id, { callback, at: now + delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener() {},
+  };
+  const sandbox = vm.createContext({
+    URL, URLSearchParams, Date, window,
+    document: {
+      baseURI: "http://localhost/",
+      querySelectorAll: () => [],
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, { textContent: "", innerHTML: "", dataset: {}, className: "", value: "", title: "", disabled: false });
+        return elements.get(id);
+      },
+    },
+  });
+  const functionsEnd = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));
+  vm.runInContext(`${source.slice(0, functionsEnd)}
+    fetchJson = (url) => window.mockFetch(url);
+    render = () => {};
+    renderStatus = () => {};
+    renderInteractionGuards = () => {};
+    applyFabric = (fabric, snapshot) => { state.fabric = fabric; state.snapshot = snapshot; return true; };
+    window.fabricRetry = { state, refreshFabric };
+  })();`, sandbox);
+
+  let mode = "503";
+  window.mockFetch = async () => {
+    calls += 1;
+    if (mode === "503") throw fail(503, 4);
+    if (mode === "404") throw fail(404, null);
+    return { system_id: "demo-nas", enclosure_id: "shelf-1", available: true, traces: [] };
+  };
+
+  await window.fabricRetry.refreshFabric(false);
+  assert.equal(window.fabricRetry.state.loadError, "HTTP 503");
+  assert.equal(timers.size, 1);
+  const scheduled = [...timers.values()][0];
+  assert.equal(scheduled.at - now, 5000);
+
+  mode = "ok";
+  timers.clear();
+  await scheduled.callback();
+  // refreshFabric fires async inside the timer callback; wait a microtask turn.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(window.fabricRetry.state.loadError, null);
+  assert.equal(timers.size, 0);
+
+  mode = "404";
+  await window.fabricRetry.refreshFabric(false);
+  assert.equal(window.fabricRetry.state.loadError, "HTTP 404");
+  assert.equal(timers.size, 0);
+  assert.ok(calls >= 4);
+});

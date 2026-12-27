@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.response
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -22,6 +27,7 @@ from app import route_support as app_route_support
 from app.config import BMCConfig, PathConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import (
     InventorySnapshot,
+    SourceStatus,
     StorageViewRuntimePayload,
     SystemLocatorRequest,
     SystemLocatorStatusView,
@@ -29,9 +35,15 @@ from app.models.domain import (
 )
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
 from app.services.inventory_snapshot_reads import InventoryDiscoveryUnavailable
+from app.services.inventory_sources import InventorySourceBundle
+from app.services.parsers import ParsedSSHData
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_probe import SSHCommandResult
 from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData, TrueNASWebsocketClient
+from history_service.collector import HistoryCollector
+from history_service.config import HistorySettings
+from history_service.store import HistoryStore
+from tests import core_ses_fixtures as fx
 from tests.test_background_refresh_busy_routes import call_app
 
 
@@ -819,6 +831,265 @@ class UnknownSystemRouteTests(unittest.TestCase):
                     )
                     self.assertEqual(response.status_code, 200)
                     self.assertNotIn('id="system-notice"', response.body.decode("utf-8"))
+
+
+class ShelfRecoveryAfterOutageTests(unittest.IsolatedAsyncioTestCase):
+    """Real routes and InventoryService against a made-up host that goes down and returns (#2098)."""
+
+    SHELF_A = "500cccc00000110"
+    SHELF_B = "500cccc00000220"
+
+    def build_stack(self, *, systems: list[SystemConfig], ttl: int = 10):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = Settings(
+            systems=systems,
+            default_system_id=systems[0].id,
+            paths=PathConfig(
+                mapping_file=str(root / "mappings.json"),
+                sas_fabric_alias_file=str(root / "aliases.json"),
+                slot_detail_cache_file=str(root / "details.json"),
+                profile_file=str(root / "profiles.yaml"),
+                log_file=str(root / "app.log"),
+            ),
+        )
+        settings.app.source_bundle_cache_ttl_seconds = ttl
+        settings.app.snapshot_cache_ttl_seconds = ttl
+        registry = InventoryRegistry(settings)
+        for system in systems:
+            self.enterContext(patch.object(registry.get_service(system.id), "get_slot_smart_summaries", AsyncMock(return_value=[])))
+        app_route_support.SNAPSHOT_EXPORT_SOURCE_CACHE.clear()
+        self.addCleanup(app_route_support.SNAPSHOT_EXPORT_SOURCE_CACHE.clear)
+        for patcher in (
+            patch.object(app_routes, "get_inventory_registry", return_value=registry),
+            patch.object(app_routes, "get_settings", return_value=settings),
+            patch.object(app_routes, "runtime_warnings_for", return_value=[]),
+            patch.object(app_routes, "resolve_admin_launch_url", return_value=None),
+            patch.object(app_routes, "interrupted_restore_notice", return_value=None),
+        ):
+            self.enterContext(patcher)
+        return root, settings, registry, app_main.create_app()
+
+    @staticmethod
+    def core_system(system_id: str, label: str = "Demo NAS") -> SystemConfig:
+        return SystemConfig(
+            id=system_id, label=label,
+            truenas=TrueNASConfig(platform="core", host=f"{system_id}.example.test"),
+            ssh=SSHConfig(enabled=True, host=f"{system_id}.example.test", commands=["sesutil map"]),
+        )
+
+    def _bundle(self, *, api_down: bool, ssh_down: bool, shelves: tuple[tuple[str, str], ...]) -> InventorySourceBundle:
+        raw = TrueNASRawData(
+            enclosures=[],
+            disks=[] if api_down else [{"name": "da0", "serial": "SYNTH-001", "model": "DemoDrive"}],
+            pools=[], disk_temperatures={}, smart_test_results=[], enclosure_query_failed=api_down,
+        )
+        sources = {
+            "api": SourceStatus(enabled=True, ok=not api_down, message="API timed out." if api_down else "TrueNAS API reachable."),
+            "ssh": SourceStatus(enabled=True, ok=not ssh_down, required_ok=not ssh_down,
+                                message="SSH timed out." if ssh_down else "SSH probe completed."),
+            "bmc": SourceStatus(enabled=False, ok=True),
+        }
+        ssh_outputs = {} if ssh_down else {
+            "sesutil map": fx.sesutil_map(
+                *((f"ses{i}", f"ExampleCo Shelf 0{i + 1}00", shelf_id, 12, {0: disk}) for i, (shelf_id, disk) in enumerate(shelves))
+            )
+        }
+        return InventorySourceBundle(
+            raw_data=raw, ssh_outputs=ssh_outputs, ssh_collected=not ssh_down,
+            sources=sources, warnings=[], scale_ses_data=ParsedSSHData(), quantastor_ses_data=ParsedSSHData(),
+        )
+
+    async def test_ssh_outage_at_startup_returns_503_then_recovers_without_plain_url(self) -> None:
+        _, _, registry, application = self.build_stack(systems=[self.core_system("demo-nas")], ttl=10)
+        service = registry.get_service("demo-nas")
+        now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        state = {"ssh_down": True, "reads": 0}
+        export_body = {"include_smart": False, "include_history": False, "include_storage_views": False}
+
+        async def collect():
+            state["reads"] += 1
+            return self._bundle(api_down=False, ssh_down=state["ssh_down"],
+                                shelves=((self.SHELF_A, "da0"), (self.SHELF_B, "da1")))
+
+        with (patch.object(service, "_collect_inventory_source_bundle", side_effect=collect),
+              patch("app.services.inventory.utcnow", side_effect=lambda: now)):
+            # While SSH is down: shelf requests answer 503 with Retry-After (never 404),
+            # bookmark pages render auto-retrying HTML, and plain "/" still serves the virtual view.
+            for method, path, query, body in (
+                ("GET", "/api/inventory", f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=false", None),
+                ("GET", "/api/inventory", f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=true", None),
+                ("GET", "/", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", None),
+                ("GET", "/sas-fabric", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", None),
+                ("GET", "/api/sas-fabric", f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=false", None),
+                ("POST", "/api/export/enclosure-snapshot/estimate", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", export_body),
+                ("POST", "/api/export/enclosure-snapshot", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", export_body),
+            ):
+                with self.subTest(phase="down", path=path, query=query):
+                    status, headers, resp = await call_app(application, method, path, query=query, body=body)
+                    self.assertEqual(status, 503)
+                    self.assertEqual(headers.get("retry-after"), "10")
+                    if "text/html" in headers.get("content-type", ""):
+                        self.assertIn(b'http-equiv="refresh" content="11"', resp)
+                        self.assertIn(b"SSH timed out.", resp)
+            self.assertEqual(state["reads"], 1)
+            # Existing partial-read contract: unscoped read still succeeds with the virtual disk list.
+            status, _, body = await call_app(application, "GET", "/api/inventory", query="system_id=demo-nas&force=false")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["selected_enclosure_id"], "virtual-system:demo-nas")
+
+            # SSH returns and the cooldown expires: shelf requests recover without visiting plain "/".
+            state["ssh_down"] = False
+            now += timedelta(seconds=11)
+            for method, path, query, body in (
+                ("GET", "/api/inventory", f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=false", None),
+                ("GET", "/", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", None),
+                ("GET", "/sas-fabric", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", None),
+                ("GET", "/api/sas-fabric", f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=false", None),
+                ("POST", "/api/export/enclosure-snapshot/estimate", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", export_body),
+                ("POST", "/api/export/enclosure-snapshot", f"system_id=demo-nas&enclosure_id={self.SHELF_A}", export_body),
+            ):
+                with self.subTest(phase="recovered", path=path):
+                    status, _, resp = await call_app(application, method, path, query=query, body=body)
+                    self.assertEqual(status, 200)
+                    if path == "/api/inventory":
+                        self.assertEqual(json.loads(resp)["selected_enclosure_id"], self.SHELF_A)
+            self.assertEqual(state["reads"], 2)
+
+    async def test_unknown_shelf_stays_404_and_anonymous_burst_is_bounded(self) -> None:
+        _, _, registry, application = self.build_stack(systems=[self.core_system("demo-nas")], ttl=10)
+        service = registry.get_service("demo-nas")
+        now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        state = {"shelves": ((self.SHELF_B, "da1"),), "reads": 0}
+        arrived = asyncio.Event()
+        waiters = 0
+
+        class CountingLock(asyncio.Lock):
+            async def acquire(lock):
+                nonlocal waiters
+                waiters += 1
+                if waiters == 5:
+                    arrived.set()
+                return await super().acquire()
+
+        hold = False
+
+        async def collect():
+            state["reads"] += 1
+            if hold:
+                await asyncio.wait_for(arrived.wait(), timeout=5)
+            return self._bundle(api_down=False, ssh_down=False, shelves=state["shelves"])
+
+        with (patch.object(service, "_collect_inventory_source_bundle", side_effect=collect),
+              patch("app.services.inventory.utcnow", side_effect=lambda: now)):
+            # Warm with SHELF_B only: SHELF_A is absent (404), and made-up names cause 0 extra reads.
+            status, _, _ = await call_app(application, "GET", "/api/inventory",
+                                          query=f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=false")
+            self.assertEqual(status, 404)
+            self.assertEqual(state["reads"], 1)
+            for i in range(5):
+                status, _, _ = await call_app(application, "GET", "/api/inventory",
+                                              query=f"system_id=demo-nas&enclosure_id=fake-{i}&force=true")
+                self.assertEqual(status, 404)
+            self.assertEqual(state["reads"], 1)
+
+            # Past cooldown, 5 concurrent anonymous bogus shelf names share exactly 1 appliance read.
+            now += timedelta(seconds=11)
+            hold = True
+            with patch.object(service, "_snapshot_discovery_lock", CountingLock()):
+                replies = await asyncio.gather(*(
+                    call_app(application, "GET", "/api/inventory",
+                             query=f"system_id=demo-nas&enclosure_id=bogus-{i}&force={'true' if i % 2 else 'false'}")
+                    for i in range(5)
+                ))
+            hold = False
+            self.assertEqual([status for status, _, _ in replies], [404] * 5)
+            self.assertEqual(state["reads"], 2)
+            self.assertTrue(all(f"bogus-{i}" not in service._snapshot_state_keys() for i in range(5)))
+
+            # Once SHELF_A powers on and cooldown expires, the shelf bookmark recovers directly.
+            state["shelves"] = ((self.SHELF_A, "da0"), (self.SHELF_B, "da1"))
+            now += timedelta(seconds=11)
+            status, _, body = await call_app(application, "GET", "/api/inventory",
+                                             query=f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=false")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["selected_enclosure_id"], self.SHELF_A)
+            self.assertEqual(state["reads"], 3)
+
+    async def test_midflight_ssh_loss_preserves_cached_shelf_instead_of_404(self) -> None:
+        _, _, registry, application = self.build_stack(systems=[self.core_system("demo-nas")], ttl=10)
+        service = registry.get_service("demo-nas")
+        state = {"ssh_down": False}
+
+        async def collect():
+            return self._bundle(api_down=False, ssh_down=state["ssh_down"], shelves=((self.SHELF_A, "da0"),))
+
+        with patch.object(service, "_collect_inventory_source_bundle", side_effect=collect):
+            status, _, _ = await call_app(application, "GET", "/api/inventory",
+                                          query=f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=true")
+            self.assertEqual(status, 200)
+            state["ssh_down"] = True
+            status, _, body = await call_app(application, "GET", "/api/inventory",
+                                             query=f"system_id=demo-nas&enclosure_id={self.SHELF_A}&force=true")
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertEqual(payload["selected_enclosure_id"], self.SHELF_A)
+            self.assertIn("SSH timed out.", payload["stale_notice"])
+            self.assertIn(self.SHELF_A, service._canonical_enclosure_options or {})
+
+    async def test_history_keeps_healthy_sibling_on_503_with_retry_after_and_recovers(self) -> None:
+        root, _, registry, application = self.build_stack(
+            systems=[self.core_system("down-nas", "Down NAS"), self.core_system("ok-nas", "OK NAS")], ttl=10,
+        )
+        now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        down_state = {"down": True}
+
+        async def collect_down():
+            return self._bundle(api_down=down_state["down"], ssh_down=down_state["down"],
+                                shelves=((self.SHELF_A, "da0"),))
+
+        async def collect_ok():
+            return self._bundle(api_down=False, ssh_down=False, shelves=((self.SHELF_B, "da1"),))
+
+        store = HistoryStore(str(root / "history.db"))
+        collector = HistoryCollector(
+            HistorySettings(db_path=str(root / "history.db"), source_base_url="http://ui.example.test",
+                            inventory_interval_seconds=60),
+            store,
+        )
+        loop = asyncio.get_running_loop()
+
+        def sync_urlopen(request, timeout):
+            parsed = urllib.parse.urlsplit(request.full_url)
+            body = json.loads(request.data.decode()) if request.data else None
+            fut = asyncio.run_coroutine_threadsafe(
+                call_app(application, request.get_method(), parsed.path, query=parsed.query, body=body), loop,
+            )
+            status, headers, resp_body = fut.result(timeout=10)
+            msg = Message()
+            for key, value in headers.items():
+                msg[key] = value
+            if status >= 400:
+                raise urllib.error.HTTPError(request.full_url, status, "err", msg, io.BytesIO(resp_body))
+            return urllib.response.addinfourl(io.BytesIO(resp_body), msg, request.full_url)
+
+        with (
+            patch.object(registry.get_service("down-nas"), "_collect_inventory_source_bundle", side_effect=collect_down),
+            patch.object(registry.get_service("ok-nas"), "_collect_inventory_source_bundle", side_effect=collect_ok),
+            patch("app.services.inventory.utcnow", side_effect=lambda: now),
+            patch("urllib.request.OpenerDirector.open", side_effect=sync_urlopen),
+        ):
+            await collector.run_once(force_fast=False, force_slow=False, include_due_intervals=False)
+            self.assertEqual([(row["system_id"], row["reason"]) for row in collector.status()["last_skipped_scopes"]],
+                             [("down-nas", "inventory_unavailable")])
+            self.assertEqual({(s["system_id"], s["enclosure_id"]) for s in store.list_scopes()},
+                             {("ok-nas", self.SHELF_B)})
+
+            down_state["down"] = False
+            now += timedelta(seconds=11)
+            await collector.run_once(force_fast=False, force_slow=False, include_due_intervals=False)
+            self.assertEqual(collector.status()["last_skipped_scopes"], [])
+            self.assertEqual({(s["system_id"], s["enclosure_id"]) for s in store.list_scopes()},
+                             {("ok-nas", self.SHELF_B), ("down-nas", self.SHELF_A)})
 
 
 if __name__ == "__main__":

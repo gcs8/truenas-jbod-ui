@@ -56,13 +56,32 @@ def discovery_failure_reason(snapshot: InventorySnapshot) -> str | None:
     return None
 
 
+def enclosure_discovery_incomplete_reason(snapshot: InventorySnapshot) -> str | None:
+    """Why an unseen enclosure ID cannot yet be ruled nonexistent."""
+    if reason := discovery_failure_reason(snapshot):
+        return reason
+    platform = (snapshot.selected_system_platform or "").lower()
+    if platform in {"quantastor", "proxmox"} and snapshot.platform_context.get("topology_complete") is False:
+        api = snapshot.sources.get("api")
+        return (api.message if api and api.enabled and not api.ok and api.message else None) or "Enclosure discovery is incomplete."
+    has_physical = any(option.kind == "physical" for option in snapshot.enclosures)
+    for key, label, platforms in (("ssh", "SSH", {"core", "scale", "linux", "esxi"}), ("api", "API", None), ("bmc", "BMC", {"ipmi"})):
+        status = snapshot.sources.get(key)
+        if not ((platforms is None or platform in platforms) and status and status.enabled and not status.ok):
+            continue
+        if (key == "ssh" and status.required_ok is True) or (key == "api" and platform in {"core", "scale"} and has_physical):
+            continue
+        return status.message or f"{label} enclosure discovery did not complete."
+    return None
+
+
 class InventoryDiscoveryUnavailable(Exception):
     """No live enclosure list was read. Offline exports can still use the local layout."""
 
-    def __init__(self, snapshot: InventorySnapshot, *, retry_after_seconds: int) -> None:
+    def __init__(self, snapshot: InventorySnapshot, *, retry_after_seconds: int, reason: str | None = None) -> None:
         self.snapshot = snapshot
         self.retry_after_seconds = retry_after_seconds
-        super().__init__(discovery_failure_reason(snapshot) or "Inventory discovery did not provide an enclosure list.")
+        super().__init__(reason or discovery_failure_reason(snapshot) or "Inventory discovery did not provide an enclosure list.")
 
     def is_other_layout(self, enclosure_id: str | None) -> bool:
         return enclosure_id is not None and self.snapshot.selected_enclosure_id not in (None, enclosure_id)
@@ -117,10 +136,12 @@ class InventorySnapshotReadMixin:
 
     def _record_inventory_read(
         self, snapshot: InventorySnapshot, sequence: int, *, retained: InventorySnapshot | None = None,
+        failure: str | None = None,
     ) -> InventoryReadOutcome:
         # Rebuilding another shelf from an older bundle cannot undo a newer
         # source publication. For the same bundle, completion order wins.
-        failure = None if self._snapshot_has_trusted_topology(snapshot) else "The latest inventory refresh was incomplete."
+        if failure is None and not self._snapshot_has_trusted_topology(snapshot):
+            failure = "The latest inventory refresh was incomplete."
         read = InventoryReadOutcome(
             sequence, utcnow(), (retained or snapshot).last_updated,
             {**(retained.sources if retained else {}), **snapshot.sources}, tuple(snapshot.warnings), failure,
