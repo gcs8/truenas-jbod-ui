@@ -186,3 +186,46 @@ class CoreNvmeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.service.get_slot_smart_summary(0)).smart_health_status, "PASSED")
         self.assertEqual([c.args[0] for c in self.api.fetch_disk_smartctl.await_args_list], ["nvd7", "nvd3"])
         self.assertEqual(self.commands, [])
+
+    async def test_healthy_stale_hit_is_unmarked_and_replacement_clears_failure_mark(self):
+        read = self.service.get_slot_smart_summary
+        self.api.fetch_disk_smartctl.side_effect = [reading("TEST-A"), TimeoutError(), reading("TEST-A")]
+        first = await read(0)
+        key = self.service._smart_cache_key(self.slots[0])
+        self.service._smart_cache_until[key] -= timedelta(minutes=6)
+        # Healthy stale hit has no unavailable_since on either live or layout-less paths.
+        with unittest.mock.patch.object(self.service, "_schedule_background_smart_refresh"):
+            healthy_stale = await read(0, allow_stale_cache=True)
+        self.assertIsNone(healthy_stale.unavailable_since)
+        self.assertIsNone(self.service.get_cached_slot_smart_summary_without_layout(0, "fixture").unavailable_since)
+        # After a failed attempt leaves the reading in place, stale replies carry unavailable_since only.
+        await read(0, bypass_negative_cache=True)
+        marked = await read(0, allow_stale_cache=True)
+        self.assertIsNotNone(marked.unavailable_since)
+        self.assertIsNone(marked.unavailable_reason)
+        self.assertEqual(marked.health_read_at, first.health_read_at)
+        self.assertIsNotNone(self.service.get_cached_slot_smart_summary_without_layout(0, "fixture").unavailable_since)
+        self.assertIsNotNone((await self.service.cached_export_smart({0: self.slots[0]}))["0"].get("unavailable_since"))
+        # A replacement reading clears the failure mark, including on the next healthy stale hit.
+        replaced = await read(0, bypass_negative_cache=True)
+        self.assertIsNone(replaced.unavailable_since)
+        self.assertNotIn("unavailable_since", (await self.service.cached_export_smart({0: self.slots[0]}))["0"])
+        self.service._smart_cache_until[key] -= timedelta(minutes=6)
+        with unittest.mock.patch.object(self.service, "_schedule_background_smart_refresh"):
+            after = await read(0, allow_stale_cache=True)
+        self.assertIsNone(after.unavailable_since)
+
+    async def test_queue_timeout_keeps_slot_temperature_and_unavailable_reason(self):
+        self.service.system.truenas.timeout_seconds = 0.05
+        gate = self.service._core_smart_calls
+        await gate.acquire()
+        await gate.acquire()
+        try:
+            timed_out = await self.service.get_slot_smart_summary(0)
+        finally:
+            gate.release()
+            gate.release()
+        self.assertFalse(timed_out.available)
+        self.assertEqual(timed_out.temperature_c, 31)
+        self.assertEqual(timed_out.unavailable_reason, "unavailable")
+        self.assertIn("in time", timed_out.message)

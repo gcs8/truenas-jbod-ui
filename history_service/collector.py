@@ -678,7 +678,7 @@ class HistoryCollector:
                 summary = summaries.get(record.slot)
                 if not isinstance(summary, dict):
                     summary = {"available": False, "unavailable_reason": "unavailable"}
-                if summary.get("available") is not False and not summary.get("unavailable_reason"):
+                if summary.get("available") is not False and not summary.get("unavailable_reason") and not summary.get("unavailable_since"):
                     read_slots.add(record.slot)
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.

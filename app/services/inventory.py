@@ -1947,10 +1947,8 @@ class InventoryService(
         self._led_targets_retired_at_sequence = -1
         self._smart_cache: dict[SmartCacheKey, SmartSummaryView] = {}
         self._smart_cache_until: dict[SmartCacheKey, datetime] = {}
-        self._smart_negative_cache: OrderedDict[
-            SmartCacheKey,
-            tuple[SmartSummaryView, datetime],
-        ] = OrderedDict()
+        self._smart_cache_failed: dict[SmartCacheKey, str] = {}
+        self._smart_negative_cache: OrderedDict[SmartCacheKey, tuple[SmartSummaryView, datetime]] = OrderedDict()
         # Briefly remember unread rows for previews only; never suppress a real SMART read.
         self._preview_detail_misses: OrderedDict[tuple[SmartCacheKey, SmartCacheGenerationToken], float] = OrderedDict()
         self._smart_persistence_lock = threading.Lock()
@@ -5239,7 +5237,7 @@ class InventoryService(
             if not self._smart_request_is_current(key, generations[key]):
                 continue
             slot = slots[index]
-            summary = self._smart_cache.get(key)
+            summary = self._kept_smart_summary(key)
             if summary is not None and summary.available and not self._smart_summary_identity_conflicts(slot, summary):
                 summaries[str(index)] = summary.model_dump(mode="json")
         return summaries
@@ -6947,7 +6945,7 @@ class InventoryService(
         self._evict_expired_smart_cache_entries()
         return [SmartBatchItem(slot=n, summary=answer) for n, key in keys.items()
                 if self._smart_request_is_current(key, generations[key])
-                and (answer := self._smart_negative_cache[key][0] if key in self._smart_negative_cache else self._smart_cache.get(key))]
+                and (answer := self._smart_negative_cache[key][0] if key in self._smart_negative_cache else self._kept_smart_summary(key))]
 
     def get_cached_slot_smart_summary_without_layout(
         self,
@@ -7063,9 +7061,7 @@ class InventoryService(
             if resolved_enclosure_id is not None:
                 cache_key = cache_candidates.get((resolved_enclosure_id, slot))
                 if cache_key is not None:
-                    cached = self._smart_cache.get(cache_key)
-                    if cached and cached.health_read_at and (until := self._smart_cache_until[cache_key]) <= utcnow():
-                        cached = cached.model_copy(update={"unavailable_since": until.isoformat()})
+                    cached = self._kept_smart_summary(cache_key)
             if cached is not None:
                 add_perf_metadata(smart_cache="layout-unavailable-hit")
                 self._observe_smart_summary_request("layout-unavailable-hit")
@@ -7149,8 +7145,8 @@ class InventoryService(
                     generation += 1
                     changed.add(scope)
                 self._smart_disk_identities[scope] = (identity, generation)
-        for cache in (self._smart_cache, self._smart_cache_until, self._smart_negative_cache,
-                      self._smart_load_tasks, self._smart_refresh_tasks):
+        for cache in (self._smart_cache, self._smart_cache_until, self._smart_cache_failed,
+                      self._smart_negative_cache, self._smart_load_tasks, self._smart_refresh_tasks):
             for key in list(cache):
                 if key[:4] in changed:
                     # Detach, do not cancel retained owners. New occupants (even
@@ -7204,12 +7200,18 @@ class InventoryService(
             self._smart_disk_identities.get(cache_key[:4], (cache_key[5], 0))[1],
         )
 
+    def _kept_smart_summary(self, cache_key: SmartCacheKey) -> SmartSummaryView | None:
+        cached = self._smart_cache.get(cache_key)
+        since = getattr(self, "_smart_cache_failed", {}).get(cache_key) if cached is not None else None
+        return cached.model_copy(update={"unavailable_since": since}) if since and not cached.unavailable_since else cached
+
     def _remove_smart_cache_keys(self, cache_keys: Iterable[SmartCacheKey]) -> bool:
         removed = False
         for cache_key in cache_keys:
             removed = cache_key in self._smart_cache or cache_key in self._smart_cache_until or removed
             self._smart_cache.pop(cache_key, None)
             self._smart_cache_until.pop(cache_key, None)
+            getattr(self, "_smart_cache_failed", {}).pop(cache_key, None)
         return removed
 
     def _evict_expired_smart_cache_entries(self) -> None:
@@ -7275,6 +7277,7 @@ class InventoryService(
             summary.logical_unit_id = summary.logical_unit_id or slot_view.logical_unit_id
         self._smart_cache[cache_key] = summary
         self._smart_cache_until[cache_key] = until
+        getattr(self, "_smart_cache_failed", {}).pop(cache_key, None)
         self._smart_negative_cache.pop(cache_key, None)
         return True
 
@@ -7292,6 +7295,8 @@ class InventoryService(
         if summary.unavailable_reason or summary.available is False:
             if cache_key[5][0] not in STRONG_SLOT_IDENTITY_FIELDS or slot_view.identity_state == "unknown":
                 self._remove_smart_cache_keys([cache_key])
+            elif cache_key in self._smart_cache:
+                self._smart_cache_failed.setdefault(cache_key, summary.unavailable_since or utcnow().isoformat())
             return True
         return self._store_smart_summary_cache(slot_view, summary, expected_generation=expected_generation, cache_key=cache_key)
 
@@ -7306,10 +7311,7 @@ class InventoryService(
             return False
         self._evict_expired_smart_cache_entries()
         self._smart_negative_cache.pop(cache_key, None)
-        self._smart_negative_cache[cache_key] = (
-            summary,
-            utcnow() + timedelta(seconds=SMART_NEGATIVE_CACHE_TTL_SECONDS),
-        )
+        self._smart_negative_cache[cache_key] = (summary, utcnow() + timedelta(seconds=SMART_NEGATIVE_CACHE_TTL_SECONDS))
         while len(self._smart_negative_cache) > SMART_NEGATIVE_CACHE_MAX_ENTRIES:
             self._smart_negative_cache.popitem(last=False)
         return True
@@ -7348,14 +7350,13 @@ class InventoryService(
         if cached and utcnow() < cache_until:
             add_perf_metadata(smart_cache="hit")
             self._observe_smart_summary_request("hit")
-            return cached
+            return self._kept_smart_summary(cache_key)
         if cached and allow_stale_cache:
             add_perf_metadata(smart_cache="stale-hit")
             self._observe_smart_summary_request("stale-hit")
             if cache_key not in self._smart_negative_cache:
                 self._schedule_background_smart_refresh(cache_key, slot_view)
-            # Cached History passes must not count stale evidence as observed now.
-            return cached.model_copy(update={"unavailable_since": cache_until.isoformat()}) if cached.health_read_at else cached
+            return self._kept_smart_summary(cache_key)
         if not bypass_negative_cache:
             negative_entry = self._smart_negative_cache.get(cache_key)
             if negative_entry is not None:
@@ -7478,7 +7479,9 @@ class InventoryService(
         except TimeoutError:
             if not queue.expired():
                 raise
-            summary = SmartSummaryView(available=False, message="TrueNAS did not answer in time.")
+            summary = SmartSummaryView(available=False, temperature_c=slot_view.temperature_c,
+                                       unavailable_reason="unavailable", message="TrueNAS did not answer in time.")
+            self._admit_smart_summary_to_saved_row(slot_view, summary, expected_generation=generation_token, cache_key=cache_key)
         except _SmartIdentityConflict as exc:
             if self._smart_request_is_current(cache_key, generation_token):
                 self._remove_smart_cache_keys([cache_key])
@@ -7486,11 +7489,7 @@ class InventoryService(
         if not self._smart_request_is_current(cache_key, generation_token):
             return self._replaced_disk_smart_summary()
         if summary.available is False or summary.unavailable_reason:
-            self._store_negative_smart_summary(
-                cache_key,
-                summary,
-                expected_generation=generation_token,
-            )
+            self._store_negative_smart_summary(cache_key, summary, expected_generation=generation_token)
         elif self._smart_cache_generation_token(cache_key) == generation_token:
             self._smart_negative_cache.pop(cache_key, None)
         return summary
