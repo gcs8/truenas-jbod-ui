@@ -643,52 +643,51 @@
   // At most two background pickups run across all kinds; a selected bay may use one more.
   const pickupLanes = { bg: { active: 0, limit: 2, queue: [] }, fg: { active: 0, limit: 1, queue: [] } };
   const cancelledSignal = (signal) => Boolean(signal?.aborted && signal.reason?.name !== "TimeoutError");
+  const pickupDropped = (signal, isCurrent) => Boolean(globalThis.document?.hidden || cancelledSignal(signal) || isCurrent?.() === false);
 
-  // A follow-up has its own deadline from its start, not what waiting left of the
-  // first request's. If the page cancelled that request, the follow-up ends too.
+  // A follow-up has its own deadline from its start; page cancellation ends it too.
   function pickupSignal(first, timeoutMs) {
-    const cancel = new AbortController();
-    const follow = () => { if (first.reason?.name !== "TimeoutError") cancel.abort(first.reason); };
-    if (first?.aborted) follow();
-    else first?.addEventListener("abort", follow, { once: true });
+    const cancel = new AbortController(), follow = () => { if (first.reason?.name !== "TimeoutError") cancel.abort(first.reason); };
+    if (first?.aborted) follow(); else first?.addEventListener("abort", follow, { once: true });
     let timer = null;
     const done = () => { if (timer !== null) clearTimeout(timer); first?.removeEventListener("abort", follow); };
     if (AbortSignal.any) return { signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(timeoutMs)]), done };
-    const timeoutErr = () => (typeof DOMException === "function" ? new DOMException("signal timed out", "TimeoutError") : Object.assign(new Error("signal timed out"), { name: "TimeoutError" }));
-    if (!cancel.signal.aborted) timer = setTimeout(() => cancel.abort(timeoutErr()), timeoutMs);
+    const err = () => (typeof DOMException === "function" ? new DOMException("signal timed out", "TimeoutError") : Object.assign(new Error("signal timed out"), { name: "TimeoutError" }));
+    if (!cancel.signal.aborted) timer = setTimeout(() => cancel.abort(err()), timeoutMs);
     return { signal: cancel.signal, done };
   }
 
   function drainPickups(lane) {
-    while (lane.active < lane.limit && lane.queue.length) {
-      const job = lane.queue.shift();
-      if (globalThis.document?.hidden || cancelledSignal(job.signal)) { job.resolve(null); continue; }
-      lane.active += 1;
+    for (let i = 0; lane.active < lane.limit && i < lane.queue.length; ) {
+      const job = lane.queue[i], pool = job.pool;
+      if (pickupDropped(job.signal, job.isCurrent)) { lane.queue.splice(i, 1)[0].resolve(); continue; }
+      if (pool && pool.active >= pool.limit) {
+        if (!pool.wake.includes(lane.retry ||= () => drainPickups(lane))) pool.wake.push(lane.retry);
+        i += 1; continue;
+      }
+      lane.queue.splice(i, 1); lane.active += 1; if (pool) pool.active += 1;
       const sig = pickupSignal(job.signal, job.timeoutMs);
-      Promise.resolve().then(() => job.request(sig.signal)).catch(() => null)
-        .finally(() => { sig.done(); lane.active -= 1; drainPickups(lane); }).then(job.resolve);
+      Promise.resolve().then(() => job.request(sig.signal)).catch(() => (cancelledSignal(job.signal) ? undefined : null))
+        .finally(() => { sig.done(); lane.active -= 1; if (pool) { pool.active -= 1; pool.wake.splice(0).forEach((fn) => fn()); } drainPickups(lane); })
+        .then(job.resolve);
     }
   }
 
   // Only the server knows the age. Pick up the already running refresh once per response.
   async function collectSmart(payload, request, signal, options = null) {
     const isBatch = Array.isArray(payload?.summaries), background = isBatch || Boolean(options?.background);
-    const kind = options?.kind || (isBatch ? "batch" : "view"), wave = options?.wave ?? null;
-    if (background && wave !== null) {
-      for (let i = pickupLanes.bg.queue.length - 1; i >= 0; i -= 1) {
-        if (pickupLanes.bg.queue[i].kind === kind && pickupLanes.bg.queue[i].wave !== wave) pickupLanes.bg.queue.splice(i, 1)[0].resolve(null);
-      }
-    }
+    const kind = options?.kind || (isBatch ? "batch" : "view"), wave = options?.wave ?? null, live = !cancelledSignal(signal) && options?.isCurrent?.() !== false;
+    if (live && background && wave !== null) pickupLanes.bg.queue = pickupLanes.bg.queue.filter((job) => job.kind !== kind || job.wave === wave || (job.resolve(), false));
     const rows = isBatch ? payload.summaries.map(item => item.summary) : [payload];
-    if (!rows.some(d => d?.refresh_pending === true) || globalThis.document?.hidden || cancelledSignal(signal)) return payload;
+    if (!rows.some(d => d?.refresh_pending === true)) return payload;
     const lane = background ? pickupLanes.bg : pickupLanes.fg;
     const fresh = new Promise((resolve) => {
       const enqueue = () => {
-        lane.queue.push({ kind, wave, signal, timeoutMs: isBatch ? 30000 : 15000, request, resolve });
+        if (pickupDropped(signal, options?.isCurrent)) { resolve(); return; }
+        lane.queue.push({ kind, wave, signal, isCurrent: options?.isCurrent, pool: options?.pool, timeoutMs: isBatch ? 30000 : 15000, request, resolve });
         drainPickups(lane);
       };
-      if (options?.after) options.after.then(enqueue);
-      else enqueue();
+      if (live && options?.after) options.after.then(enqueue); else enqueue();
     });
     if (!isBatch) { payload.pickup = fresh; return payload; }
     const answers = fresh.then(batch => new Map((batch?.summaries || []).map(item => [item.slot, item.summary])));

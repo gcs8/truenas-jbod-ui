@@ -388,3 +388,142 @@ test("smartSummaryRequestSignal cancels without AbortSignal.any; pickup refreshe
   page2.paintSmartBays();
   assert.equal(page2.state.healthTimer, null, "idle healthTimer resets to null");
 });
+
+function savedViewHarness(fetchImpl, { views = {}, systemId = "s1", enclosureId = "e1", onPaint } = {}) {
+  const ctx = load(["readStorageViewSmart", "ensureStorageViewSmartSummary", "readBusySmartLater", "fetchJson"], {
+    AbortController, URLSearchParams, encodeURIComponent, document: { hidden: false },
+    window: { requestAnimationFrame: (cb) => cb(), setTimeout, clearTimeout },
+    STORAGE_VIEW_SMART_READS: 3, SMART_BUSY_PAUSE_MS: 60000,
+    paintSmartBays: () => {}, renderSummary: () => {}, renderSearchSummary: () => {},
+    scheduleHeatmapTileOverlayRefresh: () => {},
+    refreshGridTileAriaLabel: (...args) => onPaint?.(...args),
+    slotAccessibleName: () => "", buildStorageViewRuntimeTooltip: () => "",
+    getLiveBackedStorageViewSlot: () => null,
+    buildSelectionParams: () => new URLSearchParams(`system_id=${ctx.state.selectedSystemId}&enclosure_id=${ctx.state.selectedEnclosureId}`),
+    getStorageViewSmartCacheKey: (v, s) => `${ctx.state.selectedSystemId}|${ctx.state.selectedEnclosureId}|${v.id}|${s.slot_index}`,
+    getSelectedStorageViewRuntime: () => views[ctx.state.selectedStorageViewRuntimeId] || null,
+    fetch: fetchImpl,
+  });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_smart_formatters.js"), "utf8"), ctx);
+  ctx.state.selectedSystemId = systemId;
+  ctx.state.selectedEnclosureId = enclosureId;
+  ctx.state.heatmap.enabled = true;
+  return { ctx };
+}
+
+test("rule 1: refreshing inventory gives a new view object for the same run", async () => {
+  const mkView = () => ({ id: "vA", slots: Array.from({ length: 6 }, (_, slot_index) => ({ slot_index, serial: "SANITIZED-A" + slot_index })) });
+  const views = { vA: mkView() };
+  const pendingReads = [];
+  const jsonRes = (body) => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => body });
+  const { ctx } = savedViewHarness(async (_url, opts = {}) => {
+    if (opts.headers?.["Smart-Pickup"]) return jsonRes({ available: true, temperature_c: 40, health_read_at: 20, health_age_ms: 0 });
+    await new Promise((resolve) => pendingReads.push(resolve));
+    return jsonRes({ available: true, temperature_c: 30, health_read_at: 10, health_age_ms: 0, refresh_pending: true });
+  }, { views });
+  ctx.state.selectedStorageViewRuntimeId = "vA";
+  const run1 = ctx.readStorageViewSmart(views.vA, [...views.vA.slots]);
+  await new Promise(setImmediate);
+  pendingReads.shift()();
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  assert.equal(pendingReads.length, 3);
+  views.vA = mkView(); // new object, same system + shelf + view.id
+  const dup = ctx.readStorageViewSmart(views.vA, [...views.vA.slots]);
+  await new Promise(setImmediate);
+  assert.equal(pendingReads.length, 3, "same view id with new object must stay the same run");
+  await dup;
+  while (pendingReads.length) { pendingReads.shift()(); for (let i = 0; i < 6; i++) await new Promise(setImmediate); }
+  await run1;
+});
+
+test("rules 2 & 5: ended run drops waiting follow-ups and view connections stay <= 3 across view change", async () => {
+  const mkView = (id, n = 4) => ({ id, slots: Array.from({ length: n }, (_, slot_index) => ({ slot_index, serial: "SANITIZED-" + id + "-" + slot_index })) });
+  const views = { vA: mkView("vA", 6), vB: mkView("vB", 4) };
+  const pendingReads = [], pendingPickups = [];
+  let openView = 0, peakView = 0, pickupsA = 0;
+  const jsonRes = (body) => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => body });
+  const { ctx } = savedViewHarness(async (url, opts = {}) => {
+    const isPickup = Boolean(opts.headers?.["Smart-Pickup"]);
+    openView += 1;
+    peakView = Math.max(peakView, openView);
+    try {
+      if (isPickup) {
+        if (url.includes("/vA/")) pickupsA += 1;
+        await new Promise((resolve) => pendingPickups.push(resolve));
+        return jsonRes({ available: true, temperature_c: 40, health_read_at: 20, health_age_ms: 0 });
+      }
+      await new Promise((resolve) => pendingReads.push(resolve));
+      return jsonRes({ available: true, temperature_c: 30, health_read_at: 10, health_age_ms: 0, refresh_pending: true });
+    } finally { openView -= 1; }
+  }, { views });
+  ctx.state.selectedStorageViewRuntimeId = "vA";
+  const runA = ctx.readStorageViewSmart(views.vA, [...views.vA.slots]);
+  await new Promise(setImmediate);
+  pendingReads.shift()();
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  ctx.state.selectedStorageViewRuntimeId = "vB";
+  const runB = ctx.readStorageViewSmart(views.vB, [...views.vB.slots]);
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  while (pendingReads.length) { pendingReads.shift()(); for (let i = 0; i < 6; i++) await new Promise(setImmediate); }
+  await Promise.all([runA, runB]);
+  for (let i = 0; i < 10; i++) { while (pendingPickups.length) pendingPickups.shift()(); await new Promise(setImmediate); }
+  assert.equal(pickupsA, 0, "abandoned vA run must start no follow-ups");
+  assert.ok(peakView <= 3, `saved-view connections across view change must stay <= 3 (got ${peakView})`);
+});
+
+test("rule 3: dropped follow-up makes its bay due again; failed follow-up keeps the 5-minute rule", async () => {
+  const view = { id: "vA", slots: [{ slot_index: 0, serial: "SANITIZED-A0" }, { slot_index: 1, serial: "SANITIZED-A1" }] };
+  const views = { vA: view };
+  const pendingReads = [];
+  let failPickup = false;
+  const jsonRes = (body) => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => body });
+  const { ctx } = savedViewHarness(async (_url, opts = {}) => {
+    if (opts.headers?.["Smart-Pickup"]) {
+      if (failPickup) throw new Error("server 500");
+      return jsonRes({ available: true, temperature_c: 40, health_read_at: 20, health_age_ms: 0 });
+    }
+    await new Promise((resolve) => pendingReads.push(resolve));
+    return jsonRes({ available: true, temperature_c: 30, health_read_at: 10, health_age_ms: 0, refresh_pending: true });
+  }, { views });
+  // Dropped follow-up (Heat Map off before reads finish): bay 0 counts as due again.
+  ctx.state.selectedStorageViewRuntimeId = "vA";
+  const droppedRun = ctx.readStorageViewSmart(view, [...view.slots]);
+  await new Promise(setImmediate);
+  pendingReads.shift()(); // finish slot 0
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  ctx.state.heatmap.enabled = false;
+  while (pendingReads.length) { pendingReads.shift()(); for (let i = 0; i < 6; i++) await new Promise(setImmediate); }
+  await droppedRun;
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  assert.equal(ctx.smartEntryNeedsRead(ctx.state.smartSummaries["s1|e1|vA|0"]), true, "dropped bay must be due again");
+
+  // Failed follow-up: bay keeps today's 5-minute TTL.
+  ctx.state.heatmap.enabled = true;
+  failPickup = true;
+  const failedRun = ctx.readStorageViewSmart(view, [view.slots[0]]);
+  await new Promise(setImmediate);
+  while (pendingReads.length) { pendingReads.shift()(); for (let i = 0; i < 6; i++) await new Promise(setImmediate); }
+  await failedRun;
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  assert.equal(ctx.smartEntryNeedsRead(ctx.state.smartSummaries["s1|e1|vA|0"]), false, "failed follow-up keeps today's cache rule");
+});
+
+test("rule 4: end of reads is always signalled even when the first read throws", async () => {
+  const view = { id: "vErr", slots: [{ slot_index: 0, serial: "SANITIZED-E0" }, { slot_index: 1, serial: "SANITIZED-E1" }] };
+  let pickups = 0, threw = false;
+  const { ctx } = savedViewHarness(async (_url, opts = {}) => {
+    if (opts.headers?.["Smart-Pickup"]) {
+      pickups += 1;
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ available: true, temperature_c: 41, health_read_at: 20, health_age_ms: 0 }) };
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ available: true, temperature_c: 31, health_read_at: 10, health_age_ms: 0, refresh_pending: true }) };
+  }, {
+    views: { vErr: view },
+    onPaint: (slotIndex) => { if (slotIndex === 0 && !threw) { threw = true; throw new Error("paint failed"); } },
+  });
+  ctx.state.selectedStorageViewRuntimeId = "vErr";
+  await assert.rejects(() => ctx.readStorageViewSmart(view, [...view.slots]), /paint failed/);
+  for (let i = 0; i < 6; i++) await new Promise(setImmediate);
+  assert.equal(ctx.state.smartViewRun.done, true, "run.done must be set even if slot 0 throws");
+  assert.equal(pickups, 1, "readsDone must be signalled so slot 0 follow-up does not hang");
+});

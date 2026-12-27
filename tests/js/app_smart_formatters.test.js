@@ -182,6 +182,32 @@ test("a new pickup wave replaces waiting pickups of the old wave", async () => {
   assert.equal((await wave2.summaries[0].summary.pickup).smart_health_status, "FAILED");
 });
 
+test("dropped follow-ups resolve to undefined without evicting a live wave, distinct from failed null", async () => {
+  const { collectSmart } = require(MODULE_PATH);
+  const stale = { available: true, serial: "SANITIZED-A", smart_health_status: "PASSED", health_read_at: 1, health_age_ms: 0, refresh_pending: true };
+  const fresh = { ...stale, refresh_pending: false, health_read_at: 2, smart_health_status: "FAILED" };
+  let releaseAfter;
+  const after = new Promise((resolve) => { releaseAfter = resolve; });
+  let currentA = true, startedA = 0, startedB = 0;
+  const pool = { active: 0, limit: 1, wake: [] };
+  const deferredA = await collectSmart({ ...stale }, async () => { startedA += 1; return fresh; }, undefined,
+    { background: true, kind: "view", wave: "A", after, isCurrent: () => currentA, pool });
+  currentA = false;
+  const liveB = await collectSmart({ ...stale }, async () => { startedB += 1; return fresh; }, undefined,
+    { background: true, kind: "view", wave: "B", isCurrent: () => true, pool });
+  const lateA = await collectSmart({ ...stale }, async () => { startedA += 1; return fresh; }, undefined,
+    { background: true, kind: "view", wave: "A", isCurrent: () => currentA, pool });
+  releaseAfter();
+  assert.equal(await deferredA.pickup, undefined, "dropped deferred pickup resolves undefined");
+  assert.equal(await lateA.pickup, undefined, "dropped late pickup resolves undefined");
+  assert.equal((await liveB.pickup).smart_health_status, "FAILED", "late dead wave does not evict live wave");
+  assert.equal(startedA, 0);
+  assert.equal(startedB, 1);
+  const failed = await collectSmart({ ...stale }, async () => { throw new Error("boom"); }, undefined,
+    { background: true, kind: "view", wave: "B", isCurrent: () => true });
+  assert.equal(await failed.pickup, null, "failed pickup still resolves null");
+});
+
 test("pickup cancellation still works without AbortSignal.any and detaches abort listeners", async () => {
   const noAnySignal = { timeout: AbortSignal.timeout.bind(AbortSignal), abort: AbortSignal.abort.bind(AbortSignal) };
   const sandbox = vm.createContext({ AbortController, AbortSignal: noAnySignal, DOMException, setTimeout, clearTimeout });

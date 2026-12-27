@@ -6448,25 +6448,30 @@
   }
 
   async function readStorageViewSmart(view, slots, isLastAttempt = false) {
-    if (state.smartViewRun?.view === view && !state.smartViewRun.done) return;
-    let readsDone;
-    const run = state.smartViewRun = { view, done: false, reads: new Promise((resolve) => { readsDone = resolve; }) };
-    const isCurrent = () => state.smartViewRun === run && state.heatmap.enabled && getSelectedStorageViewRuntime() === view;
+    const scopeOf = () => `${state.selectedSystemId || state.snapshot?.selected_system_id || ""}|${state.selectedEnclosureId || state.snapshot?.selected_enclosure_id || ""}`;
+    const scope = scopeOf(), key = `${scope}|${view.id}`;
+    if (state.smartViewRun?.key === key && !state.smartViewRun.done) return;
     const entryOf = (slot) => state.smartSummaries[getStorageViewSmartCacheKey(view, slot)];
     const waiting = slots.filter((slot) => getStorageViewSmartCacheKey(view, slot) && smartEntryNeedsRead(entryOf(slot)));
+    if (!waiting.length) return;
+    let readsDone;
+    const run = state.smartViewRun = { key, done: false, reads: new Promise((resolve) => { readsDone = resolve; }) };
+    const stillViewing = () => state.heatmap.enabled && getSelectedStorageViewRuntime()?.id === view.id && scopeOf() === scope;
+    const isCurrent = () => state.smartViewRun === run && stillViewing();
+    const pool = state.smartViewPool ||= { active: 0, limit: STORAGE_VIEW_SMART_READS, wake: [] };
+    const grab = (resolve) => (!waiting.length || !isCurrent() ? resolve(null) : pool.active < pool.limit ? (pool.active += 1, resolve(waiting.shift())) : pool.wake.push(() => grab(resolve)));
     const readNext = async () => {
-      const slot = waiting.shift();
-      await ensureStorageViewSmartSummary(view, slot, { background: true, wave: run, after: run.reads });
-      if (entryOf(slot)?.transient) waiting.length = 0;
+      const slot = await new Promise(grab);
+      if (!slot) return;
+      try {
+        if (isCurrent()) await ensureStorageViewSmartSummary(view, slot, { background: true, kind: "view", wave: key, after: run.reads, isCurrent: stillViewing, pool });
+        if (entryOf(slot)?.transient) waiting.length = 0;
+      } finally { pool.active -= 1; pool.wake.splice(0).forEach((fn) => fn()); }
     };
-    // One slot goes first: a server that is still refreshing gives all of them the same answer.
-    if (waiting.length) await readNext();
-    // Reads first, then their follow-ups: a browser has six connections, and an
-    // inventory refresh, a selected bay and Locate need theirs meanwhile.
-    await Promise.all(Array.from({ length: STORAGE_VIEW_SMART_READS }, async () => {
-      while (waiting.length && isCurrent()) await readNext();
-    })).finally(readsDone);
-    run.done = true;
+    try {
+      await readNext(); // One slot first; reads finish before follow-ups so three connections stay free.
+      await Promise.allSettled(Array.from({ length: Math.min(STORAGE_VIEW_SMART_READS, waiting.length) }, async () => { while (waiting.length && isCurrent()) await readNext(); }));
+    } finally { readsDone(); run.done = true; }
     if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true));
   }
 
@@ -12224,22 +12229,16 @@
     payload?.pickup?.then((next) => { if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint(); });
   }
 
-  async function ensureStorageViewSmartSummary(view, slot, { background = false, wave = null, after = null } = {}) {
-    if (state.snapshotMode || !view || !slot || state.storageViewsOutdated) {
-      return;
-    }
+  async function ensureStorageViewSmartSummary(view, slot, smartPickup = null) {
+    if (state.snapshotMode || !view || !slot || state.storageViewsOutdated) return;
     const cacheKey = getStorageViewSmartCacheKey(view, slot);
-    if (!cacheKey) return;
-    if (!smartEntryNeedsRead(state.smartSummaries[cacheKey])) {
-      return;
-    }
+    if (!cacheKey || !smartEntryNeedsRead(state.smartSummaries[cacheKey])) return;
 
     const owner = startSmartRead(cacheKey);
     if (state.selectedStorageViewRuntimeId === view.id && state.hoveredSlot === slot.slot_index) {
       refreshHoveredTooltip();
     }
-    let requestScope = null;
-    let payload = null;
+    let requestScope = null, payload = null;
     try {
       const params = buildSelectionParams();
       requestScope = params.toString();
@@ -12250,7 +12249,6 @@
       // view exists, so with none cached the read answers the retryable 503
       // "still refreshing". Retry it like the page's other reads, showing
       // the wait, while this request still owns the slot (#1144).
-      const smartPickup = background ? { background, kind: "view", wave, after } : null;
       payload = await retryBusyRead(() => fetchJson(scopedUrl, { signal: smartSummaryRequestSignal(), smartPickup }), {
         isCurrent: () => state.smartSummaries[cacheKey] === owner && state.selectedStorageViewRuntimeId === view.id
           && buildSelectionParams().toString() === requestScope,
@@ -12267,12 +12265,8 @@
     }
 
     const paint = () => {
-      if (
-        requestScope === null
-        || state.storageViewsOutdated
-        || state.selectedStorageViewRuntimeId !== view.id
-        || buildSelectionParams().toString() !== requestScope
-      ) return;
+      if (requestScope === null || state.storageViewsOutdated || state.selectedStorageViewRuntimeId !== view.id
+        || buildSelectionParams().toString() !== requestScope) return;
       if (state.selectedSlot === slot.slot_index) renderDetail();
       if (state.hoveredSlot === slot.slot_index) refreshHoveredTooltip();
       const liveSlot = getLiveBackedStorageViewSlot(view, slot);
@@ -12281,7 +12275,10 @@
     };
     paint();
     const entry = state.smartSummaries[cacheKey];
-    payload?.pickup?.then((next) => { if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint(); });
+    payload?.pickup?.then((next) => {
+      if (next === undefined && state.smartSummaries[cacheKey] === entry) entry.requestedAt = 0;
+      else if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint();
+    });
   }
 
   function formatRefreshInterval(seconds) {
