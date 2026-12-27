@@ -45,6 +45,16 @@ const UNREAD_WITH_SAVED_ASSIGNMENT = {
 };
 const OBSERVED_UNMATCHED_DISK = { slot: 1, state: "unmapped", present: true, mapping_source: "unknown" };
 
+test("a disk in a known bay with silent health counts as a disk", () => {
+  const { summarizeMappingHealth } = load(["summarizeMappingHealth"]);
+  const bays = [0, 1].map(slot => ({ slot, state: "unknown", present: true }));
+  const result = summarizeMappingHealth(bays, 2);
+  assert.equal(result.populated, 2);
+  assert.equal(result.unknown, 0);
+  assert.match(result.headline, /All 2 disks are in known bays.*health not reported/);
+  assert.equal(summarizeMappingHealth(bays, 2, null, new Set([0, 1])).tone, "ok");
+});
+
 test("an unread bay with a saved assignment is not counted as a disk", () => {
   const { summarizeMappingHealth } = load(["summarizeMappingHealth"]);
   const result = summarizeMappingHealth([UNREAD_WITH_SAVED_ASSIGNMENT], 1);

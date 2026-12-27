@@ -52,6 +52,73 @@ function load(names, bindings = {}) {
   return context;
 }
 
+test("a slot failure in a successful batch explains the kept result", () => {
+  const tools = require("../../app/static/app_smart_formatters.js");
+  const page = load(["applySmartPrefetchPayload", "buildSmartNoteText"], {
+    AppSmartFormatters: tools, ...tools, formatTimestamp: String, window: { requestAnimationFrame() {} },
+  });
+  const disk = { serial: "SANITIZED-A", state: "unknown" };
+  const answer = summary => page.applySmartPrefetchPayload([{ slot: 0, cacheKey: "a", owner: page.startSmartRead("a") }],
+    { summaries: [{ slot: 0, summary }] });
+  answer({ ...disk, available: true, smart_health_status: "PASSED", health_read_at: 10, health_age_ms: 0 });
+  answer({ available: false, message: "SMART data collection over SSH failed." });
+  const kept = page.state.smartSummaries.a;
+  assert.equal(kept.readAt, 10);
+  assert.equal(kept.data.smart_health_status, "PASSED");
+  assert.match(page.buildSmartNoteText(disk, kept), /Latest SMART read: SMART data collection over SSH failed/);
+  answer({ available: true, smart_health_status: "STANDBY" });
+  assert.match(page.buildSmartNoteText(disk, page.state.smartSummaries.a), /Latest SMART read: STANDBY/);
+  answer({ available: true, unread_fields: ["smart_health_status"] });
+  assert.match(page.buildSmartNoteText(disk, page.state.smartSummaries.a), /Latest SMART read: Health not read/);
+});
+
+test("batch pickups repaint Heat Map once, with every new measurement, only while shown", async () => {
+  const paints = [];
+  const page = load(["applySmartPrefetchPayload"], {
+    refreshHeatmapTileOverlays: () => paints.push(Object.values(page.state.smartSummaries).map(entry => entry.data.temperature_c)),
+  });
+  const pickUp = async () => {
+    const slots = [0, 1].map(slot => ({ slot, cacheKey: slot, owner: page.startSmartRead(slot) }));
+    page.applySmartPrefetchPayload(slots, { summaries: slots.map(({ slot }) => ({ slot, summary: {
+      available: true, temperature_c: 30, pickup: Promise.resolve({ available: true, temperature_c: 70 + slot }),
+    } })) });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  page.state.heatmap.enabled = true;
+  await pickUp();
+  assert.deepEqual(paints, [[70, 71]]);
+  page.state.heatmap.enabled = false;
+  await pickUp();
+  assert.equal(paints.length, 1);
+});
+
+test("816 bays share two pickup connections and leave Locate independent", async () => {
+  const document = { hidden: false };
+  let release, open = 0, peak = 0, started = 0, located = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const page = load(["fetchJson"], { AbortController, document, fetch: async (url, { headers }) => {
+    if (url.endsWith("/led")) located = true;
+    if (headers["Smart-Pickup"]) {
+      started++;
+      peak = Math.max(peak, ++open);
+      await gate;
+      open--;
+    }
+    return { ok: true, json: async () => ({ summaries: [{ slot: 0, summary: { refresh_pending: true } }] }) };
+  } });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_smart_formatters.js"), "utf8"), page);
+  const batch = () => page.fetchJson("/api/slots/smart-batch", { method: "POST" });
+  const packets = await Promise.all(Array.from({ length: 816 / 24 }, batch));
+  await page.fetchJson("/api/slots/0/led", { method: "POST" });
+  assert.equal(located, true);
+  document.hidden = true;
+  release();
+  await Promise.all(packets.map(p => p.summaries[0].summary.pickup));
+  await batch();
+  assert.equal(peak, 2);
+  assert.equal(started, 2, "no queued or new pickup starts while hidden");
+});
+
 test("main page and Storage Fabric share one SMART summary deadline", () => {
   assert.equal(deadline(APP_SOURCE), deadline(FABRIC_SOURCE));
   assert.ok(deadline(APP_SOURCE) > 0);

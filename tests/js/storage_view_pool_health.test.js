@@ -87,8 +87,12 @@ test("the storage-view detail panel lists the vdev beside the pool", () => {
 test("only a matched storage-view disk is drawn healthy; a fault keeps its own style", () => {
   // The tile and the detail pill map the runtime state "matched" to healthy
   // and pass every other state through, so "fault" draws as a fault.
-  const mappings = APP_SOURCE.match(/storageViewSlot\.state === "matched" \? "healthy" : \(storageViewSlot\.state \|\| "unknown"\)/g) || [];
-  assert.equal(mappings.length, 1);
+  const detailStatePill = {};
+  const { showBayHealth } = loadFunctions(["showBayHealth"], { detailStatePill, stateLabel: slot => slot.state });
+  for (const [state, expected] of [["matched", "healthy"], ["unknown", "unknown"], ["fault", "fault"]]) {
+    showBayHealth({ state }, { state });
+    assert.equal(detailStatePill.className, `state-pill state-${expected}`);
+  }
   const tileMappings = APP_SOURCE.match(/const visualState = slot\.state === "matched" \? "healthy" : slot\.state;/g) || [];
   assert.equal(tileMappings.length, 2);
 });

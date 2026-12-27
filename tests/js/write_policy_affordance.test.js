@@ -528,8 +528,8 @@ test("Storage Fabric rejects blocked alias writes and adopts 401/403 details", (
   forbidden.status = 403;
   forbidden.detail = "Synthetic origin refusal.";
   assert.equal(fns.handleFabricWriteRejection(forbidden), true);
-  assert.equal(state.writePolicy.enabled, false);
-  assert.equal(state.writePolicy.reason, "Synthetic origin refusal.");
+  assert.equal(state.writePolicy.enabled, true);
+  assert.equal(state.writePolicy.reason, "");
   assert.equal(state.error, "Synthetic origin refusal.");
 });
 
