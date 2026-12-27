@@ -14,7 +14,6 @@ from typing import Any, Callable, Iterable, Sequence
 
 from history_service import restore_remainders
 from history_service.rename_noreplace import rename_noreplace_in
-from history_service.restore_damaged_history import finish_pending
 from history_service.segment_catalog import (
     PublicationLink,
     hash_descriptor,
@@ -1483,7 +1482,6 @@ def recover_segmented_restore(
             label="activation journal",
         )
         _remove_import_seals(folder_records, journal["transaction_id"])
-        finish_pending(source, recovering=True)
         return {
             **remainder_report,
             "apply": True,
