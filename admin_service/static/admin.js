@@ -909,7 +909,7 @@
     if (elements.originNotice) {
       const originWarning = String(state.admin?.write_origin_notice || "").trim()
         || (showLink && pageOrigin && pageOrigin !== "null"
-          ? `Saving is blocked at ${pageOrigin}. Open Admin at ${configuredOrigin}, or set ADMIN_PUBLIC_ORIGIN=${pageOrigin} and restart Admin. You can still read this page.`
+          ? `Saving is blocked at ${pageOrigin}. Open Admin at ${configuredOrigin}, or set ADMIN_PUBLIC_ORIGIN=${pageOrigin} and recreate Admin. You can still read this page.`
           : "");
       elements.originNotice.textContent = originWarning;
       elements.originNotice.classList.toggle("hidden", !originWarning);
