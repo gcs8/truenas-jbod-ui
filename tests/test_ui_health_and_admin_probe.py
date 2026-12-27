@@ -1530,6 +1530,7 @@ class BackupHealthTruthTests(unittest.TestCase):
             NO_USABLE_HISTORY_MESSAGE,
             archive_status_valid,
             evaluate_backup_health,
+            status_file_summary,
             late_full_backup,
             one_shot_age_notice,
         )
@@ -1605,6 +1606,12 @@ class BackupHealthTruthTests(unittest.TestCase):
             error = {**one_shot, "last_error_code": "RuntimeError", "last_failure_at": (t0 + timedelta(minutes=minutes)).isoformat()}
             found = evaluate_backup_health(archive=off, scheduled=error, archive_expected=False, scheduled_expected=True, now=t0)
             self.assertEqual([finding.code for finding in found], codes)
+            with patch("history_service.scheduled_backup.read_scheduled_backup_status", return_value=error):
+                _, problems, _ = status_file_summary(
+                    archive_path=None, scheduled_path="status.json", restore_paused=False,
+                    scheduler_full={"enabled": False, "last_run": off["classes"]["full"]},
+                )
+            self.assertEqual(len(problems), len(codes), "the Backups page agrees with /healthz")
         self.assertEqual([(f.code, f.tone, f.message) for f in failed], [("scheduled_failed", "error", "Scheduled full backup failed: RuntimeError")])
 
         # No usable backup with History said once, suppressed when lost_history already reports (#2075).

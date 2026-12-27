@@ -1639,7 +1639,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             status_file_summary,
             archive_path=None if payload.get("available") else settings.backup_archive_status_file,
             scheduled_path=settings.scheduled_backup_status_file,
-            scheduler_full_enabled=bool(payload.get("classes", {}).get("full", {}).get("enabled")),
+            scheduler_full=payload.get("classes", {}).get("full"),
             restore_paused=restore_paused,
         )
         warnings = list(dict.fromkeys([*(payload.get("warnings") or []), *file_warnings]))

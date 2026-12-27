@@ -146,17 +146,21 @@ def evaluate_backup_health(
 
 def status_file_summary(
     *, archive_path: str | Path | None, scheduled_path: str | Path | None,
-    scheduler_full_enabled: bool, restore_paused: bool,
+    scheduler_full: Mapping[str, Any] | None, restore_paused: bool,
 ) -> tuple[list[str], list[str], str | None]:
     from history_service.backup_scheduler.service import read_archive_status
     from history_service.scheduled_backup import read_scheduled_backup_status
 
     archive = read_archive_status(archive_path) if archive_path else None
+    if archive is None and scheduler_full:
+        # A scheduler that answers says itself what its last run was; the shared file may hold the same one.
+        run = scheduler_full.get("last_run")
+        archive = {"classes": {"full": run} if isinstance(run, dict) else {}, "full_schedule": {"enabled": bool(scheduler_full.get("enabled"))}}
     scheduled = read_scheduled_backup_status(scheduled_path) if scheduled_path else None
     findings = evaluate_backup_health(
         archive=archive, scheduled=scheduled, archive_expected=False, scheduled_expected=False, restore_paused=restore_paused,
     )
     warnings = [f.message for f in findings if f.code != "lost_history" and f.tone == "warning"]
     problems = [f.message for f in findings if f.code != "lost_history" and f.tone != "warning"]
-    age_note = one_shot_age_notice(scheduled, archive or ({"full_schedule": {"enabled": True}} if scheduler_full_enabled else None))
+    age_note = one_shot_age_notice(scheduled, archive)
     return warnings, problems, age_note
