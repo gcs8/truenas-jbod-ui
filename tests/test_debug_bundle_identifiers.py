@@ -15,17 +15,14 @@ import unittest
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
 
 import yaml
 from pydantic import BaseModel
 
-from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig
+from app.config import EnclosureProfileConfig, Settings
 from app.models.domain import ManualMapping, MultipathView, SasFabricAlias, SlotView, SmartSummaryView
 from app.services.slot_detail_store import SlotDetailCacheEntry
 from history_service import debug_scrubber
-from history_service.backup_archive.policy import FullClassPolicy
-from history_service.backup_archive.settings import ArchiveTargetSettings
 from history_service.config import HistorySettings
 from history_service.domain import build_disk_identity_key
 from history_service.failed_disks import FailedDisk, FailedDiskMemory
@@ -114,26 +111,6 @@ COLUMNS_WITHOUT_AN_IDENTIFIER = {
 COLUMNS_READ_BY_ROW = {
     "slot_events": "previous_value current_value details_json", "slot_state_current": "metric_observations_json",
     "history_maintenance_state": "name",
-}
-
-
-# The fields of the settings that stay readable without secrets: names, numbers in words and kinds.
-# A new text field fails the test for secrets below. If it can hold a password, a user, a host, a path or a command,
-# add it to the lists of DebugScrubber. If not, add it here.
-SETTINGS_WITHOUT_A_SECRET = {
-    "AppConfig": "release_check_repo log_level",
-    "ArchiveTargetSettings": "target_id provider region mount_options",
-    "EnclosureProfileConfig": (
-        "id label eyebrow summary panel_title edge_label face_style latch_edge bay_size slot_hints face_variant"
-    ),
-    "FullClassPolicy": "schedule",
-    "HANodeConfig": "system_id label",
-    "Settings": "default_system_id",
-    "StorageViewBindingConfig": "target_system_id enclosure_ids pool_names serials pcie_addresses device_names",
-    "StorageViewConfig": "id label template_id profile_id",
-    "StorageViewLayoutOverridesConfig": "slot_labels slot_sizes",
-    "SystemConfig": "id label default_profile_id enclosure_profiles view_order",
-    "TrueNASConfig": "tls_leaf_sha256 api_version enclosure_filter",  # The fingerprint of a public certificate.
 }
 
 
@@ -236,8 +213,6 @@ class Planter:
 
 
 class DebugBundleIdentifierTests(unittest.TestCase):
-    saved_systems: list[typing.Any] = [{"id": "lab-1", "label": "Lab"}]
-
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="bundle-identifiers-"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
@@ -251,7 +226,7 @@ class DebugBundleIdentifierTests(unittest.TestCase):
         settings = HistorySettings(sqlite_path=str(self.database), backup_dir=str(self.root / "backups"),
                                    segment_catalog_path=str(segments) if segments else None, startup_grace_seconds=0)
         app_settings = Settings.model_validate({
-            "systems": self.saved_systems, "default_system_id": "lab-1",
+            "systems": [{"id": "lab-1", "label": "Lab"}], "default_system_id": "lab-1",
             "config_file": str(self.root / "config.yaml"),
             "paths": {key: str(self.root / name) for key, name in (
                 ("runtime_overrides_file", "overrides.yaml"), ("profile_file", "profiles.yaml"),
@@ -387,58 +362,6 @@ class DebugBundleIdentifierTests(unittest.TestCase):
             "data/sas_fabric_aliases.json", "data/slot_detail_cache.json", "history/history.sqlite3", "debug/state.json"})
         self.assertEqual({value.replace("-", "") for values in kept.values() for value in values},
                          {value.replace("-", "").lower() for value in planter.raw})
-
-    def settings_with_secrets(self, model: type, secrets: list[str]) -> dict[str, typing.Any]:
-        """Settings with a made-up secret of its own in every text field that isn't listed as harmless."""
-        payload: dict[str, typing.Any] = {}
-        harmless = SETTINGS_WITHOUT_A_SECRET.get(model.__name__, "").split()
-        annotations = ({name: field.annotation for name, field in model.model_fields.items()} if issubclass(model, BaseModel)
-                       else typing.get_type_hints(model))
-        self.assertLessEqual(set(harmless), set(annotations), model.__name__)
-        for name, annotation in annotations.items():
-            if children := models_in(annotation):
-                child: typing.Any = self.settings_with_secrets(children[0], secrets)
-            elif not holds_text(annotation):
-                continue
-            elif name in harmless:
-                child = "kept"
-            else:
-                secrets.append(secret := f"Mark{len(secrets):03d}Zq")
-                child = {
-                    "commands": f"sudo -n /usr/bin/qs disk-list --server=localhost,adm,{secret}",
-                    "service_url": f"https://user:{secret}@{secret}.example.test:8443/api?key={secret}",
-                }.get(name, f"/srv/{secret}/a.{secret}")
-            payload[name] = [child] if "list[" in str(annotation) else {"1": child} if "dict[" in str(annotation) else child
-        return payload
-
-    def test_no_secret_or_connection_detail_is_left(self) -> None:
-        secrets: list[str] = []
-        payload = self.settings_with_secrets(Settings, secrets)
-        payload["backups"] = {"full": self.settings_with_secrets(FullClassPolicy, secrets),
-                              "targets": [self.settings_with_secrets(ArchiveTargetSettings, secrets)]}
-        ssh = payload["systems"][0]["ssh"]
-        ssh["commands"] += [f"{secrets[0]} --all", f"/opt/{secrets[0]}/zpool status", f"echo {secrets[1]}\nid", "sudo -n"]
-        hidden = ["REDACTED-COMMAND (qs)", "REDACTED-COMMAND", "REDACTED-COMMAND (zpool)", "REDACTED-COMMAND (echo)",
-                  "REDACTED-COMMAND"]
-        self.write("config.yaml", payload)
-        self.write("overrides.yaml", payload)
-        saved = SystemConfig(id="lab-1", ssh=SSHConfig(**{name: ssh[name] for name in (
-            "host", "extra_hosts", "user", "key_path", "password", "sudo_password", "known_hosts_path", "commands")}))
-        with patch.object(self, "saved_systems", [saved]):
-            for ids in (True, False):
-                with self.subTest(scrub_disk_identifiers=ids):
-                    root = self.export(scrub_secrets=True, scrub_disk_identifiers=ids)
-                    self.assertEqual(self.left(root, [*secrets, str(self.root)]), {})
-                    config = yaml.safe_load((root / "config/config.yaml").read_text())
-                    state = json.loads((root / "debug/state.json").read_text())
-                    self.assertEqual(config["systems"][0]["ssh"]["commands"], hidden)
-                    self.assertEqual(state["systems"][0]["ssh"]["commands"], hidden)
-                    self.assertEqual(state["systems"][0]["ssh"]["host"], config["systems"][0]["ssh"]["host"])
-                    self.assertEqual(config["backups"]["targets"][0]["provider"], "kept")
-            kept = self.export(scrub_secrets=False, scrub_disk_identifiers=False)
-        self.assertEqual(yaml.safe_load((kept / "config/config.yaml").read_text()), payload)
-        self.assertEqual(json.loads((kept / "debug/state.json").read_text())["systems"][0]["ssh"]["commands"], ssh["commands"])
-        self.assertEqual(self.left(kept, secrets)["config/config.yaml"], {secret.lower() for secret in secrets})
 
     def test_history_segments_hold_no_identifier(self) -> None:
         planter = self.plant_everywhere()

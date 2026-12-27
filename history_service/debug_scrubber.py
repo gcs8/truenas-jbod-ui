@@ -147,17 +147,9 @@ class DebugScrubber:
         "bootstrap_password",
         "bootstrap_sudo_password",
         "public_key",
-        "private_key",
-        "token_secret",
-        "access_key_id",
-        "secret_access_key",
     }
-    HOST_FIELD_NAMES = {
-        "host", "truenas_host", "ssh_host", "tls_server_name", "connect_host", "server_hostname", "hostname", "domain",
-        "service_url", "public_url", "public_origin", "endpoint_url",
-    }
-    USER_FIELD_NAMES = {"api_user", "ssh_user", "bootstrap_user", "service_user", "user", "username", "token_id"}
-    # A name that ends in _file or _path is one, too, unless it holds a disk's device.
+    HOST_FIELD_NAMES = {"host", "truenas_host", "ssh_host", "tls_server_name", "connect_host", "server_hostname"}
+    USER_FIELD_NAMES = {"api_user", "ssh_user", "bootstrap_user", "service_user"}
     PATH_FIELD_NAMES = {
         "key_path",
         "known_hosts_path",
@@ -176,21 +168,7 @@ class DebugScrubber:
         "public_path",
         "runtime_private_path",
         "runtime_public_path",
-        "root",
-        "export_path",
-        "mount_parent",
-        "share",
-        "bucket",
-        "key_id",
     }
-    KNOWN_SUFFIXES = {".yaml", ".yml", ".json", ".pem", ".crt", ".cer", ".key", ".pub", ".log", ".txt", ".db", ".sqlite3"}
-    COMMAND_FIELD_NAMES = {"commands", "ssh_commands"}
-    # The only words of a saved command that stay: they tell support what is read, and nothing about the system.
-    KNOWN_PROGRAMS = frozenset(
-        "blkid camcontrol cat diskinfo dmidecode echo egrep esxcli find geom glabel gmultipath gpart grep ipmitool ledctl ls"
-        " lsblk lspci lsscsi mdadm midclt mprutil mpsutil multipath multipathd nvme pciconf perccli64 qs sas2ircu sas3ircu"
-        " sesutil sg_inq sg_ses sg_vpd smartctl smp_discover storcli storcli64 sysctl ubntstorage udevadm uname zfs zpool".split()
-    )
     HOST_LIST_FIELD_NAMES = {"extra_hosts", "ssh_extra_hosts"}
 
     def __init__(
@@ -238,20 +216,13 @@ class DebugScrubber:
             for key, child in value.items():
                 key_text = str(key)
                 normalized_key = key_text.lower()
-                if normalized_key in self.COMMAND_FIELD_NAMES and child:
-                    scrubbed[key_text] = [
-                        self._hidden_command(command) for command in (child if isinstance(child, list) else [child])
-                    ]
-                elif normalized_key in self.SECRET_FIELD_NAMES:
+                if normalized_key in self.SECRET_FIELD_NAMES:
                     scrubbed[key_text] = self._secret_placeholder(normalized_key, child)
                 elif normalized_key in self.HOST_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_host(child)
                 elif normalized_key in self.USER_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_user(child)
-                elif normalized_key in self.PATH_FIELD_NAMES or (
-                    isinstance(child, str) and normalized_key not in IDENTIFIER_FIELDS
-                    and (normalized_key.endswith(("_file", "_path")) or (normalized_key == "path" and "/" in child))
-                ):
+                elif normalized_key in self.PATH_FIELD_NAMES:
                     scrubbed[key_text] = self.alias_path(child)
                 elif normalized_key == "details_json" and isinstance(child, str):
                     scrubbed[key_text] = self._change_json_text(child, self._scrub_secret_fields)
@@ -263,12 +234,6 @@ class DebugScrubber:
                 return [self.alias_host(item) for item in value]
             return [self._scrub_secret_fields(item, parent_key) for item in value]
         return value
-
-    @classmethod
-    def _hidden_command(cls, command: Any) -> str:
-        words = [word.rsplit("/", 1)[-1] for word in str(command).split() if not word.startswith("-")]
-        program = next((word for word in words if word != "sudo"), "")
-        return f"REDACTED-COMMAND ({program})" if program in cls.KNOWN_PROGRAMS else "REDACTED-COMMAND"
 
     def scrub_json_text(self, raw_text: str | bytes, category: str = "details_json") -> Any:
         if not self.scrub_secrets and not self.scrub_disk_identifiers:
@@ -292,12 +257,11 @@ class DebugScrubber:
             return self._host_aliases[text]
         alias_host = f"redacted-host-{len(self._host_aliases) + 1:02d}.invalid"
         if "://" in text:
-            try:
-                parsed = urlsplit(text)
-                port = f":{parsed.port}" if parsed.port else ""
-                alias_value = urlunsplit((parsed.scheme or "https", f"{alias_host}{port}", parsed.path, "", ""))
-            except ValueError:  # Not a usable address.
-                alias_value = alias_host
+            parsed = urlsplit(text)
+            alias_netloc = alias_host
+            if parsed.port:
+                alias_netloc = f"{alias_netloc}:{parsed.port}"
+            alias_value = urlunsplit((parsed.scheme or "https", alias_netloc, parsed.path, parsed.query, parsed.fragment))
         else:
             alias_value = alias_host
         self._host_aliases[text] = alias_value
@@ -316,7 +280,7 @@ class DebugScrubber:
         if not text:
             return value
         if text not in self._path_aliases:
-            suffix = Path(text).suffix if Path(text).suffix.lower() in self.KNOWN_SUFFIXES else ""
+            suffix = Path(text).suffix
             self._path_aliases[text] = f"/redacted/path-{len(self._path_aliases) + 1:02d}{suffix}"
         return self._path_aliases[text]
 
@@ -348,7 +312,7 @@ class DebugScrubber:
 
     @staticmethod
     def _secret_placeholder(category: str, value: Any) -> Any:
-        if value is None or value == "":
+        if value in {None, ""}:
             return value
         return f"REDACTED-{category.upper()}"
 
@@ -594,11 +558,6 @@ class DebugScrubber:
     def sweep_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """The names and keys of the bundle itself are final here. The rest comes from the settings."""
         swept = dict(manifest)
-        if self.scrub_secrets:
-            manifest = manifest | {
-                name: [{**row, "source_path": self.alias_path(row.get("source_path"))} for row in manifest[name]]
-                for name in ("groups", "files")
-            }
         for name in {"systems", "default_system_id", "warnings"} & manifest.keys():
             swept[name] = self.sweep(manifest[name])
         for name in ("groups", "files"):

@@ -3,8 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
-from functools import lru_cache
+from collections.abc import Callable, Iterable
 from ipaddress import ip_address
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,35 +35,22 @@ ADDRESS_TRAILING_COLON_FOLLOW_PATTERN = re.compile(r"\s+[A-Za-z0-9]")
 FQDN_CONTINUATION_PATTERN = r"(?:\.[A-Za-z0-9-]+)*"
 _ModelDumpCache = dict[int, tuple[Any, dict[str, Any]]]
 _CompiledTokenRule = tuple[str, str, bool, bool, bool, Callable[[re.Match[str]], str]]
-# Endings of field names, in the spelling of _plain_name: raw rows say serialNumber, bmc_serial or "Serial Number".
-SERIAL_NAMES = ("serial", "serials", "serialhint", "serialnumber", "serialnum", "serialno")
-PARTIAL_ID_NAMES = (
-    "gptid", "gptidhint", "logicalunitid", "lunid", "sasaddress", "sasaddresshint", "transportaddress", "wwn", "wwid",
-    "eui64", "nguid", "uuid", "guid", "scsiid", "naa", "vpd83id", "targetidentifier", "enclosureidentifier",
-)
-SYSTEM_NAMES = (
-    "systemid", "systemids", "systemlabel", "clusterid", "clusternodeids", "clusternodelabels", "peerlabels",
-    "selectedviewid", "selectedviewlabel", "masterlabel", "presentedbylabel", "poolownerlabel", "fenceownerlabel",
-    "pooldevicenodelabel", "visibleonlabels",
-)
-HOST_NAMES = ("host", "hosts", "hostname", "hostaddress", "hostsbysystemid")
-MAX_PREFILTER_TOKENS = 8192
-HEX_ID_PATTERN = re.compile(r"[0-9A-Fa-f]{32}|[0-9A-Fa-f]{16}")
-HEX_ID_PREFIX_PATTERN = r"(?:0[xX]|3)?"  # 3 is the type digit that scsi_id writes before a WWN.
-ID_WRAPPER_PATTERN = re.compile(r"(?:.*/)?(?:wwn-|(?:naa|eui|uuid)\.)?(?:0x|3(?=(?:[0-9a-f]{16}){1,2}$))?", re.IGNORECASE)
-# Words that a source writes in place of a serial number. In lower case they are ordinary text.
-PLACEHOLDER_WORDS = {"unavailable", "unsupported", "undefined", "notavailable", "notreported", "notspecified", "serialnumber"}
-
-
-@lru_cache(maxsize=8192)
-def _plain_name(key: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", key.lower())
-
-
-def _item_path(owner: dict[Any, Any], key: Any, path: tuple[Any, ...]) -> tuple[Any, ...]:
-    """The path of an entry. A row of {"label": "Serial Number", "value": ...} counts as a field of that name."""
-    label = owner.get("label") if key == "value" else None
-    return path + (label if isinstance(label, str) else key,)
+SERIAL_PATH_KEYS = {"serial", "serial_hint"}
+PARTIAL_ID_PATH_KEYS = {
+    "gptid",
+    "logical_unit_id",
+    "lunid",
+    "sas_address",
+    "attached_sas_address",
+    "sas_address_hint",
+    "transport_address",
+    "wwn",
+    "namespace_eui64",
+    "namespace_nguid",
+    "uuid",
+    "partuuid",
+    "enclosure_identifier",
+}
 
 
 class SnapshotRedactor:
@@ -82,12 +68,10 @@ class SnapshotRedactor:
         self.partial_identifier_values: list[str] = []
         self._precomputed_snapshot_dumps: _ModelDumpCache = _precomputed_snapshot_dumps or {}
         self._token_replacements: list[tuple[str, str]] = []
-        self._redacted_keys: dict[str, str] = {}
-        self._disk_keys: set[str] = set()
         self._token_pattern_cache: dict[tuple[str, bool, bool], re.Pattern[str]] = {}
         self._compiled_token_prefilter: re.Pattern[str] | None = None
         self._compiled_token_rules: list[_CompiledTokenRule] = []
-        self._compiled_has_any_case = False
+        self._compiled_has_configured = False
         self._compiled_token_ready = False
         self._compiled_token_count = -1
         self._non_system_dotted_tokens: set[str] = set()
@@ -108,10 +92,8 @@ class SnapshotRedactor:
             smart_summary_cache,
             *(extra_payloads or []),
         ]
-        identifiers = [found for payload in payloads for found in self._identifiers_in(payload)]
-        self.raw_identifier_reservations.update(
-            text.casefold() for bucket, text, _ in identifiers if bucket in {"system", "enclosure"}
-        )
+        for payload in payloads:
+            self._collect_identifier_reservations(payload)
         self.system_aliases = self._build_system_aliases(
             alias_snapshots,
             self.raw_identifier_reservations,
@@ -121,14 +103,8 @@ class SnapshotRedactor:
             self.raw_identifier_reservations,
         )
         self._add_configured_hostname_aliases(snapshot)
-        for bucket, text, value in identifiers:
-            if bucket == "system":
-                self._alias_for_identifier(text, self.system_aliases, "host", value)
-            elif bucket == "enclosure":
-                self._alias_for_identifier(text, self.enclosure_aliases, "enc", value)
-            elif len(text) >= 5:
-                (self.serial_values if bucket == "serial" else self.partial_identifier_values).append(text)
-        self._serial_keys = {value.casefold() for value in self.serial_values}
+        for payload in payloads:
+            self._collect_known_values(payload)
         distinct_serials = {re.sub(r"\s+", "", value.strip()).upper() for value in self.serial_values}
         self.serial_suffix_counts = Counter(self._serial_suffix(value) for value in distinct_serials if self._serial_suffix(value))
         self.token_replacements = self._build_token_replacements()
@@ -146,14 +122,12 @@ class SnapshotRedactor:
     @token_replacements.setter
     def token_replacements(self, value: list[tuple[str, str]]) -> None:
         self._token_replacements = list(value)
-        self._key_tokens = [token.casefold() for token, _ in value if self._in_any_case(token)]
         self._invalidate_compiled_token_matcher()
 
     def _invalidate_compiled_token_matcher(self) -> None:
-        self._redacted_keys = {}
         self._compiled_token_prefilter = None
         self._compiled_token_rules = []
-        self._compiled_has_any_case = False
+        self._compiled_has_configured = False
         self._compiled_token_ready = False
         self._compiled_token_count = -1
         self._non_system_dotted_tokens = set()
@@ -163,23 +137,14 @@ class SnapshotRedactor:
         return InventorySnapshot.model_validate(redacted)
 
     def redact_history_cache(self, history_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        # The exporter builds the outer keys again from the masked entries.
-        return {key: self.redact_object(entry, (key,)) for key, entry in history_cache.items()}
+        return self.redact_object(history_cache)
 
     def redact_smart_summary_cache(self, smart_summary_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return self.redact_object(smart_summary_cache)
 
     def redact_object(self, value: Any, path: tuple[Any, ...] = ()) -> Any:
         if isinstance(value, dict):
-            redacted: dict[Any, Any] = {}
-            for key, item in value.items():
-                new_key = self._redact_key(key, path)
-                while new_key in redacted:  # Two identifiers with one mask: keep both entries.
-                    new_key = f"{new_key}-2"
-                redacted[new_key] = self.redact_object(item, _item_path(value, key, path))
-            if redacted.get("search_text"):
-                redacted["search_text"] = self._search_text(redacted)
-            return redacted
+            return {key: self.redact_object(item, path + (key,)) for key, item in value.items()}
         if isinstance(value, list):
             return [self.redact_object(item, path + (index,)) for index, item in enumerate(value)]
         if isinstance(value, str):
@@ -187,31 +152,6 @@ class SnapshotRedactor:
                 return self._redact_details_json(value, path)
             return self._redact_string(value, path)
         return value
-
-    def _redact_key(self, key: Any, path: tuple[Any, ...]) -> Any:
-        if not isinstance(key, str):
-            return key
-        if self._is_system_map(path):
-            return self._redact_string(key, ("system_id",))
-        # Any other key is a field name, unless it has a disk's serial number or ID in it.
-        if key not in self._redacted_keys:
-            known = any(token in key.casefold() for token in self._key_tokens)
-            self._redacted_keys[key] = self._redact_string(key, ()) if known else key
-        return self._redacted_keys[key]
-
-    @staticmethod
-    def _search_text(slot: dict[str, Any]) -> str:
-        """What the page searches in, from the masked fields, so that a visible ending still finds the bay."""
-        multipath, raw = slot.get("multipath") or {}, slot.get("raw_status") or {}
-        parts = [
-            *(slot.get(name) for name in (
-                "slot_label", "device_name", "serial", "model", "gptid", "logical_unit_id", "pool_name", "vdev_name",
-                "vdev_class", "sas_address", "enclosure_name", "enclosure_label", "notes",
-            )),
-            raw.get("sas_device_type"), raw.get("transport_address"), multipath.get("device_name"),
-            *(member.get(name) for name in ("device_name", "state", "controller_label") for member in multipath.get("members") or []),
-        ]
-        return " ".join(part for part in parts if isinstance(part, str) and part).lower()
 
     def _redact_details_json(self, value: str, path: tuple[Any, ...]) -> str:
         # SlotEvent producers JSON-encode changes; the browser decodes them.
@@ -236,52 +176,68 @@ class SnapshotRedactor:
         redacted = redact_text(parsed)
         return value if redacted == parsed else json.dumps(redacted)
 
-    def _strings_in(self, value: Any, path: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], str]]:
-        if isinstance(value, str):
-            yield path, value
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                yield from self._strings_in(item, path + (index,))
-        elif isinstance(value, dict):
-            if self._is_system_map(path):
-                yield from ((("system_id",), key) for key in value)
-            details: Any = None
+    def _collect_known_values(self, value: Any, path: tuple[Any, ...] = ()) -> None:
+        if isinstance(value, dict):
             for key, item in value.items():
-                next_path = _item_path(value, key, path)
+                next_path = path + (key,)
                 if key == "details_json" and isinstance(item, str):
                     try:
-                        details = json.loads(item)
+                        parsed = json.loads(item)
                     except json.JSONDecodeError:
-                        pass
-                    yield from self._strings_in(details, next_path + ("parsed",))
-                elif key == "disk_identity_key" and isinstance(item, str) and item.count("|") == 2:
-                    serial, _, persistent_id = item.split("|")
-                    yield from ((("serial",), serial), (("gptid",), persistent_id))
-                yield from self._strings_in(item, next_path)
-            if value.get("event_type") == "slot_identity_changed":
-                # Its old and new value are the serial number, else the device name.
-                changed = details.get("device_name") if isinstance(details, dict) else None
-                devices = [value.get("device_name"), *(changed.values() if isinstance(changed, dict) else ()), "unknown disk"]
-                for item in (value.get("previous_value"), value.get("current_value")):
-                    if isinstance(item, str) and item not in devices:
-                        yield ("serial",), item
+                        parsed = None
+                    if parsed is not None:
+                        self._collect_known_values(parsed, next_path + ("parsed",))
+                self._collect_known_values(item, next_path)
+            return
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                self._collect_known_values(item, path + (index,))
+            return
+        if not isinstance(value, str):
+            return
 
-    def _identifiers_in(self, payload: Any) -> Iterator[tuple[str, str, str]]:
-        for path, value in self._strings_in(payload):
-            text = value.strip()
-            bucket = self._bucket(path, text) if text else None
-            if bucket is not None and not self._is_zero_identifier_sentinel(text):
-                yield bucket, text, value
-
-    @staticmethod
-    def _is_system_map(path: tuple[Any, ...]) -> bool:
-        return bool(path) and isinstance(path[-1], str) and _plain_name(path[-1]).endswith("bysystemid")
-
-    def _bucket(self, path: tuple[Any, ...], text: str) -> str | None:
         bucket = self._classify_path(path)
-        if bucket == "host":
-            return None if text == "localhost" or IP_ADDRESS_PATTERN.search(text) else "system"
-        return bucket
+        normalized = value.strip()
+        if not normalized:
+            return
+        if self._is_zero_identifier_sentinel(normalized):
+            return
+        if bucket == "system":
+            self._alias_for_identifier(normalized, self.system_aliases, "host", value)
+        elif bucket == "enclosure":
+            self._alias_for_identifier(normalized, self.enclosure_aliases, "enc", value)
+        elif len(normalized) < 5:
+            return
+        elif bucket == "serial":
+            self.serial_values.append(normalized)
+        elif bucket == "partial_id":
+            self.partial_identifier_values.append(normalized)
+
+    def _collect_identifier_reservations(self, value: Any, path: tuple[Any, ...] = ()) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                next_path = path + (key,)
+                if key == "details_json" and isinstance(item, str):
+                    try:
+                        parsed = json.loads(item)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if parsed is not None:
+                        self._collect_identifier_reservations(parsed, next_path + ("parsed",))
+                self._collect_identifier_reservations(item, next_path)
+            return
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                self._collect_identifier_reservations(item, path + (index,))
+            return
+        if not isinstance(value, str):
+            return
+        normalized = value.strip()
+        if not normalized or self._is_zero_identifier_sentinel(normalized):
+            return
+        bucket = self._classify_path(path)
+        if bucket in {"system", "enclosure"}:
+            self.raw_identifier_reservations.add(normalized.casefold())
 
     def _classify_path(self, path: tuple[Any, ...]) -> str | None:
         if not path:
@@ -290,13 +246,19 @@ class SnapshotRedactor:
         parent = str(path[-2]).lower() if len(path) >= 2 else ""
         grandparent = str(path[-3]).lower() if len(path) >= 3 else ""
 
-        # An entry of a list, a change in an event and a node's own entry are named by what is around them.
-        inner = isinstance(path[-1], int) or leaf in {"previous", "current"} or parent.endswith("hosts_by_system_id")
-        name = _plain_name(parent if inner else leaf)
-        for bucket, names in (("serial", SERIAL_NAMES), ("partial_id", PARTIAL_ID_NAMES), ("host", HOST_NAMES),
-                              ("system", SYSTEM_NAMES)):
-            if name.endswith(names) and not name.startswith("seriallun"):  # Both in one value: found as text.
-                return bucket
+        if leaf in SERIAL_PATH_KEYS or parent == "serials":
+            return "serial"
+        if leaf in PARTIAL_ID_PATH_KEYS:
+            return "partial_id"
+        if leaf in {
+            "selected_system_id",
+            "selected_system_label",
+            "system_id",
+            "system_label",
+            "target_system_id",
+            "target_system_label",
+        }:
+            return "system"
         if (
             leaf
             in {
@@ -304,7 +266,6 @@ class SnapshotRedactor:
                 "selected_enclosure_label",
                 "selected_enclosure_name",
                 "enclosure_id",
-                "enclosure_key",
                 "enclosure_label",
                 "enclosure_name",
                 "backing_enclosure_id",
@@ -336,9 +297,6 @@ class SnapshotRedactor:
                 groups.append([system.id, system.label])
             if snapshot.selected_system_id or snapshot.selected_system_label:
                 groups.append([snapshot.selected_system_id or "", snapshot.selected_system_label or ""])
-            nodes = [snapshot.platform_context.get(name) for name in ("cluster_node_ids", "cluster_node_labels")]
-            if all(isinstance(names, list) for names in nodes):
-                groups.extend([str(node_id), str(label)] for node_id, label in zip(*nodes, strict=False))
         return cls._build_group_aliases(groups, "host", reserved_alias_values)
 
     @classmethod
@@ -487,30 +445,11 @@ class SnapshotRedactor:
             replacements[value] = alias
         for value, alias in self.enclosure_aliases.items():
             replacements[value] = alias
-        masked = self._disk_keys = set()
-        for value in sorted(self.serial_values):  # Capitals first: one mask for every spelling.
-            if value.casefold() not in masked:
-                replacements[value] = self._mask_serial(value)
-                masked.add(value.casefold())
-        for value in sorted(self.partial_identifier_values):
-            bare = ID_WRAPPER_PATTERN.sub("", value, count=1)
-            spelling = bare if len(bare) >= 8 and any(map(str.isdigit, bare)) else value  # Found in any wrapper.
-            if spelling.casefold() not in masked:
-                replacements[spelling] = self._mask_partial_identifier(spelling)
-                masked.add(spelling.casefold())
+        for value in self.serial_values:
+            replacements[value] = self._mask_serial(value)
+        for value in self.partial_identifier_values:
+            replacements[value] = self._mask_partial_identifier(value)
         return sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
-
-    def _in_any_case(self, token: str) -> bool:
-        """Whether every spelling of a token is this disk's serial number or ID.
-
-        Not for names: a shelf called CSE-846 would also match in the ID of its layout, which draws the page.
-        """
-        folded = token.casefold()
-        if folded not in self._disk_keys and not HEX_ID_PATTERN.fullmatch(token):
-            return False
-        return any(char.isdigit() for char in token) or (
-            folded in self._serial_keys and len(token) >= 8 and token.isupper() and _plain_name(token) not in PLACEHOLDER_WORDS
-        )
 
     @staticmethod
     def _build_trie_pattern(tokens: Iterable[str]) -> str:
@@ -563,7 +502,6 @@ class SnapshotRedactor:
         original: str,
         is_configured: bool,
         is_dotted_system: bool,
-        any_case: bool,
     ) -> re.Pattern[str]:
         cache_key = (original, is_configured, is_dotted_system)
         pattern = self._token_pattern_cache.get(cache_key)
@@ -578,10 +516,8 @@ class SnapshotRedactor:
                 )
             else:
                 continuation = FQDN_CONTINUATION_PATTERN if is_dotted_system else ""
-                prefix = HEX_ID_PREFIX_PATTERN if HEX_ID_PATTERN.fullmatch(original) else ""
                 pattern = re.compile(
-                    rf"(?<![A-Za-z0-9]){prefix}{re.escape(original)}{continuation}(?![A-Za-z0-9])",
-                    re.IGNORECASE if any_case else 0,
+                    rf"(?<![A-Za-z0-9]){re.escape(original)}{continuation}(?![A-Za-z0-9])"
                 )
             self._token_pattern_cache[cache_key] = pattern
         return pattern
@@ -593,12 +529,11 @@ class SnapshotRedactor:
             return (
                 self._compiled_token_prefilter,
                 self._compiled_token_rules,
-                self._compiled_has_any_case,
+                self._compiled_has_configured,
             )
 
         configured_tokens: list[str] = []
         cs_tokens: list[str] = []
-        any_case_tokens: list[str] = []
         rules: list[_CompiledTokenRule] = []
         non_system_dotted: set[str] = set()
 
@@ -613,20 +548,16 @@ class SnapshotRedactor:
                 is_dotted_system = "." in original and original in self.system_aliases
                 if "." in original and not is_dotted_system:
                     non_system_dotted.add(original)
-                lowered = original.lower() if self._in_any_case(original) else ""
-                if lowered:
-                    any_case_tokens.append(lowered)
-                else:
-                    cs_tokens.append(original)
+                cs_tokens.append(original)
                 rules.append(
-                    (original, lowered, original.isascii(), False, is_dotted_system, lambda _m, r=replacement: r)
+                    (original, "", True, False, is_dotted_system, lambda _m, r=replacement: r)
                 )
 
         # The prefilter is optional; bound its construction, never the redaction rules.
         within_budget = (
-            len(self._token_replacements) <= MAX_PREFILTER_TOKENS
+            len(self._token_replacements) <= 2048
             and all(len(token) <= 256 for token, _ in self._token_replacements)
-            and sum(len(token) for token, _ in self._token_replacements) <= 32 * MAX_PREFILTER_TOKENS
+            and sum(len(token) for token, _ in self._token_replacements) <= 32_768
         )
         branches: list[str] = []
         try:
@@ -639,21 +570,18 @@ class SnapshotRedactor:
                 branches.append(rf"(?<![A-Za-z0-9_.-])(?i:{host_body})(?![A-Za-z0-9_-])")
             if within_budget and cs_tokens:
                 branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_tokens)})(?![A-Za-z0-9])")
-            if within_budget and any_case_tokens:
-                trie = self._build_trie_pattern(any_case_tokens)
-                branches.append(rf"(?<![A-Za-z0-9]){HEX_ID_PREFIX_PATTERN}(?i:{trie})(?![A-Za-z0-9])")
             self._compiled_token_prefilter = re.compile("|".join(branches)) if branches else None
         except (RecursionError, re.error):
             self._compiled_token_prefilter = None
         self._compiled_token_rules = rules
-        self._compiled_has_any_case = bool(configured_tokens or any_case_tokens)
+        self._compiled_has_configured = bool(configured_tokens)
         self._compiled_token_ready = True
         self._compiled_token_count = len(self._token_replacements)
         self._non_system_dotted_tokens = non_system_dotted
         return (
             self._compiled_token_prefilter,
             self._compiled_token_rules,
-            self._compiled_has_any_case,
+            self._compiled_has_configured,
         )
 
     def _redact_string(self, value: str, path: tuple[Any, ...]) -> str:
@@ -661,37 +589,34 @@ class SnapshotRedactor:
         if not normalized:
             return value
 
-        bucket = self._bucket(path, normalized)
+        bucket = self._classify_path(path)
         if bucket == "system":
             return self._alias_for_identifier(normalized, self.system_aliases, "host", value)
         if bucket == "enclosure":
             return self._alias_for_identifier(normalized, self.enclosure_aliases, "enc", value)
-        if bucket in {"serial", "partial_id"}:
-            if self._is_zero_identifier_sentinel(normalized):
-                return value
-            is_serial = bucket == "serial" or normalized.casefold() in self._serial_keys
-            return self._mask_serial(normalized) if is_serial else self._mask_partial_identifier(normalized)
-        if path and path[-1] == "disk_identity_key" and normalized.count("|") == 2:
-            serial, label, persistent_id = normalized.split("|")
-            parts = ((serial, ("serial",)), (label, ()), (persistent_id, ("gptid",)))
-            return "|".join(self._redact_string(part, kind) for part, kind in parts).lower()
+        if bucket == "serial":
+            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_serial(normalized)
+        if bucket == "partial_id":
+            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_partial_identifier(normalized)
 
         redacted = value
-        prefilter, token_rules, has_any_case = self._get_compiled_token_plan()
+        prefilter, token_rules, has_configured = self._get_compiled_token_plan()
         if prefilter is None or prefilter.search(redacted) is not None:
-            redacted_lower = redacted.lower() if (has_any_case and redacted.isascii()) else ""
+            redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
             for original, token_lower, is_ascii, is_configured, is_dotted_system, replacer in token_rules:
-                if token_lower:
-                    if is_ascii and redacted.isascii() and token_lower not in redacted_lower:
-                        continue
-                elif original not in redacted:
-                    continue
-                updated = self._get_token_pattern(original, is_configured, is_dotted_system, bool(token_lower)).sub(
-                    replacer, redacted)
-                if updated != redacted:
-                    redacted = updated
-                    if has_any_case and redacted.isascii():
-                        redacted_lower = redacted.lower()
+                if is_configured:
+                    if not (is_ascii and redacted.isascii()) or token_lower in redacted_lower:
+                        updated = self._get_token_pattern(original, True, False).sub(replacer, redacted)
+                        if updated != redacted:
+                            redacted = updated
+                            if redacted.isascii():
+                                redacted_lower = redacted.lower()
+                elif original in redacted:
+                    updated = self._get_token_pattern(original, False, is_dotted_system).sub(replacer, redacted)
+                    if updated != redacted:
+                        redacted = updated
+                        if has_configured and redacted.isascii():
+                            redacted_lower = redacted.lower()
         if "." in redacted and "-" in redacted:
             redacted = IPV4_RANGE_PATTERN.sub(self._redact_ipv4_range_match, redacted)
         if "." in redacted or ":" in redacted:

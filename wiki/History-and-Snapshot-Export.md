@@ -126,8 +126,7 @@ The export is a self-contained HTML file. It opens without access to the live ap
 
 Enable `Redact sensitive IDs` to apply stable aliases such as `host-01` and `enc-01` to recognized system and enclosure names and IDs. The exporter also:
 
-- masks serial values to a short suffix, in capitals and in lower case, also for replaced disks in the history; searching for the visible suffix still finds the bay
-- replaces the IDs and names of QuantaStor nodes
+- masks serial values to a short suffix
 - partially masks WWN, SAS, NAA, UUID, GPTID, LUN, transport, NGUID, and EUI-64 identifiers
 - masks IPv4 addresses while retaining the last octet
 - masks canonical, uncompressed IPv6 addresses while retaining the final groups

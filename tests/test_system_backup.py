@@ -6352,7 +6352,6 @@ sys.stdout.flush()
         expected_config = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
         if scrub:
             expected_config = (scrubber := DebugScrubber()).sweep(scrubber.scrub_payload(expected_config))
-            source_paths = {key: scrubber.alias_path(path) for key, path in source_paths.items()}
         self.assertEqual(yaml.safe_load(content), expected_config)
         self.assertEqual(manifest["format"], DEBUG_BUNDLE_FORMAT)
         self.assertEqual(manifest["packaging"], "zip")
@@ -6376,7 +6375,7 @@ sys.stdout.flush()
             "key": CONFIG_FILE_KEY,
             "group_key": CONFIG_FILE_KEY,
             "archive_path": "config/config.yaml",
-            "source_path": source_paths[CONFIG_FILE_KEY],
+            "source_path": str(self.config_path),
             "size_bytes": len(content),
             "sha256": hashlib.sha256(content).hexdigest(),
         }])
