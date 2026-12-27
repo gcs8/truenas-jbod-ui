@@ -1697,7 +1697,7 @@
         const accepted = stillCurrent();
         if (state.smartRequests[key] === owner) delete state.smartRequests[key];
         if (accepted && !state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) {
-          render();
+          render(document.hidden === true); // a hidden tab repaints, but a bay due again waits
         }
       });
   }

@@ -835,16 +835,23 @@ test("an expiring SMART pass repaints through render, so focus and scroll are ke
   assert.match(diskPanels(page).join(""), /fabric-selected-bay-hero status-unknown/);
 });
 
-test("a dropped pickup leaves the bay due again on Storage Fabric", async (t) => {
+test("a dropped pickup leaves the bay due again on Storage Fabric, without a request loop in a hidden tab", async (t) => {
   globalThis.document = { hidden: true }; // the shared SMART helper runs in this realm
   t.after(() => { delete globalThis.document; });
   const page = loadFabricPage({ controlled: true });
   const disk = page.state.snapshot.slots[0];
   Object.assign(page.state, { mode: "disk", selectedTraceId: "bay:0" });
   page.render();
+  page.document.hidden = true;
+  const smartReads = () => page.requests.filter(({ url }) => url.includes("/smart")).length;
+  assert.equal(smartReads(), 1);
   page.requests.at(-1).resolve({ serial: disk.serial, available: true, smart_health_status: "PASSED", health_read_at: 1, health_age_ms: 0, refresh_pending: true });
   await drainFabricTasks();
+  assert.equal(smartReads(), 1, "the completed read must not start the next one");
   assert.deepEqual(Object.values(page.state.smartSummaryTimes), [0]);
+  page.document.hidden = false;
+  page.render();
+  assert.equal(smartReads(), 2, "the bay is read again once the page is used");
 });
 
 function diskPage(bay, options = {}) {
