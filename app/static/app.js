@@ -7463,6 +7463,7 @@
   function repaintAgedHealth() {
     paintSmartBays();
     renderSummary();
+    if (state.search) renderSearchSummary();
     if (state.heatmap.enabled) refreshHeatmapTileOverlays();
   }
 

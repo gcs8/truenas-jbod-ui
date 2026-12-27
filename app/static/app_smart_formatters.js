@@ -608,7 +608,9 @@
     if (/^(?:none|null|na|n\/a|n\.a\.|unknown|unavailable|empty|default|unset|invalid|(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32})))$/.test(lun)) return "";
     if (lun.startsWith("0x")) lun = /^0x[0-9a-f]{1,255}$/.test(lun) ? lun.slice(2) : "";
     if (!/^[a-z0-9_+.-]{1,255}$/.test(lun)) return "";
-    return lun.replace(/^3(?=(?:[a-f0-9]{16}|[a-f0-9]{32})$)/, "");
+    lun = lun.replace(/^3(?=(?:[a-f0-9]{16}|[a-f0-9]{32})$)/, "");
+    // SMART readings come without hex padding, as the server's comparison allows.
+    return /^[a-f0-9]+$/.test(lun) ? lun.replace(/^0+(?=.)/, "") : lun;
   }
 
   function diskIds(disk, offline = false) {
