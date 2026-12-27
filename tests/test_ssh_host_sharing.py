@@ -242,6 +242,7 @@ class TrustFileChoiceTests(unittest.TestCase):
                 self.assertEqual("nas.example.test: Save this system first" in str(answer.get("failures")), bool(dialled))
 
 
+@unittest.skipIf(fcntl is None, "Admin needs fcntl")
 class SavedPasswordDiscoveryTests(unittest.TestCase):
     """Node discovery uses the saved SSH password only for the hosts of the saved system."""
 
