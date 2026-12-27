@@ -5723,8 +5723,8 @@ class InventoryService(
         def _cleanup(completed: asyncio.Task[None], *, key: SmartCacheKey = cache_key) -> None:
             if self._smart_refresh_tasks.get(key) is completed:
                 self._smart_refresh_tasks.pop(key, None)
-                if cached is not None and self._smart_cache.get(key) is cached:
-                    cached.refresh_pending = False
+                if (current := self._smart_cache.get(key)) is not None:
+                    current.refresh_pending = False
             self._log_failed_smart_bays()
             if completed.cancelled():
                 return
