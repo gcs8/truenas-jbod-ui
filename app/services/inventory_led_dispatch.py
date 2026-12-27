@@ -8,6 +8,9 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 
+from app.models.domain import InventorySnapshot, SlotView
+from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
+from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
 from app.services.truenas_ws import TrueNASAPIError, bounded_remote_reason
 
@@ -142,3 +145,99 @@ class InventoryLedDispatchMixin:
 
         reason = bounded_remote_reason(exc.reason)
         return f"{str(exc).rstrip('.')}: {reason}" if reason else str(exc)
+
+    # Which light belongs to which bay.
+
+    def _remember_led_snapshot(
+        self,
+        cache_key: str,
+        snapshot: InventorySnapshot,
+        *,
+        request_sequence: int | None = None,
+    ) -> None:
+        # An incomplete read can come back with another shelf than the requested
+        # one. Its lights belong to that shelf only.
+        scope_keys = {snapshot.selected_enclosure_id or cache_key}
+        for scope_key in scope_keys:
+            if request_sequence is not None:
+                if (
+                    request_sequence < self._led_targets_retired_at_sequence
+                    and scope_key not in (self._canonical_enclosure_options or {})
+                ):
+                    continue
+                previous_sequence = self._led_slot_target_sequences.get(scope_key, -1)
+                if previous_sequence > request_sequence:
+                    continue
+                self._led_slot_target_sequences[scope_key] = request_sequence
+            for target_key in tuple(self._led_slot_targets):
+                if target_key[0] == scope_key:
+                    self._led_slot_targets.pop(target_key, None)
+            for slot_view in snapshot.slots:
+                self._led_slot_targets[(scope_key, slot_view.slot)] = slot_view.model_copy(deep=True)
+
+    def _forget_led_targets(self, enclosure_ids: set[str], *, request_sequence: int) -> None:
+        """Drop remembered locate targets on retired enclosures.
+
+        A retired shelf's old /dev/sesN can be reassigned to another shelf, so
+        a stale tab must not keep sending locate commands through it. Raising
+        the retirement watermark blocks an older in-flight build from
+        remembering those targets again, without keeping a record per id.
+        """
+        if not enclosure_ids:
+            return
+        for target_key, target in tuple(self._led_slot_targets.items()):
+            if target_key[0] in enclosure_ids or target.enclosure_id in enclosure_ids:
+                self._led_slot_targets.pop(target_key, None)
+        for enclosure_id in enclosure_ids:
+            self._led_slot_target_sequences.pop(enclosure_id, None)
+        self._led_targets_retired_at_sequence = max(self._led_targets_retired_at_sequence, request_sequence)
+
+    def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
+        request_scope = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        remembered = self._led_slot_targets.get((request_scope, slot))
+        if remembered is not None:
+            return remembered
+        snapshot = (
+            self._cache.get(selected_enclosure_id)
+            if selected_enclosure_id is not None
+            else self.peek_cached_snapshot(exact=True)
+        )
+        if snapshot is not None and (
+            selected_enclosure_id is None
+            or snapshot.selected_enclosure_id == selected_enclosure_id
+        ):
+            self._remember_led_snapshot(request_scope, snapshot)
+            request_scope = snapshot.selected_enclosure_id or request_scope
+        return self._led_slot_targets.get((request_scope, slot))
+
+    @staticmethod
+    def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
+        """Whether a remembered locate target must be refreshed before a press.
+
+        SES targets are checked inside the locate session against the shelf
+        their device reported, so they need a recorded shelf ID. The TrueNAS
+        API addresses the bay by enclosure ID and slot, and a UniFi NVR's bays
+        are fixed in its one chassis; neither can reach another drive. A
+        controller rescan can renumber a Supermicro BMC's drives, so the press
+        looks the bay up in the BMC's current list. Only a drive without a bay
+        number there needs a reread (#926).
+        """
+        backend = slot_view.led_backend
+        if backend == "supermicro_bmc":
+            return not isinstance(slot_view.raw_status.get("bmc_slot_number"), int)
+        if backend == "unifi_fault":
+            return False
+        if backend == "api":
+            # Its SSH fallback runs the SES path, so that target must be checkable.
+            if not (slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None):
+                return False
+        elif backend not in {"ssh", "scale_sg_ses", "quantastor_sg_ses"}:
+            return False
+        targets = [target for target in (slot_view.ssh_ses_targets or []) if isinstance(target, dict)]
+        if not targets:
+            return True
+        return any(not normalize_text(target.get("enclosure_id")) for target in targets)
+
+    def _forget_led_target(self, slot: int, selected_enclosure_id: str | None) -> None:
+        request_scope = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        self._led_slot_targets.pop((request_scope, slot), None)
