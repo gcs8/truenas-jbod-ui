@@ -201,6 +201,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       handlers.set(type, handler);
     },
   };
+  const timers = [];
   const sandbox = vm.createContext({
     AbortSignal, URLSearchParams, URL, TextEncoder, console, Date, Math, Number, String, Array, Object, Set, Map, WeakMap, JSON, Boolean, Error, Promise,
     encodeURIComponent,
@@ -226,7 +227,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     window: {
       location: { search: "", pathname: new URL(baseURI).pathname, href: baseURI, origin: new URL(baseURI).origin },
       history: { replaceState(_state, _title, url) { replaceStateLog.push(url); } },
-      setTimeout() {}, clearTimeout() {},
+      setTimeout(callback, delay) { timers.push({ callback, delay }); }, clearTimeout() {},
       requestAnimationFrame(callback) { callback(); },
       scrollX: 0,
       scrollY: 0,
@@ -239,7 +240,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     document,
   });
   const source = FABRIC_SOURCE
-    .replace("function render() {", "function render() { __counters.renders += 1;")
+    .replace("function render(healthOnly) {", "function render(healthOnly) { __counters.renders += 1;")
     .replace(/\}\)\(\);\s*$/, `
     window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
@@ -247,7 +248,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
   return {
     ...sandbox.window.__fabricTest,
     fabric, elements, handlers, focusLog, fetchLog, replaceStateLog, counters, document,
-    HTMLInputElement, HTMLFormElement, HTMLDetailsElement, Element, requests,
+    HTMLInputElement, HTMLFormElement, HTMLDetailsElement, Element, requests, timers,
     resolvePending() {
       pending.splice(0).forEach((resolve) => resolve());
       return new Promise((resolve) => setTimeout(resolve, 5));
@@ -811,6 +812,27 @@ test("a newer failure survives refresh, timeout, partial readings and path renum
   disk.serial = "SANITIZED-REPLACEMENT";
   page.render();
   assert.deepEqual(hero(), ["unknown", "Health not reported"]);
+});
+
+test("an expiring SMART pass repaints through render, so focus and scroll are kept, and reads nothing", async () => {
+  const page = loadFabricPage({ controlled: true });
+  const disk = page.state.snapshot.slots[0];
+  Object.assign(disk, { state: "unknown", health: null });
+  Object.assign(page.state, { mode: "disk", selectedTraceId: "bay:0" });
+  page.render();
+  page.requests.at(-1).resolve({ serial: disk.serial, available: true, smart_health_status: "PASSED",
+    health_read_at: Date.now() - 1000, health_age_ms: 3600000 - 60000 });
+  await drainFabricTasks();
+  const expiry = page.timers.filter(({ delay }) => delay > 50000 && delay <= 60001).at(-1);
+  assert.ok(expiry, "the pass schedules its own end");
+  const [entry] = Object.values(page.state.smartSummaries);
+  entry.health_age_ms = 3600001;
+  for (const key of Object.keys(page.state.smartSummaryTimes)) page.state.smartSummaryTimes[key] = 0;
+  const { renders } = page.counters, reads = page.requests.length;
+  expiry.callback();
+  assert.equal(page.counters.renders, renders + 1);
+  assert.equal(page.requests.length, reads, "no SMART read, although one would be due");
+  assert.match(diskPanels(page).join(""), /fabric-selected-bay-hero status-unknown/);
 });
 
 function diskPage(bay, options = {}) {

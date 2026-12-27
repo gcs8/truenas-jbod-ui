@@ -3613,7 +3613,7 @@
     const bayState = smartSummary?.view?.state || slot?.non_identify_state || slot?.state;
     if (!state.offline && smartSummary?.view?.expires) {
       window.clearTimeout(state.expiry);
-      state.expiry = window.setTimeout(() => { if (!state.aliasEditObjectId) renderMap(); }, smartSummary.view.expires + 1);
+      state.expiry = window.setTimeout(() => { if (!state.aliasEditObjectId) render(true); }, smartSummary.view.expires + 1);
     }
     const stateName = ["fault", "unknown"].includes(bayState) ? bayState
       : slot?.health || bayState || pathStates[0]?.state || trace.status || "unknown";
@@ -4573,7 +4573,7 @@
     window.SasFabricTopology.attach(elements.mapPanel, elements.topologySearch, elements.topologySearchStatus, { clearSelection: clearFabricSelection, requestRender: render });
   }
 
-  function render() {
+  function render(healthOnly) { // true: repaint only, never read SMART
     const focusMemory = rememberFocus();
     const scrollMemory = [rememberScroll(elements.mapPanel), rememberScroll(elements.inspectorBody)];
     const regionScrollMemory = [
@@ -4591,7 +4591,7 @@
     renderFabricReadUiAuth();
     if (state.mode === "topology" && state.fabric && state.fabric.available !== false) attachTopology();
     renderMap(pageScroll);
-    ensureSelectedSmartSummary();
+    if (healthOnly !== true) ensureSelectedSmartSummary();
     syncLocation();
     scrollMemory.forEach(restoreScroll);
     regionScrollMemory.forEach(restoreRegionScroll);
@@ -4964,7 +4964,7 @@
   });
 
   if (typeof window.addEventListener === "function") {
-    const recheck = () => { if (state.expiry && !document.hidden && !state.aliasEditObjectId) renderMap(); };
+    const recheck = () => { if (state.expiry && !document.hidden && !state.aliasEditObjectId) render(true); };
     window.addEventListener("focus", recheck);
     document.addEventListener?.("visibilitychange", recheck);
     window.addEventListener("pagehide", () => {

@@ -7425,7 +7425,7 @@
   }
 
   // A suspended laptop may resume with its monotonic timer still paused.
-  const recheckHealth = () => { if (state.healthTimer && !document.hidden) { paintSmartBays(); renderSummary(); } };
+  const recheckHealth = () => { if (state.healthTimer && !document.hidden) repaintAgedHealth(); };
   window.addEventListener("focus", recheckHealth);
   document.addEventListener("visibilitychange", recheckHealth);
 
@@ -7456,7 +7456,14 @@
       if (state.search) tile.classList.toggle("filtered-out", !gridTileMatchesFilter(tile));
     });
     window.clearTimeout(state.healthTimer);
-    if (!state.snapshotMode && Number.isFinite(expiry)) state.healthTimer = window.setTimeout(() => { paintSmartBays(); renderSummary(); }, expiry + 1);
+    if (!state.snapshotMode && Number.isFinite(expiry)) state.healthTimer = window.setTimeout(repaintAgedHealth, expiry + 1);
+  }
+
+  // The Attention Score counts an unknown health, so it ages with the reading.
+  function repaintAgedHealth() {
+    paintSmartBays();
+    renderSummary();
+    if (state.heatmap.enabled) refreshHeatmapTileOverlays();
   }
 
   function renderGrid() {

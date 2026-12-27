@@ -326,15 +326,17 @@ test("two SMART-only disks keep dated health on the grid and saved view without 
   const snapshot = { slots, selected_system_id: "sys", selected_enclosure_id: "front" };
   const state = { snapshot, smartSummaries: {}, smartSummaryGeneration: 1, selectedSlot: null };
   const tiles = slots.map(({ slot }) => ({ dataset: { slot }, classList: { toggle(key, active) { this[key] = active; } } }));
-  let saved = null;
+  let saved = null, aged = null, overlays = 0;
+  state.heatmap = { enabled: false };
   const at = Date.now() - 10000;
-  const f = loadFunctions([...SMART_PREFETCH_FUNCTIONS, "pruneSmartSummaryCache", "paintSmartBays", "getStorageViewSmartCacheKey",
+  const f = loadFunctions([...SMART_PREFETCH_FUNCTIONS, "pruneSmartSummaryCache", "paintSmartBays", "repaintAgedHealth", "getStorageViewSmartCacheKey",
     "getStorageViewSmartSummaryEntry", "passesFilter", "heatmapSlotState"], {
     state, AppSmartFormatters: tools, ...tools, SMART_SUMMARY_CACHE_TTL_MS: 300000, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000,
     getSelectedStorageViewRuntime: () => saved, storageViewRuntimeSlotByIndex: (view, index) => view.slots[index],
     getLiveBackedStorageViewSlot: () => null, getSlotById: i => slots[i], getPreloadedSmartSummariesForEnclosureId: () => ({}),
     currentLiveEnclosureId: () => "front", currentHistoryReferenceTimestampMs: Date.now, formatTimestamp: String,
-    grid: { querySelectorAll: () => tiles }, window: { clearTimeout() {}, setTimeout() {}, requestAnimationFrame() {} }, bayName() {},
+    grid: { querySelectorAll: () => tiles }, window: { clearTimeout() {}, setTimeout(callback) { aged = callback; }, requestAnimationFrame() {} }, bayName() {},
+    renderSummary() {}, refreshHeatmapTileOverlays() { overlays += 1; },
   });
   const answer = (i, t, word) => ({ available: true, serial: slots[i].serial, smart_health_status: word,
     health_read_at: at + t, health_age_ms: 0 });
@@ -374,6 +376,11 @@ test("two SMART-only disks keep dated health on the grid and saved view without 
   settle(0, answer(0, 5, "FAILED"));
   settle(1, answer(1, 5, "PASSED"));
   assert.deepEqual(badges(), ["SMART failed", "SMART passed"]);
+  aged();
+  assert.equal(overlays, 0, "no heat map, nothing to refresh");
+  state.heatmap.enabled = true;
+  aged();
+  assert.equal(overlays, 1, "the Attention Score follows an expired pass");
 });
 
 function flushMicrotasks() {
