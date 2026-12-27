@@ -230,21 +230,24 @@ class CheckMatchesSetupTests(PretendHost):
                 self.assertFalse(check["ok"])
                 self.assertIn(path, check["detail"])
 
-    def test_a_link_that_appears_while_a_home_is_made_is_not_followed(self):
-        self.build(account=True, faults="missing")
-        elsewhere = self.root / "elsewhere"
-        elsewhere.mkdir()
-        passwd = self.root / "etc/passwd"
-        passwd.write_text(passwd.read_text().replace(str(self.home), str(self.root / "home/new/jbodmap")))
-        (self.root / "bin/mkdir").write_text(
-            '#!/bin/sh\n/usr/bin/mkdir "$@" || exit\ncase $* in\n'
-            '  */new) ln -s "$ROOT/elsewhere" "${2:-$1}/jbodmap" ;;\n'
-            '  */jbodmap/.ssh) touch "$ROOT/elsewhere/.ssh/theirs" ;;\nesac\n')
-        (self.root / "bin/mkdir").chmod(0o755)
-        self.assertTrue(self.service.preflight(self.request())["ok"])
-        with self.assertRaises(ValueError):
-            self.service.bootstrap_service_account(self.request())
-        self.assertEqual(list(elsewhere.iterdir()), [])
+    def test_nothing_that_appears_while_a_home_is_made_is_used(self):
+        for planted in ('ln -s "$ROOT/elsewhere"', '/usr/bin/mkdir'):
+            with self.subTest(planted):
+                self.build(account=True, faults="missing")
+                elsewhere = self.root / "elsewhere"
+                elsewhere.mkdir()
+                passwd = self.root / "etc/passwd"
+                passwd.write_text(passwd.read_text().replace(str(self.home), str(self.root / "home/new/jbodmap")))
+                (self.root / "bin/mkdir").write_text(
+                    '#!/bin/sh\n/usr/bin/mkdir "$@" || exit\nfor path; do :; done\ncase $path in\n'
+                    f'  */new) {planted} "$path/jbodmap" ;;\n'
+                    '  */jbodmap/.ssh) touch "$path/theirs" ;;\nesac\n')
+                (self.root / "bin/mkdir").chmod(0o755)
+                self.assertTrue(self.service.preflight(self.request())["ok"])
+                with self.assertRaises(ValueError):
+                    self.service.bootstrap_service_account(self.request())
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                self.assertEqual(list((self.root / "home/new/jbodmap").iterdir()), [])
 
     def test_reuse_keys_and_create_a_missing_home(self):
         other = "ssh-ed25519 OtherSynthetic\n"

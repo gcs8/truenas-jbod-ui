@@ -159,11 +159,10 @@ make_dirs() {
     [ ! -d "$1" ] || return 0
     case ${1%/*} in ''|"$1") ;; *) make_dirs "${1%/*}" || return 1 ;; esac
     # Without -p, success proves that the folder is this run's own.
-    if mkdir "$1"; then
-        made_dirs=$(printf '%s\n%s' "$1" "$made_dirs")
-        # Also takes away what an access list of the folder above gives others.
-        [ -z "${home_mode:-}" ] || chmod "$home_mode" "$1"
-    else [ -d "$1" ] && [ ! -L "$1" ]; fi
+    # For a home, the mode is set as the folder is made: an access list of the folder above then never
+    # lets anybody else in, and a folder or link that somebody else made there is not used.
+    if mkdir ${home_mode:+-m "$home_mode"} "$1"; then made_dirs=$(printf '%s\n%s' "$1" "$made_dirs")
+    else [ -z "${home_mode:-}" ] && [ -d "$1" ] && [ ! -L "$1" ]; fi
 }
 passwd_entry() { awk -F: -v user="$svc_user" '$1 == user' /etc/passwd; }
 list_home() {
