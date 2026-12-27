@@ -783,6 +783,10 @@ test("a newer failure survives refresh, timeout, partial readings and path renum
   assert.deepEqual(hero(), ["healthy", "SMART passed"]);
   page.render();
   assert.equal(page.requests.filter(r => r.url.includes("/smart")).length, 1);
+  next().reject(new Error("SMART data collection over SSH failed."));
+  await drainFabricTasks();
+  assert.deepEqual(hero(), ["healthy", "SMART passed"]);
+  assert.ok(diskPanels(page).join("").includes("Latest SMART read: SMART data collection over SSH failed."));
   next().resolve(reading("FAILED", 2));
   await drainFabricTasks();
   Object.assign(disk, { health: "ONLINE", state: "healthy", device_name: "nvme2n1", gptid: "/dev/nvme2n1" });

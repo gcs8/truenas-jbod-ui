@@ -1657,6 +1657,7 @@
       <div class="fabric-identity-card fabric-smart-card">
         <div>
           ${health ? `<span><em>Health</em>${escapeHtml(health)}</span>` : ""}
+          ${summary.keptNote ? `<span>${escapeHtml(summary.keptNote)}</span>` : ""}
           ${temperature ? `<span><em>Temp</em>${escapeHtml(temperature)}</span>` : ""}
           ${formatSmartPowerOnFact(summary) ? `<span><em>Power on</em>${escapeHtml(formatSmartPowerOnFact(summary))}</span>` : ""}
           ${lastTest ? `<span><em>Last test</em>${escapeHtml(lastTest)}</span>` : ""}
@@ -4963,6 +4964,9 @@
   });
 
   if (typeof window.addEventListener === "function") {
+    const recheck = () => { if (state.expiry && !document.hidden && !state.aliasEditObjectId) renderMap(); };
+    window.addEventListener("focus", recheck);
+    document.addEventListener?.("visibilitychange", recheck);
     window.addEventListener("pagehide", () => {
       state.pageHidden = true;
       cancelStaleRefetch();

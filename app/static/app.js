@@ -7420,6 +7420,11 @@
     detailStatePill.className = `state-pill state-${tone === "matched" ? "healthy" : tone}`;
   }
 
+  // A suspended laptop may resume with its monotonic timer still paused.
+  const recheckHealth = () => { if (state.healthTimer && !document.hidden) { paintSmartBays(); renderSummary(); } };
+  window.addEventListener("focus", recheckHealth);
+  document.addEventListener("visibilitychange", recheckHealth);
+
   // Repaint only health, never initiate a read or write back to the inventory.
   function paintSmartBays() {
     const view = getSelectedStorageViewRuntime();
@@ -8978,7 +8983,7 @@
   }
 
   function buildSmartNoteText(slotLike, smartEntry) {
-    const smartMessage = smartEntry?.data?.message;
+    const smartMessage = smartEntry?.data?.keptNote || smartEntry?.data?.message;
     const ledControlNote = (
       !slotLike?.led_supported
       && String(slotLike?.led_reason || "").trim()

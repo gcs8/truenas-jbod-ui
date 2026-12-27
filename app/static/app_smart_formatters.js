@@ -601,12 +601,22 @@
   }
 
   // The request key may contain a path. A colour needs a shared disk ID, with no contradiction.
+  function canonicalLun(value, offline) {
+    if (typeof value !== "string" || /[^\x00-\x7f]/.test(value)) return "";
+    let lun = value.trim().toLowerCase().replace(/^(?:scsi-)?(?:wwn-)?(?:naa\.)?/, "");
+    if (offline && lun.includes("...")) return lun;
+    if (/^(?:none|null|na|n\/a|n\.a\.|unknown|unavailable|empty|default|unset|invalid|(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32})))$/.test(lun)) return "";
+    if (lun.startsWith("0x")) lun = /^0x[0-9a-f]{1,255}$/.test(lun) ? lun.slice(2) : "";
+    if (!/^[a-z0-9_+.-]{1,255}$/.test(lun)) return "";
+    return lun.replace(/^3(?=(?:[a-f0-9]{16}|[a-f0-9]{32})$)/, "");
+  }
+
   function diskIds(disk, offline = false) {
     const clean = (x) => String(x ?? "").trim().toLowerCase();
     const usable = (x) => /^(?:unknown|none|n\/a|[0_]+|01234567(?:89abcdef)|123456789012|to be filled by o\.e\.m\.|(?:sd|hd|vd|xvd)[a-z]+\d*|(?:a?da|nvd|sg|dm-)\d+|nvme\d+(?:n\d+)?|mpx\..*|\/.*)$/.test(x) ? "" : x;
     const id = clean(disk?.gptid);
     const persistent = /^(?:wwn-|naa\.|eui\.|nvme-eui\.|scsi-3)?(?:0x)?[a-f\d]{16,32}$|^(?:gptid\/)?[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$|^diskid\/disk-.+/.test(id);
-    return [usable(clean(disk?.serial)), usable(clean(disk?.logical_unit_id).replace(/^0x0*/, "")),
+    return [usable(clean(disk?.serial)), usable(canonicalLun(disk?.logical_unit_id, offline)),
       persistent || (offline && id.includes("...")) ? usable(id) : ""];
   }
 
@@ -622,15 +632,20 @@
 
   const tick = () => globalThis.performance?.now() ?? Date.now();
   const remaining = (data, capture) => 3600000 - (capture != null ? Date.parse(capture) - data.health_read_at
-    : data.health_age_ms + (data.received == null ? 0 : tick() - data.received));
+    : data.health_age_ms + (data.received == null ? 0 : Math.max(0, tick() - data.received, Date.now() - data.receivedWall)));
+
+  // Only follow-ups use these two lanes. Interactive requests never wait here.
+  const pickups = [Promise.resolve(), Promise.resolve()];
 
   // Only the server knows the age. Pick up the already running refresh once per response.
   async function collectSmart(payload, pickup) {
     const rows = Array.isArray(payload?.summaries) ? payload.summaries.map(item => item.summary) : [payload];
     if (!rows.some(d => d?.refresh_pending === true)) return payload;
     const received = tick(), polledAt = Date.now();
-    const fresh = pickup().catch(() => null);
-    if (!payload.summaries) return { ...(mergeSmartReading({ ...payload, received }, await fresh) || payload), polledAt };
+    if (globalThis.document?.hidden) return payload;
+    const fresh = pickups.shift().then(() => globalThis.document?.hidden ? null : pickup()).catch(() => null);
+    pickups.push(fresh.then(() => undefined));
+    if (!payload.summaries) return { ...(mergeSmartReading({ ...payload, received, receivedWall: polledAt }, await fresh) || payload), polledAt };
     const answers = fresh.then(batch => new Map((batch?.summaries || []).map(item => [item.slot, item.summary])));
     for (const { slot, summary } of payload.summaries) summary.pickup = answers.then(map => map.get(slot));
     return payload;
@@ -644,14 +659,18 @@
   }
 
   function mergeSmartReading(previous, next) {
-    if (next?.health_read_at && next.received == null) next = { ...next, received: tick() };
+    if (next?.health_read_at && next.received == null) next = { ...next, received: tick(), receivedWall: Date.now() };
     const old = previous?.retainedHealth || result(previous), incoming = next?.retainedHealth || result(next);
     if (!old || !smartDiskId(previous) || (next?.health_read_at && !sameDisk(previous, next))) return next;
     if (incoming && (next.health_read_at > previous.health_read_at
         || (next.health_read_at === previous.health_read_at && incoming === "failed"))
         && (incoming === "failed" || remaining(next) > 0)) return next;
     const fields = next?.available && next.health_read_at >= previous.health_read_at ? next : previous;
-    return { ...fields, smart_health_status: previous.smart_health_status, smart_health_words: previous.smart_health_words,
+    const reason = !incoming && next && (next.message || (next.unread_fields?.includes("smart_health_status")
+      ? "Health not read" : next.smart_health_status || "Health not reported"));
+    const keptNote = reason ? `Latest SMART read: ${reason}` : previous.keptNote;
+    return { ...fields, keptNote, receivedWall: previous.receivedWall,
+      smart_health_status: previous.smart_health_status, smart_health_words: previous.smart_health_words,
       health_read_at: previous.health_read_at, health_age_ms: previous.health_age_ms, received: previous.received,
       retainedHealth: old, unread_fields: fields.unread_fields?.filter((field) => field !== "smart_health_status") };
   }

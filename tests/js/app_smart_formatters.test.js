@@ -105,6 +105,33 @@ test("a stale batch gets one pickup; desktop clock skew affects neither order no
   }
 });
 
+test("sleep counts toward pass age even when the monotonic clock pauses", () => {
+  let wall = 100000, mono = 0;
+  const page = vm.createContext({ performance: { now: () => mono }, Date: class extends Date { static now() { return wall; } } });
+  vm.runInContext(fs.readFileSync(MODULE_PATH, "utf8"), page);
+  const { diskHealthView, mergeSmartReading } = page.AppSmartFormatters;
+  const pass = mergeSmartReading(null, { available: true, serial: "SANITIZED-A", health_read_at: 1, health_age_ms: 0, smart_health_status: "PASSED" });
+  const disk = { serial: pass.serial, state: "unknown" };
+  assert.equal(diskHealthView(disk, pass).state, "healthy");
+  wall += 90 * 60000;
+  assert.equal(diskHealthView(disk, mergeSmartReading(pass, { available: false })).label, "Last SMART passed");
+  wall = 0;
+  mono = 3600000;
+  assert.equal(diskHealthView(disk, pass).state, "unknown");
+});
+
+test("LUN spelling does not hide FAILED or join a different LUN", () => {
+  const { diskHealthView, smartDiskId } = require(MODULE_PATH);
+  const lun = "5000c500" + "00008100";
+  const disk = { state: "healthy", serial: "SANITIZED-A", logical_unit_id: "3" + lun };
+  for (const prefix of ["0x", "naa.", "wwn-0x", "scsi-3"]) {
+    const failed = { ...disk, available: true, logical_unit_id: prefix + lun, health_read_at: 1, smart_health_status: "FAILED" };
+    assert.equal(smartDiskId(disk), smartDiskId(failed));
+    assert.equal(diskHealthView(disk, failed).state, "fault");
+    assert.equal(diskHealthView({ ...disk, logical_unit_id: lun + "1" }, failed).state, "healthy");
+  }
+});
+
 function entry(data, unread = []) {
   return { loading: false, data: { available: true, message: null, ...data, unread_fields: unread } };
 }
