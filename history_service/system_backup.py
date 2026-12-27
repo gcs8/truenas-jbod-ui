@@ -25,7 +25,7 @@ import zlib
 from collections.abc import Collection, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
@@ -36,7 +36,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar, store_backup, work_folders
+from history_service import backup_7z, backup_capacity, backup_keys, backup_known_hosts, backup_tar, store_backup, work_folders
 from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
@@ -227,7 +227,7 @@ BACKUP_GROUP_METADATA: dict[str, dict[str, Any]] = {
         "label": "SSH Keys",
         "archive_root": "config/ssh",
         "sensitive": True,
-        "bundle_types": ("backup", "debug"),
+        "bundle_types": ("backup",),
         "default_backup": False,
         "default_debug": False,
         "restore_mode": "directory",
@@ -236,7 +236,7 @@ BACKUP_GROUP_METADATA: dict[str, dict[str, Any]] = {
         "label": "TLS Trust",
         "archive_root": "config/tls",
         "sensitive": True,
-        "bundle_types": ("backup", "debug"),
+        "bundle_types": ("backup",),
         "default_backup": False,
         "default_debug": False,
         "restore_mode": "directory",
@@ -245,7 +245,7 @@ BACKUP_GROUP_METADATA: dict[str, dict[str, Any]] = {
         "label": "Known Hosts",
         "archive_root": backup_known_hosts.DEFAULT_MEMBER,
         "sensitive": True,
-        "bundle_types": ("backup", "debug"),
+        "bundle_types": ("backup",),
         "default_backup": False,
         "default_debug": False,
         "restore_mode": "file",
@@ -424,6 +424,7 @@ class BundleGroup:
     sensitive: bool
     restore_mode: str
     warnings: tuple[str, ...] = ()
+    unreadable: bool = False
 
 
 @dataclass(slots=True)
@@ -474,6 +475,7 @@ class _ImportRestoreDestination:
     group_key: str
     target_path: Path
     expected_kind: Literal["file", "directory"]
+    read_only: bool = False
 
 
 def _known_hosts_sources(
@@ -584,7 +586,6 @@ class _ExportSourceSnapshot:
     member_count: int = 1  # Reserve the manifest before discovering any sources.
     total_bytes: int = 0
     file_backed_full: bool = False
-    pin_warnings: list[str] = field(default_factory=list)
 
     def admit_entry(self) -> None:
         self.member_count += 1
@@ -628,17 +629,17 @@ class _ExportSourceSnapshot:
         entry_admitted: bool = False,
     ) -> Iterator[tuple[int, int] | None]:
         try:
-            if group_key == KNOWN_HOSTS_KEY:
+            if group_key in SENSITIVE_GROUP_KEYS:
+                if group_key == KNOWN_HOSTS_KEY and backup_keys.mounted(source_path):
+                    raise PermissionError
                 descriptor = backup_known_hosts.open_source(source_path)
             else:
                 descriptor = os.open(
                     source_path,
                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                 )
-        except backup_known_hosts.UnsafeSource as exc:
-            self.pin_warnings.append(f"Skipped ssh.known_hosts_path {source_path}: {exc}.")
-            yield None
-            return
+        except backup_known_hosts.UnsafeSource:
+            raise PermissionError from None
         except FileNotFoundError:
             yield None
             return
@@ -1106,13 +1107,13 @@ class _ImportActivationTransaction:
         path.unlink()
         cls._fsync_directory(path.parent)
 
-    def activate_file(self, target_path: Path, member_key: str) -> None:
+    def activate_file(self, target_path: Path, member_key: str, *, private: bool = False) -> None:
         if self._activation_journal is not None:
-            self._activate_journaled_file(target_path, member_key)
+            self._activate_journaled_file(target_path, member_key, private=private)
             return
-        self._activate_file(target_path, member_key, allow_history=False)
+        self._activate_file(target_path, member_key, allow_history=False, private=private)
 
-    def _activate_journaled_file(self, target_path: Path, member_key: str) -> None:
+    def _activate_journaled_file(self, target_path: Path, member_key: str, *, private: bool = False) -> None:
         entry = self._record_target(target_path, expected_kind="file")
         staged_member = self._staged_member(member_key)
         self._ensure_parent_hierarchy(target_path.parent)
@@ -1131,7 +1132,7 @@ class _ImportActivationTransaction:
             staged_member,
             staged_path,
             owner=file_owner,
-            mode=file_mode,
+            mode=backup_keys.restore_mode(file_owner) if private else file_mode,
         )
         self._sibling_artifacts[staged_path] = "file"
         self._fsync_directory(target_path.parent)
@@ -1165,6 +1166,7 @@ class _ImportActivationTransaction:
         member_key: str,
         *,
         allow_history: bool,
+        private: bool = False,
     ) -> None:
         entry = self._record_target(
             target_path,
@@ -1193,7 +1195,7 @@ class _ImportActivationTransaction:
                 staged_path,
                 file_descriptor,
                 owner=file_owner,
-                mode=file_mode,
+                mode=backup_keys.restore_mode(file_owner) if private else file_mode,
             )
             os.close(file_descriptor)
             file_descriptor = -1
@@ -1592,6 +1594,8 @@ class _ImportActivationTransaction:
         self,
         target_dir: Path,
         members: list[tuple[str, Path]],
+        *,
+        private: bool = False,
     ) -> None:
         entry = self._record_target(target_dir, expected_kind="directory")
         existing_directory = target_dir if entry.kind == "directory" else None
@@ -1642,27 +1646,21 @@ class _ImportActivationTransaction:
                         self._existing_mode(existing_parent, directory=True)
                         or self._MISSING_DIRECTORY_MODE
                     )
-                existing_target = (
-                    existing_directory / relative_path
-                    if existing_directory is not None
-                    else None
+                existing_target = existing_directory / relative_path if existing_directory is not None else None
+                target_owner = self._existing_owner(existing_target, directory=False) or self._existing_owner(
+                    staged_target.parent, directory=True,
                 )
-                target_owner = self._existing_owner(existing_target, directory=False)
-                if target_owner is None:
-                    target_owner = self._existing_owner(
-                        staged_target.parent,
-                        directory=True,
-                    )
                 self._copy_file_exclusive(
                     self._staged_member(member_key),
                     staged_target,
                     owner=target_owner,
-                    mode=(
-                        self._existing_mode(existing_target, directory=False)
-                        or self._MISSING_FILE_MODE
+                    mode=backup_keys.restore_mode(target_owner) if private else (
+                        self._existing_mode(existing_target, directory=False) or self._MISSING_FILE_MODE
                     ),
                 )
             self._fsync_tree(staged_dir, files_already_synced=True)
+            if private and backup_keys.occupied(target_dir):
+                raise ValueError("The key folder changed during restore. Check the keys and try again.")
             if previous_dir is not None:
                 entry.journal_staged_path = staged_dir
                 prior = record_optional_restore_tree(target_dir)
@@ -2431,6 +2429,7 @@ class SystemBackupService:
         packaging: ArchivePackaging = "tar.zst",
         included_paths: list[str] | None = None,
         encrypted_outer_envelope: bool,
+        scheduled: bool = False,
         stream_encrypted: bool = False,
     ) -> FileBackupArtifact:
         app_settings = self._load_app_settings()
@@ -2479,6 +2478,9 @@ class SystemBackupService:
                     ),
                 ),
             )
+            for group in bundle_groups:
+                if group.unreadable and not scheduled:
+                    raise ValueError(f"Could not read all of {group.label}. Check file access or clear that selection.")
             if segmented_snapshot is not None:
                 for segment_path in segmented_snapshot.segment_paths:
                     segment_id = segment_path.stem
@@ -2615,6 +2617,7 @@ class SystemBackupService:
             packaging="7z" if uses_file_backed_history and not stream_encrypted else "tar.zst",
             included_paths=included_paths,
             encrypted_outer_envelope=not uses_file_backed_history,
+            scheduled=True,
             stream_encrypted=stream_encrypted,
         )
         if not uses_file_backed_history:
@@ -3155,13 +3158,7 @@ class SystemBackupService:
         selected_groups = self._resolve_selected_groups(included_paths, bundle_type="debug")
         app_settings = self.app_settings if self.app_settings is not None else self._load_app_settings()
         exported_at = datetime.now(timezone.utc)
-        sensitive_selection = [key for key in selected_groups if key in SENSITIVE_GROUP_KEYS]
-        if scrub_secrets and sensitive_selection:
-            labels = ", ".join(BACKUP_GROUP_METADATA[key]["label"] for key in sensitive_selection)
-            raise ValueError(
-                f"Debug bundles cannot include locked secret paths ({labels}) while secret scrubbing is enabled. Deselect them or turn secret scrubbing off."
-            )
-        self._validate_encrypted_scope(selected_groups, encrypt=encrypt)
+
         requested_packaging = self._normalize_packaging(packaging)
         if encrypt and not passphrase:
             raise ValueError(EXPORT_PASSPHRASE_REQUIRED_MESSAGE)
@@ -3529,7 +3526,7 @@ class SystemBackupService:
             segments=self.store.segment_catalog_path.parent if self.store.segment_catalog_path else None,
             groups=groups,
             targets=[
-                destination.target_path for key, destination in destinations.items()
+                destination.target_path for key, destination in destinations.items() if not destination.read_only
                 if (key in groups and key != KNOWN_HOSTS_KEY) or (KNOWN_HOSTS_KEY in groups and key in known_hosts)
                 or (HISTORY_DB_KEY in groups and key == SEGMENTED_CATALOG_STAGING_KEY)
             ],
@@ -3618,6 +3615,15 @@ class SystemBackupService:
                     f"Live restore target {destination.target_path} collides with the history database."
                 )
         self._validate_restore_destination_graph(active_destinations)
+        for key, dest in destinations.items():
+            sensitive = dest.group_key in SENSITIVE_GROUP_KEYS
+            if not sensitive and key not in STRUCTURED_YAML_GROUP_KEYS:
+                continue
+            if dest in active_destinations and (
+                backup_keys.read_only(dest.target_path) or (sensitive and backup_keys.occupied(dest.target_path))
+            ):
+                destinations[key] = replace(dest, read_only=True)
+                active_destinations.remove(dest)
         require_replaceable_targets(
             ((d.target_path, d.expected_kind, BACKUP_GROUP_METADATA.get(d.group_key, BACKUP_GROUP_METADATA[HISTORY_DB_KEY])["label"]) for d in active_destinations),
             folders=(Path(trusted_settings.config_file).parent, self.store.file_path.parent),
@@ -3828,6 +3834,7 @@ class SystemBackupService:
             if self._manifest_group_selected(group_entries.get(key))
             and not self._manifest_group_present(group_entries.get(key))
         ]
+        kept = {d.group_key for d in restore_destinations.values() if d.read_only}
         for restore_group, group_keys in (
             (self._restore_file_group, (
                 CONFIG_FILE_KEY, RUNTIME_OVERRIDES_FILE_KEY, PROFILE_FILE_KEY,
@@ -3836,14 +3843,24 @@ class SystemBackupService:
             (self._restore_directory_group, (SSH_KEYS_KEY, TLS_TRUST_KEY)),
         ):
             for group_key in group_keys:
+                if group_key in kept:
+                    continue
+                if (group_key in SENSITIVE_GROUP_KEYS and self._group_members(manifest, group_key)
+                        and backup_keys.occupied(restore_destinations[group_key].target_path)):
+                    kept.add(group_key)
+                    continue
                 restore_group(
                     group_key, manifest, group_entries, extracted,
                     restore_destinations[group_key].target_path, restored_paths, transaction,
                 )
         if self._manifest_group_selected(group_entries.get(KNOWN_HOSTS_KEY)):
             for entry in self._group_members(manifest, KNOWN_HOSTS_KEY):
-                target = restore_destinations[entry["archive_path"]].target_path
-                transaction.activate_file(target, entry["key"])
+                destination = restore_destinations[entry["archive_path"]]
+                target = destination.target_path
+                if destination.read_only or target.exists():
+                    kept.add(KNOWN_HOSTS_KEY)
+                    continue
+                transaction.activate_file(target, entry["key"], private=True)
                 restored_paths.append(str(target))
 
         history_restored = False
@@ -3906,6 +3923,10 @@ class SystemBackupService:
             "restored_history_database": history_restored,
             "restored_paths": restored_paths,
             "preserved_absent_groups": preserved_absent_groups,
+            "key_notice": backup_keys.notice(
+                imported_settings, [BACKUP_GROUP_METADATA[k]["label"] for k in sorted(kept)],
+                restore_destinations[KNOWN_HOSTS_KEY].target_path.parent.absolute(),
+            ),
             "set_aside_history_files": transaction.damage.kept if transaction.damage else [],
         }
 
@@ -4358,7 +4379,7 @@ class SystemBackupService:
                     with os.fdopen(backup_known_hosts.open_source(path), "rb") as source:
                         admit_entry()
                         total += os.fstat(source.fileno()).st_size
-                except (FileNotFoundError, backup_known_hosts.UnsafeSource):
+                except (FileNotFoundError, PermissionError, backup_known_hosts.UnsafeSource):
                     continue
         for group_key, source_path in file_sources.items():
             if group_key not in selected_groups:
@@ -4382,26 +4403,9 @@ class SystemBackupService:
             if group_key not in selected_groups:
                 continue
             try:
-                root_metadata = source_dir.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISDIR(root_metadata.st_mode):
-                raise ValueError("Backup export source must be a directory without symlinks.")
-            pending = [source_dir]
-            while pending:
-                directory = pending.pop()
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        admit_entry()
-                        if entry.is_symlink():
-                            raise ValueError("Backup export source must not be a symlink.")
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(Path(entry.path))
-                            continue
-                        metadata = entry.stat(follow_symlinks=False)
-                        if not stat.S_ISREG(metadata.st_mode):
-                            raise ValueError("Backup export source must be a regular file.")
-                        total += metadata.st_size
+                total += sum(size for _, size in backup_keys.files(source_dir, admit_entry))
+            except PermissionError:
+                continue  # Collection checks again and records the omitted group.
         return total
 
     def _require_export_free_space(
@@ -4789,22 +4793,19 @@ class SystemBackupService:
                     selected=selected,
                     source_path=str(self.store.file_path),
                 )
-            elif group_key == SSH_KEYS_KEY:
-                group, members = self._collect_directory_group(
-                    group_key,
-                    config_root / "ssh",
-                    selected=selected,
-                    source_snapshot=source_snapshot,
-                )
-            elif group_key == TLS_TRUST_KEY:
-                group, members = self._collect_directory_group(
-                    group_key,
-                    config_root / "tls",
-                    selected=selected,
-                    source_snapshot=source_snapshot,
-                )
-            elif group_key == KNOWN_HOSTS_KEY:
-                group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
+            elif group_key in SENSITIVE_GROUP_KEYS:
+                try:
+                    if group_key == KNOWN_HOSTS_KEY:
+                        group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
+                    else:
+                        group, members = self._collect_directory_group(
+                            group_key, config_root / ("ssh" if group_key == SSH_KEYS_KEY else "tls"),
+                            selected=selected, source_snapshot=source_snapshot,
+                        )
+                except PermissionError:
+                    group = BundleGroup(group_key, metadata["label"], metadata["archive_root"], None,
+                                        True, False, True, metadata["restore_mode"], unreadable=True)
+                    members = []
             else:
                 continue
             bundle_groups.append(group)
@@ -4824,7 +4825,6 @@ class SystemBackupService:
         exported_at: datetime,
         source_snapshot: _ExportSourceSnapshot,
     ) -> tuple[list[BundleGroup], list[BundleMember]]:
-        config_root = Path(app_settings.config_file).parent
         bundle_groups: list[BundleGroup] = []
         bundle_members: list[BundleMember] = []
 
@@ -4936,22 +4936,6 @@ class SystemBackupService:
                     selected=selected,
                     source_path=str(self.store.file_path),
                 )
-            elif group_key == SSH_KEYS_KEY:
-                group, members = self._collect_directory_group(
-                    group_key,
-                    config_root / "ssh",
-                    selected=selected,
-                    source_snapshot=source_snapshot,
-                )
-            elif group_key == TLS_TRUST_KEY:
-                group, members = self._collect_directory_group(
-                    group_key,
-                    config_root / "tls",
-                    selected=selected,
-                    source_snapshot=source_snapshot,
-                )
-            elif group_key == KNOWN_HOSTS_KEY:
-                group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
             elif group_key == DEBUG_STATE_KEY:
                 content_bytes = (
                     self._build_debug_state_bytes(
@@ -5009,7 +4993,7 @@ class SystemBackupService:
                         source_path=str(path), present=True, content=None, file_path=snapshot,
                     ))
             group.present = bool(members)
-            group.warnings = (*warnings, *source_snapshot.pin_warnings)
+            group.warnings = tuple(warnings)
         return group, members
 
     def _collect_file_group(
@@ -5178,39 +5162,16 @@ class SystemBackupService:
             )
 
         members: list[BundleMember] = []
-        pending = [source_dir] if source_dir.exists() else []
-        while pending:
-            directory = pending.pop()
-            if directory.is_symlink() or not directory.is_dir():
-                raise ValueError("Backup export source must be a directory without symlinks.")
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    # Charge every entry, including directories, before retaining it.
-                    source_snapshot.admit_entry()
-                    file_path = Path(entry.path)
-                    if entry.is_symlink():
-                        raise ValueError("Backup export source must not be a symlink.")
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(file_path)
-                        continue
-                    relative_path = file_path.relative_to(source_dir).as_posix()
-                    archive_path = f"{metadata['archive_root']}/{relative_path}"
-                    snapshot_path = source_snapshot.copy(
-                        file_path, group_key, archive_path, entry_admitted=True,
-                    )
-                    if snapshot_path is None:
-                        raise ValueError("Backup export source changed during snapshot.")
-                    members.append(
-                        BundleMember(
-                            key=f"{group_key}:{relative_path}",
-                            group_key=group_key,
-                            archive_path=archive_path,
-                            source_path=str(file_path),
-                            present=True,
-                            content=None,
-                            file_path=snapshot_path,
-                        )
-                    )
+        for file_path, _ in backup_keys.files(source_dir, source_snapshot.admit_entry):
+            relative_path = file_path.relative_to(source_dir).as_posix()
+            archive_path = f"{metadata['archive_root']}/{relative_path}"
+            snapshot_path = source_snapshot.copy(file_path, group_key, archive_path, entry_admitted=True)
+            if snapshot_path is None:
+                raise ValueError("Backup export source changed during snapshot.")
+            members.append(BundleMember(
+                key=f"{group_key}:{relative_path}", group_key=group_key, archive_path=archive_path,
+                source_path=str(file_path), present=True, content=None, file_path=snapshot_path,
+            ))
         members.sort(key=lambda member: member.archive_path)
 
         return (
@@ -5274,6 +5235,8 @@ class SystemBackupService:
             ),
         }
         warnings = [warning for group in bundle_groups for warning in group.warnings]
+        if unreadable := [group.key for group in bundle_groups if group.unreadable]:
+            manifest["unreadable"] = unreadable
         if warnings:
             manifest["warnings"] = warnings
         if extra_fields:
@@ -6912,7 +6875,7 @@ class SystemBackupService:
             restore_targets.append((member_key, target_path))
             transaction_members.append((member_key, relative_path))
 
-        transaction.activate_directory(target_dir, transaction_members)
+        transaction.activate_directory(target_dir, transaction_members, private=True)
         restored_paths.extend(str(target_path) for _member_key, target_path in restore_targets)
 
     @staticmethod

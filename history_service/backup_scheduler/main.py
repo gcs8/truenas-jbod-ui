@@ -87,6 +87,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
     from history_service.store import HistoryStore
     from history_service.system_backup import (
         DEFAULT_BACKUP_GROUP_KEYS,
+        SENSITIVE_GROUP_KEYS,
         HISTORY_DB_KEY,
         SystemBackupService,
     )
@@ -144,7 +145,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
         ),
         app_gid=_app_gid(),
         config_groups=config_group_keys(DEFAULT_BACKUP_GROUP_KEYS, HISTORY_DB_KEY),
-        full_groups=list(DEFAULT_BACKUP_GROUP_KEYS),
+        full_groups=list(DEFAULT_BACKUP_GROUP_KEYS) + (sorted(SENSITIVE_GROUP_KEYS) if policy.full.include_keys else []),
         snapshot_config=lambda: snapshot_config_files(
             hashed,
             read_json_state=read_json_state,

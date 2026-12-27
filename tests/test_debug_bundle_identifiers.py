@@ -533,7 +533,7 @@ class DebugBundleIdentifierTests(unittest.TestCase):
         # A new source needs its models in MODELS and its file in plant_everywhere.
         self.assertEqual({key for key, group in BACKUP_GROUP_METADATA.items() if "debug" in group["bundle_types"]}, {
             "config_file", "runtime_overrides_file", "profile_file", "mapping_file", "sas_fabric_alias_file",
-            "slot_detail_file", "history_db", "ssh_keys", "tls_trust", "known_hosts", "debug_state", "debug_readme"})
+            "slot_detail_file", "history_db", "debug_state", "debug_readme"})
 
     def test_search_by_value(self) -> None:
         scrubber = DebugScrubber()
@@ -671,14 +671,12 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     for number, name in enumerate(("SYNSER9001AB.txt", "synser9001ab.txt", "id_lab"))}
         for name, content in contents.items():
             (keys / name).write_bytes(content)
-        root = self.export("7z", included_paths=["slot_detail_file", "profile_file", "history_db", "ssh_keys"])
+        root = self.export("7z", included_paths=["slot_detail_file", "profile_file", "history_db"])
         files = [path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()]
         manifest = json.loads((root / "manifest.json").read_text())
         self.assertEqual(sorted(files), sorted(["manifest.json", *(row["archive_path"] for row in manifest["files"])]))
-        self.assertLessEqual({"config/profiles.yaml", "history/history.sqlite3", "config/ssh/id_lab"}, set(files))
-        packed = [(root / name).read_bytes() for name in files if name.startswith("config/ssh/")]
-        self.assertEqual(sorted(content[-1:] for content in packed), [b"0", b"1", b"2"])
-        self.assertTrue(all(content.startswith(b"# caf\xe9 serial-") for content in packed))
+        self.assertLessEqual({"config/profiles.yaml", "history/history.sqlite3"}, set(files))
+        self.assertFalse(any(name.startswith("config/ssh/") for name in files))
         self.assertEqual(self.left(root, serials[:1]), {})
 
 
