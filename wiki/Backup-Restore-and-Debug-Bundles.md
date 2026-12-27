@@ -683,6 +683,20 @@ that each hold half of the old one do not replace it.
   notice, not a problem: `/healthz` does not change. If you removed a file on
   purpose, you can ignore it. The older copies and the notice stay until newer
   backups contain that file again.
+- **When backups fall behind, fail, or lose their last usable History copy,**
+  `/healthz`, the Backups page, and the Admin backup-scheduler card report it
+  from one shared rule. An enabled full backup class with no success for more
+  than one missed scheduled run plus a margin derived from its cron plan is
+  shown as late (yellow) with the time since its last success; a new setup
+  before its first run, a switched-off class, a restore pause, a host that
+  caught up after one missed night, and Daylight Saving Time changes do not
+  trigger it. A recorded failure from either the backup scheduler or the
+  one-shot scheduled full job (`SCHEDULED_BACKUP_STATUS_FILE`) degrades health
+  until a later success clears it, while the one-shot job's age is shown as a
+  neutral note without calling it late. If every catalogued full backup known to
+  contain History in enabled locations failed its last check and no verified
+  copy with unknown contents exists, health reports it once until a usable copy
+  exists or passes **Verify**.
 
 Some copies are never deleted:
 
