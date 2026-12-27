@@ -114,27 +114,6 @@ class SmartHealthWordsTests(unittest.TestCase):
         self.assertNotIn("health_age_ms", exported)
         self.assertNotIn("health_age_ms", cached.model_dump(mode="json"))
 
-    def test_admission_carries_health_not_counters_or_a_replacement_identity(self):
-        service = _service("linux")
-        slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True, state=SlotState.unknown,
-                        serial="TEST-A", device_name="sda", gptid="disk-a")
-        key = service._smart_cache_key(slot)
-        def publish(value):
-            self.assertTrue(service._admit_smart_summary_to_saved_row(
-                slot, value, expected_generation=service._smart_cache_generation_token(key), cache_key=key))
-            return service._smart_cache[key]
-        failed = publish(SmartSummaryView(available=True, smart_health_status="FAILED", temperature_c=42))
-        for code in (1, 2, 0):
-            partial = publish(SmartSummaryView(available=True, smartctl_exit_status=code, temperature_c=31,
-                                              smart_health_status="PASSED" if code else None))
-            self.assertEqual((partial.smart_health_status, partial.health_read_at), ("FAILED", failed.health_read_at))
-            self.assertEqual(partial.temperature_c, 31)
-            self.assertNotIn("PASSED", partial.message)
-        recovered = publish(SmartSummaryView(available=True, smart_health_status="PASSED"))
-        self.assertIsNone(recovered.retainedHealth)
-        slot.gptid = "disk-b"
-        self.assertIsNone(publish(SmartSummaryView(available=True, temperature_c=32)).smart_health_status)
-
     def test_pickup_waits_for_the_existing_read_but_never_starts_one(self) -> None:
         from datetime import datetime, timedelta, timezone
         from app.models.domain import InventorySnapshot, SmartBatchResponse
@@ -426,12 +405,6 @@ class HistoryPassTests(unittest.TestCase):
             self.assertEqual(collector.last_smart_failure_unread_disks > 0, collector.degraded_reason() is not None)
             counts.append(collector.last_smart_failure_evidence_disks)
         return counts
-
-    def test_retained_health_cannot_clear_or_start_a_history_failure(self) -> None:
-        with patch.dict(self.READERS, {"display": lambda word: SmartSummaryView(
-            available=True, smart_health_status=word.upper(), retainedHealth=word if word.islower() else None)}):
-            self.assertEqual(self.counts("display", (("A", "failed"),), (("A", "FAILED"),),
-                                         (("A", "passed"),), (("A", "PASSED"),)), [0, 1, 1, 0])
 
     def test_an_unclear_reading_ends_no_failure(self) -> None:
         for source, failures, healthy, unclear_words in self.READ_WITHOUT_RESULT:

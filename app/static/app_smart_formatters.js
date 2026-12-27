@@ -685,8 +685,7 @@
     const fields = next?.available && next.health_read_at >= previous.health_read_at ? next : previous;
     const reason = !incoming && next && (next.message || (next.unread_fields?.includes("smart_health_status")
       ? "Health not read" : next.smart_health_status || "Health not reported"));
-    const sameRead = next?.retainedHealth && next.health_read_at === previous.health_read_at;
-    const keptNote = reason ? `Latest SMART read: ${reason}` : sameRead ? next.message : previous.keptNote;
+    const keptNote = reason ? `Latest SMART read: ${reason}` : previous.keptNote;
     return { ...fields, keptNote, receivedWall: previous.receivedWall,
       smart_health_status: previous.smart_health_status, smart_health_words: previous.smart_health_words,
       health_read_at: previous.health_read_at, health_age_ms: previous.health_age_ms, received: previous.received,

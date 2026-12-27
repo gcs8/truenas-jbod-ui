@@ -263,8 +263,6 @@ class SmartSummaryView(BaseModel):
     available: bool = False
     # Bound to the admitted read, not the later HTTP reply. Times are Unix milliseconds.
     health_read_at: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    # Same display metadata as mergeSmartReading. Not a fresh observation for History.
-    retainedHealth: Literal["passed", "failed"] | None = Field(default=None, exclude_if=lambda value: value is None)
     refresh_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     health_age_ms: int | None = Field(default=None, exclude_if=lambda value: value is None)
     serial: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -342,43 +340,6 @@ class SmartSummaryView(BaseModel):
     # absent field the source did report it, and it is never a zero.
     unread_fields: list[str] = Field(default_factory=list)
     message: str | None = None
-
-    def health_verdict(self) -> Literal["passed", "failed"] | None:
-        if self.retainedHealth:
-            return self.retainedHealth
-        if not self.available or self.unavailable_reason or self.layout_bounds == "unavailable":
-            return None
-        status = self.smartctl_exit_status or 0
-        verdict = smart_health_result(self.smart_health_status)
-        if status & 24 or verdict == "failed":
-            return "failed"
-        if not status & 3 and "smart_health_status" not in self.unread_fields and verdict == "healthy":
-            return "passed"
-        return None
-
-    def keep_health(self, previous: SmartSummaryView | None, slot: SlotView) -> None:
-        """Carry just a verdict and its original date, never a stale measurement."""
-        if (not previous or not previous.health_read_at or self.health_verdict() or slot_occupancy(slot) != "present"
-                or slot.identity_state == "unknown" or not (old := previous.health_verdict())):
-            return
-        # The caller already matched the cache key and generation. A second ID
-        # can contradict that key even when the preferred one hasn't changed.
-        for name in ("serial", "gptid", "logical_unit_id"):
-            before, now = getattr(previous, name), getattr(slot, name) or getattr(self, name)
-            if before and now and before.strip().lower() != now.strip().lower():
-                return
-        unread = (self.smartctl_exit_status or 0) & 3 or "smart_health_status" in self.unread_fields
-        reason = self.message or ("Health not read" if unread else self.smart_health_status or "Health not reported")
-        self.message = f"Latest SMART read: {reason}"
-        self.retainedHealth = old
-        self.smart_health_status = previous.smart_health_status
-        self.smart_health_words = previous.smart_health_words
-        self.health_read_at = previous.health_read_at
-        self.serial, self.gptid, self.logical_unit_id = previous.serial, previous.gptid, previous.logical_unit_id
-        self.unread_fields = [name for name in self.unread_fields if name != "smart_health_status"]
-        if not self.available:
-            self.unavailable_reason = self.unavailable_reason or "unavailable"
-            self.available = True
 
     def live_reply(self) -> SmartSummaryView:
         """Age is response metadata. Never add it to cached or exported readings."""

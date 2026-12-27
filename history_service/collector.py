@@ -680,9 +680,6 @@ class HistoryCollector:
                     summary = {"available": False, "unavailable_reason": "unavailable"}
                 if summary.get("available") is not False and not summary.get("unavailable_reason"):
                     read_slots.add(record.slot)
-                if summary.get("retainedHealth"):
-                    # The page can show a dated verdict; this pass did not observe it.
-                    summary = {**summary, "smart_health_status": None}
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.
                     summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}

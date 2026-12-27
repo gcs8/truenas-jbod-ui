@@ -151,24 +151,38 @@ class CoreNvmeTests(unittest.IsolatedAsyncioTestCase):
         self.api.fetch_disk_smartctl.assert_not_awaited()
         self.assertEqual(self.commands, [])
 
-    async def test_failed_refresh_preserves_only_the_same_disks_dated_health(self):
+    async def test_failed_attempt_and_last_reading_have_independent_lifetimes(self):
         read = self.service.get_slot_smart_summary
         self.api.fetch_disk_smartctl.side_effect = [reading("TEST-A"), TimeoutError(),
             TrueNASAPIError("denied", category="authentication_failed"), "{}", reading("TEST-B")]
         first = await read(0)
         key = self.service._smart_cache_key(self.slots[0])
-        first.health_read_at -= 3600000
-        self.service._smart_cache_until[key] -= timedelta(hours=1)
+        self.service._smart_cache_until[key] -= timedelta(minutes=6)
+        deadline = self.service._smart_cache_until[key]
         for reason in ("in time", "authentication", "Health not reported"):
-            kept = await read(0, bypass_negative_cache=True)
-            self.assertEqual(kept.smart_health_status, "PASSED")
-            self.assertEqual(kept.health_read_at, first.health_read_at)
-            self.assertEqual(kept.retainedHealth, "passed")
-            self.assertIn(reason, kept.message)
-            self.assertIsNone(kept.endurance_used_percent)
-            self.assertEqual(self.service._smart_cache[key].health_read_at, first.health_read_at)
+            missed = await read(0, bypass_negative_cache=True)
+            self.assertIsNone(missed.smart_health_status)
+            self.assertIsNone(missed.health_read_at)
+            self.assertIn(reason, missed.message)
+            self.assertIs(await read(0), missed)
+            stale = await read(0, allow_stale_cache=True)
+            self.assertFalse(stale.refresh_pending)
+            self.assertEqual(stale.health_read_at, first.health_read_at)
+            self.assertEqual(stale.endurance_used_percent, 37)
+            self.assertIs(self.service._smart_cache[key], first)
+            self.assertEqual(self.service._smart_cache_until[key], deadline)
+            self.assertIsNone(first.unavailable_since)
+            self.assertIsNotNone(stale.unavailable_since)
         mismatch = await read(0, bypass_negative_cache=True)
         self.assertIn("serial", mismatch.message)
         self.assertIsNone(mismatch.smart_health_status)
         self.assertNotIn(key, self.service._smart_cache)
+        self.assertEqual(self.commands, [])
+
+    async def test_api_failover_uses_the_second_nvd_not_the_provider(self):
+        self.slots[0].device_name = "multipath/disk0"
+        self.slots[0].smart_device_names = ["nvd7", "nvd3"]
+        self.api.fetch_disk_smartctl.side_effect = [TrueNASAPIError("absent"), reading("TEST-A")]
+        self.assertEqual((await self.service.get_slot_smart_summary(0)).smart_health_status, "PASSED")
+        self.assertEqual([c.args[0] for c in self.api.fetch_disk_smartctl.await_args_list], ["nvd7", "nvd3"])
         self.assertEqual(self.commands, [])

@@ -77,13 +77,6 @@ test("one disk's dated SMART result wins through partial reads, expiry and a pat
   assert.equal(view({ ...passed, predictive_errors: 2 }).state, "healthy");
 });
 
-test("a refresh that kept the same dated result reports the latest missed read", () => {
-  const { mergeSmartReading } = require(MODULE_PATH);
-  const old = { available: true, serial: "TEST-A", health_read_at: 1, health_age_ms: 100, smart_health_status: "PASSED" };
-  const keptNote = "Latest SMART read: TrueNAS did not answer in time.";
-  assert.equal(mergeSmartReading(old, { ...old, retainedHealth: "passed", message: keptNote }).keptNote, keptNote);
-});
-
 test("a stale batch gets one pickup; desktop clock skew affects neither order nor age", async () => {
   for (const skew of [-600000, -500, 360000]) {
     let tick = 10;

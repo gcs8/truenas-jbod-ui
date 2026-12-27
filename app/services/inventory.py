@@ -102,7 +102,7 @@ from app.services.bmc_bays import (
     mark_unread_view_bays, profile_bmc_slot_numbers, raid_list_gap, record_ambiguous_bmc_bay,
     undrawn_disks_text,
 )
-from app.services import bay_assignments, core_nvme
+from app.services import bay_assignments
 from app.services.bay_lights import (
     LED_READING_SOURCES,
     BayLights,
@@ -302,6 +302,7 @@ from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_
 from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_host
 from app.services.tls_context import TlsLeafChanged, certificate_verification_failure_reason  # noqa: F401
 from app.services.truenas_ws import (
+    CORE_NVD,
     INTERNAL_FAILURE_CATEGORY,
     INVENTORY_DEADLINE_MULTIPLIER,
     LocalServiceError,
@@ -568,7 +569,7 @@ SMART_SUMMARY_VALUE_FIELDS = tuple(
     field_name
     for field_name in SmartSummaryView.model_fields
     if field_name not in {"available", "message", "unavailable_since", "unavailable_reason", "smart_health_words",
-                          "health_read_at", "refresh_pending", "health_age_ms", "serial", "gptid", "retainedHealth",
+                          "health_read_at", "refresh_pending", "health_age_ms", "serial", "gptid",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
 OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
@@ -1974,10 +1975,7 @@ class InventoryService(
         self._smart_operation_limit = max(1, self.settings.app.smart_batch_max_concurrency)
         self._smart_operation_semaphore = asyncio.Semaphore(self._smart_operation_limit)
         self._core_grid_reservation_lock = asyncio.Lock()
-        # Queue per-disk sessions before starting their deadline, not during login or the read.
-        self._core_smart_calls = (
-            asyncio.Semaphore(role_max_concurrent_calls(system.truenas)) if system.truenas.platform == "core" else None
-        )
+        self._core_smart_calls = asyncio.Semaphore(role_max_concurrent_calls(system.truenas)) if system.truenas.platform == "core" else None
         # CORE background reads run no wider than the appliance's request slots:
         # the time a read waits for a slot counts against its own time limit.
         self._smart_background_semaphore = (
@@ -6160,10 +6158,8 @@ class InventoryService(
         # is identity-unknown, so nothing cached may be restored onto it.
         if self._slot_identity_state(slot_view) == "unknown":
             return False
-        if self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(normalize_device_name(slot_view.device_name) or ""):
-            # A saved serial cannot supply its own proof for a new controller read.
-            serial = normalize_text(slot_view.serial)
-            if not serial or serial != normalize_text(entry.slot_fields.get("serial")):
+        if self.system.truenas.platform == "core" and any(map(CORE_NVD.fullmatch, self._smart_candidate_devices(slot_view))):
+            if not slot_view.serial or slot_view.serial != entry.slot_fields.get("serial"):
                 return False
         shared_identity = False
         for field_name in SLOT_IDENTITY_FIELDS:
@@ -6948,8 +6944,10 @@ class InventoryService(
         pending = {task for key in keys.values() if (task := self._smart_refresh_tasks.get(key))}
         if pending:
             await asyncio.wait(pending, timeout=28)
+        self._evict_expired_smart_cache_entries()
         return [SmartBatchItem(slot=n, summary=answer) for n, key in keys.items()
-                if self._smart_request_is_current(key, generations[key]) and (answer := self._smart_cache.get(key))]
+                if self._smart_request_is_current(key, generations[key])
+                and (answer := self._smart_negative_cache[key][0] if key in self._smart_negative_cache else self._smart_cache.get(key))]
 
     def get_cached_slot_smart_summary_without_layout(
         self,
@@ -7066,6 +7064,8 @@ class InventoryService(
                 cache_key = cache_candidates.get((resolved_enclosure_id, slot))
                 if cache_key is not None:
                     cached = self._smart_cache.get(cache_key)
+                    if cached and cached.health_read_at and (until := self._smart_cache_until[cache_key]) <= utcnow():
+                        cached = cached.model_copy(update={"unavailable_since": until.isoformat()})
             if cached is not None:
                 add_perf_metadata(smart_cache="layout-unavailable-hit")
                 self._observe_smart_summary_request("layout-unavailable-hit")
@@ -7181,9 +7181,8 @@ class InventoryService(
         own_node_paths_only = self.system.truenas.platform == "quantastor"
         candidates = self._smart_candidate_devices(slot_view, own_node_paths_only=own_node_paths_only)
         identity = self._smart_disk_identity(slot_view)
-        if self.system.truenas.platform == "core" and (disk := next(filter(core_nvme.NVD.fullmatch, candidates), None)):
-            current = normalize_device_name(slot_view.device_name)
-            candidates = [current if current and core_nvme.NVD.fullmatch(current) else disk]
+        if self.system.truenas.platform == "core" and (paths := list(filter(CORE_NVD.fullmatch, candidates))):
+            candidates = paths
             if identity[0] == "serial":
                 identity = ("serial", slot_view.serial.strip())
         return (
@@ -7287,15 +7286,11 @@ class InventoryService(
         expected_generation: SmartCacheGenerationToken,
         cache_key: SmartCacheKey,
     ) -> bool:
-        """A failed attempt does not refresh the cache deadline or the last verdict."""
+        """Record the attempt separately. A failure cannot renew the last reading."""
         if not self._smart_request_is_current(cache_key, expected_generation):
             return False
-        if cache_key[5][0] in STRONG_SLOT_IDENTITY_FIELDS:
-            summary.keep_health(self._smart_cache.get(cache_key), slot_view)
         if summary.unavailable_reason or summary.available is False:
-            if summary.retainedHealth:
-                self._smart_cache[cache_key] = summary
-            else:
+            if cache_key[5][0] not in STRONG_SLOT_IDENTITY_FIELDS or slot_view.identity_state == "unknown":
                 self._remove_smart_cache_keys([cache_key])
             return True
         return self._store_smart_summary_cache(slot_view, summary, expected_generation=expected_generation, cache_key=cache_key)
@@ -7307,10 +7302,7 @@ class InventoryService(
         *,
         expected_generation: SmartCacheGenerationToken,
     ) -> bool:
-        if summary.available is not False:
-            return False
-        if (not self._smart_disk_is_current(cache_key)
-                or self._smart_cache_generation_token(cache_key) != expected_generation):
+        if not self._smart_request_is_current(cache_key, expected_generation):
             return False
         self._evict_expired_smart_cache_entries()
         self._smart_negative_cache.pop(cache_key, None)
@@ -7346,7 +7338,7 @@ class InventoryService(
         if self.system.truenas.platform == "esxi" and slot_view.raw_status.get("storcli_missing"):
             return SmartSummaryView(available=False, message="SMART unavailable: StorCLI is not installed on ESXi.")
         candidates = list(cache_key[4])
-        if (self.system.truenas.platform == "core" and candidates and core_nvme.NVD.fullmatch(candidates[0])
+        if (self.system.truenas.platform == "core" and candidates and CORE_NVD.fullmatch(candidates[0])
                 and is_placeholder_lun(slot_view.serial or "")):
             return SmartSummaryView(available=False, temperature_c=slot_view.temperature_c,
                                     message="NVMe SMART withheld: the inventory serial number is missing.")
@@ -7360,8 +7352,10 @@ class InventoryService(
         if cached and allow_stale_cache:
             add_perf_metadata(smart_cache="stale-hit")
             self._observe_smart_summary_request("stale-hit")
-            self._schedule_background_smart_refresh(cache_key, slot_view)
-            return cached
+            if cache_key not in self._smart_negative_cache:
+                self._schedule_background_smart_refresh(cache_key, slot_view)
+            # Cached History passes must not count stale evidence as observed now.
+            return cached.model_copy(update={"unavailable_since": cache_until.isoformat()}) if cached.health_read_at else cached
         if not bypass_negative_cache:
             negative_entry = self._smart_negative_cache.get(cache_key)
             if negative_entry is not None:
@@ -7466,8 +7460,12 @@ class InventoryService(
                 # A prime that could not finish leaves this slot on the per-slot
                 # path; only a programming error is allowed to fail the request.
                 payloads = None
+        # Only single reads queue. Don't hold a shelf permit during their bounded wait.
+        gate = self._core_smart_calls if payloads is None else None
+        queue = asyncio.timeout(self._smart_call_timeout_seconds() if gate else None)
         try:
-            async with (request_semaphore or nullcontext()), self._smart_operation_semaphore:
+            async with (request_semaphore or nullcontext()), queue, gate or nullcontext(), self._smart_operation_semaphore:
+                queue.reschedule(None)
                 summary = await self._load_uncached_smart_summary(
                     slot_view,
                     cache_key=cache_key,
@@ -7477,11 +7475,17 @@ class InventoryService(
                     detail_batch=detail_batch,
                     core_payloads=payloads,
                 )
-        except _SmartIdentityConflict:
-            return SmartSummaryView(available=False, message="SMART response identifies a different disk; refresh inventory and retry.")
+        except TimeoutError:
+            if not queue.expired():
+                raise
+            summary = SmartSummaryView(available=False, message="TrueNAS did not answer in time.")
+        except _SmartIdentityConflict as exc:
+            if self._smart_request_is_current(cache_key, generation_token):
+                self._remove_smart_cache_keys([cache_key])
+            return SmartSummaryView(available=False, message=str(exc) or "SMART response identifies a different disk; refresh inventory and retry.")
         if not self._smart_request_is_current(cache_key, generation_token):
             return self._replaced_disk_smart_summary()
-        if summary.available is False:
+        if summary.available is False or summary.unavailable_reason:
             self._store_negative_smart_summary(
                 cache_key,
                 summary,
@@ -7500,13 +7504,17 @@ class InventoryService(
         generation_token: SmartCacheGenerationToken,
         allow_stale_cache: bool,
         detail_batch: SmartDetailBatch | None = None,
-        core_payloads: tuple[str | TrueNASAPIError, Any] | None = None,
+        core_payloads: tuple[str | TrueNASAPIError | TimeoutError, Any] | None = None,
     ) -> SmartSummaryView:
         # Single-slot/background loaders also keep disk operations off the loop.
         batch = detail_batch or SmartDetailBatch(self.slot_detail_store)
         await batch.entries()
 
         async def persist(summary: SmartSummaryView) -> None:
+            if not self._admit_smart_summary_to_saved_row(
+                slot_view, summary, expected_generation=generation_token, cache_key=cache_key,
+            ):
+                return
             entry = self._build_slot_detail_entry(
                 slot_view, smart_summary=summary, loaded_entries=await batch.entries(),
             )
@@ -7515,6 +7523,7 @@ class InventoryService(
                 batch.generations.append((self, cache_key, generation_token))
             if detail_batch is None:
                 await batch.flush()
+            self._observe_inventory_cache_metrics()
 
         async def persisted_summary() -> SmartSummaryView | None:
             return self._build_persisted_smart_summary(
@@ -7525,8 +7534,7 @@ class InventoryService(
             persisted = await persisted_summary()
             if reason is not None:
                 fallback.unavailable_reason = reason
-                if self._admit_smart_summary_to_saved_row(slot_view, fallback, expected_generation=generation_token, cache_key=cache_key):
-                    await persist(fallback)
+                await persist(fallback)
             if persisted is not None:
                 if reason is not None:
                     # Last-known readings may supplement the answer, not a past read's refusals.
@@ -7542,14 +7550,7 @@ class InventoryService(
         smartctl_device_type = self._smart_candidate_device_type(slot_view)
         if self.system.truenas.platform == "esxi":
             summary = await self._build_esxi_slot_smart_summary(slot_view)
-            if self._admit_smart_summary_to_saved_row(
-                slot_view,
-                summary,
-                expected_generation=generation_token,
-                cache_key=cache_key,
-            ):
-                await persist(summary)
-                self._observe_inventory_cache_metrics()
+            await persist(summary)
             self._observe_smart_summary_request("esxi-live")
             return summary
         if self.system.truenas.platform == "quantastor":
@@ -7576,14 +7577,7 @@ class InventoryService(
                         summary.message = ssh_error.public_message
                 elif ssh_error is UNPROVEN_DISK:
                     summary.message = ssh_error.public_message
-            if self._admit_smart_summary_to_saved_row(
-                slot_view,
-                summary,
-                expected_generation=generation_token,
-                cache_key=cache_key,
-            ):
-                await persist(summary)
-                self._observe_inventory_cache_metrics()
+            await persist(summary)
             self._observe_smart_summary_request("quantastor-live")
             return summary
 
@@ -7623,14 +7617,7 @@ class InventoryService(
             )
             if summary is not None:
                 summary = self._merge_smart_summary(slot_view, summary)
-                if self._admit_smart_summary_to_saved_row(
-                    slot_view,
-                    summary,
-                    expected_generation=generation_token,
-                    cache_key=cache_key,
-                ):
-                    await persist(summary)
-                    self._observe_inventory_cache_metrics()
+                await persist(summary)
                 self._observe_smart_summary_request("ssh-live")
                 return summary
 
@@ -7652,7 +7639,7 @@ class InventoryService(
 
         last_error: str | None = None
         reason: SmartFailureReason = "unavailable"
-        nvd = self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(candidates[0])
+        nvd = self.system.truenas.platform == "core" and CORE_NVD.fullmatch(candidates[0])
         api_summary: SmartSummaryView | None = None
         api_candidate: str | None = None
         for candidate in candidates:
@@ -7660,6 +7647,8 @@ class InventoryService(
                 with perf_stage("smart.api.fetch_json", candidate=candidate):
                     if core_payloads is not None and candidate == candidates[0]:
                         payload = core_payloads[0]
+                        if isinstance(payload, TimeoutError):
+                            raise LocalServiceError("TrueNAS did not answer in time.", category="timeout", method="disk.smartctl")
                         if isinstance(payload, TrueNASAPIError):
                             raise payload
                     else:
@@ -7672,21 +7661,11 @@ class InventoryService(
                 reason = smart_failure_reason(exc)
                 continue
 
-            if nvd:
-                api_summary = core_nvme.parse(payload, slot_view.serial)
-                if api_summary is None:
-                    last_error = "Health not reported"
-                    break
-                if not api_summary.available:
-                    if self._smart_request_is_current(cache_key, generation_token):
-                        self._remove_smart_cache_keys([cache_key])
-                    api_summary.temperature_c = slot_view.temperature_c
-                    return api_summary
-                api_summary = self._merge_smart_summary(slot_view, api_summary)
-            else:
-                api_summary = self._merge_smart_summary(
-                    slot_view, self._parse_smart_payload_for_slot(slot_view, payload),
-                )
+            parsed = self._parse_smart_payload_for_slot(slot_view, payload, nvd=nvd)
+            if nvd and not parsed.available:
+                last_error = "Health not reported"
+                continue
+            api_summary = self._merge_smart_summary(slot_view, parsed)
             api_candidate = candidate
             break
 
@@ -7730,14 +7709,7 @@ class InventoryService(
             if api_summary.transport_protocol is None and transport != "unknown":
                 api_summary.transport_protocol = transport
 
-            if self._admit_smart_summary_to_saved_row(
-                slot_view,
-                api_summary,
-                expected_generation=generation_token,
-                cache_key=cache_key,
-            ):
-                await persist(api_summary)
-                self._observe_inventory_cache_metrics()
+            await persist(api_summary)
             self._observe_smart_summary_request("api-live")
             return api_summary
 
@@ -7749,14 +7721,7 @@ class InventoryService(
             )
             if ssh_summary is not None:
                 ssh_summary = self._merge_smart_summary(slot_view, ssh_summary)
-                if self._admit_smart_summary_to_saved_row(
-                    slot_view,
-                    ssh_summary,
-                    expected_generation=generation_token,
-                    cache_key=cache_key,
-                ):
-                    await persist(ssh_summary)
-                    self._observe_inventory_cache_metrics()
+                await persist(ssh_summary)
                 self._observe_smart_summary_request("ssh-live")
                 return ssh_summary
             reason = smart_failure_reason(ssh_error)
@@ -7790,7 +7755,7 @@ class InventoryService(
         # fixed reason and leaves the rest of the grid intact.
         timeout = self._smart_call_timeout_seconds()
         try:
-            async with self._core_smart_calls or nullcontext(), asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout):
                 return await self.truenas_client.fetch_disk_smartctl(candidate, args)
         except TimeoutError as exc:
             raise LocalServiceError(
@@ -7840,12 +7805,7 @@ class InventoryService(
                             text_selected = []
                             for item, payload in zip(selected, json_payloads):
                                 slot, candidates, future = item
-                                if core_nvme.NVD.fullmatch(candidates[0]) and isinstance(payload, (str, TrueNASAPIError, TimeoutError)):
-                                    # No retry of a controller read that can still be running on CORE.
-                                    if isinstance(payload, TimeoutError):
-                                        payload = LocalServiceError(
-                                            "TrueNAS did not answer in time.", category="timeout", method="disk.smartctl",
-                                        )
+                                if CORE_NVD.fullmatch(candidates[0]) and isinstance(payload, (str, TrueNASAPIError, TimeoutError)):
                                     payloads[future] = (payload, None)
                                     continue
                                 if isinstance(payload, BaseException):
@@ -15523,10 +15483,11 @@ class InventoryService(
                     device_name = parsed_multipath.device_name
                     multipath_source = "gmultipath list"
                     grouped_multipath = (geom_key, parsed_multipath, False)
-            if self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(device_name or ""):
-                serial = normalize_text(disk.get("serial")) if isinstance(disk.get("serial"), str) else None
-            else:
-                serial = normalize_text(disk.get("serial") or disk.get("serial_lunid") or disk.get("lunid"))
+            serial = normalize_text(disk.get("serial") or disk.get("serial_lunid") or disk.get("lunid"))
+            if self.system.truenas.platform == "core" and any(
+                CORE_NVD.fullmatch(d or "") for d in (path_device_name, device_name, multipath_member)
+            ):
+                serial = normalize_text(disk.get("serial"))
             model = normalize_text(disk.get("model"))
             size_bytes = disk.get("size") if isinstance(disk.get("size"), int) else None
             logical_block_size = self._extract_logical_block_size(disk, size_bytes)
@@ -16173,7 +16134,7 @@ class InventoryService(
         identity_mapping = None if stale_manual_mapping else mapping
         serial = disk.serial if disk else normalize_text(raw_slot_status.get("serial_hint"))
         if not serial and identity_mapping and not (
-            self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(device_name or "")
+            self.system.truenas.platform == "core" and any(map(CORE_NVD.fullmatch, disk.smart_devices if disk else [device_name or ""]))
         ):
             serial = identity_mapping.serial
         size_bytes = _read_capacity_bytes(disk.size_bytes if disk else None)
@@ -17698,7 +17659,7 @@ class InventoryService(
 
     @staticmethod
     def _parse_smart_payload_for_slot(
-        slot_view: SlotView | None, payload: str, *, text: bool = False,
+        slot_view: SlotView | None, payload: str, *, text: bool = False, nvd: bool = False,
     ) -> SmartSummaryView:
         parsed = parse_smartctl_text_enrichment(payload) if text else parse_smartctl_summary(payload)
         summary = SmartSummaryView.model_validate(parsed)
@@ -17706,6 +17667,11 @@ class InventoryService(
             return summary
         serial = smartctl_serial(payload, text=text)
         expected_serial = normalize_text(slot_view.serial)
+        if nvd:
+            if (serial or summary.available) and serial != expected_serial:
+                raise _SmartIdentityConflict("NVMe SMART serial number is missing or differs from inventory.")
+            summary.namespace_eui64 = None  # The controller's first namespace may not be ours.
+            summary.transport_protocol = "NVMe"
         if (expected_serial and serial and expected_serial.lower() != serial.lower()) or (
             InventoryService._smart_summary_identity_conflicts(slot_view, summary)
         ):
