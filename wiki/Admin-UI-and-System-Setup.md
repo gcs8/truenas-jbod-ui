@@ -38,10 +38,10 @@ docker compose pull
 docker compose up -d
 ```
 
-Then open:
+Then open (use the host's IP address or `localhost`, or list a hostname in `ADMIN_ALLOWED_HOSTS` in `.env` so Admin accepts saves):
 
 ```text
-http://your-docker-host:8082
+http://<docker-host-ip>:8082
 ```
 
 The default setup has no login. Anyone who can reach port `8082` can change

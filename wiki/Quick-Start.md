@@ -128,10 +128,10 @@ docker compose pull enclosure-admin
 docker compose up -d enclosure-admin
 ```
 
-Open:
+Open (use the host's IP address or `localhost`, or list a hostname in `ADMIN_ALLOWED_HOSTS` in `.env` so Admin accepts saves):
 
 ```text
-http://your-docker-host:8082
+http://<docker-host-ip>:8082
 ```
 
 The admin UI has no login by default: anyone who can reach port `8082` can use

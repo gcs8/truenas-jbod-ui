@@ -399,6 +399,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 "admin_bootstrap_json": json.dumps(bootstrap),
                 "config_managed": admin_settings.config_managed,
                 "unwritable_settings_folder": unwritable_settings_folder(bootstrap["paths"]["config_file"]),
+                "write_origin_notice": bootstrap["admin"].get("write_origin_notice"),
             },
         )
 
@@ -742,11 +743,12 @@ def build_router(admin_settings: Any) -> APIRouter:
                     runtime_service.mark_restart_required,
                     tuple(key for key in impacted if key not in restarted),
                 )
+                serialized_systems = serialize_systems(settings)
                 return JSONResponse(
                     {
                         **result,
-                        "systems": serialize_systems(settings),
-                        "default_system_id": settings.default_system_id,
+                        "systems": serialized_systems,
+                        "default_system_id": settings.default_system_id if serialized_systems else None,
                         "stopped_containers": maintenance.stopped_containers,
                         "restarted_containers": maintenance.restarted_containers,
                         "restart_failures": dict(maintenance.restart_failures),
