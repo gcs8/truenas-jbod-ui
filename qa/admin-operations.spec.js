@@ -603,7 +603,7 @@ test.describe("admin backups library", () => {
     expect(posts).toEqual([]);
 
     // Export message names server-reported contents (settings only), not "Full backup" or ticked boxes.
-    await page.locator("#backup-encrypt-toggle").uncheck();
+    await page.locator("#backup-export-passphrase").fill("synthetic-test-passphrase");
     await page.locator("#backup-export-button").click();
     await expect(page.locator("#admin-status-banner")).toContainText("Backup exported as tar.zst (settings).");
     await expect(page.locator("#admin-status-banner")).not.toContainText("Full backup");
