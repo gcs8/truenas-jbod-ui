@@ -3161,10 +3161,9 @@ class InventoryService(
                 ):
                     known = options
                     failure = self._failed_discovery
-                    # A force bypasses an old failure, except for an unknown shelf ID (#2098).
+                    # A force bypasses an old failure, but can join a newer forced attempt.
                     reuse_failure = options is None and failure is not None and (
                         (not force_source_refresh and utcnow() < failure.expires_at)
-                        or (selected_enclosure_id is not None and (utcnow() < failure.expires_at or self._rediscovery_wait() != 0))
                         or (failure is not observed_failure and (not force_source_refresh or failure.forced))
                     )
                     generation = self._snapshot_topology_generation
