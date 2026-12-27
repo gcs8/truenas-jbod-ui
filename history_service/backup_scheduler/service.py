@@ -822,6 +822,10 @@ class BackupScheduler:
                 self._write_status()  # It was lost, or someone restored it or started over.
             self._loss_checked = self._monotonic()
         now = self._clock()
+        if self._full_started_at is not None and self._full_started_at > now + timedelta(minutes=5):
+            # The clock was ahead at the start. Without this, a missed backup would never count as late.
+            self._full_started_at = now
+            self._write_status()
         if self.next_full_at is not None and now < self._last_clock:
             expected = self._compute_next_full(now)
             if expected is not None and expected < self.next_full_at:

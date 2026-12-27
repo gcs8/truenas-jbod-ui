@@ -1817,6 +1817,9 @@ class BackupTruthRuntimeTests(unittest.TestCase):
             clock[0] = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
             sched.tick()
             self.assertEqual(sched.next_full_at, datetime(2026, 12, 27, 3, 0, tzinfo=timezone.utc))
+            # And missed backups count from the right time.
+            late = backup_archive_problems(status_file, now=clock[0] + timedelta(days=4))
+            self.assertIn("Full backup is late", " ".join(late))
 
             # Unusable History backup reported across /healthz, Backups page, and Admin card (#2075).
             (paths.local_dir / "full").mkdir(parents=True, exist_ok=True)
