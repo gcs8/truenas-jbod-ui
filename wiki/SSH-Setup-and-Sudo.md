@@ -247,10 +247,13 @@ paths on each affected node. Identify grants use the slot numbers reported by
 instead. Exact mode grants SMART only for installed `smartctl` binaries. It
 refuses an empty device list or more than 4096 rules.
 
-On Linux and QuantaStor, setup installs the key as the service account. If
-**Check setup** stops at `~/.ssh` or `~/.ssh/authorized_keys`, use a folder
-and a regular file owned by that account, not links. The home folder itself
-can be a link owned by root. Minimal hosts need `runuser` or `su`.
+On Linux and QuantaStor, setup installs the key as the service account. It
+can create a missing home or take over a root-owned `.ssh` in a protected
+home. In a home the account controls, setup saves root-owned SSH files beside
+their replacements and copies readable keys. Admin shows the saved path and
+says if it could not copy the keys. Use a real `.ssh` folder and a regular
+`authorized_keys` file, not links. The home itself can be a link owned by
+root. Minimal hosts need `runuser` or `su`.
 
 On QuantaStor, the SSH reader uses sysfs without sudo to find the physical
 `sd` disk under a multipath map. It checks the map WWID against the disk's

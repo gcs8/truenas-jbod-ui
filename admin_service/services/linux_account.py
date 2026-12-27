@@ -32,8 +32,7 @@ planned_groups() {
 }
 """
 
-# Never inspect or change the account's SSH files in the setup shell. Both
-# runners use /bin/sh even when the account has no interactive login shell.
+# Both runners use /bin/sh even when the account has no interactive login shell.
 KEY_RUN = r"""
 as_service() (
     export home_dir pubkey uid
@@ -43,6 +42,32 @@ as_service() (
 command -v runuser >/dev/null || command -v su >/dev/null || { echo TNJ_BOOTSTRAP_REFUSAL=key_runner >&2; exit 1; }
 home_dir=$(awk -F: -v user="$svc_user" '$1 == user { print $6; exit }' /etc/passwd)
 if [ -z "$home_dir" ]; then home_dir=$(getent passwd "$svc_user" | cut -d: -f6); fi
+# Only descend through real root-owned directories with no group/other write.
+# Give away the file first. After handing over .ssh, only the account may enter it.
+protected() {
+    case $1 in ''|/) return 0 ;; /*) ;; *) return 1 ;; esac
+    protected "${1%/*}" && [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -d "$1" ] && case $(stat -c %u:%a "$1") in 0:*[0145][0145]) return 0 ;; esac
+    return 1
+}
+key_step() {
+    d=$home_dir/.ssh; k=$d/authorized_keys
+    case $home_dir/ in /|//*|*/../*|*/./*|/root/*) echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1 ;; esac
+    if protected "$d"; then
+        if [ -d "$home_dir" ]; then as_service '[ -x "$home_dir" ]' || { echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1; }; fi
+        if [ -L "$k" ] || [ -e "$k" ]; then
+            [ ! -L "$k" ] && [ -f "$k" ] && case $(stat -c %u:%h "$k") in 0:1|"$uid:1") true ;; *) false ;; esac ||
+                { echo TNJ_BOOTSTRAP_REFUSAL=key_file >&2; exit 1; }
+        fi
+        if [ "$1" = check ]; then echo TNJ_KEY_HOME; return; fi
+        if [ ! -d "$d" ]; then
+            umask 022; make_dirs "$home_dir"; mkdir -m 700 "$d"; made_dirs=$(printf '%s\n%s' "$d" "$made_dirs")
+        elif [ -O "$k" ]; then chown -h "$uid" "$k"; fi
+        chown -h "$uid" "$d"
+    fi
+    as_service "$2"
+}
 """
 
 KEY_CHECK = r"""
@@ -51,17 +76,27 @@ refuse() { echo "TNJ_BOOTSTRAP_REFUSAL=$1" >&2; exit 1; }
 [ "$uid" -gt 0 ] && [ "$(id -u)" = "$uid" ] || refuse key_runner
 case $home_dir in /*) ;; *) refuse key_home ;; esac
 [ ! -L "$home_dir" ] || [ "$(stat -c %u "$home_dir")" = 0 ] || refuse key_home
-[ -d "$home_dir" ] && [ -x "$home_dir" ] || refuse key_home
+[ -d "$home_dir" ] && [ -x "$home_dir" ] && { [ -O "$home_dir" ] || [ "$(stat -Lc %u "$home_dir")" = 0 ]; } || refuse key_home
 ssh_dir=$home_dir/.ssh
 authorized_keys_path=$ssh_dir/authorized_keys
-[ ! -L "$ssh_dir" ] || refuse key_directory
-if [ -e "$ssh_dir" ]; then
-    [ -d "$ssh_dir" ] && [ -O "$ssh_dir" ] && [ -x "$ssh_dir" ] || refuse key_directory
-    [ ! -L "$authorized_keys_path" ] || refuse key_file
-    if [ -e "$authorized_keys_path" ]; then
-        [ -f "$authorized_keys_path" ] && [ -O "$authorized_keys_path" ] &&
-            [ "$(stat -c %h "$authorized_keys_path")" = 1 ] || refuse key_file
-    fi
+replace=
+for reason in key_directory key_file; do
+    if [ "$reason" = key_directory ]; then item=$ssh_dir; else item=$authorized_keys_path; fi
+    [ ! -L "$item" ] || refuse "$reason"
+    source=$item
+    # A stopped rename can leave the old name parked until the next setup.
+    if [ -z "$replace" ] && [ ! -e "$item" ] && [ -e "$item.before-tnj-pending" ]; then source=$item.before-tnj-pending; fi
+    [ -e "$source" ] || break
+    [ ! -L "$source" ] || refuse "$reason"
+    if [ "$item" = "$ssh_dir" ]; then [ -d "$source" ] || refuse key_directory
+    else [ -f "$source" ] && [ "$(stat -c %h "$source")" = 1 ] || refuse key_file; fi
+    if [ "$(stat -c %u "$source")" = 0 ]; then
+        if [ -z "$replace" ]; then [ -w "${item%/*}" ] || refuse "$reason"; replace=$item; original=$source; fi
+    else [ -O "$source" ] && [ "$item" = "$source" ] || refuse "$reason"; fi
+    if [ "$item" = "$ssh_dir" ]; then authorized_keys_path=$source/authorized_keys; fi
+done
+if [ -n "$replace" ]; then echo TNJ_KEY_COPY
+elif [ -d "$ssh_dir" ]; then [ -x "$ssh_dir" ] || refuse key_directory
 else [ -w "$home_dir" ] || refuse key_home; fi
 """
 
@@ -69,6 +104,11 @@ KEY_PREPARE = r"""
 keys_new=0; key_added=0; dir_new=0
 undo_key() {
     set +e
+    if [ -n "${replace:-}" ]; then
+        if [ ! -e "$replace" ] && [ -e "$pending" ]; then mv -nT "$pending" "$replace"; fi
+        if [ -n "${staged:-}" ]; then rm -f "$new"; [ "$new" = "$staged" ] || rmdir "$staged"; fi
+        return
+    fi
     if [ "$keys_new" = 1 ] && [ ! -L "$authorized_keys_path" ] && [ -f "$authorized_keys_path" ] &&
        contents=$(cat "$authorized_keys_path"); then
         # The whole key, or the start of it if the disk was full.
@@ -80,8 +120,18 @@ undo_key() {
 trap undo_key EXIT
 trap 'exit 1' HUP INT TERM PIPE
 umask 077
-if [ ! -d "$ssh_dir" ]; then mkdir "$ssh_dir"; dir_new=1; fi
-chmod 700 "$ssh_dir"
+if [ -n "${replace:-}" ]; then
+    pending=$replace.before-tnj-pending
+    if [ "$replace" = "$ssh_dir" ]; then
+        staged=$(mktemp -d "$replace.new-XXXXXXXX"); previous=$original/authorized_keys; new=$staged/authorized_keys
+    else staged=$(mktemp "$replace.new-XXXXXXXX"); previous=$original; new=$staged; fi
+    if [ -r "$previous" ]; then cat "$previous" > "$new"
+    elif [ -e "$previous" ] || [ ! -x "$ssh_dir" ]; then echo TNJ_KEY_UNREADABLE; fi
+    authorized_keys_path=$new
+else
+    if [ ! -d "$ssh_dir" ]; then mkdir "$ssh_dir"; dir_new=1; fi
+    chmod 700 "$ssh_dir"
+fi
 if [ ! -e "$authorized_keys_path" ]; then (set -C; : > "$authorized_keys_path"); keys_new=1; fi
 [ -r "$authorized_keys_path" ] && [ -w "$authorized_keys_path" ] || chmod 600 "$authorized_keys_path"
 """

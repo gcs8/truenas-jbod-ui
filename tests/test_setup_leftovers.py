@@ -119,6 +119,15 @@ class PretendHost(BootstrapRemoteExecFixture):
         if disk:
             (root / "dev/sda").touch()
             (root / "usr/sbin/smartctl").touch(mode=0o755)
+        # Keep the simulated owner independent of the UID running this test.
+        (root / "bin/stat").write_text(
+            '#!/bin/sh\ncase "$2:$3" in\n'
+            '  %u:*/authorized_keys) if [ "$FAULTS" = root-file ]; then echo 0; else echo 1001; fi ;;\n'
+            '  %u:*/.ssh) echo 1001 ;;\n'
+            '  %u:%a:*) if [ "$FAULTS" = missing ]; then echo 0:755; else echo 1001:700; fi ;;\n'
+            '  *) exec /usr/bin/stat "$@" ;;\nesac\n')
+        (root / "bin/stat").chmod(0o755)
+        (root / "bin/chown").symlink_to("/bin/true")
         self.home = root / "home/jbodmap"
         if home or account:
             self.home.mkdir()
@@ -220,6 +229,28 @@ class CheckMatchesSetupTests(PretendHost):
                 self.assertFalse(result.ok)
                 self.assertFalse(check["ok"])
                 self.assertIn(path, check["detail"])
+
+    def test_reuse_keys_and_create_a_missing_home(self):
+        other = "ssh-ed25519 OtherSynthetic\n"
+        for case in ("root-file", "missing"):
+            with self.subTest(case=case):
+                self.build(account=True, keys=other if case == "root-file" else None, faults=case)
+                if case == "missing":
+                    (self.home / "data").unlink()
+                    self.home.rmdir()
+                before = self.tree()
+                report = self.service.preflight(self.request())
+                self.assertEqual(self.tree(), before)
+                self.assertTrue(report["ok"], report)
+                self.assertIn("Setup will", report["detail"])
+                result = self.service.bootstrap_service_account(self.request())
+                self.assertTrue(result["ok"], result)
+                keys = self.home / ".ssh/authorized_keys"
+                if case == "root-file":
+                    saved, = keys.parent.glob("authorized_keys.before-tnj-*")
+                    self.assertIn(saved.name, result["detail"])
+                    self.assertEqual(saved.read_text(), other)
+                self.assertEqual(keys.read_text(), (other if case == "root-file" else "") + SYNTHETIC_PUBLIC_KEY + "\n")
 
     def test_good_hosts_still_pass_both(self):
         limited = "%users web1=(ALL) ALL\n%operators ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n"

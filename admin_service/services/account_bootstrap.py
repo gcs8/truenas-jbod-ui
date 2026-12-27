@@ -85,6 +85,15 @@ elif [ "$present" = 0 ]; then
     printf '%s\n' "$pubkey" >> "$authorized_keys_path"
 fi
 chmod 600 "$authorized_keys_path"
+if [ -n "${replace:-}" ]; then
+    if [ "$replace" != "$ssh_dir" ]; then chmod 700 "$ssh_dir"; fi
+    backup=$replace.before-tnj-$(date +%s)-$$
+    if [ "$original" != "$pending" ]; then mv -nT "$replace" "$pending"; [ ! -e "$replace" ]; fi
+    mv -nT "$staged" "$replace"; [ ! -e "$staged" ]
+    mv -nT "$pending" "$backup" && [ ! -e "$pending" ] || backup=$pending
+    echo "TNJ_KEY_SAVED=${backup#"$home_dir/"}"
+    authorized_keys_path=$ssh_dir/authorized_keys
+fi
 if command -v restorecon >/dev/null; then restorecon "$ssh_dir" "$authorized_keys_path" 2>/dev/null || :; fi
 trap - EXIT HUP INT TERM PIPE
 """
@@ -719,7 +728,7 @@ class ServiceAccountBootstrapService:
         return "\n".join([
             "set -eu", f"svc_user={shlex.quote(user)}", "check_host() {", *lines,
             'echo "TNJ_ACCOUNT=$account"',
-            *([KEY_RUN, 'if [ "$account" = present ]; then as_service ' + shlex.quote(KEY_CHECK) + '; fi']
+            *([KEY_RUN, 'if [ "$account" = present ]; then key_step check ' + shlex.quote(KEY_CHECK) + '; fi']
               if payload.platform in {"linux", "quantastor"} else []),
             "}", "check_host </dev/null", "",
         ])
@@ -801,6 +810,10 @@ class ServiceAccountBootstrapService:
             {"middleware": "Pass: sudo through TrueNAS middleware", "includedir": "Pass: sudo includedir writable or creatable",
              "skipped": "Sudo rules: not requested"}[sudo_path],
         ])
+        if check_only and "TNJ_KEY_HOME" in markers:
+            detail += "\nSetup will create any missing home folders and give the service account its .ssh folder."
+        if check_only and "TNJ_KEY_COPY" in markers:
+            detail += "\nSetup will save the root-owned SSH folder or key file beside its replacement and copy readable keys."
         if check_only and service_key:
             detail = f"Service key: {service_key}\n{detail}"
         row: dict[str, object] = {
@@ -876,6 +889,11 @@ class ServiceAccountBootstrapService:
                            "Check that shelf, then run setup again.")
             if payload.platform in {"linux", "quantastor"}:
                 detail += grant_notes(result.stdout, after_setup=True)
+        saved = re.search(r"(?m)^TNJ_KEY_SAVED=(\.ssh(?:/authorized_keys)?\.before-tnj-(?:\d{1,12}-\d{1,10}|pending))$", result.stdout)
+        if saved:
+            detail += f"\nSaved the original at ~/{saved[1]}."
+            if "TNJ_KEY_UNREADABLE" in result.stdout.splitlines():
+                detail += " The service account could not read the old keys, so setup did not copy them."
         if restricted:
             detail += (
                 "\nWarning: service login may be restricted by existing SSH key options. "
@@ -1082,7 +1100,7 @@ class ServiceAccountBootstrapService:
             # Last of all: a setup that stops earlier never leaves a key behind.
             script_lines.extend([
                 "install_key() {",
-                "  as_service " + shlex.quote(KEY_CHECK + _LINUX_KEYS),
+                "  key_step install " + shlex.quote(KEY_CHECK + _LINUX_KEYS),
                 "}",
             ])
         script_lines.append('if [ "$install_sudo" = "1" ]; then')
