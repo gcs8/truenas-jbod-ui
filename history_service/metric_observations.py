@@ -266,7 +266,7 @@ def build_metric_samples(slot_record: SlotStateRecord, summary: dict[str, Any], 
         state = None
         if isinstance(unread, list) and field_name in unread and value is None:
             state = "refused"
-        elif reason in ("absent", "refused", "unavailable") or summary.get("available") is False:
+        elif reason in ("absent", "refused", "unavailable") or summary.get("available") is False or summary.get("unavailable_since"):
             state = reason if reason in STATES else "unavailable"
         elif value is None:
             state = "absent"

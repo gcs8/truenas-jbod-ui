@@ -140,6 +140,14 @@ Do not replace its anchored SMART arguments with wildcards. The SMART regular
 expressions require sudo 1.9.10 or newer. On older hosts, enumerate exact
 per-device commands.
 
+### NVMe SMART
+
+The app reads `nvd` disks through the CORE API, not SSH. CORE finds the
+controller for the namespace. Its number can differ from the disk number.
+The app checks the SMART serial against the disk serial before showing
+health or wear. A timeout leaves the previous cached reading with its
+original time and expiry. No new sudo permission is needed.
+
 ## 3. Configure the enriched system
 
 ```yaml
