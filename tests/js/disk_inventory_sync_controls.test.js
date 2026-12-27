@@ -400,6 +400,7 @@ test("main UI confirmActionDialog focuses Cancel, cancels on Escape, returns foc
     removeAttribute() { this.open = false; },
   };
   const fns = loadNamedFunctions(["confirmActionDialog"], {
+    window: {},  // Not inside another page.
     document: { activeElement: trigger },
     confirmActionDialogEl: dialog,
     confirmActionTitle: { textContent: "" },

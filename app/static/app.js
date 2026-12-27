@@ -1297,6 +1297,8 @@
   }
 
   function confirmActionDialog(title, message, confirmLabel = "Continue", fallbackFocus = null) {
+    // Inside another page, which could cover a dialog of this page, the browser itself asks.
+    if (window.top !== window.self) return Promise.resolve(window.confirm(message));
     if (!confirmActionDialogEl || !confirmActionConfirm || !confirmActionCancel || confirmActionDialogEl.open) return Promise.resolve(false);
     if (confirmActionTitle && title) confirmActionTitle.textContent = title;
     if (confirmActionMessage) confirmActionMessage.textContent = message;
