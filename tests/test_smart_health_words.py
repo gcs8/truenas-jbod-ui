@@ -100,15 +100,50 @@ class SmartHealthWordsTests(unittest.TestCase):
     def test_cached_health_carries_the_original_disk_and_deadline_not_the_reply_time(self) -> None:
         service = _service("linux")
         slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
-                        device_name="nvme0n1", serial="SANITIZED-DISK", state=SlotState.unknown)
+                        device_name="nvme0n1", serial="SANITIZED-DISK", logical_unit_id="0x" + "a" * 16, state=SlotState.unknown)
         value = json_summary(smart_status={"passed": True})
         self.assertTrue(service._store_smart_summary_cache(slot, value))
         cached = asyncio.run(service._get_slot_smart_summary_for_slot_view(slot))
         self.assertEqual(cached.serial, slot.serial)
+        self.assertEqual(cached.logical_unit_id, slot.logical_unit_id)
         self.assertEqual(cached.health_read_at, value.health_read_at)
-        self.assertGreater(cached.health_valid_until, cached.health_read_at)
+        self.assertGreater(service._smart_cache_until[service._smart_cache_key(slot)].timestamp() * 1000, cached.health_read_at)
+        self.assertFalse(cached.refresh_pending)
         exported = asyncio.run(service.cached_export_smart({0: slot}))["0"]
         self.assertEqual(exported["health_read_at"], value.health_read_at)
+
+    def test_pickup_waits_for_the_existing_read_but_never_starts_one(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from app.models.domain import InventorySnapshot
+
+        async def check():
+            service = _service("linux")
+            slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                            enclosure_id="front", device_name="nvme0n1", serial="SANITIZED-A")
+            service._cache["front"] = InventorySnapshot(slots=[slot], selected_enclosure_id="front", refresh_interval_seconds=30)
+            at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            with patch("app.services.inventory.utcnow", return_value=at):
+                service._store_smart_summary_cache(slot, json_summary(smart_status={"passed": True}))
+            now = at + timedelta(seconds=330)
+            with (patch("app.services.inventory.utcnow", return_value=now), patch("app.models.domain.utcnow", return_value=now),
+                  patch.object(service, "_load_uncached_smart_summary") as read):
+                async def refresh(*args, **kwargs):
+                    answer = json_summary(smart_status={"passed": False})
+                    service._store_smart_summary_cache(slot, answer)
+                    return answer
+                read.side_effect = refresh
+                stale = await service._get_slot_smart_summary_for_slot_view(slot, allow_stale_cache=True)
+                self.assertTrue(stale.refresh_pending)
+                self.assertEqual(stale.model_dump(mode="json")["health_age_ms"], 330000)
+                results = await service.pick_up_smart([0], "front")
+                self.assertEqual(results[0].summary.smart_health_status, "FAILED")
+                self.assertEqual(results[0].model_dump(mode="json")["summary"]["health_age_ms"], 0)
+                service._smart_cache.clear()
+                self.assertEqual(await service.pick_up_smart([0], "front"), [])
+                self.assertEqual(await service.pick_up_smart([0], "other"), [])
+                read.assert_awaited_once()
+
+        asyncio.run(check())
 
     def test_every_failure_sentence_of_smartctl_is_failed_with_and_without_its_code(self) -> None:
         for sentence in FAILURE_SENTENCES:

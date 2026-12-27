@@ -1079,6 +1079,9 @@
       throw failure;
     }
     globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
+    if (!headers["Smart-Pickup"] && /\/slots\/(?:\d+\/smart|smart-batch)(?:\?|$)/.test(url) && globalThis.AppSmartFormatters?.collectSmart) {
+      return AppSmartFormatters.collectSmart(payload, () => fetchJson(url, { ...options, headers: { ...headers, "Smart-Pickup": "true" } }));
+    }
     return payload;
   }
 
@@ -1498,7 +1501,7 @@
     if (!fabricScopeIsCurrent(false)) return null;
     const slot = slotByNumber(slotNumber);
     if (!slot || slot.identity_state === "unknown" || slot.present === false) return null;
-    const identity = globalThis.AppSmartFormatters?.smartDiskId ? AppSmartFormatters.smartDiskId(slot) : slot.serial;
+    const identity = globalThis.AppSmartFormatters?.smartDiskId?.(slot) || slot.serial || slot.logical_unit_id || slot.gptid;
     if (!identity) return null;
     return JSON.stringify([state.snapshot.selected_system_id, state.snapshot.selected_enclosure_id || null, slot.enclosure_id, slotNumber, identity]);
   }
@@ -1515,12 +1518,13 @@
   }
 
   function smartSummaryForSlot(slotNumber) {
-    if (!Number.isInteger(Number(slotNumber))) return null;
-    const raw = state.offline ? bootstrap.smartSummaries?.[slotNumber] : state.smartSummaries[smartCacheKey(slotNumber)];
-    const data = globalThis.AppSmartFormatters?.readingForDisk?.(slotByNumber(slotNumber), raw) || raw;
-    if (!data || !slotHoldsDisk(slotNumber)) return null;
-    const view = globalThis.AppSmartFormatters?.diskHealthView?.(slotByNumber(slotNumber), data,
-      state.offline ? Date.parse(bootstrap.generated_at || state.snapshot.generated_at) : Date.now());
+    if (!Number.isInteger(Number(slotNumber))) {
+      return null;
+    }
+    const data = state.offline ? bootstrap.smartSummaries?.[slotNumber] : state.smartSummaries[smartCacheKey(slotNumber)];
+    if (!data) return null;
+    const view = slotHoldsDisk(slotNumber) && globalThis.AppSmartFormatters?.diskHealthView?.(slotByNumber(slotNumber), data,
+      state.offline ? bootstrap.generated_at || state.snapshot.generated_at : null);
     return view?.at ? { ...data, view, healthText: `${view.label} · ${formatTimestamp(view.at)}${data.retainedHealth ? " (last clear result)" : ""}` } : data;
   }
 
@@ -1668,9 +1672,13 @@
   function ensureSelectedSmartSummary() {
     if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
-    if (!Number.isInteger(slotNumber) || state.fabric.available === false) return;
+    if (!Number.isInteger(slotNumber) || state.fabric.available === false) {
+      return;
+    }
     const slot = slotByNumber(slotNumber);
-    if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) return;
+    if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) {
+      return;
+    }
     const key = smartCacheKey(slotNumber);
     if (!key || state.smartRequests[key]
       || (state.smartSummaries[key] && Date.now() - state.smartSummaryTimes[key] < 300000)) {
@@ -1683,7 +1691,7 @@
       .catch((error) => ({ available: false, message: error.message || String(error) }))
       .then((summary) => {
         if (!stillCurrent()) return;
-        state.smartSummaryTimes[key] = Date.now();
+        state.smartSummaryTimes[key] = summary?.polledAt ?? Date.now();
         const next = summary || { available: false, message: "SMART detail returned an empty payload." };
         state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
       })
@@ -3604,7 +3612,7 @@
     const bayState = smartSummary?.view?.state || slot?.non_identify_state || slot?.state;
     if (!state.offline && smartSummary?.view?.expires) {
       window.clearTimeout(state.expiry);
-      state.expiry = window.setTimeout(() => { if (!state.aliasEditObjectId) renderMap(); }, smartSummary.view.expires - Date.now() + 1);
+      state.expiry = window.setTimeout(() => { if (!state.aliasEditObjectId) renderMap(); }, smartSummary.view.expires + 1);
     }
     const stateName = ["fault", "unknown"].includes(bayState) ? bayState
       : slot?.health || bayState || pathStates[0]?.state || trace.status || "unknown";
@@ -3630,7 +3638,7 @@
             <strong>${escapeHtml(bayLabel)}</strong>
             <small>${escapeHtml(modelLine || compactDevice || "No disk metadata")}</small>
           </div>
-          <span class="fabric-selected-bay-state">${escapeHtml(smartSummary?.view?.badge || (stateName === "unknown" ? "Health not reported" : stateName))}</span>
+          <span class="fabric-selected-bay-state">${escapeHtml(smartSummary?.view?.badge || (stateName === "unknown" ? smartSummary?.view?.label || "Health not reported" : stateName))}</span>
         </section>
 
         <div class="fabric-inspector-fact-grid">

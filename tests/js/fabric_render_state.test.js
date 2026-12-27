@@ -769,7 +769,7 @@ test("a newer failure survives refresh, timeout, partial readings and path renum
   page.state.mode = "disk";
   page.state.selectedTraceId = "bay:0";
   const reading = (status, t) => ({ serial: disk.serial, available: true, smart_health_status: status,
-    health_read_at: start + t, health_valid_until: start + 300000, temperature_c: 32 });
+    health_read_at: start + t, health_age_ms: 0, temperature_c: 32 });
   const hero = () => diskPanels(page).join("").match(/fabric-selected-bay-hero status-([a-z]+)[\s\S]*?fabric-selected-bay-state">([^<]+)/)?.slice(1);
   const next = () => {
     for (const key of Object.keys(page.state.smartSummaryTimes)) page.state.smartSummaryTimes[key] = 0;

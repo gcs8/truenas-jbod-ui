@@ -337,7 +337,7 @@ test("two SMART-only disks keep dated health on the grid and saved view without 
     grid: { querySelectorAll: () => tiles }, window: { clearTimeout() {}, setTimeout() {}, requestAnimationFrame() {} }, bayName() {},
   });
   const answer = (i, t, word) => ({ available: true, serial: slots[i].serial, smart_health_status: word,
-    health_read_at: at + t, health_valid_until: at + 60000 });
+    health_read_at: at + t, health_age_ms: 0 });
   const key = i => saved ? f.getStorageViewSmartCacheKey(saved, saved.slots[i]) : f.getSmartCacheKey(slots[i]);
   const settle = (i, data, error) => f.settleSmartRead(key(i), f.startSmartRead(key(i)), data, error);
   const badges = () => { f.paintSmartBays(); return tiles.map(t => t.dataset.smart); };

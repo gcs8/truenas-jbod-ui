@@ -7,7 +7,7 @@ import re
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, FailFast, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, FailFast, Field, field_serializer, field_validator, model_validator
 from starlette.exceptions import HTTPException
 
 from app.models.smart_health import gives_reason, shorten_words, smart_health_result
@@ -263,7 +263,8 @@ class SmartSummaryView(BaseModel):
     available: bool = False
     # Bound to the admitted read, not the later HTTP reply. Times are Unix milliseconds.
     health_read_at: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    health_valid_until: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    refresh_pending: bool = Field(default=False, exclude_if=lambda value: not value)
+    health_age_ms: int | None = Field(default=None, exclude_if=lambda value: value is None)
     serial: str | None = Field(default=None, exclude_if=lambda value: value is None)
     gptid: str | None = Field(default=None, exclude_if=lambda value: value is None)
     layout_bounds: Literal["verified", "unavailable"] | None = None
@@ -339,6 +340,10 @@ class SmartSummaryView(BaseModel):
     # absent field the source did report it, and it is never a zero.
     unread_fields: list[str] = Field(default_factory=list)
     message: str | None = None
+
+    @field_serializer("health_age_ms", when_used="json")
+    def _age_on_reply(self, _: int | None) -> int:
+        return max(0, int(utcnow().timestamp() * 1000) - self.health_read_at) if self.health_read_at else 0
 
     @model_validator(mode="after")
     def read_smart_health_words(self) -> SmartSummaryView:
