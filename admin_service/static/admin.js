@@ -8550,15 +8550,6 @@
       setBanner("Choose or create an SSH key first.", "error");
       return;
     }
-    const leftBehind = syncApiSecretReentry();
-    if (leftBehind && !(await confirmActionDialog(
-      "Save without saved secrets?",
-      `Save ${payload.system_id || payload.label} without its ${leftBehind}?\n\nSaved keys and passwords stay with ${state.loadedSystemId} and are lost if you delete it. Press Cancel to enter them for the new system first.`,
-      "Save anyway",
-      elements.setupCreateButton
-    ))) {
-      return;
-    }
     // Acknowledgement belongs to this visit and revision, not whichever form is
     // visible when the request finishes. Keep the saved-list refresh independent.
     const editorGeneration = state.setupEditorGeneration;
@@ -8569,6 +8560,20 @@
       && state.loadedSystemId === loadedSystemId;
     const ownsDraft = () => ownsEditor() && state.setupDraftRevision === draftRevision
       && (elements.setupSystemId?.value?.trim() || null) === (payload.system_id || null);
+    const leftBehind = syncApiSecretReentry();
+    if (leftBehind && !(await confirmActionDialog(
+      "Save without saved secrets?",
+      `Save ${payload.system_id || payload.label} without its ${leftBehind}?\n\nSaved keys and passwords stay with ${state.loadedSystemId} and are lost if you delete it. Press Cancel to enter them for the new system first.`,
+      "Save anyway",
+      elements.setupCreateButton
+    ))) {
+      return;
+    }
+    // Work that ran on behind the dialog may have changed the draft; the payload doesn't have that.
+    if (!ownsDraft()) {
+      setBanner("The form changed while the question was open. Check it and save again.", "warning");
+      return;
+    }
     if (elements.setupCreateButton) {
       elements.setupCreateButton.disabled = true;
     }

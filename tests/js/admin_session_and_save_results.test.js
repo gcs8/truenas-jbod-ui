@@ -938,6 +938,31 @@ test("saving with SSH enabled, reuse mode, and no key is refused before any requ
   assert.equal(createButton.disabled, false);
 });
 
+test("a draft that changed behind the secrets question is not sent", async () => {
+  const banners = [];
+  let requests = 0;
+  const state = { sshKeys: [], loadedSystemId: "a", setupEditorGeneration: 1, setupDraftRevision: 1 };
+  const { createSystem } = loadFunctions(["createSystem"], {
+    state,
+    elements: sparseElements({
+      setupSystemId: new FakeElement({ value: "a2" }),
+      setupCreateButton: new FakeElement(),
+      setupResult: new FakeElement(),
+    }),
+    collectSetupPayload: () => ({ system_id: "a2", label: "Copy", truenas_host: "https://nas.example.test" }),
+    normalizeKeyMode: (value) => value,
+    syncApiSecretReentry: () => "API key",
+    confirmActionDialog: async () => { state.setupDraftRevision += 1; return true; },
+    setBanner: (message, tone) => banners.push([message, tone]),
+    fetchJson: async () => { requests += 1; return {}; },
+  });
+
+  await createSystem();
+
+  assert.equal(requests, 0);
+  assert.match(banners[0][0], /changed while the question was open/);
+});
+
 // A rejected save keeps the draft.
 
 test("a cross-origin rejection keeps the form draft and says so", async () => {
