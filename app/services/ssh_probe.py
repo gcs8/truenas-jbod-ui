@@ -23,10 +23,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
+from threading import local as ThreadLocal
 from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 import paramiko
+from paramiko.common import MSG_CHANNEL_CLOSE
 from paramiko.transport import Transport
 
 from app.config import AppConfig, SSHConfig
@@ -94,12 +96,11 @@ logging.getLogger("paramiko.hostkeys").addFilter(lambda record: record.levelno >
 # Bound each command's combined stdout/stderr before it can enter synchronous
 # parser paths. Four MiB still covers the largest supported SES page.
 MAX_SSH_OUTPUT_BYTES = 4 * 1024 * 1024
-# Channels one planned session runs at once over its single connection. OpenSSH
-# allows ten sessions per connection by default (sshd MaxSessions); staying
-# below that leaves room for the operator's own shells on the same login. A
-# server with a lower MaxSessions refuses the extra channel opens; the run then
-# settles on the channel count that opened (see _ChannelGate).
-MAX_PARALLEL_CHANNELS_PER_CONNECTION = 8
+# OpenSSH can process several new opens before freeing the sessions whose
+# CLOSE packets arrived alongside them. Leave room under MaxSessions=10;
+# _ChannelGate still backs off on servers with a smaller limit.
+MAX_PARALLEL_CHANNELS_PER_CONNECTION = 6
+CHANNEL_CLOSE_WAIT_SECONDS = 0.25
 # Default channel concurrency for a single read-only planned SSH session
 # (inventory probes, SES/SMP discovery, and single-bay SMART enrichment).
 # Conservative relative to OpenSSH's default MaxSessions=10; _ChannelGate
@@ -149,6 +150,7 @@ class _ChannelGate:
         self.limit = max(1, limit)
         self.active = 0
         self._stopped = False
+        self.awaits_close = True
         self._condition = threading.Condition()
 
     def acquire(self, cancellation: _WorkerCancellation) -> None:
@@ -571,7 +573,34 @@ class _BootstrapClient(paramiko.SSHClient):
         return super()._auth(username, password, pkey, key_filenames, allow_agent, look_for_keys, passphrase)
 
 
+def _finish_channel_close(channel: paramiko.Channel, message: paramiko.Message) -> None:
+    # Paramiko sets closed on *local* close, and unlinks the channel before
+    # sending its reply on peer-first close. Wait for the whole handler.
+    paramiko.Channel._handle_close(channel, message)
+    if (confirmed := getattr(channel, "close_confirmed", None)) is not None:
+        confirmed.set()
+
+
 class _ProbeTransport(Transport):
+    _channel_handler_table = {**Transport._channel_handler_table, MSG_CHANNEL_CLOSE: _finish_channel_close}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._worker = ThreadLocal()
+        # Don't let Nagle hold CLOSE replies until the next batch of OPENs.
+        if getattr(self.sock, "family", None) in (socket.AF_INET, socket.AF_INET6):
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                logger.debug("SSH TCP_NODELAY unavailable")
+
+    def open_session(self, *args, **kwargs):
+        channel = super().open_session(*args, **kwargs)
+        if hasattr(self._worker, "planned_channel"):
+            channel.close_confirmed = threading.Event()
+            self._worker.planned_channel = channel
+        return channel
+
     def _log(self, level: int, msg: str | list[str], *args: object) -> None:
         # Transport.run logs the summary and formatted traceback separately,
         # while handling the exception and before waking the connect caller.
@@ -1510,7 +1539,7 @@ class SSHProbe:
                 gate.acquire(_cancel)
                 try:
                     _cancel.check()
-                    result = self._run_single_command(client, command, raise_channel_refusal=True, _cancel=_cancel)
+                    result = self._run_single_command(client, command, gate=gate, _cancel=_cancel)
                 except paramiko.ChannelException as exc:
                     refusals[0] += 1
                     if gate.refused():
@@ -1531,12 +1560,13 @@ class SSHProbe:
                     return self._failure_result(command, error_message, failure)
                 except BaseException as exc:
                     # An exception escaping command cleanup is not proof of a
-                    # closed channel. Keep its capacity charged and stop reuse.
+                    # closed channel. Stop reuse before releasing its slot.
                     if isinstance(exc, Exception):
                         with root_error_lock:
                             if root_error[0] is None:
                                 root_error[0] = exc
                     gate.stop()
+                    gate.release()
                     raise
                 gate.release()
                 return result
@@ -1972,7 +2002,7 @@ class SSHProbe:
         *,
         stdin_data: str | None = None,
         timeout_seconds: float | None = None,
-        raise_channel_refusal: bool = False,
+        gate: _ChannelGate | None = None,
         _cancel: _WorkerCancellation | None = None,
     ) -> SSHCommandResult:
         safe_command = redact_ssh_command(command)
@@ -1995,6 +2025,10 @@ class SSHProbe:
         deadline = _CommandDeadline(client, command_timeout)
         streams = ()
         channel = None
+        # Even a refused exec can leave an open session without returning streams.
+        transport = client.get_transport() if gate is not None else None
+        if isinstance(transport, _ProbeTransport):
+            transport._worker.planned_channel = None
         try:
             deadline.check()
             stdin, stdout, _stderr = streams = client.exec_command(effective_command, timeout=command_timeout)
@@ -2061,7 +2095,7 @@ class SSHProbe:
                 if deadline.expired.is_set() or time.monotonic() >= deadline.until
                 else exc
             )
-            if raise_channel_refusal and isinstance(effective_error, paramiko.ChannelException):
+            if gate is not None and isinstance(effective_error, paramiko.ChannelException):
                 raise
             error_message = str(effective_error) or effective_error.__class__.__name__
             failure = replace(classify_ssh_exception(effective_error), during_command=True)
@@ -2078,8 +2112,17 @@ class SSHProbe:
             # the caller's gate release, including output-cap and error paths.
             deadline.close()
             try:
+                if isinstance(transport, _ProbeTransport):
+                    channel = transport._worker.planned_channel
+                    del transport._worker.planned_channel
                 if channel is not None:
                     channel.close()
+                    confirmed = getattr(channel, "close_confirmed", None)
+                    if gate is not None and gate.awaits_close and confirmed is not None and not _cancel.cancelled.is_set():
+                        # A server that closes slowly must not cost reads: go on without
+                        # waiting. A refused open still shrinks the gate and is retried.
+                        if not confirmed.wait(CHANNEL_CLOSE_WAIT_SECONDS):
+                            gate.awaits_close = False
             finally:
                 for stream in streams:
                     try:

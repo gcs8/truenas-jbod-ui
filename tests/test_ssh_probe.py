@@ -1662,6 +1662,62 @@ class SSHCommandLifetimeTests(unittest.TestCase):
                 self.assertEqual(len(streams), 3)
                 self.assertEqual([ref() for ref in streams], [None, None, None])
 
+    def test_planned_reads_wait_for_peer_close_but_a_slow_one_costs_no_read(self):
+        from paramiko.common import MSG_CHANNEL_CLOSE
+
+        opened = []
+        released = threading.Event()
+
+        class Peer(paramiko.ServerInterface):
+            def check_auth_none(self, username):
+                return paramiko.AUTH_SUCCESSFUL
+
+            def check_channel_request(self, kind, chanid):
+                opened.append((chanid, released.is_set()))
+                return paramiko.OPEN_SUCCEEDED
+
+            def check_channel_exec_request(self, channel, command):
+                if command == b"one":
+                    return False  # OPEN succeeded but exec_command won't return streams.
+                channel.send_exit_status(0)
+                channel.shutdown_write()
+                return True
+
+        timers = []
+
+        def delayed_close(channel, message):
+            # Keep servicing opens while CLOSE is outstanding. The second reply
+            # comes long after the bounded wait, as from a slow server.
+            def release():
+                released.set()
+                channel._handle_close(message)
+
+            timer = threading.Timer(0.05 if channel.get_id() == 0 else 5, release)
+            timer.daemon = True
+            timer.start()
+            timers.append(timer)
+
+        left, right = socket.socketpair()
+        with left, right, paramiko.Transport(left) as server, ssh_probe._ProbeTransport(right) as transport:
+            server._channel_handler_table = {**server._channel_handler_table, MSG_CHANNEL_CLOSE: delayed_close}
+            server.add_server_key(paramiko.ECDSAKey.generate())
+            server.start_server(event=threading.Event(), server=Peer())
+            transport.start_client(timeout=5)
+            transport.auth_none("fixture")
+            client = RealSSHClient()
+            client._transport = transport
+            probe = SSHProbe(self.probe.config, idle_seconds=60)
+            self.addCleanup(probe.close_idle)
+            try:
+                with patch.object(probe, "_client", return_value=client):
+                    results = probe._run_planned_commands_sync(lambda _: [], ["one", "two", "three"], max_parallel_channels=1)
+            finally:
+                for timer in timers:
+                    timer.cancel()
+                    timer.join(1)
+            self.assertEqual(opened, [(0, False), (1, True), (2, True)])
+            self.assertEqual([row.ok for row in results], [False, True, True])
+
     def test_group_gate_does_not_release_a_channel_whose_close_failed(self):
         def respond(channel, command):
             MemorySSHWire.feed(channel, b"ok", eof=True, status=0)
