@@ -308,6 +308,7 @@ h3 {
   border: 1px solid var(--line);
   background: rgba(13, 22, 34, 0.82);
   color: var(--muted);
+  overflow-wrap: anywhere; /* An address or a setting with one can be wider than a phone. */
 }
 
 .status-banner.is-error {
