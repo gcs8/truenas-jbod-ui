@@ -238,8 +238,8 @@ class CheckMatchesSetupTests(PretendHost):
         passwd.write_text(passwd.read_text().replace(str(self.home), str(self.root / "home/new/jbodmap")))
         (self.root / "bin/mkdir").write_text(
             '#!/bin/sh\n/usr/bin/mkdir "$@" || exit\ncase $* in\n'
-            '  */home/new) ln -s "$ROOT/elsewhere" "$ROOT/home/new/jbodmap" ;;\n'
-            '  */jbodmap/.ssh) touch "$ROOT/home/new/jbodmap/.ssh/theirs" ;;\nesac\n')
+            '  */new) ln -s "$ROOT/elsewhere" "${2:-$1}/jbodmap" ;;\n'
+            '  */jbodmap/.ssh) touch "$ROOT/elsewhere/.ssh/theirs" ;;\nesac\n')
         (self.root / "bin/mkdir").chmod(0o755)
         self.assertTrue(self.service.preflight(self.request())["ok"])
         with self.assertRaises(ValueError):
