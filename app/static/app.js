@@ -872,7 +872,10 @@
           tile.classList.add("selected");
         }
         tile.innerHTML = buildNvmeRuntimeTileMarkup(slot, selectedView);
-        if (!runtimeStale) applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
+        if (!runtimeStale) {
+          if (typeof applySmartFaultToTile === "function") applySmartFaultToTile(tile, getStorageViewSmartSummaryEntry(selectedView, slot));
+          applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
+        }
         bayName(tile, runtimeStale ? withheldStorageViewText() : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
         board.appendChild(tile);
       });
@@ -962,7 +965,12 @@
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
           `;
-      if (!withheld) applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
+      if (!withheld) {
+        if (typeof applySmartFaultToTile === "function") {
+          applySmartFaultToTile(tile, getStorageViewSmartSummaryEntry(selectedView, slot) || (liveSlot ? getSmartSummaryEntry(liveSlot) : null));
+        }
+        applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
+      }
       if (liveSlot) bayName(tile, slotAccessibleName(liveSlot), slotNameLead(liveSlot));
       else bayName(tile, withheld ? withheldStorageViewText() : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
       container.appendChild(tile);
@@ -1034,6 +1042,7 @@
       tile.style.minHeight = metrics.minHeight;
       tile.setAttribute("aria-describedby", "slot-tooltip");
       tile.innerHTML = buildNvmeRuntimeTileMarkup(displaySlot, { kind: "nvme_carrier" });
+      applySmartFaultToTile(tile, getSmartSummaryEntry(liveSlot));
       applyHeatmapToTile(tile, heatmapContext, liveSlot.slot);
       bayName(tile, `${slotLocationLabel(liveSlot)}, ${slotAccessibleName(liveSlot)}`, "");
       board.appendChild(tile);
@@ -3985,10 +3994,43 @@
     return typeof value === "string" && /^\d+:\d+:\d+:\d+$/.test(value.trim());
   }
 
+  function smartEntryFailed(smartEntry) {
+    return String(smartEntry?.data?.smart_health_status || "").trim().toUpperCase() === "FAILED";
+  }
+
+  function applySmartFaultToTile(tile, smartEntry) {
+    const failed = smartEntryFailed(smartEntry);
+    tile.classList.toggle("smart-failed", failed);
+    const badge = tile.querySelector(".slot-smart-fault");
+    if (failed && !badge) {
+      const span = document.createElement("span");
+      span.className = "slot-smart-fault";
+      span.textContent = "SMART FAIL";
+      (tile.querySelector(".storage-view-runtime-card-head") || tile).appendChild(span);
+    } else if (!failed && badge) badge.remove();
+  }
+
+  function syncSmartFaultTiles() {
+    if (!grid) return;
+    const view = getSelectedStorageViewRuntime();
+    const bySlot = new Map((state.snapshot?.slots || []).map((slot) => [slot.slot, slot]));
+    let changed = false;
+    grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
+      const num = Number(tile.dataset.slot);
+      const viewSlot = view ? getSelectedStorageViewRuntimeSlot(num) : null;
+      const liveSlot = view ? getLiveBackedStorageViewSlot(view, viewSlot) : bySlot.get(num);
+      const entry = (view && viewSlot && getStorageViewSmartSummaryEntry(view, viewSlot)) || (liveSlot ? getSmartSummaryEntry(liveSlot) : null);
+      const before = tile.classList.contains("smart-failed");
+      applySmartFaultToTile(tile, entry);
+      if (tile.classList.contains("smart-failed") !== before) changed = true;
+    });
+    if (changed && typeof scheduleStateChipPlacement === "function") scheduleStateChipPlacement();
+  }
+
   function slotPrimaryLabel(slot) {
     if (slot.device_name && !isPlaceholderHintLabel(slot.device_name)) return slot.device_name;
     if (slot.state === "empty") return "EMPTY";
-    if (slot.state === "unknown") return "UNKNOWN";
+    if (slot.state === "unknown") return slotOccupancy(slot) === "present" ? "PRESENT" : "UNKNOWN";
     if (slot.state === "unmapped") return "UNMAPPED";
     if (slot.state === "identify") return "LOCATE";
     if (slot.state === "fault") return "FAULT";
@@ -4012,6 +4054,9 @@
       const serial = String(slot.serial || "").trim();
       if (serial) return serial.length > 8 ? `S/N …${serial.slice(-6)}` : `S/N ${serial}`;
       if (slot.model) return slot.model;
+    }
+    if (!slot.pool_name && slot.state === "unknown" && slotOccupancy(slot) === "present" && !slot.health) {
+      return "Not reported";
     }
     return slot.pool_name || stateLabel(slot);
   }
@@ -4558,6 +4603,7 @@
       renderGrid();
       return;
     }
+    if (typeof syncSmartFaultTiles === "function") syncSmartFaultTiles();
     const profile = buildViewProfile();
     const slotCount = currentLayoutSlotCount();
     const usesStaticGeometry =
@@ -6455,7 +6501,7 @@
       persistentIdText,
       slot.pool_name ? `${poolLabel}: ${slot.pool_name}` : `${poolLabel}: n/a`,
       slot.vdev_name ? `${vdevLabel}: ${slot.vdev_name}` : `${vdevLabel}: n/a`,
-      slot.health ? `Health: ${formatSlotHealth(slot.health)}` : "Health: n/a",
+      slot.health ? `Health: ${formatSlotHealth(slot.health)}` : (slotOccupancy(slot) === "present" ? "Health: not reported" : "Health: n/a"),
     ];
     if (slot.identify_active) {
       lines.push("Locate light on");
@@ -6483,10 +6529,12 @@
 
   // What a live bay does not show; its tooltip has the rest.
   function slotAccessibleName(slot) {
-    return [
-      slot.health ? formatSlotHealth(slot.health).toLowerCase() : stateLabel(slot).toLowerCase(),
-      slot.identify_active ? "Locate light on" : "",
-    ].filter(Boolean).join(", ");
+    const healthLabel = slot.health
+      ? formatSlotHealth(slot.health).toLowerCase()
+      : (slot.state === "unknown" && typeof slotOccupancy === "function" && slotOccupancy(slot) === "present"
+        ? "health not reported"
+        : stateLabel(slot).toLowerCase());
+    return [healthLabel, slot.identify_active ? "Locate light on" : ""].filter(Boolean).join(", ");
   }
 
   // Let the browser name the button from the text it actually renders. The
@@ -7067,7 +7115,7 @@
 
   let stateChipFrameId = null;
   const STATE_CHIP_OBSTACLES = [
-    ".slot-status-led, .slot-latch, .slot-number, .slot-device, .slot-pool, .slot-tertiary, .slot-heatmap-value",
+    ".slot-status-led, .slot-latch, .slot-number, .slot-device, .slot-pool, .slot-tertiary, .slot-heatmap-value, .slot-smart-fault",
     ...["hole", "latch", "head > *", "device", "summary", "tertiary", "label-plate", "boot-chip", "boot-connector"]
       .map((part) => `.storage-view-runtime-card-${part}`),
   ].join(", ");
@@ -7433,6 +7481,7 @@
       tile.setAttribute("aria-describedby", "slot-tooltip");
       tile.setAttribute("aria-pressed", state.selectedSlot === slot.slot ? "true" : "false");
       tile.innerHTML = buildLiveSlotTileMarkup(slot, sharedMount);
+      applySmartFaultToTile(tile, getSmartSummaryEntry(slot));
       applyHeatmapToTile(tile, heatmapContext, slot.slot);
       bayName(tile, slotAccessibleName(slot), slotNameLead(slot));
       container.appendChild(tile);
@@ -9107,7 +9156,9 @@
     detailLedControls.classList.toggle("hidden", !showLedControls);
     renderMappingEditorForSlot(slot);
     detailSlotTitle.textContent = detailTitle;
-    detailStatePill.textContent = stateLabel(slot);
+    detailStatePill.textContent = slot.state === "unknown" && slotOccupancy(slot) === "present" && !slot.health
+      ? "Health not reported"
+      : stateLabel(slot);
     detailStatePill.className = `state-pill state-${slot.state}`;
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
@@ -11251,7 +11302,7 @@
             const status = [raw.status, raw.value, raw.value_raw, raw.state, raw.sas_device_type]
               .filter(value => value != null && typeof value !== "object").join(" ").toLowerCase();
             const faulty = raw.ses_fault_sensed || raw.ses_fault_requested
-              || /fault|degrad|fail|unavail|offline|removed|critical/.test(health)
+              || /fault|degrad|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b/.test(health)
               || /(?:^|[^a-z0-9])fault/.test(status);
             const retained = baseStates.includes(matchingSlot.state_before_identify)
               ? matchingSlot.state_before_identify : null;
@@ -12070,6 +12121,7 @@
       renderDetail();
     }
     refreshHoveredTooltip();
+    if (typeof syncSmartFaultTiles === "function") syncSmartFaultTiles();
     if (state.heatmap.enabled) {
       refreshHeatmapTileOverlays();
     }
@@ -12135,6 +12187,7 @@
       slot.slot_index,
       liveSlot ? slotAccessibleName(liveSlot) : buildStorageViewRuntimeTooltip(slot, view)
     );
+    if (typeof syncSmartFaultTiles === "function") syncSmartFaultTiles();
     if (state.heatmap.enabled) {
       refreshHeatmapTileOverlays();
     }

@@ -184,7 +184,7 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
-from app.services.disk_health import health_is_bad, without_denied_faults
+from app.services.disk_health import health_is_bad, health_is_good, without_denied_faults
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -1153,6 +1153,8 @@ class _ManualOnlyStorageViewSlots:
                 SlotState.fault.value
                 if live.state == SlotState.fault or InventoryService._health_is_bad(live.health)
                 else SlotState.healthy.value
+                if live.state == SlotState.healthy or health_is_good(live.health)
+                else SlotState.unknown.value
             ),
             source="manual_mapping",
             match_reasons=["saved bay assignment"],
@@ -4496,6 +4498,8 @@ class InventoryService(
             return SlotState.identify
         if runtime_slot.state == SlotState.fault.value or cls._health_is_bad(runtime_slot.health):
             return SlotState.fault
+        if runtime_slot.state == SlotState.unknown.value and not health_is_good(runtime_slot.health):
+            return SlotState.unknown
         return SlotState.healthy
 
     def _build_slot_view_from_storage_view_runtime_slot(
@@ -4898,7 +4902,11 @@ class InventoryService(
             target_system_label=target_system_label or candidate.get("storage_system_label"),
             occupied=True,
             # Same rule as an enclosure bay: bad disk or pool member health is a Fault (#949).
-            state=SlotState.fault.value if self._health_is_bad(candidate.get("health")) else "matched",
+            state=(
+                SlotState.fault.value if self._health_is_bad(candidate.get("health"))
+                else "matched" if health_is_good(candidate.get("health"))
+                else SlotState.unknown.value
+            ),
             source="inventory_candidate",
             match_reasons=match_reasons,
             placement_key=placement_key,
@@ -12301,10 +12309,11 @@ class InventoryService(
                 "No SMART data is available for this bay.",
             )
 
-        smart_alert = normalize_text(raw_drive.get("smart_alert"))
+        inner_drive = raw_drive.get("storcli_physical_drive") if isinstance(raw_drive.get("storcli_physical_drive"), dict) else raw_drive
+        smart_alert = normalize_text(raw_drive.get("smart_alert") or inner_drive.get("smart_alert"))
         smart_alert_bool = self._storcli_bool(smart_alert)
         health_text = normalize_text(slot_view.health)
-        raw_state = normalize_text(raw_drive.get("state"))
+        raw_state = normalize_text(inner_drive.get("state") or raw_drive.get("storcli_state"))
         effective_health = health_text or self._storcli_state_health(raw_state)
         smart_health_status = (
             "FAILED"
@@ -12360,7 +12369,11 @@ class InventoryService(
         raw_drive = slot_view.raw_status.get("storcli_physical_drive") if isinstance(slot_view.raw_status, dict) else None
         drive_type = normalize_text(raw_drive.get("esxi_drive_type")) if isinstance(raw_drive, dict) else None
         raid_level = normalize_text(raw_drive.get("esxi_raid_level")) if isinstance(raw_drive, dict) else None
-        if (drive_type or "").lower() == "physical" and (not raid_level or raid_level.upper() == "NA"):
+        if (
+            (drive_type or "").lower() == "physical"
+            and (not raid_level or raid_level.upper() == "NA")
+            and host_summary.smart_health_status != "FAILED"
+        ):
             summary.message = "SMART data comes from ESXi, with drive health from the RAID controller (StorCLI)."
         else:
             summary.message = "SMART data comes from ESXi and the RAID controller (StorCLI)."
@@ -14661,7 +14674,7 @@ class InventoryService(
             pool_name = " + ".join(virtual_drive_names) if virtual_drive_names else (
                 "ESXi local JBOD" if is_jbod_member else "ESXi local RAID"
             )
-            state = self._storcli_state_health(storcli_state) or "ONLINE"
+            state = self._storcli_state_health(storcli_state)
             serial = normalize_text(drive.get("serial"))
             model = normalize_text(drive.get("model"))
             device_name = slot_key
@@ -15055,7 +15068,9 @@ class InventoryService(
                     model=normalize_text(blockdevice.get("model")) or normalize_text(vendor_entry.get("model") if vendor_entry else None),
                     size_bytes=parse_size_to_bytes(blockdevice.get("size")),
                     identifier=identifier,
-                    health=normalize_text(vendor_entry.get("healthy") if vendor_entry else None) or "ONLINE",
+                    health=normalize_text(
+                        (vendor_entry.get("healthy") or vendor_entry.get("state")) if vendor_entry else None
+                    ),
                     pool_name=pool_name,
                     lunid=None,
                     bus=(normalize_text(blockdevice.get("tran")) or ("scsi" if is_boot_media else "disk")).upper(),
@@ -15119,7 +15134,7 @@ class InventoryService(
                     model=payload["model"],
                     size_bytes=payload["size_bytes"] or None,
                     identifier=payload["identifier"],
-                    health="ONLINE",
+                    health=None,
                     pool_name=pool_name,
                     lunid=None,
                     bus=(payload["transport"] or "nvme").upper(),
@@ -15960,11 +15975,24 @@ class InventoryService(
             )
             if not identify_active and slot in ssh_data.unifi_led_states:
                 identify_active = ssh_data.unifi_led_states[slot]
-        faulty = self._haystack_contains(without_denied_faults(status_haystack), "fault") or self._health_is_bad(
+        storcli_drive = raw_slot_status.get("storcli_physical_drive")
+        if isinstance(storcli_drive, dict) and isinstance(storcli_drive.get("storcli_physical_drive"), dict):
+            storcli_drive = storcli_drive["storcli_physical_drive"]
+        storcli_alert = isinstance(storcli_drive, dict) and (
+            self._storcli_bool(storcli_drive.get("smart_alert")) is True
+            or (isinstance(storcli_drive.get("predictive_errors"), int) and storcli_drive["predictive_errors"] > 0)
+        )
+        health_values = (
             disk.health if disk else None,
             zpool.health if zpool else None,
             normalize_text(raw_slot_status.get("status")),
             normalize_text(raw_slot_status.get("value")),
+        )
+        faulty = (
+            self._haystack_contains(without_denied_faults(status_haystack), "fault")
+            or storcli_alert
+            or raw_slot_status.get("ses_predicted_failure") is True
+            or self._health_is_bad(*health_values)
         )
         raw_present = raw_slot_status.get("present") if isinstance(raw_slot_status.get("present"), bool) else None
         bmc_present = raw_present is True and any(
@@ -16029,7 +16057,7 @@ class InventoryService(
         elif quantastor_ses_empty or empty:
             non_identify_state = SlotState.empty
         elif disk or bmc_present:
-            non_identify_state = SlotState.healthy
+            non_identify_state = SlotState.healthy if health_is_good(*health_values) else SlotState.unknown
         elif mapping:
             non_identify_state = SlotState.unmapped
         else:

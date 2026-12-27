@@ -138,7 +138,7 @@ class InventoryQualifiedAdmissionTests(unittest.IsolatedAsyncioTestCase):
             ("unmapped", {}, ManualMapping(slot=0, serial="SANITIZED-MAPPED")),
             ("empty", {"present": False, "status": "Critical"}, None),
             ("fault", {"status": "Fault"}, None),
-            ("healthy", {"present": True, "bmc_slot_number": 0}, None),
+            ("healthy", {"present": True, "bmc_slot_number": 0, "status": "OK"}, None),
         ):
             with self.subTest(expected=expected):
                 for active in (False, True, False):

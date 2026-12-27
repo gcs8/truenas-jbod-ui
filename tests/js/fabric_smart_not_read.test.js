@@ -42,7 +42,7 @@ function functionSource(name) {
 
 const NAMES = [
   "escapeHtml", "formatInteger", "formatSmartBytes", "formatSmartPowerOn", "smartPowerOnNotRead",
-  "formatSmartPowerOnFact", "smartFieldNotRead", "smartSummaryLine", "renderSmartSummaryCard", "smartHealthFact",
+  "formatSmartPowerOnFact", "smartFieldNotRead", "formatFabricSmartHealth", "smartSummaryLine", "renderSmartSummaryCard", "smartHealthFact",
 ];
 const sandbox = vm.createContext({ state: { smartRequests: {} }, smartCacheKey: () => "k", current: null });
 sandbox.smartSummaryForSlot = () => sandbox.current;

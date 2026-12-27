@@ -54,6 +54,7 @@ const { formatInteger, formatSmartPowerOn, formatSmartPowerOnFact, smartSummaryL
     functionSource("formatSmartPowerOn"),
     functionSource("smartPowerOnNotRead"),
     functionSource("smartFieldNotRead"),
+    functionSource("formatFabricSmartHealth"),
     functionSource("formatSmartPowerOnFact"),
     functionSource("smartSummaryLine"),
     "return { formatInteger, formatSmartPowerOn, formatSmartPowerOnFact, smartSummaryLine };",
@@ -139,6 +140,7 @@ const NAMES = [
   "smartPowerOnNotRead",
   "formatSmartPowerOnFact",
   "smartFieldNotRead",
+  "formatFabricSmartHealth",
   "smartSummaryLine",
   "renderSmartSummaryCard",
 ];

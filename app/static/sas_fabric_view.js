@@ -1592,9 +1592,18 @@
     return fields.some((field) => unread.includes(field));
   }
 
+  // Unknown SMART words say "no clear result" here too (#2072).
+  function formatFabricSmartHealth(summary) {
+    const status = summary?.smart_health_status;
+    if (!status) return null;
+    if (!["FAILED", "PASSED", "PASS", "OK", "HEALTHY", "N/A"].includes(status.toUpperCase())) return `no clear result (${status})`;
+    const words = summary?.smart_health_words;
+    return words && words !== "FAILED!" ? `${status} (${words})` : words || status;
+  }
+
   // The disk Health fact: SMART health and temperature, else the inventory's.
   function smartHealthFact(summary, slot) {
-    const health = summary?.smart_health_status
+    const health = formatFabricSmartHealth(summary)
       || (smartFieldNotRead(summary, "smart_health_status") ? "SMART health not read" : slot?.health || slot?.state);
     const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
       : smartFieldNotRead(summary, "temperature_c") ? "temperature not read"
@@ -1610,7 +1619,7 @@
       return summary.message || "SMART unavailable";
     }
     return [
-      summary.smart_health_status || (smartFieldNotRead(summary, "smart_health_status") ? "health not read" : null),
+      formatFabricSmartHealth(summary) || (smartFieldNotRead(summary, "smart_health_status") ? "health not read" : null),
       summary.temperature_c != null ? `${summary.temperature_c} C`
         : smartFieldNotRead(summary, "temperature_c") ? "temperature not read" : null,
       formatSmartPowerOn(summary) || (smartPowerOnNotRead(summary) ? "power on not read" : null),
@@ -1649,7 +1658,7 @@
       summary.negotiated_link_rate || notRead("negotiated_link_rate", "link rate not read"),
       summary.sas_address || notRead("sas_address", "SAS address not read") || slot?.sas_address,
     ].filter(Boolean).join(" / ");
-    const health = summary.smart_health_status || notRead("smart_health_status");
+    const health = formatFabricSmartHealth(summary) || notRead("smart_health_status");
     const temperature = summary.temperature_c != null ? `${summary.temperature_c} C` : notRead("temperature_c");
     const firmware = summary.firmware_version || notRead("firmware_version");
     return `

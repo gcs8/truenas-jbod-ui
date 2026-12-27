@@ -14,7 +14,7 @@ from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_
 
 # Words of a failed disk, found anywhere in the text, and StorCLI's
 # abbreviations (offline, unconfigured bad), found as whole words.
-_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|\b(?:offln|ubad|ubunsp)\b")
+_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
 # A disk can take this word from its pool, so it is a warning for the disk.
 _DEGRADED = re.compile(r"degrad|\bdgrd\b")
 # "No fault" and "0 faults" report none. SES "Noncritical" is a condition code
@@ -53,6 +53,10 @@ def health_is_bad(*values: str | None) -> bool:
     return any(_bad_grade(value) is not None for value in values if value)
 
 
+def health_is_good(*values: str | None) -> bool:
+    return any(_grade_words(value) == "good" for value in values if value)
+
+
 def _grade_words(text: str) -> str:
     """One text's grade, with its SES status bytes read as bytes."""
     if bad := _bad_grade(text):
@@ -82,6 +86,8 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
     raw = slot.raw_status if isinstance(slot.raw_status, dict) else {}
     drive = raw.get("storcli_physical_drive")
     drive = drive if isinstance(drive, dict) else {}
+    if isinstance(drive.get("storcli_physical_drive"), dict):
+        drive = drive["storcli_physical_drive"]
     # An ESXi drive without a StorCLI state, and every plain Linux disk, gets
     # "ONLINE" from the inventory without a reading.
     own = normalize_text(drive.get("state") if drive else slot.health)
@@ -97,7 +103,7 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
         _apply_ses_status_bytes(decoded, text if isinstance(text, str) else None, None)
     found += [(grade, words) for key, grade, words in _SES_FLAGS
               if raw.get(key) is True or getattr(decoded, key.removeprefix("ses_"))]
-    if (normalize_text(drive.get("smart_alert")) or "").lower() == "yes" or (drive.get("predictive_errors") or 0) > 0:
+    if (normalize_text(drive.get("smart_alert")) or "").lower() in {"yes", "true", "1", "on", "enabled"} or (drive.get("predictive_errors") or 0) > 0:
         found.append(("warning", "predicted failure"))
     for grade in ("critical", "warning"):
         words = list(dict.fromkeys(text for item, text in found if item == grade))
@@ -105,6 +111,6 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
             return {"health_grade": grade, "health_text": ", ".join(words)}
     if (slot.non_identify_state or slot.state) == SlotState.fault:
         return {"health_grade": "warning", "health_text": "fault in the bay view"}
-    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive):
+    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive and found[0][0] == "good"):
         return {"health_grade": "not_read", "health_text": ""}
     return dict(zip(("health_grade", "health_text"), found[0]))

@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import tempfile
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.models.domain import SlotState, SlotView
+from app.config import BMCConfig, SSHConfig, Settings, SystemConfig, TrueNASConfig
+from app.models.domain import ManualMapping, SlotState, SlotView
 from app.models.smart_health import smart_health_result
 from app.services.disk_health import disk_health
-from app.services.inventory import InventoryService
+from app.services.inventory import (
+    ESXI_AOC_SLG4_2H8M2_PROFILE_ID,
+    SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
+    UNIFI_UNVR_FRONT_4_PROFILE_ID,
+    InventoryService,
+    TrueNASRawData,
+)
+from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
+from app.services.ssh_probe import SSHCommandResult
+from app.services.supermicro_bmc import BMCDriveRecord, BMCInventory
+from tests.inventory_fixtures import build_inventory_service
 
 
 def _grade(health: str | None = None, *, platform: str = "quantastor", state: SlotState = SlotState.healthy, **raw: object) -> str:
@@ -27,7 +41,10 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(_grade(None), "not_read", "the bay's own state is no health reading")
 
     def test_every_word_the_inventory_calls_a_fault_is_one_here(self) -> None:
-        failed = ("1 fault", "10 faults", "FAILED!", "UNAVAIL", "OFFLINE", "REMOVED", "Critical", "Offln", "UBad", "0 faults, 1 failure")
+        failed = (
+            "1 fault", "10 faults", "FAILED!", "UNAVAIL", "OFFLINE", "REMOVED", "Critical",
+            "Unrecoverable", "Unrecoverable (0x03 0x00 0x00 0x00)", "Offln", "UBad", "UBUnsp", "Msng", "0 faults, 1 failure",
+        )
         for word in failed:
             self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("critical", True), word)
         for word in ("DEGRADED", "Dgrd"):
@@ -51,8 +68,13 @@ class DiskHealthTests(unittest.TestCase):
         for state, grade in (("Onln", "good"), ("DHS", "good"), ("Dgrd", "warning"), ("UBad", "critical"), ("Rbld", "unknown"), ("", "not_read")):
             drive = {"slot_key": "8:0", "state": state}
             self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive=drive), grade, state)
-        for alert in ({"smart_alert": "Yes"}, {"predictive_errors": 2}):
+        for alert in ({"smart_alert": "Yes"}, {"smart_alert": "true"}, {"smart_alert": "1"}, {"predictive_errors": 2}):
             self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive={"state": "Onln", **alert}), "warning")
+        # Real inventory nests the raw StorCLI drive inside disk.raw.
+        nested = {"platform": "esxi", "storcli_state": "Onln", "storcli_physical_drive": {"state": "Onln"}}
+        self.assertEqual(_grade("ONLINE", platform="esxi", storcli_physical_drive=nested), "good")
+        nested_msng = {"platform": "esxi", "storcli_state": "Msng", "storcli_physical_drive": {"state": "Msng"}}
+        self.assertEqual(_grade("MSNG", platform="esxi", storcli_physical_drive=nested_msng), "critical")
 
 
     def test_smart_health_failures_and_scsi_test_sense_agree_everywhere(self) -> None:
@@ -85,6 +107,137 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(_grade("OK", state=SlotState.unknown, ses_fault_sensed=True), "critical")
         self.assertEqual(_grade("OK (0x51 0x00 0x00 0x40)", state=SlotState.unknown), "critical")
         self.assertEqual(_grade("OK", state=SlotState.unknown, ses_predicted_failure=True), "warning")
+
+
+class HealthTruthInventoryTests(unittest.TestCase):
+    """End-to-end health truth across platforms (#1960)."""
+
+    def _service(self, platform: str, *, profile: str | None = None, bmc: bool = False) -> InventoryService:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        system = SystemConfig(
+            id=f"synth-{platform}",
+            default_profile_id=profile,
+            truenas=TrueNASConfig(platform=platform),
+            ssh=SSHConfig(enabled=True, host="192.0.2.10", user="tester"),
+            bmc=BMCConfig(enabled=bmc, host="192.0.2.20", username="admin", password="pw"),
+        )
+        return build_inventory_service(
+            Settings(systems=[system]), system, AsyncMock(), AsyncMock(), temp_dir.name,
+            bmc_service=MagicMock() if bmc else None,
+        )
+
+    def test_linux_does_not_invent_online_while_unvr_good_stays_healthy(self) -> None:
+        linux = self._service("linux", profile="generic-2u-12")
+        enc_id = linux._build_linux_enclosure_options()[0].id
+        linux.mapping_store.save_mapping(ManualMapping(system_id=linux.system.id, enclosure_id=enc_id, slot=0, serial="S-SATA"))
+        linux.mapping_store.save_mapping(ManualMapping(system_id=linux.system.id, enclosure_id=enc_id, slot=1, serial="S-NVME"))
+        ssh = ParsedSSHData(linux_blockdevices=[
+            {"name": "sda", "type": "disk", "serial": "S-SATA", "size": 4_000_000_000_000, "tran": "sata"},
+            {"name": "nvme0n1", "type": "disk", "serial": "S-NVME", "size": 1_000_000_000_000, "tran": "nvme"},
+        ])
+        slots = linux._correlate_linux_host(ssh, [], None)[0]
+        self.assertEqual([(slots[0].state, slots[0].health), (slots[1].state, slots[1].health)],
+                         [(SlotState.unknown, None), (SlotState.unknown, None)])
+
+        unvr = self._service("linux", profile=UNIFI_UNVR_FRONT_4_PROFILE_ID)
+        unvr_ssh = ParsedSSHData(
+            linux_blockdevices=[
+                {"name": "sda", "type": "disk", "serial": "U-1", "size": 4_000_000_000_000},
+                {"name": "sdb", "type": "disk", "serial": "U-2", "size": 4_000_000_000_000},
+                {"name": "sdc", "type": "disk", "serial": "U-3", "size": 4_000_000_000_000},
+            ],
+            ubntstorage_disks=[
+                {"node": "sda", "slot": 1, "healthy": "good", "state": "normal", "serial": "U-1"},
+                {"node": "sdb", "slot": 2, "state": "normal", "serial": "U-2"},
+                {"node": "sdc", "slot": 3, "serial": "U-3"},
+            ],
+        )
+        unvr_slots = unvr._correlate_linux_host(unvr_ssh, [], None)[0]
+        self.assertEqual((unvr_slots[0].state, unvr_slots[0].health), (SlotState.healthy, "good"))
+        self.assertEqual((unvr_slots[1].state, unvr_slots[1].health), (SlotState.healthy, "normal"))
+        self.assertEqual((unvr_slots[2].state, unvr_slots[2].health), (SlotState.unknown, None))
+
+    def test_ses_unrecoverable_and_predicted_failure_are_faults_while_pool_online_stays_healthy(self) -> None:
+        core = self._service("core")
+        raw = TrueNASRawData(
+            enclosures=[],
+            disks=[
+                {"name": "da0", "serial": "S0"},
+                {"name": "da1", "serial": "S1"},
+                {"name": "da2", "serial": "S2"},
+            ],
+            pools=[{
+                "name": "tank", "status": "ONLINE",
+                "topology": {"data": [{"type": "MIRROR", "name": "mirror-0", "status": "ONLINE",
+                                       "children": [
+                                           {"type": "DISK", "disk": "da0", "status": "ONLINE"},
+                                           {"type": "DISK", "disk": "da1", "status": "ONLINE"},
+                                       ]}]},
+            }],
+            disk_temperatures={}, smart_test_results=[],
+        )
+        ssh = ParsedSSHData(ses_enclosures=[SESMapEnclosure(
+            enclosure_id="enc-1", ses_device="/dev/ses0",
+            slots={
+                0: SESMapSlot(slot_number=0, status="Noncritical", present=True, device_names=["da0"]),
+                1: SESMapSlot(slot_number=1, status="Unrecoverable", present=True, device_names=["da1"]),
+                2: SESMapSlot(slot_number=2, status="OK", present=True, device_names=["da2"], predicted_failure=True),
+            },
+        )])
+        slots = core._correlate(raw, ssh, [], None)[0]
+        self.assertEqual([slots[0].state, slots[1].state, slots[2].state],
+                         [SlotState.healthy, SlotState.fault, SlotState.fault])
+
+    def test_esxi_msng_alert_silent_and_esxcli_failed_over_storcli(self) -> None:
+        esxi = self._service("esxi", profile=ESXI_AOC_SLG4_2H8M2_PROFILE_ID)
+        for state_word, extra, expected_state, expected_health, expected_smart in (
+            ("Msng", {}, SlotState.fault, "MSNG", "MSNG"),
+            ("Onln", {"smart_alert": "Yes"}, SlotState.fault, "ONLINE", "FAILED"),
+            ("Onln", {"predictive_errors": 1}, SlotState.fault, "ONLINE", "PASSED"),
+            ("", {}, SlotState.unknown, None, None),
+        ):
+            with self.subTest(state_word=state_word, extra=extra):
+                ssh = ParsedSSHData(
+                    esxi_storcli_physical_drives=[{"slot": 0, "slot_key": "8:0", "enclosure_id": "8",
+                                                   "controller_id": "c0", "state": state_word, "serial": "E1", **extra}],
+                    esxi_storcli_drive_lists={"storcli /call/eall/sall show all J": True},
+                )
+                slot = esxi._correlate_esxi_host(ssh, [], None, None)[0][0]
+                summary = esxi._build_esxi_smart_summary(slot)
+                self.assertEqual((slot.state, slot.health, summary.smart_health_status),
+                                 (expected_state, expected_health, expected_smart))
+
+        for card_state in ("JBOD", "Onln"):
+            with self.subTest(card_state=card_state):
+                ssh = ParsedSSHData(
+                    esxi_storcli_physical_drives=[{
+                        "slot": 0, "slot_key": "8:0", "enclosure_id": "8", "controller_id": "c0",
+                        "device_id": "5", "state": card_state, "serial": "E2",
+                    }],
+                    esxi_storcli_drive_lists={"storcli /call/eall/sall show all J": True},
+                    esxi_storage_devices=[{"id": "naa.synth02", "is_local": "true", "drive_type": "physical", "raid_level": "NA"}],
+                    esxi_storage_paths=[{"device": "naa.synth02", "runtime_name": "vmhba0:C0:T5:L0", "target": "5", "state": "active"}],
+                )
+                slot = esxi._correlate_esxi_host(ssh, [], None, None)[0][0]
+
+                async def fail_esxcli(commands):
+                    return [SSHCommandResult(command=c, ok=True, exit_code=0,
+                                             stdout="Health Status    FAILED    N/A\nDrive Temperature    33    N/A\n")
+                            for c in commands]
+
+                with patch.object(esxi, "_run_ssh_commands", side_effect=fail_esxcli):
+                    summary = asyncio.run(esxi._build_esxi_slot_smart_summary(slot))
+                self.assertEqual(summary.smart_health_status, "FAILED")
+                self.assertNotIn("with drive health from the RAID controller", summary.message or "")
+
+        bmc_esxi = self._service("esxi", profile=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, bmc=True)
+        bmc_inv = BMCInventory(system_model="SuperServer", drives=[
+            BMCDriveRecord(controller_id=0, physical_index=0, slot_number=0, serial="B0", health="OK"),
+            BMCDriveRecord(controller_id=0, physical_index=1, slot_number=1, serial="B1", health=None),
+        ])
+        bmc_slots = bmc_esxi._correlate_esxi_host(ParsedSSHData(), [], None, bmc_inv)[0]
+        self.assertEqual((bmc_slots[0].state, bmc_slots[1].state), (SlotState.healthy, SlotState.unknown))
 
 
 if __name__ == "__main__":
