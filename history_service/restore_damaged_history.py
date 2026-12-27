@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import stat
+from collections.abc import Callable
 from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,12 +67,14 @@ def _is_special(path: Path) -> bool:
     return not stat.S_ISREG(path.lstat().st_mode)
 
 
-def _same(path: Path, expected: os.stat_result | None) -> bool:
+def _same(path: Path, expected: os.stat_result | None, *, unchanged: bool = False) -> bool:
     """Whether ``path`` is still the file seen earlier, or still absent."""
     try:
         found = path.lstat()
     except FileNotFoundError:
         return expected is None
+    if unchanged and expected and (found.st_size != expected.st_size or found.st_mtime_ns != expected.st_mtime_ns):
+        return False
     return expected is not None and os.path.samestat(found, expected)
 
 
@@ -114,7 +117,7 @@ def _has_open_log(main: Path) -> bool:
 
 
 def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
-    """Check a private copy, where SQLite can replay a log or journal.
+    """Check a private copy for replay, or a stopped segmented database in place.
 
     History itself is only read, and no file appears next to it. The copy is
     opened like the snapshot's source: SQLite checks less on a read-only file.
@@ -123,17 +126,33 @@ def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
     or if a running writer changes the files each time, the snapshot decides.
     """
     def state() -> dict[Path, tuple[int, int, int]]:
-        found = {path: path.stat() for path in _present(main) if not path.name.endswith("-shm")}
+        found = {path: path.lstat() for path in _present(main)}
+        for path, info in found.items():
+            if strict and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                raise ValueError(f"History needs a single-link regular file: {path.name}.")
+        found.pop(Path(f"{main}-shm"), None)
         return {path: (info.st_ino, info.st_size, info.st_mtime_ns) for path, info in found.items()}
 
     for _ in range(3):
         try:
             before = state()
+            if strict:
+                if main not in before:
+                    continue
+                wal = Path(f"{main}-wal")
+                if Path(f"{main}-journal") not in before and (wal not in before or not before[wal][1]):
+                    with closing(sqlite3.connect(main.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                        damaged = _reports_damage(db, snapshot=False)
+                    if state() == before:
+                        return damaged
+                    continue
+                if shutil.disk_usage(scratch).free < sum(size for _, size, _ in before.values()):
+                    raise OSError(errno.ENOSPC, "No room for the History check copy")
             with TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as folder:
                 for path in before:
                     shutil.copyfile(path, Path(folder, path.name))
                 with closing(sqlite3.connect(Path(folder, main.name))) as connection:
-                    damaged = _reports_damage(connection)
+                    damaged = _reports_damage(connection, snapshot=not strict)
             if not damaged and not strict:
                 return False
             if state() == before:
@@ -149,34 +168,39 @@ def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
     return False
 
 
-def _segmented_check(main: Path, scratch: Path, present: list[Path]) -> bool:
-    wal = Path(f"{main}-wal")
-    if Path(f"{main}-journal") not in present and (wal not in present or not wal.stat().st_size):
-        # Nothing to replay. No rollback snapshot or second timestamp scan.
-        with closing(sqlite3.connect(main.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            return _reports_damage(db, snapshot=False)
-    needed = sum(path.stat().st_size for path in present if path != Path(f"{main}-shm"))
-    if shutil.disk_usage(scratch).free >= needed:
-        try:
-            return _is_damaged(main, scratch, strict=True)
-        except OSError as error:
-            if error.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
-                raise
-    logging.getLogger(__name__).warning("No space for the History check copy. Trying the live checkpoint instead.")
-    return False
-
-
-def segmented_damage(store: HistoryStore, scratch: Path) -> DamagedHistory | None:
+def segmented_damage(store: HistoryStore, scratch: Path, checkpoint: Callable[[Path], None]) -> DamagedHistory | None:
     """Under the writer lock, before a checkpoint can change the evidence."""
     main = store.file_path
-    present = _present(main)
-    for path in present:
-        if _is_special(path) or path.lstat().st_nlink != 1:
-            raise ValueError(f"History needs a single-link regular file: {path.name}.")
-    checked = main.lstat() if main in present else None
-    if pending_restore(main) or (checked is not None and _segmented_check(main, scratch, present)):
-        return DamagedHistory(store, checked)
-    return None
+    checked = main.lstat() if path_entry_exists(main) else None
+    if checked is None:
+        return DamagedHistory(store, None) if pending_restore(main) else None
+    try:
+        damaged = _is_damaged(main, scratch, strict=True)
+    except OSError as error:
+        if error.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            raise
+        logging.getLogger(__name__).warning("No space for the History check copy. Trying the live checkpoint instead.")
+        checkpoint(main)
+        checked = main.lstat()
+        damaged = _is_damaged(main, scratch, strict=True)
+        if damaged:
+            logging.getLogger(__name__).warning("History is damaged. Its WAL was folded in before setting it aside.")
+    return DamagedHistory(store, checked) if damaged else None
+
+
+def _pending_files(records: list[Path]) -> list[str]:
+    return [str(p) for record in records for p in _present(record.with_suffix(""))]
+
+
+def finish_pending(main: Path, *, recovering: bool = False) -> list[str]:
+    records = [p for p in main.parent.iterdir() if _is_record(main, p.name)]
+    if not records or (recovering and (_present(main) != [main] or _is_damaged(main, main.parent, strict=True))):
+        return []  # Never clear an incomplete recovery's startup fence.
+    kept = _pending_files(records)
+    for record in records:
+        record.unlink()
+    restore_marker._fsync_directory(main.parent)
+    return kept
 
 
 def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, DamagedHistory | None]:
@@ -283,12 +307,11 @@ class DamagedHistory:
         self.candidate = candidate
         store._require_no_pending_quarantine_intent(restoring=True)
         store._require_no_pending_lifecycle_markers()
-        if not _same(self.main, self.checked):
+        if not _same(self.main, self.checked, unchanged=True):
             raise ValueError("The History database was replaced during the restore. Restore the backup again.")
         names = sorted(os.listdir(self.main.parent))
         self.earlier = [self.main.with_name(name) for name in names if _is_record(self.main, name)]
-        self.kept = [str(self.main.with_name(name)) for name in names
-                     if self.earlier and name.startswith(self.main.name + _PREFIX) and not name.endswith(".pending")]
+        self.kept = _pending_files(self.earlier)
         for live in _present(self.main):
             if _is_special(live):
                 raise ValueError(f"{live.name} is not a regular file. Remove it, then restore the backup again.")
@@ -376,3 +399,7 @@ class DamagedHistory:
         # Earlier interrupted restores still need their record, or this one.
         if all(map(path_entry_exists, self.earlier)):
             self._clear()
+        else:  # A failed final sync may have removed the records naming earlier evidence.
+            for record in self.earlier:
+                if not path_entry_exists(record):
+                    store._publish_quarantine_intent(record)

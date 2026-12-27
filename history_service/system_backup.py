@@ -121,7 +121,7 @@ from history_service.segmented_restore import (
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
-from history_service.restore_damaged_history import DamagedHistory, rollback_copy, segmented_damage
+from history_service.restore_damaged_history import DamagedHistory, finish_pending, rollback_copy, segmented_damage
 from history_service.restore_marker import RestoreMarker, require_replaceable_targets, sibling as restore_sibling
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
@@ -1243,7 +1243,7 @@ class _ImportActivationTransaction:
         self._ensure_parent_hierarchy(catalog_path.parent.parent)
 
         try:
-            self.damage = segmented_damage(store, self.rollback_root)
+            self.damage = segmented_damage(store, self.rollback_root, self._checkpoint_hot_database)
             if self.damage is None:
                 self._checkpoint_hot_database(store.file_path)
         except (OSError, sqlite3.Error) as error:
@@ -3491,6 +3491,8 @@ class SystemBackupService:
                         marker = None
                         if transaction.damage is not None:
                             transaction.damage.commit()
+                        else:
+                            result["set_aside_history_files"] = finish_pending(self.store.file_path)
                     notice.finished()
                     return result
             except Exception:

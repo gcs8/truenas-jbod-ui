@@ -437,6 +437,70 @@ os._exit(0)
         self.assertEqual(result["set_aside_history_files"], [])
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
 
+    def test_segmented_checkpoint_without_copy_space_preserves_btree_damage(self) -> None:
+        copy, usage = shutil.copyfile, shutil.disk_usage
+        for fault in (None, errno.ENOSPC, errno.EDQUOT):
+            with self.subTest(fault=fault):
+                target = self.install("segmented")
+                with closing(sqlite3.connect(target.database)) as db:
+                    page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='metric_samples'").fetchone()
+                    size, = db.execute("PRAGMA page_size").fetchone()
+                self.leave_wal(target)
+                offset = (page - 1) * size
+                with target.database.open("r+b") as stream:
+                    stream.seek(offset)
+                    stream.write(b"\xff" * 128)
+
+                def space(path):
+                    info = usage(path)
+                    return info._replace(free=0) if fault is None and Path(path).name == "rollback" else info
+
+                def fail(source, destination, **kwargs):
+                    if Path(source) == target.database:
+                        Path(destination).write_bytes(b"partial")
+                        raise OSError(fault, "copy full")
+                    return copy(source, destination, **kwargs)
+
+                with patch.object(shutil, "disk_usage", space), patch.object(shutil, "copyfile", fail):
+                    result = self.restore(target, "segmented")
+                kept, = map(Path, result["set_aside_history_files"])
+                self.assertEqual(kept.read_bytes()[offset:offset + 128], b"\xff" * 128)
+                self.assertEqual(rows(kept), ["last write"])
+                self.assertEqual(target.history_label(), "new")
+
+    def test_segmented_kill_after_commit_never_sets_aside_the_new_database(self) -> None:
+        for step, call in ((".segments.previous-", "replace"), (".pending", "unlink")):
+            with self.subTest(step=step):
+                target = self.install("segmented")
+                earlier = target.history / "history.db.damaged-before-restore-20250101T000000.000000Z"
+                earlier.write_bytes(b"completed restore")
+                target.database.write_bytes(b"damaged history" * 20)
+                self.assertIsNotNone(self.killed(target, "segmented", step, calls=(call,)))
+                self.assertEqual(target.history_label(), "new")
+                if activation_pending_path(target.database).exists():
+                    self.assertEqual(self.follow(target, "segmented", self.notices(target)["admin"] or ""), "command")
+                    self.assertEqual(set(self.notices(target).values()), {None})
+                result = self.restore(target, "segmented")
+                kept, = [p for p in target.history.glob("*.damaged-before-restore-*") if p != earlier]
+                self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
+                self.assertEqual(result["set_aside_history_files"], [str(kept)] if call == "unlink" else [])
+                self.assertEqual(target.history_label(), "new")
+
+    def test_segmented_restore_refuses_a_moving_database(self) -> None:
+        target = self.install("segmented")
+        connect = sqlite3.connect
+
+        def writer(path, **kwargs):
+            if str(path).startswith(target.database.as_uri() + "?"):
+                with closing(connect(target.database)) as db, db:
+                    db.execute("UPDATE slot_events SET event_type = event_type || '!'")
+            return connect(path, **kwargs)
+
+        with patch.object(sqlite3, "connect", writer):
+            self.assertRaisesRegex(ValueError, "History changed during the check", self.restore, target, "segmented")
+        self.assertEqual(rows(target.database), ["old-2!!!"])
+        self.assertEqual(list(target.history.glob("*.damaged-before-restore-*")), [])
+
     def test_segmented_recovery_keeps_the_damaged_set_named_until_retry(self) -> None:
         target = self.install("segmented")
         self.leave_wal(target)
