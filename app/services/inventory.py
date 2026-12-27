@@ -3159,6 +3159,7 @@ class InventoryService(
                     self._enclosure_rediscovery_until == observed_until
                     and self._should_rediscover_enclosure(selected_enclosure_id, options)
                 ):
+                    known = options
                     failure = self._failed_discovery
                     # A force bypasses an old failure, except for an unknown shelf ID (#2098).
                     reuse_failure = options is None and failure is not None and (
@@ -3212,6 +3213,12 @@ class InventoryService(
                             self._source_bundle = None
                         self._record_enclosure_discovery_window(candidate)
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
+                    if known and enclosure_discovery_incomplete_reason(candidate):
+                        # Half a read can add a shelf, but never takes away one that others still use.
+                        self._record_enclosure_discovery_window(candidate)
+                        options = self._canonical_enclosure_options = {**(self._canonical_enclosure_options or known), **options}
+                        discovered_snapshot = None
+                        break
                     if not options and not trusted_topology:
                         # Optional enrichment can be incomplete despite a successful discovery.
                         return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
