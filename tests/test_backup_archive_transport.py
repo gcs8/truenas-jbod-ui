@@ -505,6 +505,50 @@ class FilesystemTargetTests(_TempCase):
     def settings(self) -> ArchiveTargetSettings:
         return ArchiveTargetSettings(target_id="local", provider="filesystem", root=str(self.tmp / "archive"))
 
+    def test_changed_folder_stops_this_connection_only(self) -> None:
+        for provider in ("nfs", "filesystem"):
+            with self.subTest(provider=provider):
+                base = self.tmp / provider
+                base.mkdir()
+                root = base / "copies"
+                local = base / "local"
+                local.mkdir()
+                source = local / "saved.tar"
+                source.write_bytes(b"keep")
+                options = {"provider": provider, "confine_to": base if provider == "nfs" else None}
+                target = transport.LocalDirectoryTarget(root, **options)
+                target.put(source, source.name)
+                root.rename(base / "previous")
+                root.symlink_to(local, target_is_directory=True)
+                for action in (target.list, lambda: target.put(source, "new.tar"), lambda: target.delete(source.name)):
+                    with self.subTest(action=action), self.assertRaisesRegex(ArchiveTransportError, "folder"):
+                        action()
+                self.assertEqual(list(local.iterdir()), [source])
+                self.assertEqual(source.read_bytes(), b"keep")
+                root.unlink()
+                root.mkdir()
+                with self.assertRaises(ArchiveTransportError):
+                    target.list()
+                fresh = transport.LocalDirectoryTarget(root, **options)
+                self.assertTrue(fresh.put(source, source.name).verified)
+
+    def test_folder_changes_during_upload(self) -> None:
+        root = self.tmp / "archive"
+        root.mkdir()
+        source = self.source(b"keep")
+        with open_target(self.settings()) as target:
+            def change_folder():
+                if (root / "copy.partial").exists():
+                    root.rename(self.tmp / "previous")
+                    root.mkdir()
+                    (root / "copy.partial").write_bytes(b"other")
+
+            target.before_mutation = change_folder
+            with self.assertRaises(ArchiveTransportError):
+                target.put(source, "copy")
+        self.assertEqual((root / "copy.partial").read_bytes(), b"other")
+        self.assertEqual(source.read_bytes(), b"keep")
+
     def test_put_list_delete_round_trip(self) -> None:
         data = os.urandom(3 * transport.CHUNK_SIZE + 17)
         src = self.source(data)
