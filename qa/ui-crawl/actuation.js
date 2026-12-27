@@ -233,7 +233,8 @@ async function runForbidden(driver, state, options) {
     driver.acceptNextDialog = false;
   }
   if (typeof driver.settle === "function") await driver.settle();
-  const dialogs = driver.dialogsSeen - before;
+  const htmlDialogs = typeof driver.dismissOpenDialog === "function" ? await driver.dismissOpenDialog() : 0;
+  const dialogs = (driver.dialogsSeen - before) + htmlDialogs;
   const attempted = driver.guard.log.slice(loggedBefore).map((entry) => `${entry.method} ${entry.path} (${entry.reason})`);
   if (error) return result(state, "preview-failed", { dialogs, attempted, error: errorText(error) });
   if (dialogs < 1) return result(state, "preview-failed", { dialogs, attempted, error: "no confirmation dialog was shown and dismissed" });

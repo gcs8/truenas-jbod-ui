@@ -40,7 +40,7 @@ for (const action of ["saveMapping", "clearMapping", "importMappingsFromFile"]) 
       let applied = 0, requests = 0, reloads = 0;
       const context = {
         state, URLSearchParams, mappingForm: {}, FormData: class { get() { return "draft"; } },
-        window: { confirm: () => true }, mappingImportFile: { value: "" },
+        clearMappingButton: null, importMappingsButton: null, confirmActionDialog: async () => true, mappingImportFile: { value: "" },
         mappingImportUnavailableReason: () => "", mappingImportPreviewMessage: () => "confirm",
         writeBlockedByPolicy: () => false,
         getSlotById: () => ({ slot: 0, slot_label: "00", mapping_revision: "r", mapping_clear_revision: "r" }),
@@ -638,7 +638,7 @@ function importFixture() {
   const input = {value:"",files:[]};
   const requests = [], applied = [], errors = [];
   const c = load([...guardNames, "applyMappingChangeSnapshot", "importMappingsFromFile"], {
-    state, mappingImportFile:input, window:{confirm:()=>true},
+    state, mappingImportFile:input, importMappingsButton:null, confirmActionDialog:async()=>true,
     mappingImportUnavailableReason:()=>"", mappingImportPreviewMessage:()=>"confirm",
     writeBlockedByPolicy:()=>false, setStatus(){},
     sendScopedRequest:async url => { requests.push(url); return url.endsWith("preview") ? {revision:"r"} : {snapshot:{},imported:1}; },
@@ -696,7 +696,7 @@ for (const outcome of ["success","cancel","read-error","preview-error","import-e
   test(`import ownership ${outcome} cleanup`,async()=>{
     const h=importFixture();
     const file={name:"synthetic.json",text:async()=>{if(outcome==="read-error") throw new Error("read");return "{}";}};
-    h.select(file); h.c.window.confirm=()=>outcome!=="cancel";
+    h.select(file); h.c.confirmActionDialog=async()=>outcome!=="cancel";
     h.c.sendScopedRequest=async url=>{h.requests.push(url);if(url.endsWith(outcome==="preview-error"?"preview":"import") && outcome.endsWith("error")) throw new Error("request");return {revision:"r",snapshot:{},imported:1};};
     await h.c.importMappingsFromFile(file);
     assert.equal(h.input.value,""); assert.equal(h.applied.length,outcome==="success"?1:0);

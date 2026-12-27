@@ -176,6 +176,10 @@ test("a save response that needs a restart renders a Restart main UI button and 
       runtimeActions.push([key, action]);
       return Promise.resolve(true);
     },
+    confirmRuntimeAction: (key, action) => {
+      runtimeActions.push([key, action]);
+      return Promise.resolve(true);
+    },
   });
   const result = new FakeElement();
   const runtime = { containers: [{ key: "ui", label: "Main UI", restart_required: true }] };
@@ -511,7 +515,8 @@ test("a system delete that finds admin stopped leaves Delete disabled", async ()
       state,
       elements: sparseElements({ sessionBanner: new FakeElement({ classes: ["hidden"] }), existingSystemDeleteButton: deleteButton }),
       document: fakeDocument([deleteButton]),
-      window: { clearInterval() {}, confirm: () => true },
+      window: { clearInterval() {} },
+      confirmActionDialog: async () => true,
       getSystemById: () => system,
       historyRowCountForSystem: () => 0,
       setBanner() {},
@@ -770,6 +775,10 @@ test("export and import results name services by label and only mention pauses t
       runtimeActions.push([key, action]);
       return Promise.resolve(true);
     },
+    confirmRuntimeAction: (key, action) => {
+      runtimeActions.push([key, action]);
+      return Promise.resolve(true);
+    },
   });
 
   const untouched = new FakeElement();
@@ -985,7 +994,7 @@ test("a profile still used by systems disables Delete with a Used-by title and s
       elements: sparseElements({ profileBuilderResult: result }),
       getProfileById: () => ({ id: "lab-4x4", label: "Lab 4x4", is_custom: true, reference_count: 2 }),
       setBanner: (message, tone) => banners.push([message, tone]),
-      window: { confirm: () => { confirms += 1; return true; } },
+      confirmActionDialog: async () => { confirms += 1; return true; },
       fetchJson: async () => { requests += 1; return {}; },
     }
   );

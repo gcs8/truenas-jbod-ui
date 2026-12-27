@@ -233,7 +233,8 @@ test("dirty mapping manual refresh requires confirmation and cancel performs no 
   const events = [];
   const requestManualRefresh = loadFunction("requestManualRefresh", {
     mappingEditorHasUnsavedChanges: () => true,
-    window: { confirm: () => false },
+    refreshButton: null,
+    confirmActionDialog: async () => false,
     setStatus(message) { events.push(`status:${message}`); },
     async refreshSnapshot() { events.push("refresh"); },
   });
@@ -250,7 +251,8 @@ test("clean or confirmed dirty mapping manual refresh remains available", async 
   const notices = [];
   const requestManualRefresh = loadFunction("requestManualRefresh", {
     mappingEditorHasUnsavedChanges: () => dirty,
-    window: { confirm: () => { confirms += 1; return true; } },
+    refreshButton: null,
+    confirmActionDialog: async () => { confirms += 1; return true; },
     setStatus() {},
     showLightNotice: (notice) => notices.push(notice),
     async refreshSnapshot(force, reason) {

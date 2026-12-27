@@ -136,9 +136,7 @@ function harness({
     diskInventorySyncButtons: [buttons.multipath, buttons.full],
     setStatus: (message, tone = "info") => statuses.push({ message, tone }),
     runDiskInventorySync: (mode, systemId) => { runs.push({ mode, systemId }); return Promise.resolve(); },
-    window: {
-      confirm(message) { confirms.push(message); return confirmAnswer; },
-    },
+    confirmActionDialog: async (_title, message) => { confirms.push(message); return confirmAnswer; },
   };
   if (writePolicyAllowed !== undefined) {
     context.writePolicyAllowsWrites = () => writePolicyAllowed;
@@ -172,7 +170,7 @@ test("controls stay hidden in snapshot mode and on platforms without the TrueNAS
   assert.equal(scale.buttons.full.disabled, false);
 });
 
-test("disk writes require installed grants for the selected system", () => {
+test("disk writes require installed grants for the selected system", async () => {
   const h = harness();
   h.state.snapshot.selected_system_id = h.state.selectedSystemId;
   for (const [capability, enabled] of [[undefined, false], [{ status: "unavailable", summary: "Read-only. Rerun bootstrap." }, false], [{ status: "available" }, true]]) {
@@ -182,7 +180,7 @@ test("disk writes require installed grants for the selected system", () => {
     assert.equal(h.buttons.multipath.disabled, !enabled);
     if (!enabled) {
       assert.match(h.buttons.full.title, /bootstrap/i);
-      h.fns.handleDiskInventorySyncClick("full");
+      await h.fns.handleDiskInventorySyncClick("full");
       assert.deepEqual(h.confirms, []);
       assert.deepEqual(h.runs, []);
     }
@@ -192,54 +190,54 @@ test("disk writes require installed grants for the selected system", () => {
   assert.equal(h.buttons.full.disabled, true, "a prior system cannot lend its proof");
 });
 
-test("a snapshot click never asks or runs anything", () => {
+test("a snapshot click never asks or runs anything", async () => {
   const h = harness({ snapshotMode: true });
-  h.fns.handleDiskInventorySyncClick("full");
+  await h.fns.handleDiskInventorySyncClick("full");
   assert.deepEqual(h.confirms, []);
   assert.deepEqual(h.runs, []);
   assert.equal(h.statuses.at(-1).tone, "error");
 });
 
-test("a click asks a plain question and runs exactly once when the user agrees", () => {
+test("a click asks a plain question and runs exactly once when the user agrees", async () => {
   const h = harness({ platform: "core" });
   h.fns.renderDiskInventorySyncControls();
 
-  h.fns.handleDiskInventorySyncClick("multipath");
+  await h.fns.handleDiskInventorySyncClick("multipath");
   assert.deepEqual(h.confirms, [
     "Ask TrueNAS to rebuild its multipath table? Pools and data are not touched. This takes about a minute.",
   ]);
   assert.deepEqual(h.runs, [{ mode: "multipath", systemId: "system-a" }]);
   assert.equal(h.buttons.multipath.textContent, "Sync multipath table");
 
-  h.fns.handleDiskInventorySyncClick("full");
+  await h.fns.handleDiskInventorySyncClick("full");
   assert.equal(h.confirms.at(-1), "Ask TrueNAS to re-scan its disks? Pools and data are not touched. This takes about a minute.");
   assert.deepEqual(h.runs.at(-1), { mode: "full", systemId: "system-a" });
 });
 
-test("declining the question runs nothing and leaves the buttons as they were", () => {
+test("declining the question runs nothing and leaves the buttons as they were", async () => {
   const h = harness({ platform: "core", confirmAnswer: false });
   h.fns.renderDiskInventorySyncControls();
-  h.fns.handleDiskInventorySyncClick("full");
+  await h.fns.handleDiskInventorySyncClick("full");
   assert.equal(h.confirms.length, 1);
   assert.deepEqual(h.runs, []);
   assert.equal(h.buttons.full.textContent, "Full disk sync");
   assert.equal(h.buttons.full.disabled, false);
 });
 
-test("the run targets the system that was selected when the question was answered", () => {
+test("the run targets the system that was selected when the question was answered", async () => {
   const h = harness({ platform: "core" });
   h.state.selectedSystemId = "system-b";
   h.state.snapshot.selected_system_id = "system-b";
-  h.fns.handleDiskInventorySyncClick("full");
+  await h.fns.handleDiskInventorySyncClick("full");
   assert.deepEqual(h.runs, [{ mode: "full", systemId: "system-b" }]);
 });
 
-test("buttons are disabled with a title reason for SSH off, in-flight sync, and unsupported mode", () => {
+test("buttons are disabled with a title reason for SSH off, in-flight sync, and unsupported mode", async () => {
   const sshOff = harness({ platform: "core", sshEnabled: false });
   sshOff.fns.renderDiskInventorySyncControls();
   assert.equal(sshOff.buttons.full.disabled, true);
   assert.match(sshOff.buttons.full.title, /SSH is off for this system/);
-  sshOff.fns.handleDiskInventorySyncClick("full");
+  await sshOff.fns.handleDiskInventorySyncClick("full");
   assert.deepEqual(sshOff.confirms, []);
   assert.deepEqual(sshOff.runs, []);
   assert.match(sshOff.statuses.at(-1).message, /SSH is off/);
@@ -259,7 +257,7 @@ test("buttons are disabled with a title reason for SSH off, in-flight sync, and 
   assert.match(scale.buttons.full.title, /re-scan all of its disks/);
 });
 
-test("optional write-policy hooks disable the controls and click handler with the exact reason", () => {
+test("optional write-policy hooks disable the controls and click handler with the exact reason", async () => {
   const reason = "Sign in to enable this write.";
   const blocked = harness({ platform: "core", writePolicyAllowed: false, writePolicyBlockReason: reason });
 
@@ -268,7 +266,7 @@ test("optional write-policy hooks disable the controls and click handler with th
   assert.equal(blocked.buttons.full.title, reason);
 
   const clickBlocked = harness({ platform: "core", writePolicyAllowed: false, writePolicyBlockReason: reason });
-  clickBlocked.fns.handleDiskInventorySyncClick("full");
+  await clickBlocked.fns.handleDiskInventorySyncClick("full");
   assert.deepEqual(clickBlocked.runs, []);
   assert.deepEqual(clickBlocked.confirms, []);
   assert.equal(clickBlocked.buttons.full.disabled, true);
@@ -280,7 +278,7 @@ test("optional write-policy hooks disable the controls and click handler with th
   assert.equal(prePolicyMerge.buttons.full.disabled, false);
 });
 
-test("network mode enables disk sync when the effective write policy allows writes", () => {
+test("network mode enables disk sync when the effective write policy allows writes", async () => {
   const h = harness({ platform: "core", authMode: "network", writePolicyAllowed: true });
 
   h.fns.renderDiskInventorySyncControls();
@@ -288,7 +286,7 @@ test("network mode enables disk sync when the effective write policy allows writ
   assert.equal(h.buttons.multipath.disabled, false);
   assert.equal(h.buttons.full.disabled, false);
 
-  h.fns.handleDiskInventorySyncClick("full");
+  await h.fns.handleDiskInventorySyncClick("full");
   assert.equal(h.confirms.length, 1);
   assert.deepEqual(h.runs, [{ mode: "full", systemId: "system-a" }]);
 });
@@ -367,10 +365,51 @@ test("template places the action group in the enclosure header beside the view t
 test("app wires the buttons through a confirm dialog to the guarded route", () => {
   assert.match(APP_SOURCE, /querySelectorAll\("\[data-disk-inventory-sync-mode\]"\)/);
   assert.match(APP_SOURCE, /handleDiskInventorySyncClick\(button\.dataset\.diskInventorySyncMode\)/);
-  assert.match(functionSource(APP_SOURCE, "handleDiskInventorySyncClick"), /window\.confirm\(diskInventorySyncConfirmText\(mode\)\)/);
+  assert.match(functionSource(APP_SOURCE, "handleDiskInventorySyncClick"), /confirmActionDialog\([\s\S]*diskInventorySyncConfirmText\(mode\)/);
   assert.doesNotMatch(APP_SOURCE, /armDiskInventorySync|armedMode|Confirm sync/);
   assert.match(APP_SOURCE, /\/api\/systems\/\$\{encodeURIComponent\(systemId\)\}\/disk-inventory-sync/);
   assert.match(APP_SOURCE, /JSON\.stringify\(\{ mode, confirm: true \}\)/);
   const renderAll = functionSource(APP_SOURCE, "renderAll");
   assert.match(renderAll, /renderDiskInventorySyncControls\(\)/);
+});
+
+test("main UI confirmActionDialog focuses Cancel, cancels on Escape, returns focus, and exposes ARIA labels (#2016)", async () => {
+  let focused = null;
+  const trigger = { isConnected: true, focus() { focused = "trigger"; } };
+  const listeners = { dialog: {}, confirm: {}, cancel: {} };
+  const bind = (bag) => ({
+    textContent: "",
+    addEventListener(t, fn) { (bag[t] ||= []).push(fn); },
+    removeEventListener(t, fn) { bag[t] = (bag[t] || []).filter((f) => f !== fn); },
+    focus() { focused = bag === listeners.cancel ? "cancel" : "confirm"; },
+  });
+  const confirmBtn = bind(listeners.confirm);
+  const cancelBtn = bind(listeners.cancel);
+  const dialog = {
+    open: false,
+    addEventListener(t, fn) { (listeners.dialog[t] ||= []).push(fn); },
+    removeEventListener(t, fn) { listeners.dialog[t] = (listeners.dialog[t] || []).filter((f) => f !== fn); },
+    showModal() {
+      this.open = true;
+      setImmediate(() => {
+        assert.equal(focused, "cancel", "Cancel must receive initial focus");
+        for (const fn of [...(listeners.dialog.cancel || [])]) fn({ preventDefault() {} });
+      });
+    },
+    close() { this.open = false; },
+    removeAttribute() { this.open = false; },
+  };
+  const fns = loadNamedFunctions(["confirmActionDialog"], {
+    document: { activeElement: trigger },
+    confirmActionDialogEl: dialog,
+    confirmActionTitle: { textContent: "" },
+    confirmActionMessage: { textContent: "" },
+    confirmActionConfirm: confirmBtn,
+    confirmActionCancel: cancelBtn,
+  });
+  assert.equal(await fns.confirmActionDialog("Run sync?", "Body", "Run sync", trigger), false);
+  assert.equal(dialog.open, false);
+  assert.equal(focused, "trigger", "Escape returns focus to the trigger button");
+  assert.match(TEMPLATE, /id="confirm-action-dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="confirm-action-title"[^>]*aria-describedby="confirm-action-message"/);
+  assert.match(TEMPLATE, /class="button danger"[^>]*id="confirm-action-confirm"[\s\S]*class="button secondary"[^>]*id="confirm-action-cancel"/);
 });

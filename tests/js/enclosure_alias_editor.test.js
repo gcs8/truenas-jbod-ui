@@ -697,8 +697,9 @@ test("remove-name control asks first, then clears the draft and submits the clea
   const questions = [];
   const { clearEnclosureAlias } = loadFunctions(["clearEnclosureAlias"], {
     enclosureAliasInput: input,
+    enclosureAliasClearButton: null,
     async submitEnclosureAlias() { submissions += 1; },
-    window: { confirm(message) { questions.push(message); return true; } },
+    confirmActionDialog: async (_title, message) => { questions.push(message); return true; },
   });
 
   await clearEnclosureAlias();
@@ -715,8 +716,9 @@ test("declining the remove-name question keeps the draft and saves nothing", asy
   let submissions = 0;
   const { clearEnclosureAlias } = loadFunctions(["clearEnclosureAlias"], {
     enclosureAliasInput: input,
+    enclosureAliasClearButton: null,
     async submitEnclosureAlias() { submissions += 1; },
-    window: { confirm() { return false; } },
+    confirmActionDialog: async () => false,
   });
 
   await clearEnclosureAlias();

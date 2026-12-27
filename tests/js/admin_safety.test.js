@@ -33,7 +33,7 @@ test("adoption with a failed optional rescan preserves stale rows and reports th
   const banners = [];
   let requests = 0;
   const handlers = load(["adoptRemovedSystemHistory", "renderHistoryMaintenance", "loadOrphanedHistory", "startOrphanedHistoryScan", "runOrphanedHistoryScan"], {
-    state, elements, window: {confirm: () => true},
+    state, elements, confirmActionDialog: async () => true,
     getSystemById: () => current, escapeHtml: (text) => text,
     fetchJson: async (url) => {
       requests++;
@@ -64,7 +64,7 @@ test("adoption with a successful empty rescan replaces stale rows and clears sca
   const state = {orphanedHistory: [{system_id: "removed-one", total_rows: 4}], orphanedHistoryError: true, selectedHistoryAdoptSourceId: "removed-one"};
   const elements = {historyAdoptResult: {}};
   await load(["adoptRemovedSystemHistory"], {
-    state, elements, window: {confirm: () => true},
+    state, elements, confirmActionDialog: async () => true,
     getSystemById: () => ({id: "current", label: "Current system"}),
     fetchJson: async () => ({ok: true, summary: {total_rows: 4}, orphaned_systems: []}),
     renderHistoryMaintenance() {}, setBanner() {},
@@ -95,7 +95,7 @@ test("counting is not empty history or a purge proof; one read-only retry refres
 test("empty purge preview disables deletion without asking for confirmation", async () => {
   const elements = {historyPurgeOrphanedButton: {}, historyPurgeOrphanedResult: {}};
   let confirms = 0;
-  await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson: async () => ({orphaned_systems: [], purge_preview_token: "proof"}), window: {confirm() {confirms++;}}, setBanner() {}}).purgeOrphanedHistory();
+  await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson: async () => ({orphaned_systems: [], purge_preview_token: "proof"}), confirmActionDialog: async () => {confirms++; return true;}, setBanner() {}}).purgeOrphanedHistory();
   assert.equal(confirms, 0); assert.equal(elements.historyPurgeOrphanedButton.disabled, true);
 });
 test("orphaned-history preview, purge and adopt scans use the long history maintenance timeout", async () => {
@@ -111,7 +111,7 @@ test("orphaned-history preview, purge and adopt scans use the long history maint
       : {orphaned_systems: [{system_id: "removed-one", total_rows: 4}], purge_preview_token: "proof"};
   };
   const elements = {historyPurgeOrphanedButton: {}, historyPurgeOrphanedResult: {}};
-  await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson, window: {confirm: () => true}, loadOrphanedHistory: async () => {}, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: timeoutMs}).purgeOrphanedHistory();
+  await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson, confirmActionDialog: async () => true, loadOrphanedHistory: async () => {}, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: timeoutMs}).purgeOrphanedHistory();
   await load(["loadOrphanedHistory", "startOrphanedHistoryScan", "runOrphanedHistoryScan"], {state: {}, elements: {}, fetchJson, renderHistoryMaintenance() {}, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: timeoutMs}).loadOrphanedHistory();
   assert.deepEqual(calls.map((call) => `${call.method} ${call.url}`), [
     "GET /api/admin/history/orphaned?wait_for_preview=true", "POST /api/admin/history/purge-orphaned", "GET /api/admin/history/orphaned",
@@ -125,7 +125,7 @@ test("purge leaves the button disabled when the fresh rescan finds nothing left"
     ? {ok: true, detail: "Purged.", summary: {total_rows: 4}}
     : {orphaned_systems: [{system_id: "removed-one", total_rows: 4}], purge_preview_token: "proof"};
   const loadOrphanedHistory = async () => { state.orphanedHistory = []; state.orphanedHistoryError = false; };
-  await load(["purgeOrphanedHistory"], {state, elements, fetchJson, window: {confirm: () => true}, loadOrphanedHistory, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: 1}).purgeOrphanedHistory();
+  await load(["purgeOrphanedHistory"], {state, elements, fetchJson, confirmActionDialog: async () => true, loadOrphanedHistory, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: 1}).purgeOrphanedHistory();
   assert.equal(elements.historyPurgeOrphanedButton.disabled, true);
   assert.equal(elements.historyPurgeOrphanedResult.textContent, "Purged.");
 });
@@ -137,7 +137,7 @@ test("purge re-enables the button when rows remain or the rescan failed", async 
       ? {ok: true, detail: "Purged.", summary: {total_rows: 4}}
       : {orphaned_systems: [{system_id: "removed-one", total_rows: 4}], purge_preview_token: "proof"};
     const loadOrphanedHistory = async () => { state.orphanedHistory = remaining; state.orphanedHistoryError = rescanError; };
-    await load(["purgeOrphanedHistory"], {state, elements, fetchJson, window: {confirm: () => true}, loadOrphanedHistory, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: 1}).purgeOrphanedHistory();
+    await load(["purgeOrphanedHistory"], {state, elements, fetchJson, confirmActionDialog: async () => true, loadOrphanedHistory, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: 1}).purgeOrphanedHistory();
     assert.equal(elements.historyPurgeOrphanedButton.disabled, false, JSON.stringify({remaining, rescanError}));
   }
 });
@@ -150,7 +150,7 @@ test("a purge whose outcome is unknown is not reported as failed", async () => {
     error.adminOutcome = "unknown";
     throw error;
   };
-  await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson, window: {confirm: () => true}, loadOrphanedHistory: async () => {}, setBanner(text) { banner = text; }, HISTORY_MAINTENANCE_TIMEOUT_MS: 1}).purgeOrphanedHistory();
+  await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson, confirmActionDialog: async () => true, loadOrphanedHistory: async () => {}, setBanner(text) { banner = text; }, HISTORY_MAINTENANCE_TIMEOUT_MS: 1}).purgeOrphanedHistory();
   assert.doesNotMatch(elements.historyPurgeOrphanedResult.textContent, /failed/i);
   assert.match(elements.historyPurgeOrphanedResult.textContent, /outcome is unknown/i);
   assert.match(elements.historyPurgeOrphanedResult.textContent, /may or may not have been applied/);
@@ -366,7 +366,7 @@ function adoptionProbe(fetchJson, bindings = {}) {
   const elements = {historyAdoptButton: {disabled: false}, historyAdoptSourceSelect: select("removed-one"), historyAdoptTargetSelect: select("current"), historyAdoptResult: {textContent: ""}};
   const banners = [];
   const handlers = load(["adoptRemovedSystemHistory", "renderHistoryMaintenance", "loadOrphanedHistory", "startOrphanedHistoryScan", "runOrphanedHistoryScan", ...bindings.names || []], {
-    state, elements, window: {confirm: () => true},
+    state, elements, confirmActionDialog: () => true,
     getSystemById: (id) => state.systems.find((system) => system.id === id) || null, escapeHtml: (text) => text,
     fetchJson, setBanner(text, kind) {banners.push({text, kind});}, SERVER_REQUEST_ID_PATTERN: /^[0-9a-f]{32}$/,
     ...bindings.extra,
@@ -431,6 +431,7 @@ test("a render during a pending adoption keeps Adopt disabled", async () => {
   let finish;
   const probe = adoptionProbe(() => new Promise((resolve) => {finish = resolve;}));
   const run = probe.handlers.adoptRemovedSystemHistory();
+  await Promise.resolve(); await Promise.resolve();
   probe.handlers.renderHistoryMaintenance();
   assert.equal(probe.elements.historyAdoptButton.disabled, true);
   assert.equal(probe.elements.historyAdoptSourceSelect.disabled, true);
@@ -443,7 +444,7 @@ test("a render during a pending adoption keeps Adopt disabled", async () => {
 test("purge cancel sends no delete and confirmation names exact preview", async () => {
   let posts = 0, message = "";
   const elements = {historyPurgeOrphanedButton: {}, historyPurgeOrphanedResult: {}};
-  await load(["purgeOrphanedHistory"], {state: {}, elements, window: {confirm(text) {message = text; return false;}}, fetchJson: async (_url, options) => {if (options?.method === "POST") posts++; return {orphaned_systems: [{system_id: "removed-one", total_rows: 4}], purge_preview_token: "proof"};}, loadOrphanedHistory: async () => {}, setBanner() {}}).purgeOrphanedHistory();
+  await load(["purgeOrphanedHistory"], {state: {}, elements, confirmActionDialog: async (_title, text) => {message = text; return false;}, fetchJson: async (_url, options) => {if (options?.method === "POST") posts++; return {orphaned_systems: [{system_id: "removed-one", total_rows: 4}], purge_preview_token: "proof"};}, loadOrphanedHistory: async () => {}, setBanner() {}}).purgeOrphanedHistory();
   assert.equal(posts, 0); assert.match(message, /removed-one/); assert.match(message, /4/); assert.match(message, /irreversible/i);
 });
 test("timing drafts and existing input survive failed save and refresh", async () => {

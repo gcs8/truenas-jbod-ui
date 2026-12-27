@@ -72,7 +72,7 @@
     {"service":"admin","method":"POST","path":"/api/admin/runtime/containers/{container_key}/stop","class":"forbidden","why":"Stops a container.","fingerprint":"660d2c4a68d0e96ddff73113"},
     {"service":"admin","method":"POST","path":"/api/admin/runtime/containers/{container_key}/start","class":"forbidden","why":"Starts a container.","fingerprint":"8af01204856b9e0ba5deaa57"},
     {"service":"admin","method":"POST","path":"/api/admin/runtime/containers/{container_key}/restart","class":"forbidden","why":"Restarts a container.","fingerprint":"7a6b27444bb955b3bbf4991c"},
-    {"service":"admin","method":"POST","path":"/api/admin/backup/export","class":"forbidden","why":"Builds a config backup (may stop services).","fingerprint":"e33876adb89b646379ac4693"},
+    {"service":"admin","method":"POST","path":"/api/admin/backup/export","class":"forbidden","why":"Builds a config backup (may stop services).","fingerprint":"2c8e10208b33d6f4e55d8cd2"},
     {"service":"admin","method":"POST","path":"/api/admin/debug/export","class":"forbidden","why":"Builds a debug bundle (may stop services).","fingerprint":"82325b4cb74cfc6913ef700d"},
     {"service":"admin","method":"POST","path":"/api/admin/backup/inspect","class":"forbidden","why":"Uploads a backup file for restore.","fingerprint":"002a03c82405e8e88fc6a66c"},
     {"service":"admin","method":"POST","path":"/api/admin/backup/import","class":"forbidden","why":"Restores a backup.","fingerprint":"ebfeec4e5007be426a1f589e"},

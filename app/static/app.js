@@ -419,6 +419,11 @@
   const exportSnapshotConfirm = document.getElementById("export-snapshot-confirm");
   const exportEstimateRetry = document.getElementById("export-estimate-retry");
   const exportSnapshotCancel = document.getElementById("export-snapshot-cancel");
+  const confirmActionDialogEl = document.getElementById("confirm-action-dialog");
+  const confirmActionTitle = document.getElementById("confirm-action-title");
+  const confirmActionMessage = document.getElementById("confirm-action-message");
+  const confirmActionConfirm = document.getElementById("confirm-action-confirm");
+  const confirmActionCancel = document.getElementById("confirm-action-cancel");
   const exportSnapshotNote = document.getElementById("export-snapshot-note");
   const exportSnapshotWindowHint = document.getElementById("export-snapshot-window-hint");
   const exportSnapshotEstimate = document.getElementById("export-snapshot-estimate");
@@ -1291,13 +1296,41 @@
     }
   }
 
+  function confirmActionDialog(title, message, confirmLabel = "Continue", fallbackFocus = null) {
+    if (!confirmActionDialogEl || !confirmActionConfirm || !confirmActionCancel || confirmActionDialogEl.open) return Promise.resolve(false);
+    if (confirmActionTitle && title) confirmActionTitle.textContent = title;
+    if (confirmActionMessage) confirmActionMessage.textContent = message;
+    confirmActionConfirm.textContent = confirmLabel;
+    const returnFocus = document.activeElement || fallbackFocus || null;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted) => {
+        if (settled) return;
+        settled = true;
+        confirmActionConfirm.removeEventListener("click", onConfirm);
+        confirmActionCancel.removeEventListener("click", onCancel);
+        confirmActionDialogEl.removeEventListener("cancel", onDialogCancel);
+        if (typeof confirmActionDialogEl.close === "function" && confirmActionDialogEl.open) confirmActionDialogEl.close();
+        else confirmActionDialogEl.removeAttribute("open");
+        if (returnFocus && returnFocus.isConnected !== false) returnFocus.focus?.();
+        else fallbackFocus?.focus?.();
+        resolve(accepted);
+      };
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onDialogCancel = (event) => { event.preventDefault?.(); finish(false); };
+      confirmActionConfirm.addEventListener("click", onConfirm);
+      confirmActionCancel.addEventListener("click", onCancel);
+      confirmActionDialogEl.addEventListener("cancel", onDialogCancel);
+      if (typeof confirmActionDialogEl.showModal === "function") confirmActionDialogEl.showModal();
+      else confirmActionDialogEl.setAttribute("open", "");
+      confirmActionCancel.focus?.();
+    });
+  }
+
   async function clearEnclosureAlias() {
-    if (!enclosureAliasInput) {
-      return;
-    }
-    if (!window.confirm("Remove this enclosure name? The name reported by the hardware will be shown instead.")) {
-      return;
-    }
+    if (!enclosureAliasInput) return;
+    if (!(await confirmActionDialog("Remove enclosure name?", "Remove this enclosure name? The name reported by the hardware will be shown instead.", "Remove name", enclosureAliasClearButton))) return;
     enclosureAliasInput.value = "";
     await submitEnclosureAlias();
   }
@@ -11437,7 +11470,7 @@
       : "Ask TrueNAS to re-scan its disks? Pools and data are not touched. This takes about a minute.";
   }
 
-  function handleDiskInventorySyncClick(mode) {
+  async function handleDiskInventorySyncClick(mode) {
     if (state.snapshotMode) {
       setStatus("TrueNAS disk inventory sync is disabled in an offline snapshot export.", "error");
       return;
@@ -11449,7 +11482,7 @@
       return;
     }
     const systemId = state.selectedSystemId || state.snapshot?.selected_system_id || null;
-    if (!window.confirm(diskInventorySyncConfirmText(mode))) {
+    if (!(await confirmActionDialog(`${diskInventorySyncModeSpec(mode).label}?`, diskInventorySyncConfirmText(mode), "Run sync"))) {
       return;
     }
     void runDiskInventorySync(mode, systemId);
@@ -11801,7 +11834,7 @@
       setStatus("Mapping revision is unavailable. Refresh inventory before clearing.", "error");
       return;
     }
-    if (!window.confirm(`Clear the saved mapping for slot ${slot.slot_label}?`)) {
+    if (!(await confirmActionDialog(`Remove assignment for bay ${slot.slot_label}?`, `Clear the saved mapping for slot ${slot.slot_label}?`, "Remove assignment", clearMappingButton))) {
       return;
     }
 
@@ -11956,7 +11989,7 @@
         body: JSON.stringify(bundle),
       });
       if (!mutationContextIsCurrent(mutation)) return;
-      if (!window.confirm(mappingImportPreviewMessage(preview))) {
+      if (!(await confirmActionDialog("Import bay assignments?", mappingImportPreviewMessage(preview), "Import assignments", importMappingsButton))) {
         setStatus("Mapping import canceled after preview.");
         return;
       }
@@ -12177,7 +12210,7 @@
   async function requestManualRefresh() {
     if (
       mappingEditorHasUnsavedChanges()
-      && !window.confirm("Refresh now? Unsaved changes for this bay may be lost if its disk changes.")
+      && !(await confirmActionDialog("Refresh with unsaved changes?", "Refresh now? Unsaved changes for this bay may be lost if its disk changes.", "Refresh anyway", refreshButton))
     ) {
       setStatus("Refresh canceled. Your unsaved changes were kept.");
       return false;

@@ -97,6 +97,16 @@ class CrawlDriver {
     return this.page.waitForTimeout(ms);
   }
 
+  async dismissOpenDialog() {
+    const open = this.page.locator("dialog[open]");
+    const count = await open.count();
+    if (!count) return 0;
+    await this.page.keyboard.press("Escape");
+    await this.pause(150);
+    if (await open.count()) throw new Error("confirmation dialog did not close on Escape");
+    return count;
+  }
+
   // Let a click's asynchronous handlers send whatever they will send.
   settle(ms = 600) {
     return this.page.waitForTimeout(ms);

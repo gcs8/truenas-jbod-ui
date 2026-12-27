@@ -204,6 +204,15 @@ h3 {
   background: linear-gradient(135deg, #f57d7d, #ffad7a);
 }
 
+.button.danger:disabled {
+  background: #18222e;
+  border-color: var(--line-strong);
+  color: var(--muted);
+  opacity: 1;
+  box-shadow: none;
+  transform: none;
+}
+
 .button.small {
   min-height: 38px;
   padding: 0 14px;
@@ -278,7 +287,8 @@ h3 {
 
 /* A stopped setup lists what is left on the host, one item per line. */
 #admin-status-banner,
-#setup-bootstrap-result {
+#setup-bootstrap-result,
+#backup-unpaused-restore-risk {
   white-space: pre-line;
 }
 

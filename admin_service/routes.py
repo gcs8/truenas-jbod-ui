@@ -495,6 +495,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             "X-Backup-Encrypted": "true" if payload.encrypt else "false",
             "X-Backup-Packaging": str(artifact.manifest.get("packaging") or payload.packaging),
             "X-Backup-Schema-Version": str(artifact.manifest.get("schema_version") or 1),
+            "X-Backup-Included-Groups": ",".join(
+                str(entry["key"])
+                for entry in (artifact.manifest.get("groups") or [])
+                if isinstance(entry, dict) and entry.get("selected") and entry.get("present") and entry.get("key")
+            ),
             "X-Admin-Stopped-Containers": ",".join(maintenance.stopped_containers),
             "X-Admin-Restarted-Containers": ",".join(maintenance.restarted_containers),
             "X-Admin-Restart-Failures": ",".join(maintenance.restart_failures),
