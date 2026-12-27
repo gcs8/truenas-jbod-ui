@@ -42,14 +42,21 @@ def _norm(value: object, mode: str = "id") -> str | None:
     return (normalize_hex_identifier(text) or text.casefold()) if mode == "hex" else text.casefold()
 
 
-def ids_match(left: DiskIds, right: DiskIds) -> bool:
+IdMatch = Literal["same", "different", "unknown"]
+
+
+def compare_disk_ids(left: DiskIds, right: DiskIds) -> IdMatch:
     shared = False
     for a, b in zip(left, right, strict=True):
         if a and b:
             if a != b:
-                return False
+                return "different"
             shared = True
-    return shared
+    return "same" if shared else "unknown"
+
+
+def _merge_ids(left: DiskIds, right: DiskIds) -> DiskIds:
+    return tuple(a or b for a, b in zip(left, right, strict=True))
 
 
 def extract_disk_ids(slot: SlotView | StorageViewRuntimeSlot, summary: SmartSummaryView | None = None) -> DiskIds:
@@ -96,15 +103,15 @@ class SmartHealthFact:
 class SmartHealthFactStore:
     """In-memory per-bay SMART health facts; survives config reload, not restart."""
 
-    def __init__(self, initial: Mapping[tuple[str, int], SmartHealthFact] | None = None) -> None:
+    def __init__(self, initial: Mapping[tuple[str, int], SmartHealthFact] | None = None, observed: Mapping[tuple[str, int], DiskIds] | None = None) -> None:
         self._by_bay: dict[tuple[str, int], SmartHealthFact] = dict(initial or {})
-        self._observed_ids: dict[tuple[str, int], DiskIds] = {}
+        self._observed_ids: dict[tuple[str, int], DiskIds] = dict(observed or {})
 
     def __bool__(self) -> bool:
         return bool(self._by_bay)
 
     def copy(self) -> SmartHealthFactStore:
-        return SmartHealthFactStore(self._by_bay)
+        return SmartHealthFactStore(self._by_bay, self._observed_ids)
 
     @staticmethod
     def bay_key(enclosure_id: str | None, slot_number: int) -> tuple[str, int]:
@@ -115,13 +122,17 @@ class SmartHealthFactStore:
             return
         key = self.bay_key(slot.enclosure_id, slot.slot)
         existing = self._by_bay.get(key)
-        if existing is not None and not ids_match(existing.ids, ids):
-            self._by_bay.pop(key, None)
-            existing = None
+        if existing is not None:
+            match = compare_disk_ids(existing.ids, ids)
+            if match == "different" or (match == "unknown" and existing.result != "failed"):
+                self._by_bay.pop(key, None)
+                existing = None
+            elif match == "unknown":
+                return
         ts = read_at or (summary.read_at if summary is not None else None) or utcnow()
         if existing is not None and ts < existing.read_at:
             return
-        merged = tuple(a or b for a, b in zip(existing.ids, ids, strict=True)) if existing else ids
+        merged = _merge_ids(existing.ids, ids) if existing else ids
         if summary is not None and summary.available and not summary.unavailable_reason and not summary.unavailable_since:
             word_res = smart_health_result(summary.smart_health_status)
             if word_res == "failed" or positive_count(summary.predictive_errors):
@@ -134,20 +145,39 @@ class SmartHealthFactStore:
         if existing is not None:
             self._by_bay[key] = SmartHealthFact.make(existing.result, existing.words, existing.read_at, merged, existing.result == "failed")
 
-    def observe_slots(self, slots: Iterable[SlotView]) -> set[tuple[str, int]]:
-        contradicted: set[tuple[str, int]] = set()
+    def observe_slots(self, slots: Iterable[SlotView], *, complete: bool = False) -> set[tuple[str, int]]:
+        changed: set[tuple[str, int]] = set()
+        seen_by_enc: dict[str, set[int]] = {}
         for slot in slots:
             key = self.bay_key(slot.enclosure_id, slot.slot)
-            ids = extract_disk_ids(slot) if slot_occupancy(slot) == "present" else None
-            if (prev := self._observed_ids.get(key)) is not None and ids is not None and any(ids) and not ids_match(prev, ids):
-                contradicted.add(key)
-            if ids and any(ids):
-                self._observed_ids[key] = ids
-            else:
+            if complete:
+                seen_by_enc.setdefault(key[0], set()).add(key[1])
+            occ = slot_occupancy(slot)
+            if occ == "empty":
                 self._observed_ids.pop(key, None)
-            if (fact := self._by_bay.get(key)) is not None and (not ids or not ids_match(fact.ids, ids)):
                 self._by_bay.pop(key, None)
-        return contradicted
+                continue
+            if occ != "present" or not any(ids := extract_disk_ids(slot)):
+                continue
+            if (prev := self._observed_ids.get(key)) is None:
+                self._observed_ids[key] = ids
+            elif (obs := compare_disk_ids(prev, ids)) == "same":
+                self._observed_ids[key] = _merge_ids(prev, ids)
+            else:
+                changed.add(key)
+                if obs == "different":
+                    self._observed_ids[key] = ids
+            if (fact := self._by_bay.get(key)) is not None:
+                match = compare_disk_ids(fact.ids, ids)
+                if match == "different" or (match == "unknown" and fact.result != "failed"):
+                    self._by_bay.pop(key, None)
+                elif match == "same" and (merged := _merge_ids(fact.ids, ids)) != fact.ids:
+                    self._by_bay[key] = SmartHealthFact(fact.result, fact.words, fact.read_at, merged, fact.current, fact.view_current, fact.view_stale)
+        if complete and seen_by_enc:
+            for store in (self._by_bay, self._observed_ids):
+                for key in [k for k in store if k[0] in seen_by_enc and k[1] not in seen_by_enc[k[0]]]:
+                    store.pop(key, None)
+        return changed
 
     def _view(self, fact: SmartHealthFact, now: datetime) -> SlotSmartHealth:
         current = fact.current if fact.result == "failed" else (fact.current and (now - fact.read_at) <= timedelta(seconds=SMART_HEALTH_CURRENT_WINDOW_SECONDS))
@@ -156,10 +186,7 @@ class SmartHealthFactStore:
     def _for_bay(self, slot: SlotView | StorageViewRuntimeSlot, key: tuple[str, int], now: datetime) -> SlotSmartHealth | None:
         if (fact := self._by_bay.get(key)) is None or slot_occupancy(slot) != "present":
             return None
-        if not ids_match(fact.ids, extract_disk_ids(slot)):
-            self._by_bay.pop(key, None)
-            return None
-        return self._view(fact, now)
+        return self._view(fact, now) if compare_disk_ids(fact.ids, extract_disk_ids(slot)) == "same" else None
 
     def apply_to_snapshot(self, snapshot: InventorySnapshot, platform: str) -> InventorySnapshot:
         if not self._by_bay or not snapshot.slots:
@@ -194,7 +221,7 @@ class SmartHealthFactStore:
                 if smart is None:
                     smart = self._for_bay(rslot, self.bay_key(f"storage-view:{view.id}", slot_base + rslot.slot_index), now)
                 if smart is None and any(ids := extract_disk_ids(rslot)):
-                    if matches := [f for f in self._by_bay.values() if ids_match(f.ids, ids)]:
+                    if matches := [f for f in self._by_bay.values() if compare_disk_ids(f.ids, ids) == "same"]:
                         smart = self._view(max(matches, key=lambda item: (item.result == "failed", item.read_at)), now)
                 if smart is None:
                     continue

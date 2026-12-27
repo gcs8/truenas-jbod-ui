@@ -2821,6 +2821,10 @@ class InventoryService(
                         # This build began after every invalidation it passed,
                         # so its value is current: keep it through cleanup.
                         self._snapshot_invalidated.discard(publication_key)
+                        if (snapshot.slots and enclosure_discovery_incomplete_reason(snapshot) is None
+                                and all(s.ok for s in snapshot.sources.values() if s.enabled)
+                                and (facts := getattr(self, "_smart_health_facts", None)) is not None):
+                            facts.observe_slots(snapshot.slots, complete=True)
                         self._replace_canonical_options_from_trusted_snapshot(
                             snapshot,
                             request_sequence=request_sequence,
@@ -7099,7 +7103,7 @@ class InventoryService(
 
     @staticmethod
     def _smart_disk_identity(slot_view: SlotView) -> tuple[str, str]:
-        if not slot_view.present or slot_view.state == SlotState.empty:
+        if slot_occupancy(slot_view) != "present" or slot_view.state == SlotState.empty:
             return ("empty", "")
         for field_name in STRONG_SLOT_IDENTITY_FIELDS:
             value = normalize_text(getattr(slot_view, field_name))

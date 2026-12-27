@@ -312,6 +312,139 @@ class HealthTruthInventoryTests(unittest.TestCase):
         remove_events = build_slot_events(rec("unknown", None), replace(rec("empty", None), present=False), cutover, upgrade_cutover=cutover)
         self.assertEqual([e.event_type for e in remove_events], ["slot_state_changed"])
 
+    def test_failed_smart_fact_survives_unread_and_unidentified_and_prunes_missing_bays(self) -> None:
+        from app.models.domain import (
+            InventorySnapshot, SlotState, SlotView, SmartSummaryView,
+            StorageViewRuntimeSlot, StorageViewRuntimeView,
+        )
+        from app.services.smart_health_facts import SmartHealthFactStore, compare_disk_ids, extract_disk_ids
+
+        def bay(slot_num: int = 0, enclosure: str = "shelf-one", **kw) -> SlotView:
+            defaults = dict(
+                slot=slot_num, slot_label=f"{slot_num:02d}", row_index=0, column_index=slot_num,
+                enclosure_id=enclosure, present=True, presence_known=True,
+                state=SlotState.unknown, non_identify_state=None, health=None,
+                device_name=f"da{slot_num}", serial="SYNSER0001", logical_unit_id="SYNTH-LUN-0001",
+            )
+            defaults.update(kw)
+            return SlotView(**defaults)
+
+        def snap(slots: list[SlotView]) -> InventorySnapshot:
+            return InventorySnapshot(slots=slots, refresh_interval_seconds=30, selected_system_platform="linux")
+
+        # Explicit three-valued identity comparison.
+        id_a = extract_disk_ids(bay())
+        self.assertEqual(compare_disk_ids(id_a, extract_disk_ids(bay(logical_unit_id=None))), "same")
+        self.assertEqual(compare_disk_ids(id_a, extract_disk_ids(bay(logical_unit_id="SYNTH-LUN-0002"))), "different")
+        self.assertEqual(compare_disk_ids(extract_disk_ids(bay(logical_unit_id=None)), extract_disk_ids(bay(serial=None))), "unknown")
+        self.assertEqual(compare_disk_ids(id_a, extract_disk_ids(bay(serial=None, logical_unit_id=None))), "unknown")
+
+        # Four probe cases: same, no identity this time, bay unread, other disk.
+        for name, middle, expected_kept in (
+            ("same", bay(), True),
+            ("no_identity", bay(serial=None, logical_unit_id=None, gptid=None), True),
+            ("bay_unread", bay(serial=None, logical_unit_id=None, gptid=None, present=False, presence_known=False), True),
+            ("other_disk", bay(serial="SYNSER0002", logical_unit_id="SYNTH-LUN-0002"), False),
+        ):
+            with self.subTest(probe=name):
+                store = SmartHealthFactStore()
+                store.record_attempt(bay(), SmartSummaryView(available=True, smart_health_status="FAILED"))
+                store.observe_slots([bay()])
+                store.observe_slots([middle])
+                mid_applied = store.apply_to_snapshot(snap([middle]), "linux").slots[0]
+                if name in ("no_identity", "bay_unread"):
+                    self.assertIsNone(mid_applied.smart_health)
+                    self.assertEqual(mid_applied.state, SlotState.unknown)
+                    self.assertTrue(bool(store))
+                store.observe_slots([bay()])
+                self.assertEqual(bool(store), expected_kept)
+                final_slot = store.apply_to_snapshot(snap([bay()]), "linux").slots[0]
+                self.assertEqual(final_slot.state, SlotState.fault if expected_kept else SlotState.unknown)
+
+        # Failed refresh of the whole shelf (all bays unread, and empty list), then same disk returns.
+        store = SmartHealthFactStore()
+        store.record_attempt(bay(0), SmartSummaryView(available=True, smart_health_status="FAILED"))
+        store.observe_slots([], complete=True)
+        store.observe_slots([bay(0, serial=None, logical_unit_id=None, present=False, presence_known=False)], complete=True)
+        self.assertTrue(bool(store))
+        store.observe_slots([bay(0)], complete=True)
+        self.assertEqual(store.apply_to_snapshot(snap([bay(0)]), "linux").slots[0].state, SlotState.fault)
+
+        # Unread, then another disk -> kept during unread, dropped once another disk arrives.
+        store = SmartHealthFactStore()
+        store.record_attempt(bay(), SmartSummaryView(available=True, smart_health_status="FAILED"))
+        store.observe_slots([bay(serial=None, logical_unit_id=None, present=False, presence_known=False)])
+        self.assertTrue(bool(store))
+        store.observe_slots([bay(serial="SYNSER0002", logical_unit_id="SYNTH-LUN-0002")])
+        self.assertFalse(bool(store))
+
+        # Unread, then empty -> kept during unread, dropped once bay is read as empty.
+        store = SmartHealthFactStore()
+        store.record_attempt(bay(), SmartSummaryView(available=True, smart_health_status="FAILED"))
+        store.observe_slots([bay(serial=None, logical_unit_id=None, present=False, presence_known=False)])
+        self.assertTrue(bool(store))
+        store.observe_slots([bay(serial=None, logical_unit_id=None, present=False, presence_known=True, state=SlotState.empty)])
+        self.assertFalse(bool(store))
+
+        # ID appears later: serial only -> serial + LUN (merges LUN, no gen bump) -> LUN only (keeps FAILED) -> contradicting LUN (drops FAILED, gen bump).
+        svc = self._service("linux")
+        b_ser = bay(logical_unit_id=None)
+        b_both = bay()
+        b_lun = bay(serial=None)
+        b_other_lun = bay(logical_unit_id="SYNTH-LUN-0002")
+        svc._observe_smart_disk_identities([b_ser])
+        svc._smart_health_facts.record_attempt(b_ser, SmartSummaryView(available=True, smart_health_status="FAILED"))
+        gen_before = svc._smart_disk_identities[svc._smart_cache_key(b_ser)[:4]][1]
+        # Disjoint ID in record_attempt (LUN only while stored fact has serial only) must NOT replace FAILED.
+        svc._smart_health_facts.record_attempt(b_lun, SmartSummaryView(available=True, smart_health_status="PASSED"))
+        self.assertEqual(svc._smart_health_facts.apply_to_snapshot(snap([b_ser]), "linux").slots[0].state, SlotState.fault)
+        # LUN appears alongside serial: same disk, generation unchanged, LUN learned.
+        svc._observe_smart_disk_identities([b_both])
+        self.assertEqual(svc._smart_disk_identities[svc._smart_cache_key(b_both)[:4]][1], gen_before)
+        # Later read with only LUN matches the merged fact.
+        svc._observe_smart_disk_identities([b_lun])
+        self.assertEqual(svc._smart_health_facts.apply_to_snapshot(snap([b_lun]), "linux").slots[0].state, SlotState.fault)
+        # Contradicting LUN drops FAILED and bumps generation.
+        svc._observe_smart_disk_identities([b_both])
+        gen_mid = svc._smart_disk_identities[svc._smart_cache_key(b_both)[:4]][1]
+        svc._observe_smart_disk_identities([b_other_lun])
+        self.assertEqual(svc._smart_disk_identities[svc._smart_cache_key(b_other_lun)[:4]][1], gen_mid + 1)
+        self.assertFalse(bool(svc._smart_health_facts))
+
+        # A to B to A: B ends A's FAILED, so A returning does not resurrect it.
+        svc2 = self._service("linux")
+        disk_a, disk_b = bay(), bay(serial="SYNSER0002", logical_unit_id="SYNTH-LUN-0002")
+        svc2._observe_smart_disk_identities([disk_a])
+        svc2._smart_health_facts.record_attempt(disk_a, SmartSummaryView(available=True, smart_health_status="FAILED"))
+        svc2._observe_smart_disk_identities([disk_b])
+        self.assertFalse(bool(svc2._smart_health_facts))
+        svc2._observe_smart_disk_identities([disk_a])
+        self.assertEqual(svc2._smart_health_facts.apply_to_snapshot(snap([disk_a]), "linux").slots[0].state, SlotState.unknown)
+
+        # apply_to_runtime_views does not show or drop stored FAILED when view slot has no ID or different disk.
+        store = SmartHealthFactStore()
+        store.record_attempt(bay(), SmartSummaryView(available=True, smart_health_status="FAILED"))
+        view = StorageViewRuntimeView(
+            id="v1", label="V1", kind="ses_enclosure", template_id="t1", source="inventory_binding", slots=[
+                StorageViewRuntimeSlot(slot_index=0, slot_label="00", row_index=0, column_index=0,
+                                       occupied=True, presence_known=True, state="unknown",
+                                       snapshot_enclosure_id="shelf-one", snapshot_slot=0, serial=None),
+            ],
+        )
+        store.apply_to_runtime_views([view], "linux", 1000)
+        self.assertIsNone(view.slots[0].smart_health)
+        self.assertEqual(view.slots[0].state, "unknown")
+        self.assertTrue(bool(store))
+
+        # Memory stays bounded: missing bay is kept on incomplete read, pruned on complete shelf read; other shelves stay.
+        store = SmartHealthFactStore()
+        store.record_attempt(bay(1, "shelf-one", serial="SYNSER0011"), SmartSummaryView(available=True, smart_health_status="FAILED"))
+        store.record_attempt(bay(0, "shelf-two", serial="SYNSER0020"), SmartSummaryView(available=True, smart_health_status="FAILED"))
+        store.observe_slots([bay(0, "shelf-one")], complete=False)
+        self.assertEqual(len(store._by_bay), 2)
+        store.observe_slots([bay(0, "shelf-one")], complete=True)
+        self.assertEqual(list(store._by_bay.keys()), [("shelf-two", 0)])
+
 
 if __name__ == "__main__":
     unittest.main()

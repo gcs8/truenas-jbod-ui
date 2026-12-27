@@ -1379,3 +1379,123 @@ test("two-NVMe Linux example shows the same words and colours on main page and S
   assert.equal(sibling.colour, "blue");
   assert.equal(sibling.label, "Health not reported");
 });
+
+test("both pages keep failed SMART entries across unread or unidentified bay reads and drop them on empty or another disk", async () => {
+  const uiShared = require("../../app/static/ui_shared_helpers.js");
+  const appSource = fs.readFileSync(path.join(__dirname, "../../app/static/app.js"), "utf8");
+  const extractApp = (name) => {
+    const start = appSource.indexOf(`  function ${name}(`);
+    assert.notEqual(start, -1, `missing ${name}`);
+    let depth = 0, seen = false;
+    for (let i = start; i < appSource.length; i += 1) {
+      if (appSource[i] === "{") { depth += 1; seen = true; }
+      else if (appSource[i] === "}") { depth -= 1; if (seen && depth === 0) return appSource.slice(start, i + 1); }
+    }
+    throw new Error(`unterminated ${name}`);
+  };
+
+  // 1) Main page pruneSmartSummaryCache + buildSmartNoteText.
+  const baseSlot = () => ({
+    slot: 0, slot_label: "00", enclosure_id: "enc-nvme", present: true, presence_known: true,
+    state: "unknown", non_identify_state: "unknown", health: null,
+    device_name: "nvme0n1", serial: "SANITIZED-NVME-000", identity_state: "known",
+  });
+  const mainState = {
+    selectedSystemId: "linux-nvme", selectedEnclosureId: "enc-nvme",
+    snapshot: { selected_system_id: "linux-nvme", selected_enclosure_id: "enc-nvme", slots: [baseSlot()] },
+    storageViewsRuntime: { views: [] }, smartSummaries: {}, writePolicy: { mode: "read_only" },
+  };
+  const box = vm.createContext({
+    state: mainState, ...uiShared,
+    SMART_SUMMARY_CACHE_TTL_MS: 300000, SMART_SUMMARY_REQUEST_TIMEOUT_MS: uiShared.SMART_SUMMARY_REQUEST_TIMEOUT_MS,
+    formatTimestamp: (v) => String(v),
+    smartSnapshotMatchesSelection: () => true,
+    currentSmartPrefetchScopeKey: () => "linux-nvme|enc-nvme",
+    getStorageViewSmartCacheKey: () => null,
+    smartSummaryAgeMs: () => 0,
+    isSmartEntryInFlight: (e) => Boolean(e?.loading || e?.refreshing || e?.queued),
+  });
+  vm.runInContext(
+    ["slotOccupancy", "smartDiskIdentity", "getSmartCacheKey", "pruneSmartSummaryCache", "buildSmartNoteText"].map(extractApp).join("\n")
+      + "\nthis.api = { getSmartCacheKey, pruneSmartSummaryCache, buildSmartNoteText };",
+    box,
+  );
+  const failedEntry = { loading: false, refreshing: false, data: { available: true, smart_health_status: "FAILED" }, readAt: Date.parse("2026-11-11T12:00:00Z") };
+  const mainKey = box.api.getSmartCacheKey(mainState.snapshot.slots[0]);
+  mainState.smartSummaries[mainKey] = failedEntry;
+  // Unread bay keeps FAILED in cache, hides it from lookup.
+  mainState.snapshot.slots = [{ ...baseSlot(), present: false, presence_known: false, serial: null }];
+  box.api.pruneSmartSummaryCache();
+  assert.ok(mainState.smartSummaries[mainKey], "main page must keep FAILED entry when bay is unread");
+  assert.equal(box.api.getSmartCacheKey(mainState.snapshot.slots[0]), null);
+  // Present without ID keeps FAILED in cache, hides it, and states plain fact.
+  mainState.snapshot.slots = [{ ...baseSlot(), serial: null, identity_state: "unknown" }];
+  box.api.pruneSmartSummaryCache();
+  assert.ok(mainState.smartSummaries[mainKey], "main page must keep FAILED entry when disk has no ID");
+  assert.match(box.api.buildSmartNoteText(mainState.snapshot.slots[0], null), /no serial or other persistent ID/);
+  // Same disk returns -> FAILED entry is still there.
+  mainState.snapshot.slots = [baseSlot()];
+  box.api.pruneSmartSummaryCache();
+  assert.strictEqual(mainState.smartSummaries[box.api.getSmartCacheKey(mainState.snapshot.slots[0])], failedEntry);
+  // Read as empty -> FAILED entry pruned.
+  mainState.snapshot.slots = [{ ...baseSlot(), present: false, presence_known: true, state: "empty", serial: null }];
+  box.api.pruneSmartSummaryCache();
+  assert.equal(mainState.smartSummaries[mainKey], undefined);
+  // Another disk -> FAILED entry pruned.
+  mainState.snapshot.slots = [baseSlot()];
+  mainState.smartSummaries[mainKey] = failedEntry;
+  mainState.snapshot.slots = [{ ...baseSlot(), serial: "SANITIZED-NVME-999" }];
+  box.api.pruneSmartSummaryCache();
+  assert.equal(mainState.smartSummaries[mainKey], undefined);
+
+  // 2) Storage Fabric pruneSmartCache + renderSmartSummaryCard.
+  const fabricSnap = (slot) => ({
+    available: true, platform: "linux", system_id: "linux-nvme", system_label: "linux.example.test",
+    selected_enclosure_id: "enc-nvme",
+    nodes: [
+      { id: "host", kind: "host", label: "linux.example.test", status: "online", metrics: {}, related_slots: [0], raw: {} },
+      { id: "bay:0", kind: "bay", label: "Bay 00", status: "unknown", related_slots: [0], metrics: { device_name: slot.device_name }, raw: {} },
+    ],
+    traces: [{
+      id: "bay:0", kind: "bay", label: "Bay 00", status: "unknown", slots: [0], node_ids: ["host", "bay:0"], link_ids: [],
+      metrics: { device_name: slot.device_name, serial: slot.serial, path_states: [{ controller: "nvme", state: "unknown", device_name: slot.device_name }] },
+      evidence: [],
+    }],
+    links: [], controllers: [], paths: [], expanders: [], enclosures: [], warnings: [], sources: {}, raw: {},
+    snapshot: {
+      selected_system_id: "linux-nvme", selected_enclosure_id: "enc-nvme", platform: "linux",
+      systems: [{ id: "linux-nvme", label: "linux.example.test" }],
+      enclosures: [{ id: "enc-nvme", label: "NVMe Host" }], layout_rows: [[0]], slots: [slot],
+    },
+  });
+  const page = loadFabricPage({ controlled: true, fabric: fabricSnap(baseSlot()) });
+  page.state.mode = "disk";
+  page.state.selectedTraceId = "bay:0";
+  page.state.selectedDiskTraceId = "bay:0";
+  page.render();
+  page.requests.at(-1).resolve({ available: true, smart_health_status: "FAILED", smart_health_words: "FAILED!" });
+  await drainFabricTasks();
+  const [fabricKey] = Object.keys(page.state.smartSummaries);
+  assert.ok(fabricKey);
+  // Present without ID keeps FAILED in cache, shows blue "Health not reported" and plain SMART note.
+  const noId = fabricSnap({ ...baseSlot(), serial: null, identity_state: "unknown" });
+  page.applyFabric(noId, noId.snapshot);
+  page.render();
+  assert.ok(page.state.smartSummaries[fabricKey], "fabric page must keep FAILED entry when disk has no ID");
+  const [, inspectorNoId] = diskPanels(page);
+  assert.match(inspectorNoId, /fabric-selected-bay-hero status-unknown/);
+  assert.match(inspectorNoId, /no serial or other persistent ID/);
+  // Unread bay keeps FAILED in cache.
+  const unread = fabricSnap({ ...baseSlot(), present: false, presence_known: false, serial: null });
+  page.applyFabric(unread, unread.snapshot);
+  assert.ok(page.state.smartSummaries[fabricKey], "fabric page must keep FAILED entry when bay is unread");
+  // Same disk returns -> FAILED is back on screen.
+  const back = fabricSnap(baseSlot());
+  page.applyFabric(back, back.snapshot);
+  page.render();
+  assert.match(diskPanels(page)[1], /<em>Health<\/em>FAILED!/);
+  // Empty bay drops FAILED.
+  const empty = fabricSnap({ ...baseSlot(), present: false, presence_known: true, state: "empty", serial: null });
+  page.applyFabric(empty, empty.snapshot);
+  assert.equal(page.state.smartSummaries[fabricKey], undefined);
+});

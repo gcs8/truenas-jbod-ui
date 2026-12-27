@@ -3166,17 +3166,21 @@
   }
 
   function pruneSmartSummaryCache() {
-    const validKeys = new Set(
-      (state.snapshot.slots || []).map((slot) => getSmartCacheKey(slot))
-    );
+    const slots = state.snapshot.slots || [];
+    const validKeys = new Set(slots.map((slot) => getSmartCacheKey(slot)));
     const systemPart = state.snapshot.selected_system_id || state.selectedSystemId || "system";
+    const enclosurePart = state.snapshot.selected_enclosure_id || state.selectedEnclosureId || "all-enclosures";
     const savedPrefix = `${systemPart}|storage-view|`;
     const savedKeys = new Set((state.storageViewsRuntime?.views || []).flatMap((view) => (view.slots || []).map((slot) => getStorageViewSmartCacheKey(view, slot))));
     const currentScopePrefix = `${currentSmartPrefetchScopeKey()}|`;
+    const isUnidentified = (slot) => slotOccupancy(slot) === "unknown" || (slotOccupancy(slot) === "present" && !smartDiskIdentity(slot));
+    const keepLive = slots.filter(isUnidentified).map((slot) => `${currentScopePrefix}${slot.enclosure_id || enclosurePart}|${slot.slot}|`);
+    const keepSaved = (state.storageViewsRuntime?.views || []).flatMap((view) => (view.slots || []).filter(isUnidentified).map((slot) => `${savedPrefix}${view.id}|${view.backing_enclosure_id || ""}|${slot.slot_index}|`));
     Object.keys(state.smartSummaries).forEach((key) => {
       const entry = state.smartSummaries[key];
       const inActive = key.startsWith(currentScopePrefix) || key.startsWith(savedPrefix);
-      const invalidForCurrentScope = (key.startsWith(currentScopePrefix) && !validKeys.has(key)) || (key.startsWith(savedPrefix) && !savedKeys.has(key));
+      const keepFailed = isSmartEntryFailed(entry) && (keepLive.some((p) => key.startsWith(p)) || keepSaved.some((p) => key.startsWith(p)));
+      const invalidForCurrentScope = !keepFailed && ((key.startsWith(currentScopePrefix) && !validKeys.has(key)) || (key.startsWith(savedPrefix) && !savedKeys.has(key)));
       if (invalidForCurrentScope || (!inActive && !isSmartEntryFailed(entry) && smartSummaryAgeMs(entry) > SMART_SUMMARY_CACHE_TTL_MS && !isSmartEntryInFlight(entry))) {
         delete state.smartSummaries[key];
       }
@@ -4151,7 +4155,7 @@
   }
 
   function getSmartCacheKey(slot) {
-    if (!smartSnapshotMatchesSelection()) return null;
+    if (!smartSnapshotMatchesSelection() || (typeof slotOccupancy === "function" && slotOccupancy(slot) !== "present")) return null;
     const systemPart = state.snapshot.selected_system_id || state.selectedSystemId || "system";
     const enclosurePart = state.snapshot.selected_enclosure_id || state.selectedEnclosureId || "all-enclosures";
     const identity = smartDiskIdentity(slot);
@@ -8923,7 +8927,9 @@
     const keptNote = smartEntry?.keptAfter ? smartKeptReadingNote(smartEntry, formatTimestamp, SMART_SUMMARY_REQUEST_TIMEOUT_MS) : null;
     const readAt = smartEntry?.readAt || (slotLike?.smart_health?.read_at ? Date.parse(slotLike.smart_health.read_at) : 0);
     const readTimeNote = !keptNote && Number.isFinite(readAt) && readAt > 0 ? `SMART read at ${formatTimestamp(new Date(readAt).toISOString())}.` : null;
-    return [retryNote, keptNote, readTimeNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
+    const unidentifiedNote = !smartEntry && !slotLike?.smart_health && typeof slotOccupancy === "function" && slotOccupancy(slotLike) === "present" && (slotLike?.identity_state === "unknown" || (!slotLike?.serial && !slotLike?.logical_unit_id && !slotLike?.gptid))
+      ? "SMART is not shown while this disk has no serial or other persistent ID." : null;
+    return [retryNote, keptNote, readTimeNote, unidentifiedNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
   }
 
   // A SMART read that missed its deadline shows as unavailable with a Retry

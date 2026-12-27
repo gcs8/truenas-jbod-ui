@@ -1475,19 +1475,26 @@
   function smartCacheKey(slotNumber) {
     if (!fabricScopeIsCurrent(false)) return null;
     const slot = slotByNumber(slotNumber);
-    if (!slot || slot.identity_state === "unknown" || slot.present === false) return null;
+    if (!slot || slot.identity_state === "unknown" || slotOccupancy(slot) !== "present") return null;
     const identity = [slot.serial, slot.logical_unit_id, slot.gptid].map((value) => String(value || "").trim());
     if (!identity.some(Boolean)) return null;
     return JSON.stringify([state.snapshot.selected_system_id, state.snapshot.selected_enclosure_id || null, slot.enclosure_id, slotNumber, slot.device_name, identity]);
   }
 
   function pruneSmartCache() {
-    const keys = new Set(list(state.snapshot?.slots).map((slot) => smartCacheKey(slot.slot)).filter(Boolean));
+    const slots = list(state.snapshot?.slots);
+    const keys = new Set(slots.map((slot) => smartCacheKey(slot.slot)).filter(Boolean));
+    const keepBays = new Set(slots
+      .filter((slot) => slotOccupancy(slot) === "unknown" || (slotOccupancy(slot) === "present" && !smartCacheKey(slot.slot)))
+      .map((slot) => JSON.stringify([state.snapshot?.selected_system_id, state.snapshot?.selected_enclosure_id || null, slot.enclosure_id, slot.slot])));
     for (const key of new Set([...Object.keys(state.smartSummaries), ...Object.keys(state.smartRequests)])) {
-      if (!keys.has(key)) {
-        delete state.smartSummaries[key];
-        delete state.smartRequests[key];
+      if (keys.has(key)) continue;
+      delete state.smartRequests[key];
+      let keep = false;
+      if (keepBays.size && uiShared.isSmartEntryFailed(state.smartSummaries[key])) {
+        try { const parsed = JSON.parse(key); keep = Array.isArray(parsed) && keepBays.has(JSON.stringify(parsed.slice(0, 4))); } catch {}
       }
+      if (!keep) delete state.smartSummaries[key];
     }
   }
 
@@ -1597,7 +1604,7 @@
       const factTime = smartFact.readAt ? formatTimestamp(new Date(smartFact.readAt).toISOString()) : "";
       return `<div class="fabric-identity-card fabric-smart-card"><div>${factHealth ? `<span><em>Health</em>${escapeHtml(factHealth)}</span>` : ""}${factTime ? `<span><em>Read</em>${escapeHtml(factTime)}</span>` : ""}</div></div>`;
     }
-    if (!summary) return '<div class="fabric-identity-card"><span class="fabric-empty-note">SMART detail has not loaded yet.</span></div>';
+    if (!summary) return `<div class="fabric-identity-card"><span class="fabric-empty-note">${!key && slotOccupancy(slot) === "present" ? "SMART is not shown while this disk has no serial or other persistent ID." : "SMART detail has not loaded yet."}</span></div>`;
     if (summary.available === false) return `<div class="fabric-identity-card"><span class="fabric-empty-note">${escapeHtml(summary.message || "SMART detail is unavailable for this disk.")}${retryBtn}</span></div>`;
     const keptText = uiShared.smartKeptReadingNote(entry, formatTimestamp);
     const keptNote = keptText ? `<p class="fabric-empty-note">${escapeHtml(keptText)}${retryBtn}</p>` : "";
