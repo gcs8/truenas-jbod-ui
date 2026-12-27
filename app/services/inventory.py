@@ -293,7 +293,7 @@ from app.services.inventory_refresh_waits import (
 from app.services.inventory_shared_refresh import SharedRefreshMixin, appliance_command
 from app.services.inventory_snapshot_reads import (
     SNAPSHOT_NO_ENCLOSURE_KEY, FailedDiscovery, InventoryDiscoveryUnavailable, InventoryReadOutcome,
-    InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+    InventorySnapshotReadMixin, discovery_failure_reason, enclosure_discovery_incomplete_reason, ssh_disk_list_read,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
@@ -579,6 +579,7 @@ PARSED_SSH_BUNDLE_CACHE_MAX_ENTRIES = 64
 # the page with the read and omitted counts (#1307).
 QUANTASTOR_ENCLOSURE_OPTIONS_MAX_ENTRIES = 4096
 SNAPSHOT_STATE_MAX_ENTRIES = 64
+UNKNOWN_ENCLOSURE_REDISCOVERY_MIN_COOLDOWN_SECONDS = 5
 # Locate presses each open their own short SSH login, separate from the
 # inventory session (#926). Bound them per host so a burst of presses cannot
 # exceed sshd MaxStartups or trip IPS "SSH scan" rules and lock out inventory
@@ -2017,6 +2018,8 @@ class InventoryService(
         self._view_order_recompute_lock = asyncio.Lock()
         self._view_order_waiters = 0
         self._canonical_enclosure_options: dict[str, EnclosureOption] | None = None
+        self._canonical_options_incomplete: tuple[InventorySnapshot, str] | None = None
+        self._enclosure_rediscovery_until: datetime | None = None
         self._canonical_default_enclosure_id: str | None = None
         self._view_order_source_bundle: InventorySourceBundle | None = None
         self._view_order_topology_generation = -1
@@ -2175,6 +2178,8 @@ class InventoryService(
             self._touch_snapshot_key(cache_key)
         if previous._canonical_enclosure_options is not None:
             self._canonical_enclosure_options = dict(previous._canonical_enclosure_options)
+            self._canonical_options_incomplete = previous._canonical_options_incomplete
+            self._enclosure_rediscovery_until = previous._enclosure_rediscovery_until
             self._canonical_default_enclosure_id = previous._canonical_default_enclosure_id
             self._canonical_options_source_publication = previous._canonical_options_source_publication
 
@@ -2680,10 +2685,16 @@ class InventoryService(
                     snapshot=snapshot,
                     duration_seconds=time.perf_counter() - build_started,
                 )
-                if not self._snapshot_has_trusted_topology(snapshot):
+                trusted = self._snapshot_has_trusted_topology(snapshot)
+                incomplete = (
+                    enclosure_discovery_incomplete_reason(snapshot)
+                    if trusted and selected_enclosure_id is not None and snapshot.selected_enclosure_id != selected_enclosure_id else None
+                )
+                if not trusted or incomplete:
                     add_perf_metadata(snapshot_topology="untrusted", snapshot_cache_key=cache_key)
                     failure = self._record_inventory_read(
-                        snapshot, self._built_source_publication(source_publications).sequence, retained=cached,
+                        snapshot, self._built_source_publication(source_publications).sequence,
+                        retained=cached, failure=incomplete,
                     )
                     if cached and self._snapshot_has_trusted_topology(cached):
                         self._observe_inventory_snapshot_request("trusted-fallback")
@@ -2694,6 +2705,9 @@ class InventoryService(
                         if self._cache.get(cache_key) is cached:
                             self._retained_reads[cache_key] = failure
                         return CacheResult(cached, "trusted-fallback")
+                    if incomplete:
+                        self._record_enclosure_discovery_window(snapshot)
+                        raise InventoryDiscoveryUnavailable(snapshot, retry_after_seconds=self._rediscovery_wait() or 0, reason=incomplete)
                     self._observe_inventory_snapshot_request(refresh_trigger)
                     self._remember_led_snapshot(
                         cache_key,
@@ -3138,14 +3152,18 @@ class InventoryService(
         self._learn_canonical_options_from_cache()
         options = self._canonical_enclosure_options
         discovered_snapshot: InventorySnapshot | None = None
-        if options is None:
-            observed_failure = self._failed_discovery
+        if options is None or self._should_rediscover_enclosure(selected_enclosure_id, options):
+            observed_failure, observed_until = self._failed_discovery, self._enclosure_rediscovery_until
             async with self._wait_for_snapshot_state(self._snapshot_discovery_lock):
                 options = self._canonical_enclosure_options
-                while options is None:
+                while options is None or (
+                    self._enclosure_rediscovery_until == observed_until
+                    and self._should_rediscover_enclosure(selected_enclosure_id, options)
+                ):
+                    known = options
                     failure = self._failed_discovery
                     # A force bypasses an old failure, but can join a newer forced attempt.
-                    reuse_failure = failure is not None and (
+                    reuse_failure = options is None and failure is not None and (
                         (not force_source_refresh and utcnow() < failure.expires_at)
                         or (failure is not observed_failure and (not force_source_refresh or failure.forced))
                     )
@@ -3169,7 +3187,7 @@ class InventoryService(
                             )
                         else:
                             candidate = await self._build_snapshot(
-                                selected_enclosure_id=None, force_source_refresh=force_source_refresh,
+                                selected_enclosure_id=None, force_source_refresh=force_source_refresh or options is not None,
                             )
                     finally:
                         _snapshot_detail_commits.reset(detail_token)
@@ -3177,6 +3195,7 @@ class InventoryService(
                         # Learn nothing from a refresh past its deadline (#1125).
                         raise SnapshotStateBusyError(reason="abandoned")
                     if generation != self._snapshot_topology_generation:
+                        options = self._canonical_enclosure_options
                         continue
                     if reuse_failure:
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
@@ -3192,21 +3211,16 @@ class InventoryService(
                                 self._source_bundle, self._source_bundle_until, force_source_refresh,
                             )
                             self._source_bundle = None
+                        self._record_enclosure_discovery_window(candidate)
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
-                    if not options and not trusted_topology:
+                    if not options and not trusted_topology and not known:
                         # Optional enrichment can be incomplete despite a successful discovery.
                         return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
-                    self._canonical_enclosure_options = options
-                    self._canonical_default_enclosure_id = (
-                        discovered_snapshot.selected_enclosure_id
-                        if discovered_snapshot.selected_enclosure_id in options
-                        else next(iter(options), None)
+                    self._replace_canonical_options_from_trusted_snapshot(
+                        discovered_snapshot, request_sequence=request_sequence,
+                        default_selection=True, source_publications=source_publications,
                     )
-                    self._canonical_options_request_sequence = request_sequence
-                    self._canonical_options_source_publication = (
-                        source_publications[-1] if source_publications else None
-                    )
-                    self._canonical_options_background_refresh = _snapshot_background_refresh.get()
+                    options = self._canonical_enclosure_options if self._canonical_enclosure_options is not None else options
                     if not trusted_topology:
                         discovered_snapshot = None
         if selected_enclosure_id is None:
@@ -3219,6 +3233,28 @@ class InventoryService(
             else None
         )
 
+    def _record_enclosure_discovery_window(self, snapshot: InventorySnapshot) -> None:
+        reason = enclosure_discovery_incomplete_reason(snapshot)
+        self._canonical_options_incomplete = (snapshot, reason) if reason else None
+        self._enclosure_rediscovery_until = max(
+            self._source_bundle_until, utcnow() + timedelta(seconds=UNKNOWN_ENCLOSURE_REDISCOVERY_MIN_COOLDOWN_SECONDS),
+        )
+
+    def _rediscovery_wait(self) -> int | None:
+        until = self._enclosure_rediscovery_until
+        return max(0, math.ceil((until - utcnow()).total_seconds())) if until is not None else None
+
+    def _should_rediscover_enclosure(
+        self, selected_enclosure_id: str | None, options: dict[str, EnclosureOption] | None,
+    ) -> bool:
+        if options is None or selected_enclosure_id is None or self._rediscovery_wait() != 0:
+            return False
+        parts = selected_enclosure_id.split("+")
+        return selected_enclosure_id not in options and not (
+            self.system.truenas.platform == "core" and len(parts) > 1 and len(set(parts)) == len(parts)
+            and all(part in options and ":" not in part and options[part].slot_count for part in parts)
+        )
+
     def _raise_discovery_failure(self, layout: InventorySnapshot, selected_enclosure_id: str | None) -> NoReturn:
         if selected_enclosure_id is None:
             self._export_recoveries.remember(
@@ -3227,8 +3263,10 @@ class InventoryService(
             )
         # Do not cache an exception: its traceback retains the caller and failed build.
         failure = self._failed_discovery
-        remaining = (failure.expires_at - utcnow()).total_seconds() if failure is not None else 0
-        raise InventoryDiscoveryUnavailable(layout, retry_after_seconds=max(0, math.ceil(remaining)))
+        remaining = max(0, math.ceil((failure.expires_at - utcnow()).total_seconds())) if failure is not None else 0
+        if selected_enclosure_id is not None:
+            remaining = max(remaining, self._rediscovery_wait() or 0)
+        raise InventoryDiscoveryUnavailable(layout, retry_after_seconds=remaining)
 
     def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
@@ -3252,6 +3290,9 @@ class InventoryService(
                     and all(member in options for member in members)
                 ):
                     raise SplitEnclosureError(selected_enclosure_id, members)
+                if self._canonical_options_incomplete is not None:
+                    snapshot, reason = self._canonical_options_incomplete
+                    raise InventoryDiscoveryUnavailable(snapshot, retry_after_seconds=self._rediscovery_wait() or 0, reason=reason)
                 raise UnknownEnclosureError()
 
     def _learn_canonical_options_from_cache(self) -> None:
@@ -3290,6 +3331,10 @@ class InventoryService(
         if request_sequence < self._canonical_options_request_sequence:
             return False
         options = {option.id: option for option in snapshot.enclosures}
+        incomplete = bool(self._canonical_enclosure_options and enclosure_discovery_incomplete_reason(snapshot))
+        if incomplete:
+            # Half a read can add a shelf, but never takes away one that others still use.
+            options = {**(self._canonical_enclosure_options or {}), **options}
         if not options and snapshot.selected_enclosure_id is not None:
             return False
         removed_keys = set(self._canonical_enclosure_options or {}) - set(options)
@@ -3298,13 +3343,14 @@ class InventoryService(
         # An explicit refresh keeps the current default unless the refresh
         # retired it, so viewing one enclosure never moves everyone else's
         # default page to it (#915).
-        if default_selection and snapshot.selected_enclosure_id in options:
+        if default_selection and not incomplete and snapshot.selected_enclosure_id in options:
             self._canonical_default_enclosure_id = snapshot.selected_enclosure_id
-        elif default_selection or self._canonical_default_enclosure_id not in options:
+        elif (default_selection and not incomplete) or self._canonical_default_enclosure_id not in options:
             self._canonical_default_enclosure_id = next(iter(options), None)
         self._canonical_options_request_sequence = request_sequence
         self._canonical_options_source_publication = source_publications[-1] if source_publications else None
         self._canonical_options_background_refresh = _snapshot_background_refresh.get()
+        self._record_enclosure_discovery_window(snapshot)
         for key in removed_keys:
             self._remove_snapshot_state_key(key, cancel_task=True)
         self._forget_led_targets(removed_keys, request_sequence=request_sequence)
@@ -5058,6 +5104,8 @@ class InventoryService(
         if cache_keys is None:
             snapshot_keys_to_remove = self._snapshot_state_keys()
             self._canonical_enclosure_options = None
+            self._canonical_options_incomplete = None
+            self._enclosure_rediscovery_until = None
             self._canonical_default_enclosure_id = None
             self._canonical_options_source_publication = None
             self._snapshot_topology_generation += 1
@@ -5167,9 +5215,15 @@ class InventoryService(
         if self._snapshot_key_is_active(key):
             return
         options = self._canonical_enclosure_options
+        rediscover = self._should_rediscover_enclosure(enclosure_id, options)
         # Before discovery, one worker must learn the real options. Do not queue a task per supplied ID.
-        if options is None and (self._snapshot_discovery_lock.locked()
-                                or any(not task.done() for task in self._snapshot_refresh_tasks.values())):
+        if (options is None or rediscover) and (self._snapshot_discovery_lock.locked()
+                                                or any(not task.done() for task in self._snapshot_refresh_tasks.values())):
+            return
+        if rediscover:
+            self._schedule_background_snapshot_refresh(
+                self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY, default_selection=True,
+            )
             return
         if options is not None and enclosure_id is not None:
             self._validate_enclosure_selection(enclosure_id, options)

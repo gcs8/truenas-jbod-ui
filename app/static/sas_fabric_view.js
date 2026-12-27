@@ -4639,7 +4639,7 @@
   // API started (#1158). It belongs to the load that scheduled it: any newer
   // load, selection change or navigation retires it, and an open alias editor
   // skips it rather than discarding the draft.
-  function scheduleStaleRefetch(requestToken) {
+  function scheduleStaleRefetch(requestToken, delayMs = FABRIC_STALE_REFETCH_DELAY_MS) {
     cancelStaleRefetch();
     if (state.offline || state.pageHidden) {
       return;
@@ -4650,7 +4650,7 @@
         return;
       }
       void refreshFabric(false, { revalidation: true });
-    }, FABRIC_STALE_REFETCH_DELAY_MS);
+    }, delayMs);
   }
 
   async function refreshFabric(force = false, {
@@ -4698,6 +4698,9 @@
     } catch (error) {
       if (requestToken === state.refreshRequestToken) {
         state.loadError = state.error = error.message || String(error);
+        if (!force && error?.status === 503 && Number.isFinite(error?.retryAfterSeconds)) {
+          scheduleStaleRefetch(requestToken, (Math.max(1, error.retryAfterSeconds) + 1) * 1000);
+        }
       }
     } finally {
       if (requestToken === state.refreshRequestToken) {

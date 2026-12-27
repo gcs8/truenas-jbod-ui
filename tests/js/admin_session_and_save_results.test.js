@@ -1028,3 +1028,89 @@ test("the admin origin link is hidden unless a configured address differs from t
   assert.match(TEMPLATE, /id="admin-origin-link" class="button ghost hidden"/);
   assert.match(MAIN, /def resolve_public_origin\(settings: AdminSettings, request: Request\) -> str \| None:/);
 });
+
+test("admin origin notice warns on unlisted hosts and mismatched public origins without hiding reads", () => {
+  const run = (admin) => {
+    const notice = new FakeElement({ classes: ["hidden"] });
+    const { updateAdminMeta } = loadFunctions(["updateAdminMeta"], {
+      state: { admin, systems: [], profiles: [], currentAdminView: "operations" },
+      elements: sparseElements({ originNotice: notice }),
+      window: { location: { origin: "http://wrong-host.example.test:8082", pathname: "/" } },
+      document: fakeDocument(),
+      formatCountdown: () => "",
+      syncSessionBanner: () => {},
+      safeHttpUrl: () => "",
+    });
+    updateAdminMeta();
+    return notice;
+  };
+
+  const quiet = run({ public_origin: null, write_origin_notice: null });
+  assert.ok(quiet.classList.contains("hidden"));
+
+  const unlisted = run({
+    public_origin: null,
+    write_origin_notice: "Saving is blocked at wrong-host.example.test. Set ADMIN_ALLOWED_HOSTS=wrong-host.example.test.",
+  });
+  assert.ok(!unlisted.classList.contains("hidden"));
+  assert.match(unlisted.textContent, /ADMIN_ALLOWED_HOSTS=wrong-host\.example\.test/);
+
+  const mismatched = run({ public_origin: "https://admin.example.test", write_origin_notice: null });
+  assert.ok(!mismatched.classList.contains("hidden"));
+  assert.match(mismatched.textContent, /ADMIN_PUBLIC_ORIGIN=http:\/\/wrong-host\.example\.test:8082/);
+});
+
+test("env-backed system disables Delete with its explanation and blocks delete requests", async () => {
+  const blockedSystem = {
+    id: "default",
+    label: "Primary",
+    platform: "core",
+    truenas_host: "https://env.example.test",
+    from_env: true,
+    delete_blocked_reason: "This system comes from .env (TRUENAS_HOST) and can't be deleted in Admin.",
+  };
+  const delBtn = new FakeElement();
+  const histToggle = new FakeElement();
+  const help = new FakeElement();
+  const select = new FakeElement({ value: "default" });
+  const list = new FakeElement();
+  const defaultBadge = new FakeElement();
+  const banners = [];
+  let requests = 0;
+  const { renderExistingSystems, deleteSelectedSystem } = loadFunctions(
+    ["renderExistingSystems", "deleteSelectedSystem"],
+    {
+      state: {
+        systems: [blockedSystem],
+        defaultSystemId: "default",
+        selectedExistingSystemId: "default",
+        loadedSystemId: null,
+      },
+      elements: sparseElements({
+        currentSystemsList: list,
+        currentDefaultSystem: defaultBadge,
+        existingSystemSelect: select,
+        existingSystemDeleteButton: delBtn,
+        existingSystemDeleteHistoryToggle: histToggle,
+        existingSystemHelp: help,
+      }),
+      ensureExistingSystemSelection: () => {},
+      getSystemById: (id) => (id === "default" ? blockedSystem : null),
+      describeHistoryDeletion: () => "Also delete its history",
+      isEditingLoadedSystem: () => false,
+      renderExistingSystemCatalog: () => {},
+      escapeHtml: (v) => String(v ?? ""),
+      setBanner: (msg, tone) => banners.push([msg, tone]),
+      fetchJson: async () => { requests += 1; return {}; },
+    }
+  );
+
+  renderExistingSystems();
+  assert.equal(delBtn.disabled, true);
+  assert.equal(histToggle.disabled, true);
+  assert.match(help.textContent, /TRUENAS_HOST/);
+
+  await deleteSelectedSystem();
+  assert.equal(requests, 0);
+  assert.equal(banners.at(-1)[1], "error");
+});

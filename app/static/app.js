@@ -3144,6 +3144,7 @@
   }
 
   function setStatus(message, tone = "info") {
+    state.refreshErrorShown = false;
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
   }
@@ -11153,7 +11154,7 @@
       maybeFinalizeUiPerfRun(perfRun);
       if (!background) {
         setStatus(state.inventoryStale ? "" : "Up to date.");
-      }
+      } else if (state.refreshErrorShown) setStatus(state.inventoryStale ? "" : "Up to date.");
       if (readback && (readback.light || readback.scope === currentUiScopeKey())) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
@@ -11175,6 +11176,7 @@
         renderHistoryPanel();
         renderHeatmapControls();
         setStatus(`Refresh failed: ${error.message || error}`, "error");
+        state.refreshErrorShown = true;
         // The bays are still hidden after a write: go on waiting for the server.
         if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
       }

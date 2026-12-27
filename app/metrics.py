@@ -379,6 +379,9 @@ def install_metrics(
     if enabled:
         # Only the UI expects the status mount. Admin has the scheduler
         # socket for control calls even when it cannot read the files.
+        # Registered per app here rather than on the global REGISTRY so each
+        # service only emits backup_status_available when it passes its own hook;
+        # every service scrapes through install_metrics() (#2108).
         registry = CollectorRegistry()
         registry.register(REGISTRY)
         registry.register(ScheduledBackupStatusCollector(backup_availability))

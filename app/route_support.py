@@ -191,6 +191,7 @@ async def mapped_exception_handler(
         return templates.TemplateResponse(request, "inventory_unavailable.html", {
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
             "restore_notice": getattr(request.state, "restore_notice", None),
+            "retry_seconds": max(2, int(exc.retry_after_seconds or 0) + 1),
         }, status_code=spec.status_code, headers=spec.headers_for(exc))
     payload: dict[str, object] = {}
     if isinstance(exc, InventoryDiscoveryUnavailable):

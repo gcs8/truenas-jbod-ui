@@ -103,10 +103,10 @@ class HistoryPublicationDurabilityTests(unittest.TestCase):
                 else:
                     observed_rename(source, target, flags=flags)
 
-            def local_prune(*args):
+            def local_prune(*args, **options):
                 path, count = args[-2:]
                 events.append(("prune", path))
-                return real_local_prune(*args)
+                return real_local_prune(*args, **options)
 
             def archive_prune(path, pattern, count):
                 events.append(("prune", path))
@@ -388,9 +388,9 @@ class HistoryPublicationDurabilityTests(unittest.TestCase):
                     resolved = Path(path) if dir_fd is None else Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / path
                     return boundary("unlink", resolved, lambda: real_unlink(path, dir_fd=dir_fd))
 
-                def local_prune(store, path, count):
+                def local_prune(store, path, count, **options):
                     prunes.append(path)
-                    return real_local_prune(store, path, count)
+                    return real_local_prune(store, path, count, **options)
 
                 def archive_prune(path, pattern, count):
                     prunes.append(path)

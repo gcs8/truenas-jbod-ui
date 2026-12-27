@@ -1392,6 +1392,48 @@ class AbandonedWorkFolderTests(unittest.TestCase):
             self.assertEqual([path for path in stay if not path.exists()], [])
             shutil.rmtree(held)
 
+    def test_unfinished_backups_go_only_after_a_day(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            now = time.time()
+            old = now - work_folders.UNLOCKED_KEEP_SECONDS - 60
+            future = now + 3600
+            full = "jbod-scheduled-backup-20261226T000000Z-1234abcd.tar.zst.enc"
+            cfg = "jbod-scheduled-backup-20261226T000000Z-5678ef01.7z"
+            go = [
+                (root / f".{full}.{'a' * 32}.tmp", b"x" * 120),
+                (root / f".{cfg}.{'b' * 32}.tmp", b"c" * 30),
+                (root / f"{full}.partial", b"p" * 50),
+                (root / f"{cfg}.partial", b"q" * 20),
+            ]
+            for path, data in go:
+                path.write_bytes(data)
+                os.utime(path, (old, old))
+            fresh = root / f".{full}.{'c' * 32}.tmp"
+            fresh.write_bytes(b"fresh")
+            fut = root / f".{full}.{'d' * 32}.tmp"
+            fut.write_bytes(b"future")
+            os.utime(fut, (future, future))
+            foreign = root / "notes.tmp"
+            foreign.write_bytes(b"foreign")
+            os.utime(foreign, (old, old))
+            finished = root / full
+            finished.write_bytes(b"finished")
+            os.utime(finished, (old, old))
+            pending = root / f".{full}.{'e' * 32}.tmp"
+            pending.write_bytes(b"pending")
+            os.utime(pending, (old, old))
+            link = root / f".{full}.{'f' * 32}.tmp"
+            link.symlink_to(finished)
+            with self.assertLogs(work_folders.logger, level="INFO") as logs:
+                result = work_folders.remove_abandoned_backups(root, keep={pending.name})
+            self.assertEqual(result, (4, 220))
+            self.assertEqual([p for p, _ in go if p.exists()], [])
+            for path in (fresh, fut, foreign, finished, pending, link):
+                self.assertTrue(path.exists() or path.is_symlink(), path)
+            self.assertEqual(finished.read_bytes(), b"finished")
+            self.assertIn("Removed 4 unfinished backup files (220 bytes)", "\n".join(logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

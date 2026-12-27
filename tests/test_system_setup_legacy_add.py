@@ -979,6 +979,66 @@ class LegacySystemAddServiceTests(_LegacyConfigMixin, unittest.TestCase):
         self.assertEqual(str(caught.exception), LEGACY_SECTIONS_INVALID_DETAIL)
         self.assertEqual(self.config_path.read_bytes(), before)
 
+    def test_deleting_last_system_clears_legacy_sections_and_stays_empty_after_reload(self) -> None:
+        self._write(LEGACY_CONFIG)
+        svc = SystemSetupService(str(self.config_path))
+        svc.save_system(
+            SystemSetupRequest(
+                system_id="default",
+                label="Primary",
+                truenas_host="https://new.example.test",
+                replace_existing=True,
+            )
+        )
+        label, next_default = svc.delete_system("default")
+        self.assertEqual((label, next_default), ("Primary", None))
+        raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("truenas", raw)
+        self.assertNotIn("ssh", raw)
+        self.assertEqual(raw["systems"], [])
+        reloaded = load_settings(create_directories=False)
+        self.assertEqual(serialize_systems(reloaded), [])
+        self.assertNotEqual(reloaded.truenas.host, LEGACY_CONFIG["truenas"]["host"])
+
+        # Direct delete of a config.yaml-only legacy system without prior save.
+        self._write(LEGACY_CONFIG)
+        label2, next_default2 = svc.delete_system("default")
+        self.assertEqual((label2, next_default2), ("Primary", None))
+        self.assertEqual(serialize_systems(load_settings(create_directories=False)), [])
+
+    def test_env_backed_system_cannot_be_deleted_and_preserves_config_and_history(self) -> None:
+        self._set_env({
+            "TRUENAS_HOST": "https://env.example.test",
+            "SSH_ENABLED": "false",
+            "SSH_PORT": "22",
+        })
+        self._write({})
+        serialized = serialize_systems(load_settings(create_directories=False))
+        self.assertEqual(len(serialized), 1)
+        self.assertTrue(serialized[0]["from_env"])
+        self.assertIn("TRUENAS_HOST", serialized[0]["delete_blocked_reason"])
+        self.assertNotIn("SSH_PORT", serialized[0]["delete_blocked_reason"])
+        with self.assertRaisesRegex(ValueError, r"\.env.*TRUENAS_HOST"):
+            SystemSetupService(str(self.config_path)).delete_system("default")
+
+        # Deleting 1 of 2 saved systems succeeds; deleting the last would expose .env and is refused.
+        self._write({
+            "systems": [
+                {"id": "lab-a", "label": "Lab A", "truenas": {"host": "https://a.example.test"}},
+                {"id": "lab-b", "label": "Lab B", "truenas": {"host": "https://b.example.test"}},
+            ]
+        })
+        self.assertTrue(all("delete_blocked_reason" not in item for item in serialize_systems(load_settings(create_directories=False))))
+        svc = SystemSetupService(str(self.config_path))
+        self.assertEqual(svc.delete_system("lab-a"), ("Lab A", None))
+        remaining = serialize_systems(load_settings(create_directories=False))
+        self.assertEqual([item["id"] for item in remaining], ["lab-b"])
+        self.assertIn("TRUENAS_HOST", remaining[0]["delete_blocked_reason"])
+        before = self.config_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, r"TRUENAS_HOST"):
+            svc.delete_system("lab-b")
+        self.assertEqual(self.config_path.read_bytes(), before)
+
 
 class ConfigStagingCleanupTests(_LegacyConfigMixin, unittest.TestCase):
     """A save that fails before publication leaves the old file and no staging copy."""
