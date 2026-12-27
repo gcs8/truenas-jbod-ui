@@ -8,7 +8,6 @@ from app.models.domain import (
     InventorySnapshot,
     InventorySummary,
     PlatformCapability,
-    SlotState,
     SlotView,
     SmartSummaryView,
     SourceStatus,
@@ -17,6 +16,7 @@ from app.models.domain import (
     utcnow,
 )
 from app.models.smart_health import smart_health_result
+from app.services.disk_health import assess_disk
 from app.services.inventory_accounting import build_disk_retention_accounting
 from app.services.parsers import format_bytes
 from app.services.proxmox_api import Cluster, Member
@@ -101,11 +101,7 @@ def build_snapshot(
                 size_human=format_bytes(disk.size),
                 device_name=disk.device_name,
                 health=disk.health,
-                state=SlotState.healthy
-                if smart_health_result(disk.health) == "healthy"
-                else SlotState.fault
-                if smart_health_result(disk.health) == "failed"
-                else SlotState.unknown,
+                state=assess_disk(disk.health, {}, smart_only=True)[0],
                 raw_status={
                     "virtual_enclosure": True,
                     "physical_location_known": False,

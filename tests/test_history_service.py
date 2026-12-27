@@ -8083,6 +8083,8 @@ class HistoryCollectorTests(unittest.TestCase):
             health="ONLINE",
         )
         first_pass = [replace(base, slot=slot, slot_label=f"{slot:02d}", serial=f"SERIAL-{slot}") for slot in range(12)]
+        # Exercise the one-time upgrade comparison before counting steady-state connections.
+        store.upsert_slot_state(first_pass[0], "2026-04-16T22:00:00+00:00")
         collector._record_slot_changes(first_pass, "2026-04-16T22:05:00+00:00")
         second_pass = [
             replace(record, state="warning" if record.slot % 3 == 0 else record.state) for record in first_pass

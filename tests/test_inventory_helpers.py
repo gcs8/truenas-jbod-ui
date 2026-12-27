@@ -1843,11 +1843,12 @@ class InventoryHelpersTests(unittest.TestCase):
                 },
             )
 
+            self.assertIsNone(service._build_esxi_smart_summary(slot).smart_health_status)
             smart = asyncio.run(service._build_esxi_slot_smart_summary(slot))
 
             self.assertTrue(smart.available)
             self.assertEqual(smart.transport_protocol, "SAS")
-            self.assertEqual(smart.smart_health_status, "PASSED")
+            self.assertEqual(smart.smart_health_status, "OK")
             self.assertEqual(smart.power_cycle_count, 29)
             self.assertEqual(smart.read_error_count, 444578)
             self.assertEqual(smart.write_error_count, 0)
@@ -1857,7 +1858,7 @@ class InventoryHelpersTests(unittest.TestCase):
             self.assertEqual(smart.bytes_read, 25282046342144)
             self.assertEqual(
                 smart.message,
-                "SMART data comes from ESXi, with drive health from the RAID controller (StorCLI).",
+                "SMART data comes from ESXi and the RAID controller (StorCLI).",
             )
             self.assertEqual(
                 probe.commands,
