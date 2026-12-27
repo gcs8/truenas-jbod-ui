@@ -367,7 +367,10 @@ class SharedCopyTests(unittest.TestCase):
         other = slot.model_copy(update={"slot": 1, "serial": "84920173", "logical_unit_id": None, "device_name": None,
                                         "notes": "Drive 42\u00b0C \u2014 diskid/DISK-84920173p2"})
         snapshot.slots = [slot, other]
-        drawn = json.JSONDecoder().raw_decode(self.finish(snapshot, "html").split("    snapshot: ", 1)[1])[0]["slots"]
+        snapshot.warnings = ["diskid/DISK-SYN123456p1 is offline"]
+        drawn_all = json.JSONDecoder().raw_decode(self.finish(snapshot, "html").split("    snapshot: ", 1)[1])[0]
+        drawn = drawn_all["slots"]
+        self.assertEqual(drawn_all["warnings"], ["diskid/DISK-...3456p1 is offline"])
         self.assertEqual(drawn[0]["device_name"], "/dev/disk/by-id/scsi-5000...1234")
         self.assertEqual(drawn[1]["notes"], "Drive 42\u00b0C \u2014 diskid/DISK-...0173p2")
 

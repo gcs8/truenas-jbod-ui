@@ -170,8 +170,8 @@ class IdentifierSearch:
             elif match := _SERIAL_AT_END.fullmatch(name):
                 self._from_names.add(_lower(match[1]))
                 self._learn("serial", match[1])
-            elif match := _WRAPPED_SERIAL.fullmatch(name):
-                self._learn("serial", match["serial"])
+            elif (match := _WRAPPED_SERIAL.fullmatch(name)) and not (match["geom"] and _BETWEEN_NAMES.search(name)):
+                self._learn("serial", match["serial"])  # GEOM writes no spaces: what follows one is the rest of the text.
             elif (match := _WRAPPED_ID.fullmatch(name)) and match["wrapper"] or (match := _SCSI_ID.fullmatch(name)):
                 self._learn("lunid", match["id"])
 
