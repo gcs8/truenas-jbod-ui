@@ -230,6 +230,22 @@ class CheckMatchesSetupTests(PretendHost):
                 self.assertFalse(check["ok"])
                 self.assertIn(path, check["detail"])
 
+    def test_a_link_that_appears_while_a_home_is_made_is_not_followed(self):
+        self.build(account=True, faults="missing")
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        passwd = self.root / "etc/passwd"
+        passwd.write_text(passwd.read_text().replace(str(self.home), str(self.root / "home/new/jbodmap")))
+        (self.root / "bin/mkdir").write_text(
+            '#!/bin/sh\n/usr/bin/mkdir "$@" || exit\ncase $* in\n'
+            '  */home/new) ln -s "$ROOT/elsewhere" "$ROOT/home/new/jbodmap" ;;\n'
+            '  */jbodmap/.ssh) touch "$ROOT/home/new/jbodmap/.ssh/theirs" ;;\nesac\n')
+        (self.root / "bin/mkdir").chmod(0o755)
+        self.assertTrue(self.service.preflight(self.request())["ok"])
+        with self.assertRaises(ValueError):
+            self.service.bootstrap_service_account(self.request())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_reuse_keys_and_create_a_missing_home(self):
         other = "ssh-ed25519 OtherSynthetic\n"
         for case in ("root-file", "missing"):

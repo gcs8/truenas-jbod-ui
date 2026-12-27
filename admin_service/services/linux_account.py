@@ -42,6 +42,7 @@ as_service() (
 command -v runuser >/dev/null || command -v su >/dev/null || { echo TNJ_BOOTSTRAP_REFUSAL=key_runner >&2; exit 1; }
 home_dir=$(awk -F: -v user="$svc_user" '$1 == user { print $6; exit }' /etc/passwd)
 if [ -z "$home_dir" ]; then home_dir=$(getent passwd "$svc_user" | cut -d: -f6); fi
+home_dir=${home_dir%/}  # With a slash at the end, a link looks like its target.
 # Only descend through real root-owned directories with no group/other write.
 # Give away the file first. After handing over .ssh, only the account may enter it.
 protected() {
@@ -55,15 +56,22 @@ key_step() {
     d=$home_dir/.ssh; k=$d/authorized_keys
     case $home_dir/ in /|//*|*/../*|*/./*|/root/*) echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1 ;; esac
     if protected "$d"; then
-        if [ -d "$home_dir" ]; then as_service '[ -x "$home_dir" ]' || { echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1; }; fi
+        (while [ ! -e "$home_dir/" ]; do home_dir=${home_dir%/*}; done; as_service '[ -x "$home_dir/" ]') ||
+            { echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1; }
         if [ -L "$k" ] || [ -e "$k" ]; then
             [ ! -L "$k" ] && [ -f "$k" ] && case $(stat -c %u:%h "$k") in 0:1|"$uid:1") true ;; *) false ;; esac ||
                 { echo TNJ_BOOTSTRAP_REFUSAL=key_file >&2; exit 1; }
         fi
         if [ "$1" = check ]; then echo TNJ_KEY_HOME; return; fi
         if [ ! -d "$d" ]; then
-            umask 022; make_dirs "$home_dir"; mkdir -m 700 "$d"; made_dirs=$(printf '%s\n%s' "$d" "$made_dirs")
-        elif [ -O "$k" ]; then chown -h "$uid" "$k"; fi
+            umask 022; home_mode=755; make_dirs "$home_dir"
+            # An access list of the folder above can have let the account in for a moment. Look again.
+            [ -d "$home_dir" ] && protected "$home_dir" || { echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1; }
+            mkdir -m 700 "$d"; made_dirs=$(printf '%s\n%s' "$d" "$made_dirs")
+        else
+            if [ -O "$k" ]; then chown -h "$uid" "$k"; fi
+            chmod 700 "$d"
+        fi
         chown -h "$uid" "$d"
     fi
     as_service "$2"
@@ -91,7 +99,10 @@ for reason in key_directory key_file; do
     if [ "$item" = "$ssh_dir" ]; then [ -d "$source" ] || refuse key_directory
     else [ -f "$source" ] && [ "$(stat -c %h "$source")" = 1 ] || refuse key_file; fi
     if [ "$(stat -c %u "$source")" = 0 ]; then
-        if [ -z "$replace" ]; then [ -w "${item%/*}" ] || refuse "$reason"; replace=$item; original=$source; fi
+        if [ -z "$replace" ]; then
+            # In a sticky folder only its owner can rename what belongs to root.
+            [ -w "${item%/*}" ] && { [ ! -k "${item%/*}" ] || [ -O "${item%/*}" ]; } || refuse "$reason"
+            replace=$item; original=$source; fi
     else [ -O "$source" ] && [ "$item" = "$source" ] || refuse "$reason"; fi
     if [ "$item" = "$ssh_dir" ]; then authorized_keys_path=$source/authorized_keys; fi
 done
@@ -126,7 +137,7 @@ if [ -n "${replace:-}" ]; then
         staged=$(mktemp -d "$replace.new-XXXXXXXX"); previous=$original/authorized_keys; new=$staged/authorized_keys
     else staged=$(mktemp "$replace.new-XXXXXXXX"); previous=$original; new=$staged; fi
     if [ -r "$previous" ]; then cat "$previous" > "$new"
-    elif [ -e "$previous" ] || [ ! -x "$ssh_dir" ]; then echo TNJ_KEY_UNREADABLE; fi
+    elif [ -e "$previous" ] || [ ! -x "${previous%/*}" ]; then echo TNJ_KEY_UNREADABLE; fi
     authorized_keys_path=$new
 else
     if [ ! -d "$ssh_dir" ]; then mkdir "$ssh_dir"; dir_new=1; fi
@@ -148,7 +159,11 @@ make_dirs() {
     [ ! -d "$1" ] || return 0
     case ${1%/*} in ''|"$1") ;; *) make_dirs "${1%/*}" || return 1 ;; esac
     # Without -p, success proves that the folder is this run's own.
-    if mkdir "$1"; then made_dirs=$(printf '%s\n%s' "$1" "$made_dirs"); else [ -d "$1" ]; fi
+    if mkdir "$1"; then
+        made_dirs=$(printf '%s\n%s' "$1" "$made_dirs")
+        # Also takes away what an access list of the folder above gives others.
+        [ -z "${home_mode:-}" ] || chmod "$home_mode" "$1"
+    else [ -d "$1" ] && [ ! -L "$1" ]; fi
 }
 passwd_entry() { awk -F: -v user="$svc_user" '$1 == user' /etc/passwd; }
 list_home() {
