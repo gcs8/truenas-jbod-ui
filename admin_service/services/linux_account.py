@@ -64,7 +64,7 @@ key_step() {
         fi
         if [ "$1" = check ]; then echo TNJ_KEY_HOME; return; fi
         if [ ! -d "$d" ]; then
-            umask 022; home_mode=755; make_dirs "$home_dir"
+            umask 022; home_mode=755; make_dirs "$home_dir"; home_mode=
             # An access list of the folder above can have let the account in for a moment. Look again.
             [ -d "$home_dir" ] && protected "$home_dir" || { echo TNJ_BOOTSTRAP_REFUSAL=key_home >&2; exit 1; }
             mkdir -m 700 "$d"; made_dirs=$(printf '%s\n%s' "$d" "$made_dirs")

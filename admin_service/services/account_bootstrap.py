@@ -893,7 +893,8 @@ class ServiceAccountBootstrapService:
         if saved:
             detail += f"\nSaved the original at ~/{saved[1]}."
             if "TNJ_KEY_UNREADABLE" in result.stdout.splitlines():
-                detail += " The service account could not read the old keys, so setup did not copy them."
+                detail += " The service account could not read the old keys, so setup did not copy them. "\
+                          "They did not work for SSH either. If they limited this app's key, for example with from=, add that again."
         if restricted:
             detail += (
                 "\nWarning: service login may be restricted by existing SSH key options. "
