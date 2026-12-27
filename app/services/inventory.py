@@ -98,9 +98,9 @@ from app.services.inventory_ssh_failures import (
     InventorySSHFailureMixin,
 )
 from app.services.bmc_bays import (
-    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bay_list_gap, bays_with_disk, ipmi_bay_numbers,
+    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bay_list_gap, bays_with_disk, bmc_list_gap,
     mark_unread_view_bays, profile_bmc_slot_numbers, raid_list_gap, record_ambiguous_bmc_bay,
-    needs_bmc_number,
+    ipmi_bay_hints, needs_bmc_number, undrawn_disks_text,
 )
 from app.services import bay_assignments
 from app.services.bay_lights import (
@@ -1928,6 +1928,9 @@ class InventoryService(
         self.truenas_client = truenas_client
         self.ssh_probe = ssh_probe
         self.bmc_service = bmc_service
+        # A newly numbered system must not adopt (or clear) legacy rows when it becomes the only system.
+        if system.truenas.platform == "ipmi" and system.first_bmc_bay_number is not None:
+            mapping_store = MappingStore(mapping_store.file_path, require_system=True)
         self.mapping_store = mapping_store
         self.sas_fabric_alias_store = sas_fabric_alias_store
         self.profile_registry = profile_registry
@@ -8748,9 +8751,7 @@ class InventoryService(
             }
         if bmc_inventory is not None:
             with perf_stage("inventory.bmc.build_platform_context"):
-                bmc_context = self._build_bmc_platform_context(
-                    bmc_inventory, numbered=self.system.truenas.platform == "ipmi" and self.system.first_bmc_bay_number is not None,
-                )
+                bmc_context = self._build_bmc_platform_context(bmc_inventory)
             if self.system.truenas.platform == "ipmi":
                 platform_context = bmc_context
             else:
@@ -9930,9 +9931,20 @@ class InventoryService(
         disks_by_slot, ambiguous_bmc_slots = admit_bmc_bays(disk_records)
 
         first = self.system.first_bmc_bay_number if needs_bmc_number(selected_profile) else None
-        bay_numbers, listed, gap = ipmi_bay_numbers(
-            selected_profile, frame.actual_slot_ids(), first, bmc_inventory, disk_records, warnings,
-        )
+        bmc_slot_hints = ipmi_bay_hints(selected_profile, frame.actual_slot_ids(), first, bmc_inventory, warnings)
+        gap = bmc_list_gap(bmc_inventory)
+        discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
+        bays, listed = frame.actual_slot_ids(), disk_records
+        if bmc_inventory.controller_read_failed and not bmc_slot_hints.keys() >= set(bays):
+            # A counted controller's read failed: counting bays in reported order would move every disk after its own.
+            discovered_slot_numbers, gap = [], f"{gap}, so the order of the bays isn't known"
+            undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
+            warnings.extend([undrawn] if undrawn else [])
+            listed = [disk for disk in disk_records if disk.slot is None or disk.slot in bmc_slot_hints.values()]
+        bay_numbers = {
+            slot: bmc_slot_hints.get(slot, discovered_slot_numbers[ordinal] if ordinal < len(discovered_slot_numbers) else None)
+            for ordinal, slot in enumerate(bays)
+        }
         drive_list = self._drive_list_check(frame, listed, bay_numbers, gap)
 
         empty_ssh = ParsedSSHData()
@@ -10003,12 +10015,10 @@ class InventoryService(
                 api_enclosure_ids=set(),
             )
             if first is not None and mapping:
-                # Keep the bay note without lending a missing or different disk any saved identity.
-                slot_view.notes = mapping.notes
-                bay_assignments.warn(warnings, slot_view, mapping, disk, "" if disk and disk.serial else "No serial read here.")
-            else:
-                _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
-                bay_assignments.warn(warnings, slot_view, mapping, disk)
+                slot_view.notes = mapping.notes  # The bay keeps its note, never the saved disk's identity.
+                slot_view.search_text += f" {mapping.notes.lower()}" if mapping.notes else ""
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
+            bay_assignments.warn(warnings, slot_view, mapping, disk)
             slot_views.append(slot_view)
 
         drive_list.warn(slot_views, warnings, first=first)
@@ -14020,8 +14030,7 @@ class InventoryService(
             return None
         return bmc_disks_by_serial.pop(next(iter(serial_keys)), None)
 
-    @staticmethod
-    def _build_bmc_platform_context(bmc_inventory: BMCInventory, *, numbered: bool = False) -> dict[str, Any]:
+    def _build_bmc_platform_context(self, bmc_inventory: BMCInventory) -> dict[str, Any]:
         return {
             "source": "supermicro_bmc",
             "system_model": bmc_inventory.system_model,
@@ -14032,7 +14041,7 @@ class InventoryService(
             "drive_count": len(bmc_inventory.drives),
             # A redacted export masks the serials it finds here, also in the warning that names these disks.
             **({"listed_drives": [{"slot_number": drive.slot_number, "serial": drive.serial} for drive in bmc_inventory.drives]}
-               if numbered or bmc_inventory.controller_read_failed else {}),
+               if self.system.first_bmc_bay_number is not None or bmc_inventory.controller_read_failed else {}),
             "controllers": [
                 {
                     "controller_id": controller.controller_id,

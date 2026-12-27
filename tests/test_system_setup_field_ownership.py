@@ -263,6 +263,16 @@ class BmcNumberingTests(_ConfigMixin, unittest.TestCase):
                 self.assertNotIn("SANITIZED", str(result))
                 self.assertFalse(self.config_path.exists())
 
+            from fastapi import HTTPException
+            service.fail = {"/cgi/login.cgi": 401, "/redfish/v1/Systems/1": 401}
+            with self.assertRaises(HTTPException) as denied:
+                asyncio.run(route.endpoint(request))
+            self.assertIn("password", denied.exception.detail)
+            with patch("urllib.request.OpenerDirector.open", side_effect=ConnectionRefusedError()):
+                with self.assertRaises(HTTPException) as offline:
+                    asyncio.run(route.endpoint(request))
+            self.assertIn("unreachable", offline.exception.detail)
+
     def test_only_new_systems_can_confirm_and_ordinary_edits_keep_the_choice(self) -> None:
         request = dict(platform="ipmi", label="Synthetic", truenas_host="", bmc_enabled=True,
                        bmc_host="bmc.example.test", bmc_username="synthetic", bmc_password="synthetic",
@@ -272,6 +282,7 @@ class BmcNumberingTests(_ConfigMixin, unittest.TestCase):
             with self.subTest(system_id):
                 if first is not None:
                     self._save(dict(request, system_id=system_id, first_bmc_bay_number=first))
+                    self.assertEqual(yaml.safe_load(self.config_path.read_text())["default_system_id"], "legacy")
                 update = dict(request, system_id=system_id, replace_existing=True, label="Edited")
                 self._save(update)
                 saved = self._raw_saved(system_id)

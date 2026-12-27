@@ -412,7 +412,8 @@ class MappingStore:
     writer_lock_timeout_seconds = 2.0
     _WRITER_LOCK_POLL_SECONDS = 0.02
 
-    def __init__(self, file_path: str | Path) -> None:
+    def __init__(self, file_path: str | Path, *, require_system: bool = False) -> None:
+        self.require_system = require_system
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = _shared_path_lock(self.file_path)
@@ -1047,15 +1048,15 @@ class MappingStore:
             MappingProxyType({identity: value.model_dump_json() for identity, value in state.mappings.items()}),
         )
 
-    @staticmethod
     def _query_identities(
+        self,
         system_id: str | None,
         enclosure_id: str | None,
         slot: int,
         allow_legacy_fallback: bool,
     ) -> tuple[Identity, ...]:
         identities: list[Identity] = [(system_id, enclosure_id, slot)]
-        if allow_legacy_fallback:
+        if allow_legacy_fallback and not self.require_system:
             identities.extend(
                 (
                     (system_id, None, slot),
@@ -1120,10 +1121,9 @@ class MappingStore:
             loaded_entries=state_entries,
         ) is not None
 
-    @staticmethod
-    def _identity_matches_system(identity: Identity, system_id: str | None) -> bool:
-        if system_id is None:
-            return identity[0] is None
+    def _identity_matches_system(self, identity: Identity, system_id: str | None) -> bool:
+        if self.require_system or system_id is None:
+            return identity[0] == system_id
         return identity[0] in {None, system_id}
 
     def _scope_entries(

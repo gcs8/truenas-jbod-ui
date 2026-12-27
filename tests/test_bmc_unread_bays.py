@@ -83,6 +83,32 @@ class BmcHost(unittest.IsolatedAsyncioTestCase):
 
 
 class NumberedBmcBayTests(BmcHost):
+    async def test_new_numbered_system_never_adopts_or_clears_the_previous_systems_notes(self) -> None:
+        from app.services.inventory_registry import InventoryRegistry
+        from app.config import PathConfig
+
+        bmc = FakeBMC([[0, 1]])
+        self.addCleanup(bmc.close)
+        old = SystemConfig(id="old", truenas=TrueNASConfig(platform="ipmi"), bmc=bmc.config(),
+                           default_profile_id="generic-front-12-3x4")
+        new = old.model_copy(update={"id": "replacement", "first_bmc_bay_number": 0})
+        paths = PathConfig(**{name: str(self.root / name) for name in PathConfig.model_fields})
+        registry = InventoryRegistry(Settings(systems=[old, new], paths=paths))
+        store = registry.mapping_store
+        for slot, system, shelf in ((0, "old", old.default_profile_id), (1, None, None), (2, None, old.default_profile_id)):
+            store.save_mapping(ManualMapping(system_id=system, enclosure_id=shelf, slot=slot,
+                                             serial=f"SANITIZED-{slot}", notes="Original"))
+        for systems in ([old, new], [new]):
+            registry = InventoryRegistry(Settings(systems=systems, paths=paths), previous=registry)
+            service = registry.get_service(new.id)
+            snapshot = await service.get_snapshot(force_refresh=True)
+            self.assertFalse(any(bay.notes for bay in snapshot.slots))
+            self.assertFalse((await service.export_mapping_bundle()).mappings)
+        service.mapping_store.save_mapping(ManualMapping(system_id=new.id, enclosure_id=new.default_profile_id,
+                                                        slot=1, notes="New"))
+        service.mapping_store.clear_mapping(new.id, new.default_profile_id, 1)
+        self.assertEqual(store.get_mapping(old.id, old.default_profile_id, 1, allow_legacy_fallback=True).notes, "Original")
+
     async def test_bay_and_light_follow_the_number_not_the_list_index(self) -> None:
         from app.models.domain import LedAction
         for first in (0, 1):
@@ -108,6 +134,7 @@ class NumberedBmcBayTests(BmcHost):
         self.assertEqual(bays, "D-D---")
         self.assertIsNone(snapshot.slots[1].serial)
         self.assertEqual(snapshot.slots[1].notes, "Carrier")
+        self.assertIn("carrier", snapshot.slots[1].search_text)
         self.assert_warns(snapshot, "SANITIZED-12", "BMC bay 12")
         self.assertNotIn("SANITIZED-12", SnapshotRedactor(snapshot, {}, {}).redact_snapshot(snapshot).model_dump_json())
 

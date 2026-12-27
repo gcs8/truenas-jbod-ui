@@ -59,32 +59,24 @@ def numbered_bays(bays: Iterable[int], hints: dict[int, int], first: int) -> dic
     return {slot: hints.get(slot, None if first + slot in reserved else first + slot) for slot in bays}
 
 
-def ipmi_bay_numbers(profile: Any, bays: list[int], first: int | None, inventory: BMCInventory,
-                     disks: list[DiskRecord], warnings: list[str]) -> tuple[dict[int, int | None], list[DiskRecord], str | None]:
-    hints, gap = profile_bmc_slot_numbers(profile), bmc_list_gap(inventory)
+def ipmi_bay_hints(profile: Any, bays: list[int], first: int | None, inventory: BMCInventory,
+                   warnings: list[str]) -> dict[int, int | None]:
+    hints = profile_bmc_slot_numbers(profile)
     if first is not None:
+        # Include every tile, even collisions, so none can fall back to list order.
         numbers = numbered_bays(bays, hints, first)
         if None in numbers.values():
             warnings.append("A BMC bay number is already used by the layout. Check the layout in Admin.")
-        return numbers, disks, gap
-
-    # Old assignments and History use the rank of a populated bay, not its BMC number.
+        return numbers
     if needs_bmc_number(profile):
         warnings.append(
-            "The first BMC bay number is not confirmed. Bays can shift when you pull or add a disk. "
-            "Compare the serial number before pulling a disk. "
-            "Confirm the first BMC bay number in Admin when available for existing systems."
+            "Bays can shift when you pull or add a disk. Compare the serial number before pulling a disk. "
+            "For fixed bays, use New system in Admin, add this server under a new ID and confirm the first BMC bay number. "
+            "Notes and History stay with the old system."
         )
-    reported = sorted({disk.slot for disk in disks if isinstance(disk.slot, int)})
-    if inventory.controller_read_failed and not hints.keys() >= set(bays):
-        reported, gap = [], f"{gap}, so the order of the bays isn't known"
-        if message := undrawn_disks_text(disk for disk in disks if disk.slot not in hints.values()):
-            warnings.append(message)
-        disks = [disk for disk in disks if disk.slot is None or disk.slot in hints.values()]
-    elif not hints and reported and inventory.unread_controllers:
-        warnings.append(f"The bay order isn't certain: {gap}. Verify against the chassis.")
-    return {slot: hints.get(slot, reported[i] if i < len(reported) else None)
-            for i, slot in enumerate(bays)}, disks, gap
+        if not hints and inventory.unread_controllers and not inventory.controller_read_failed:
+            warnings.append(f"The bay order isn't certain: {inventory.drive_list_gap}. Verify against the chassis.")
+    return hints
 
 
 def bmc_number_advice(profile: Any, inventory: BMCInventory) -> str:

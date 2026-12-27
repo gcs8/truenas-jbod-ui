@@ -97,6 +97,12 @@ If a disk appears twice, a bay that clearly reports a different disk shown nowhe
 
 ### BMC bays are unknown
 
+For fixed bays on a BMC-only system, choose **New system** in Admin. Add the
+same server under an unused ID, select the layout and confirm the first BMC
+bay number. Check a known bay with its locate light. If wrong, start again
+with another new ID. Compare, then remove the old entry. Both entries poll the
+BMC, so refresh one at a time. Notes and bay History stay with the old ID.
+
 On `ipmi` systems, and on ESXi layouts that use the BMC's bay numbers, a bay
 is `Empty` only when a complete disk list was read. Otherwise it is `Unknown`,
 and a warning says what is missing:
@@ -107,13 +113,13 @@ and a warning says what is missing:
 - **Disks fit no bay in this layout:** the BMC or RAID card uses other bay
   numbers than the layout. Choose another enclosure layout in Admin, or find
   the disk by its serial number at the chassis and assign the bay by hand.
-- **Disks listed by the BMC are not drawn:** the layout has no BMC bay numbers,
+- **Disks listed by the BMC are not drawn:** no first BMC bay number was confirmed,
   so the bays are filled in the order of the BMC's list, and a RAID controller
   could not be read. Check the BMC's storage page, or choose a layout with BMC
   bay numbers.
 
 If the BMC gives no list of RAID controllers, the app uses the disks from its
-Redfish interface. They have no serial numbers. On a layout without BMC bay
+Redfish interface. They have no serial numbers. Without fixed bay
 numbers they can also be in another bay than shown, so check at the chassis.
 
 History keeps the last known disk of a bay that was not read.

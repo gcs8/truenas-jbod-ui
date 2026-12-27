@@ -4460,16 +4460,7 @@
     document.querySelectorAll("[data-bmc-field]").forEach((field) => {
       field.disabled = !enabled;
     });
-    elements.bmcBays?.sync();
-    if (elements.setupBmcHelp) {
-      if (ipmiOnly) {
-        elements.setupBmcHelp.textContent = "This system is read through its management controller. Pick a chassis layout in step 1 so empty bays can be drawn.";
-      } else if (enabled) {
-        elements.setupBmcHelp.textContent = "The app will use the management controller for drive and chassis lights.";
-      } else {
-        elements.setupBmcHelp.textContent = "";
-      }
-    }
+    elements.bmcBays?.sync(ipmiOnly, enabled);
     if (elements.setupSshHostBmcWarning) {
       syncSshHostBmcWarning();
     }
@@ -5992,6 +5983,7 @@
     // Retire loading synchronously on navigation/edit, never from a stale
     // finalizer. A later operation can then acquire these controls itself.
     if (!builderOnly) {
+      elements.bmcBays?.retire();
       state.haNodesLoading = false;
       if (elements.setupDiscoverHaNodesButton) {
         elements.setupDiscoverHaNodesButton.disabled = Boolean(state.sessionStopped)
@@ -6624,8 +6616,8 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const { acceptPartialResult = null, validateResult = null, ...requestOptions } = options;
-    const mutating = isMutatingRequest(options);
+    const { acceptPartialResult = null, validateResult = null, readOnly = false, ...requestOptions } = options;
+    const mutating = !readOnly && isMutatingRequest(options);
     // An offline hint must not veto a request to a reachable local sidecar.
     const offlineHint = browserIsOffline();
     try {

@@ -1012,6 +1012,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             inventory = await asyncio.to_thread(SupermicroBMCService(config).fetch_inventory)
         except Exception as exc:
             raise HTTPException(503, "The BMC disk list could not be read. Check the connection settings.") from exc
+        failure = inventory.source_details.get("web_failure")
+        if failure == "authentication_failed":
+            raise HTTPException(400, "BMC sign-in failed. Check the username and password.")
+        if failure in {"unreachable", "timeout"}:
+            raise HTTPException(503, "The BMC is unreachable or timed out. Check the BMC address.")
         return JSONResponse({"ok": True, "advice": bmc_number_advice(profile, inventory)})
 
     @router.post("/api/admin/system-setup")
