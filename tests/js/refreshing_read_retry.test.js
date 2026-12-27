@@ -774,7 +774,7 @@ test("a SMART batch answered 'still refreshing' is retried while its prefetch ru
   let requests = 0;
   let current = true;
   const { requestSmartBatchForSlots } = load(["requestSmartBatchForSlots"], {
-    SMART_BATCH_REQUEST_MAX_CONCURRENCY: 4,
+    STORAGE_VIEW_SMART_READS: 3, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 4,
     JSON,
     sendScopedRequest: async (url, options) => {
       requests += 1;
@@ -800,7 +800,7 @@ test("a SMART batch answered 'still refreshing' is retried while its prefetch ru
 // and a real timeout may retry this read, never another run's batch.
 function smartBatchHarness(read, extra = {}) {
   return load(["requestSmartBatchForSlots"], {
-    SMART_BATCH_REQUEST_MAX_CONCURRENCY: 2, sendScopedRequest: read, ...extra,
+    STORAGE_VIEW_SMART_READS: 3, SMART_BATCH_REQUEST_MAX_CONCURRENCY: 2, sendScopedRequest: read, ...extra,
   });
 }
 
