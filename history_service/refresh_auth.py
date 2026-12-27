@@ -109,9 +109,7 @@ async def read_refresh_document(request: Request) -> str:
     return str(payload["mode"])
 
 
-async def read_limited_request_body(
-    request: Request, *, limit: int, detail: str, check_chunk: Callable[[bytes], None] | None = None,
-) -> bytes:
+async def read_limited_request_body(request: Request, *, limit: int, detail: str) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length:
         try:
@@ -124,8 +122,6 @@ async def read_limited_request_body(
     async for chunk in request.stream():
         if body.tell() + len(chunk) > limit:
             raise HTTPException(status_code=413, detail=detail)
-        if check_chunk is not None:
-            check_chunk(chunk)
         body.write(chunk)
     return body.getvalue()
 

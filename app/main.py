@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
-import json
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -74,48 +72,6 @@ def warn_if_history_checks_releases(settings: Settings) -> None:
 
 
 _IMPORT_PATHS = {"/api/mappings/import", "/api/mappings/import/preview"}
-MAX_IMPORTED_MAPPINGS = 65_536  # Sixteen fully populated 4,096-bay shelves.
-
-
-class _MappingCount:
-    """Assignments are the only array in either import. Count its separators
-    while reading, not the commas inside a row or quoted notes. JSON validation
-    stays with FastAPI.
-    """
-
-    def __init__(self) -> None:
-        self.prefix = b""
-        self.decoder = None
-        self.quoted = self.escaped = False
-        self.depth = self.commas = 0
-
-    def __call__(self, chunk: bytes) -> None:
-        if self.decoder is None:
-            chunk = self.prefix + chunk
-            if len(chunk) < 4:
-                self.prefix = chunk
-                return
-            # Match json.loads even when the encoding signature spans chunks.
-            self.decoder = codecs.getincrementaldecoder(json.detect_encoding(chunk))(errors="replace")
-        for char in self.decoder.decode(chunk):
-            if self.escaped:
-                self.escaped = False
-            elif self.quoted and char == "\\":
-                self.escaped = True
-            elif char == '"':
-                self.quoted = not self.quoted
-            elif self.quoted:
-                continue
-            elif not self.depth and char == "[":
-                self.depth, self.commas = 1, 0
-            elif self.depth and char in "[{":
-                self.depth += 1
-            elif self.depth and char in "]}":
-                self.depth -= 1
-            elif self.depth == 1 and char == ",":
-                self.commas += 1
-                if self.commas >= MAX_IMPORTED_MAPPINGS:
-                    raise HTTPException(413, f"Import at most {MAX_IMPORTED_MAPPINGS} bay assignments at a time.")
 
 
 def _body_limit(path: str) -> int:
@@ -124,9 +80,7 @@ def _body_limit(path: str) -> int:
         return MAX_JSON_STATE_FILE_BYTES + 1024 * 1024
     if path in {"/api/export/enclosure-snapshot", "/api/export/enclosure-snapshot/estimate"}:
         return 1024 * 1024  # Two lists of 128 identifiers, up to 256 characters each.
-    if path.endswith("/smart-batch"):
-        return 64 * 1024  # Up to 4,096 bay numbers.
-    return 8192  # Includes four 256-character assignment fields, even JSON-escaped.
+    return 64 * 1024  # The largest of the rest is a SMART request for 4,096 bay numbers.
 
 
 class RequestBodyLimit:
@@ -145,7 +99,6 @@ class RequestBodyLimit:
         try:
             body = await read_limited_request_body(
                 Request(scope, receive), limit=limit, detail=f"The request body cannot exceed {limit} bytes.",
-                check_chunk=_MappingCount() if path in _IMPORT_PATHS else None,
             )
         except ClientDisconnect:
             return

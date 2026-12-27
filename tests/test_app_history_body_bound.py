@@ -71,25 +71,21 @@ class MainRequestBodyBoundTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_notice_limit_applies_before_json_parsing_without_a_length(self) -> None:
         path = "/api/upgrade-notice/dismiss"
-        body = b'{"version":"1"}'.ljust(8192)
+        body = b'{"version":"1"}'.ljust(MAX_HISTORY_SCOPES_REQUEST_BYTES)
         with patch.object(app_routes.upgrade_notice, "dismiss_notice", return_value=True) as dismiss:
             self.assertEqual((await self._post([body], path=path))[0], 200)
             status, payload, reads = await self._post([body, b"!", b"unread"], path=path)
         self.assertEqual((status, reads), (413, 2))
-        self.assertIn("8192", payload["detail"])
+        self.assertIn("65536", payload["detail"])
         dismiss.assert_called_once()
 
-    async def test_both_import_steps_count_assignments_before_validating_rows(self) -> None:
-        row = {"slot": 0, "notes": 'escaped " and ], comma'}
-        bundle = {"mappings": [row, None]}
-        with patch.object(app_main, "MAX_IMPORTED_MAPPINGS", 1):
-            for suffix, doc in (("/preview", bundle), ("", {"bundle": bundle})):
-                path = "/api/mappings/import" + suffix
-                body = json.dumps(doc).encode()
-                end = body.index(b", null") + 1
-                status, payload, reads = await self._post([bytes([b]) for b in body], path=path)
-                self.assertEqual((status, reads), (413, end))
-                self.assertIn("1 bay", payload["detail"])
+    async def test_both_import_steps_limit_the_number_of_assignments(self) -> None:
+        bundle = {"mappings": [{"slot": 0}] * 65_537}
+        confirmed = {"bundle": bundle, "expected_revision": "0" * 64, "import_digest": "0" * 64, "confirmed": True}
+        for suffix, document in (("/preview", bundle), ("", confirmed)):
+            status, payload, _ = await self._post([json.dumps(document).encode()], path="/api/mappings/import" + suffix)
+            self.assertEqual(status, 422)
+            self.assertIn("65536", json.dumps(payload))
 
     async def test_declared_oversize_is_rejected_without_receive_or_backend_work(self) -> None:
         with patch.object(app_routes, "get_history_backend") as get_history_backend:
