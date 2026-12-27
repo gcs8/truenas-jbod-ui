@@ -40,7 +40,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False, bay_1=None):
+             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf=""):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -54,11 +54,14 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.shelf = PROFILES[platform] if platform in {"linux", "esxi", "ipmi"} else SHELF
         for slot, serial in (assigned or {}).items():
             service.mapping_store.save_mapping(ManualMapping(
-                system_id=system.id, enclosure_id=self.shelf, slot=slot, serial=serial, notes=f"note {slot}"))
+                system_id=system.id, enclosure_id=self.shelf, slot=slot, serial=serial, gptid=assigned_id, notes=f"note {slot}"))
 
         raw = TrueNASRawData(enclosures=[], disks=[], pools=[], disk_temperatures={}, smart_test_results=[])
         data, overlay = ParsedSSHData(), ParsedSSHData()
-        for bay, letter in enumerate("AB"):
+        for bay, letter in enumerate(first_shelf):  # sesutil's first shelf fills the bare slot list of every shelf.
+            raw.disks.append(dict(name=f"sd{letter.lower()}", serial=f"SER-{letter}"))
+            data.ses_slot_to_device[bay] = f"sd{letter.lower()}"
+        for bay, letter in enumerate(letters):
             name, serial = f"sd{letter.lower()}", f"SER-{letter}"
             if platform in {"core", "scale"}:
                 raw.disks.append(dict(name=name, serial=serial))
@@ -94,7 +97,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         inventory = BMCInventory(drives=[BMCDriveRecord(
             controller_id=2, physical_index=BMC_INDEX + bay, slot_number=bay, enclosure_id="252",
             serial=f"SER-{letter}", model=f"BMC-{letter}", identify_active=letter in lit,
-        ) for bay, letter in enumerate("AB")]) if bmc else None
+        ) for bay, letter in enumerate(letters)]) if bmc else None
         self.warnings: list[str] = []
         slots = service._correlate(
             raw, data, self.warnings, self.shelf, bmc_inventory=inventory, quantastor_ses_data=overlay)[0]
@@ -175,12 +178,14 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                             f"Bay {slots[bay].slot_label}: the hardware reports disk {held} at this light, but the page shows {shown}. "
                             "Check the serial number before you pull a drive."))
                         self.assertNotIn("warning", self.replies[1])
+                        if bay == 0 and case == "disk of the next bay":
+                            self.assertIn("SER-B", slots[bay].raw_status["assignment_warning"])
                         noticed.add((label, case, bay)) if shown != held else None
 
         # A StorCLI or BMC row outranks an assignment on ESXi and BMC-only hosts, so the page shows the bay's disk.
         for label, *_ in paths:
             if label not in {"esxi BMC", "esxi BMC, no StorCLI rows", "ipmi BMC"}:
-                for case, bay in (("disk of the next bay", 0), ("disks swapped", 0), ("disks swapped", 1)):
+                for case, bay in (("disks swapped", 0), ("disks swapped", 1)):
                     self.assertIn((label, case, bay), noticed)
         self.assertFalse([entry for entry in noticed if entry[1] in {"none", "right", "disk gone"}])
 
@@ -225,7 +230,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("warning", self.replies[0])
 
     def test_notices_stay_out_of_snapshots(self) -> None:
-        slot = self.bays("core", {0: "SER-B"})[0]
+        slot = self.bays("core", ASSIGNMENTS["disks swapped"])[0]
         self.assertTrue(slot.led_notices)
         self.assertNotIn("led_notices", slot.model_dump())
         self.assertNotIn("led_notices", self.snapshot.model_dump_json())
@@ -253,13 +258,48 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((slot.led_supported, slot.led_backend), (False, None))
                 self.assertIn("SSH is disabled", slot.led_reason)
 
-    def test_an_assignment_still_decides_which_disk_is_shown(self) -> None:
-        for platform in ("core", "scale", "quantastor"):
+    def test_offset_api_numbers_do_not_hide_the_disks_in_their_correct_bays(self):
+        letters = "ABCDEF"
+        saved = {i: f"SER-{letter}" for i, letter in enumerate(letters)}
+        for platform in ("scale", "core"):
             with self.subTest(platform=platform):
-                slot = self.bays(platform, {0: "SER-B"})[0]
-                self.assertEqual((slot.serial, slot.mapping_source, slot.notes), ("SER-B", "manual", "note 0"))
-                self.assertEqual(slot.raw_status["bmc_serial"], "SER-B")
-                self.assertEqual(self.warnings, [])
+                bays = self.bays(platform, saved, ses=letters, api=" " + letters, letters=letters, bmc=False)
+                self.assertEqual([(s.serial, s.state.value) for s in bays[:6]], [(v, "healthy") for v in saved.values()])
+                self.assertTrue(any("SER-A" in text and "SER-B" in text for text in self.warnings))
+                self.assertNotIn("assignment_warning", bays[0].raw_status)
+
+    def test_one_duplicate_gives_way_to_the_missing_disk_and_its_own_readings(self):
+        from history_service.domain import SlotStateRecord
+
+        for platform in ("core", "scale", "quantastor", "linux", "esxi", "ipmi"):
+            with self.subTest(platform=platform):
+                hardware_first = platform in {"esxi", "ipmi"}
+                bays = self.bays(platform, {0: "SER-B"}, assigned_id=None if hardware_first else "gptid/old-label")
+                self.assertNotIn("old-label", bays[0].gptid or "")
+                self.assertEqual([s.serial for s in bays[:2]], ["SER-A", "SER-B"])
+                first = bays[0]
+                self.assertEqual(SlotStateRecord.from_snapshot_slot({}, first.model_dump()).serial, "SER-A")
+                self.assertNotIn("sdb", self.service._smart_candidate_devices(first))
+                self.assertTrue(any("SER-A" in text and "SER-B" in text for text in self.warnings))
+                self.assertEqual(first.raw_status["saved_assignment"]["serial"], "SER-B")
+                if platform not in {"linux", "esxi", "ipmi"}:  # A fault that the BMC reports must stay visible.
+                    self.assertEqual([bay.raw_status["bmc_serial"] for bay in bays[:2]], ["SER-A", "SER-B"])
+
+    def test_bare_slot_numbers_of_the_first_shelf_say_nothing_about_another_shelf(self):
+        for platform in ("core", "scale"):
+            with self.subTest(platform=platform):
+                bays = self.bays(platform, ASSIGNMENTS["right"], first_shelf="YZ")
+                self.assertEqual([bay.serial for bay in bays[:2]], ["SER-A", "SER-B"])
+                self.assertEqual([text for text in self.warnings if "saved assignment" in text], [])
+                bays = self.bays(platform, ASSIGNMENTS["disk of the next bay"], first_shelf="YZ")
+                self.assertEqual([bay.serial for bay in bays[:2]], ["SER-A", "SER-B"])
+
+    def test_an_assignment_still_decides_which_disk_is_shown(self) -> None:
+        # With no second copy or a full swap, the assignment still wins.
+        for saved, ses in [({0: "SER-B"}, "A "), ({0: "SER-B", 1: "SER-A"}, "AB")]:
+            bays = self.bays("scale", saved, ses=ses)
+            self.assertEqual([bays[i].serial for i in saved], list(saved.values()))
+            self.assertTrue(any("SER-A" in text and "SER-B" in text for text in self.warnings))
 
     async def test_an_unread_bay_uses_its_own_api_or_ses_light_first(self) -> None:
         for platform, setup, backend, sent in [

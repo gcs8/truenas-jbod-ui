@@ -481,6 +481,27 @@ class OneNodeRuleTests(PairCase):
         await pair.service.get_slot_smart_summary(1)
         self.assertEqual(pair.smart_hosts(), [])
 
+    async def test_disputed_assignment_in_a_saved_chassis_uses_its_own_disk_and_node(self):
+        from app.models.domain import ManualMapping
+
+        pair = self.pair(views=(CHASSIS,))
+        service = pair.service
+        service.mapping_store.save_mapping(ManualMapping(
+            system_id=service.system.id, enclosure_id="node-a", slot=0, serial=serial(1)))
+        for row in pair.rows["physicalDiskEnum"]:
+            own = row["storageSystemId"] == "node-a" and row["serialNumber"] == serial(0)
+            row.update(smartHealthTest="PASSED", ssdLifeLeft=91 if own else 12)
+        snapshot = await self.read(pair, "node-a")
+        self.assertEqual(snapshot.slots[0].raw_status["saved_assignment"]["serial"], serial(1))
+        await self.read(pair, "node-b")
+        runtime = await service.get_storage_view_runtime(selected_enclosure_id="node-b")
+        view = next(item for item in runtime.views if item.id == CHASSIS.id)
+        self.assertEqual(view.slots[0].serial, serial(0))
+        smart = await service.get_storage_view_slot_smart_summary(view.id, 0, selected_enclosure_id="node-b")
+        self.assertEqual(smart.endurance_remaining_percent, 91)
+        self.assertEqual(await service.resolve_storage_view_slot_history_target(
+            view.id, 0, selected_enclosure_id="node-b"), (0, "node-a"))
+
     async def test_smart_export_and_history_use_the_node_of_the_view(self) -> None:
         for page in ("node-a", "node-b"):
             for ssh in (False, True):
