@@ -291,8 +291,9 @@ test("failed SMART marks the bay tile separately from its pool state, and unread
   });
   vm.runInContext([
     "slotOccupancy", "stateLabel", "slotLocationLabel", "isPlaceholderHintLabel", "slotPrimaryLabel",
-    "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "smartEntryFailed", "applySmartFaultToTile",
-  ].map((name) => functionSource(name)).join("\n") + "\nthis.api = { slotPrimaryLabel, liveSlotSecondaryLabel, buildTooltipLines, applySmartFaultToTile };", sandbox);
+    "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "smartEntryFailed", "promoteSlotFromSmart",
+    "applySmartFaultToTile", "summarizeMappingHealth",
+  ].map((name) => functionSource(name)).join("\n") + "\nthis.api = { slotPrimaryLabel, liveSlotSecondaryLabel, buildTooltipLines, promoteSlotFromSmart, applySmartFaultToTile, summarizeMappingHealth };", sandbox);
 
   const tile = makeTile(["slot-tile", "state-healthy"]);
   const onlineSlot = { slot: 0, slot_label: "00", present: true, presence_known: true, state: "healthy", device_name: "da0", pool_name: "tank", health: "ONLINE" };
@@ -311,6 +312,11 @@ test("failed SMART marks the bay tile separately from its pool state, and unread
   assert.equal(sandbox.api.slotPrimaryLabel(unreadSlot), "PRESENT");
   assert.equal(sandbox.api.liveSlotSecondaryLabel(unreadSlot, null), "Not reported");
   assert.ok(sandbox.api.buildTooltipLines(unreadSlot, null).includes("Health: not reported"));
+  assert.equal(sandbox.api.summarizeMappingHealth([unreadSlot], 1).headline, "The only disk is in a known bay.");
+  assert.equal(sandbox.api.promoteSlotFromSmart(unreadSlot, { data: { available: true, smart_health_status: "PASSED" } }), true);
+  assert.equal(unreadSlot.state, "healthy");
+  assert.equal(unreadSlot.health, "SMART passed");
+  assert.equal(sandbox.api.liveSlotSecondaryLabel(unreadSlot, null), "SMART passed");
 });
 
 test("Storage Fabric formats unknown SMART health words as no clear result", () => {

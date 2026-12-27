@@ -239,6 +239,73 @@ class HealthTruthInventoryTests(unittest.TestCase):
         bmc_slots = bmc_esxi._correlate_esxi_host(ParsedSSHData(), [], None, bmc_inv)[0]
         self.assertEqual((bmc_slots[0].state, bmc_slots[1].state), (SlotState.healthy, SlotState.unknown))
 
+    def test_cached_smart_passed_and_failed_drive_silent_bays_without_overriding_warnings(self) -> None:
+        from app.models.domain import InventorySnapshot, SmartSummaryView, utcnow
+        from app.services.inventory_snapshot_reads import inventory_reply
+
+        linux = self._service("linux")
+        ssh = ParsedSSHData(linux_blockdevices=[
+            {"name": "nvme0n1", "type": "disk", "tran": "nvme", "serial": "LNX-NVME-1", "size": 1000204886016},
+            {"name": "nvme1n1", "type": "disk", "tran": "nvme", "serial": "LNX-NVME-2", "size": 1000204886016},
+        ])
+        slots = linux._correlate_linux_host(ssh, [], None)[0]
+        linux._mark_slot_identity_states(slots)
+        linux._observe_smart_disk_identities(slots)
+        snap = InventorySnapshot(slots=slots, refresh_interval_seconds=30, selected_system_platform="linux")
+        self.assertEqual([(s.state, s.health) for s in inventory_reply(linux, snap).slots],
+                         [(SlotState.unknown, None), (SlotState.unknown, None)])
+
+        linux._store_smart_summary_cache(slots[0], SmartSummaryView(available=True, smart_health_status="PASSED"))
+        linux._store_smart_summary_cache(slots[1], SmartSummaryView(available=True, smart_health_status="OK"))
+        promoted = inventory_reply(linux, snap)
+        self.assertEqual([(s.state, s.health) for s in promoted.slots],
+                         [(SlotState.healthy, "SMART passed"), (SlotState.healthy, "SMART passed")])
+        self.assertEqual(disk_health(promoted.slots[0], "linux"),
+                         {"health_grade": "good", "health_text": "smart passed"})
+
+        # Failed refresh evicts live SMART; persisted-only or unclear words stay blue; FAILED becomes fault.
+        key0 = linux._smart_cache_key(slots[0])
+        linux._admit_smart_summary_to_saved_row(
+            slots[0], SmartSummaryView(available=False, unavailable_reason="unavailable"),
+            expected_generation=linux._smart_cache_generation_token(key0), cache_key=key0,
+        )
+        self.assertEqual(inventory_reply(linux, snap).slots[0].state, SlotState.unknown)
+        linux._store_smart_summary_cache(slots[0], SmartSummaryView(available=True, smart_health_status="PASSED"), expires_at=utcnow())
+        self.assertEqual(inventory_reply(linux, snap).slots[0].state, SlotState.unknown)
+        linux._store_smart_summary_cache(slots[0], SmartSummaryView(available=True, smart_health_status="STANDBY"))
+        self.assertEqual(inventory_reply(linux, snap).slots[0].state, SlotState.unknown)
+        linux._store_smart_summary_cache(slots[0], SmartSummaryView(available=True, smart_health_status="FAILED"))
+        failed_slot = inventory_reply(linux, snap).slots[0]
+        self.assertEqual((failed_slot.state, failed_slot.health), (SlotState.fault, "SMART failed"))
+
+        # A warning from another source is never turned green by SMART PASSED.
+        warn_slot = slots[1].model_copy(update={"health": "Warning"})
+        self.assertEqual(linux._slot_with_cached_smart_health(warn_slot).state, SlotState.unknown)
+
+    def test_history_upgrade_from_invented_online_emits_no_spurious_state_event(self) -> None:
+        from dataclasses import replace
+        from history_service.domain import SlotStateRecord, build_slot_events
+
+        def rec(state: str, health: str | None) -> SlotStateRecord:
+            return SlotStateRecord(
+                system_id="linux-a", system_label="Linux A", enclosure_key="enc", enclosure_id="enc",
+                enclosure_label="Enc", slot=0, slot_label="00", present=True, presence_known=True,
+                state=state, identify_active=False, device_name="nvme0n1", serial="SYN-1",
+                model="NVMe", gptid=None, pool_name=None, vdev_name=None, health=health,
+            )
+
+        for prev, curr in (
+            (rec("healthy", "ONLINE"), rec("unknown", None)),
+            (rec("healthy", None), rec("unknown", None)),
+            (rec("healthy", "ONLINE"), rec("healthy", "SMART passed")),
+            (rec("unknown", None), rec("healthy", "SMART passed")),
+        ):
+            self.assertEqual(build_slot_events(prev, curr, "2026-12-26T00:00:00+00:00"), [])
+        fault_events = build_slot_events(rec("healthy", "SMART passed"), rec("fault", "SMART failed"), "2026-12-26T00:00:00+00:00")
+        self.assertEqual([e.event_type for e in fault_events], ["slot_state_changed"])
+        remove_events = build_slot_events(rec("unknown", None), replace(rec("empty", None), present=False), "2026-12-26T00:00:00+00:00")
+        self.assertEqual([e.event_type for e in remove_events], ["slot_state_changed"])
+
 
 if __name__ == "__main__":
     unittest.main()

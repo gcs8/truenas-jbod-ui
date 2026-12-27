@@ -166,6 +166,8 @@ class InventorySnapshotReadMixin:
         return None
 
     def _inventory_reply(self, snapshot: InventorySnapshot, note: str | None) -> InventorySnapshot:
+        if hasattr(self, "apply_cached_smart_health"):
+            snapshot = self.apply_cached_smart_health(snapshot)
         notice = self._inventory_note(snapshot) or note
         if not notice:
             return snapshot

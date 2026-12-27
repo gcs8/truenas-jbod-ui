@@ -24,7 +24,7 @@ _DENIED = re.compile(r"\b(?:no|zero|0)\s+(?:faults?|failures?)\b|\bnon[-\s]?crit
 # ZFS (and its spares), StorCLI (and its spares), SES, Redfish and vendors.
 _GOOD = frozenset({
     "online", "avail", "inuse", "onln", "optl", "optimal", "ugood", "dhs", "ghs", "jbod",
-    "ok", "good", "healthy", "normal", "pass", "passed",
+    "ok", "good", "healthy", "normal", "pass", "passed", "smart passed",
 })
 _SES_FLAGS = (
     ("ses_fault_sensed", "critical", "fault sensed"),
@@ -91,6 +91,8 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
     # An ESXi drive without a StorCLI state, and every plain Linux disk, gets
     # "ONLINE" from the inventory without a reading.
     own = normalize_text(drive.get("state") if drive else slot.health)
+    if not own and slot.health in {"SMART passed", "SMART failed"}:
+        own = slot.health
     if platform == "linux" and own == "ONLINE":
         own = None
     found = [(_grade_words(own), _words(own))] if own else []

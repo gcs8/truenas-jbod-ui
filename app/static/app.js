@@ -3998,6 +3998,27 @@
     return String(smartEntry?.data?.smart_health_status || "").trim().toUpperCase() === "FAILED";
   }
 
+  function promoteSlotFromSmart(slot, smartEntry, isViewSlot = false) {
+    const data = smartEntry?.data;
+    if (!slot || !data || slotOccupancy(slot) !== "present" || (slot.non_identify_state || slot.state) !== "unknown" || slot.health) return false;
+    const raw = slot.raw_status;
+    if (smartEntryFailed(smartEntry)) {
+      slot.health = "SMART failed";
+      slot.non_identify_state = "fault";
+      if (!slot.identify_active) slot.state = "fault";
+      return true;
+    }
+    const ok = data.available !== false && !data.unavailable_since && !data.unavailable_reason && !smartEntry.keptAfter && !smartEntry.transient
+      && ["PASSED", "PASS", "OK", "HEALTHY"].includes(String(data.smart_health_status || "").trim().toUpperCase());
+    if (ok && !(raw && (raw.ses_disabled || raw.ses_fault_requested || raw.ses_fault_sensed || raw.ses_predicted_failure))) {
+      slot.health = "SMART passed";
+      slot.non_identify_state = "healthy";
+      if (!slot.identify_active) slot.state = isViewSlot ? "matched" : "healthy";
+      return true;
+    }
+    return false;
+  }
+
   function applySmartFaultToTile(tile, smartEntry) {
     const failed = smartEntryFailed(smartEntry);
     tile.classList.toggle("smart-failed", failed);
@@ -4006,7 +4027,10 @@
       const span = document.createElement("span");
       span.className = "slot-smart-fault";
       span.textContent = "SMART FAIL";
-      (tile.querySelector(".storage-view-runtime-card-head") || tile).appendChild(span);
+      span.title = "SMART failed";
+      const num = tile.querySelector(".slot-number");
+      if (num && typeof num.after === "function") num.after(span);
+      else (tile.querySelector(".storage-view-runtime-card-head") || tile).appendChild(span);
     } else if (!failed && badge) badge.remove();
   }
 
@@ -4014,17 +4038,22 @@
     if (!grid) return;
     const view = getSelectedStorageViewRuntime();
     const bySlot = new Map((state.snapshot?.slots || []).map((slot) => [slot.slot, slot]));
-    let changed = false;
+    let badgeChanged = false, stateChanged = false;
     grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
       const num = Number(tile.dataset.slot);
       const viewSlot = view ? getSelectedStorageViewRuntimeSlot(num) : null;
       const liveSlot = view ? getLiveBackedStorageViewSlot(view, viewSlot) : bySlot.get(num);
       const entry = (view && viewSlot && getStorageViewSmartSummaryEntry(view, viewSlot)) || (liveSlot ? getSmartSummaryEntry(liveSlot) : null);
+      if (liveSlot ? promoteSlotFromSmart(liveSlot, entry, false) : promoteSlotFromSmart(viewSlot, entry, true)) stateChanged = true;
       const before = tile.classList.contains("smart-failed");
       applySmartFaultToTile(tile, entry);
-      if (tile.classList.contains("smart-failed") !== before) changed = true;
+      if (tile.classList.contains("smart-failed") !== before) badgeChanged = true;
     });
-    if (changed && typeof scheduleStateChipPlacement === "function") scheduleStateChipPlacement();
+    if (stateChanged) {
+      renderGrid();
+      renderSummary();
+      if (state.selectedSlot !== null) renderDetail();
+    } else if (badgeChanged && typeof scheduleStateChipPlacement === "function") scheduleStateChipPlacement();
   }
 
   function slotPrimaryLabel(slot) {
@@ -4057,6 +4086,9 @@
     }
     if (!slot.pool_name && slot.state === "unknown" && slotOccupancy(slot) === "present" && !slot.health) {
       return "Not reported";
+    }
+    if (!slot.pool_name && (slot.health === "SMART passed" || slot.health === "SMART failed")) {
+      return slot.health;
     }
     return slot.pool_name || stateLabel(slot);
   }
@@ -5478,7 +5510,7 @@
     if (slotState === "empty" || slot.presence_known === false) {
       return false;
     }
-    if (slot.device_name || slot.serial || slot.pool_name || ["healthy", "identify", "fault", "unmapped"].includes(slotState)) {
+    if (slot.device_name || slot.serial || slot.pool_name || slotOccupancy(slot) === "present" || ["healthy", "identify", "fault", "unmapped"].includes(slotState)) {
       return true;
     }
     if (storageViewSlot) {
@@ -5599,7 +5631,7 @@
     } else if (slotState === "unmapped") {
       score += 18;
       reasons.push("unmapped disk");
-    } else if (slotState === "unknown") {
+    } else if (slotState === "unknown" && !(entry.slot && slotOccupancy(entry.slot) === "present" && !entry.slot.health)) {
       score += 12;
       reasons.push("unknown slot state");
     } else if (slotState === "identify") {
@@ -9158,7 +9190,9 @@
     detailSlotTitle.textContent = detailTitle;
     detailStatePill.textContent = slot.state === "unknown" && slotOccupancy(slot) === "present" && !slot.health
       ? "Health not reported"
-      : stateLabel(slot);
+      : slot.state === "healthy" && slot.health === "SMART passed"
+        ? "SMART passed"
+        : stateLabel(slot);
     detailStatePill.className = `state-pill state-${slot.state}`;
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
@@ -9308,7 +9342,10 @@
         button.disabled = true;
       });
       detailSlotTitle.textContent = `${selectedStorageView.label} / ${storageViewSlot.slot_label}`;
-      detailStatePill.textContent = stateLabel(storageViewSlot);
+      const storageStateText = storageViewSlot.state === "unknown" && slotOccupancy(storageViewSlot) === "present" && !storageViewSlot.health
+        ? "Health not reported"
+        : stateLabel(storageViewSlot);
+      detailStatePill.textContent = storageStateText;
       detailStatePill.className = `state-pill state-${storageViewSlot.state === "matched" ? "healthy" : (storageViewSlot.state || "unknown")}`;
       detailKvGrid.innerHTML = [
         (() => {
@@ -9325,7 +9362,7 @@
         kvRow("Layout", selectedStorageView.template_label || selectedStorageView.template_id),
         kvRow("Slot", storageViewSlot.slot_label),
         kvRowIfMeaningful("Configured Size", storageViewSlot.slot_size),
-        kvRow("State", stateLabel(storageViewSlot)),
+        kvRow("State", storageStateText),
         kvRow("Device", storageViewSlot.device_name),
         kvRow("Serial", storageViewSlot.serial, true),
         kvRowIfMeaningful("Model", storageViewSlot.model),
@@ -9963,7 +10000,7 @@
         } else {
           counts.unverified += 1;
         }
-      } else if (occupancy === "unknown" || slotState === "unknown") {
+      } else if (occupancy === "unknown" || (slotState === "unknown" && occupancy !== "present")) {
         counts.unknown += 1;
       } else if (slotState === "empty" || occupancy === "empty") {
         counts.empty += 1;
