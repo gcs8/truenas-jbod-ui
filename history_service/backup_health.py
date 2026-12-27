@@ -102,16 +102,16 @@ def evaluate_backup_health(
     if scheduled_expected and scheduled is None:
         findings.append(BackupFinding("missing_scheduled_status", "warning", MISSING_SCHEDULED_REPORT))
 
-    full_failed = full_disabled = False
+    own_run_at = None
     if isinstance(archive, dict):
         classes = archive.get("classes") if isinstance(archive.get("classes"), dict) else {}
         full_schedule = archive.get("full_schedule")
         full_disabled = isinstance(full_schedule, dict) and full_schedule.get("enabled") is False
+        own_run_at = parse_utc(classes["full"].get("at")) if isinstance(classes.get("full"), dict) else None
         disabled = {"full": full_disabled, "config": archive.get("config_enabled") is False}
         for backup_class in ("config", "full"):
             run = classes.get(backup_class)
             if not disabled[backup_class] and isinstance(run, dict) and run.get("ok") is False:
-                full_failed = full_failed or backup_class == "full"
                 findings.append(BackupFinding("class_failed", "error", f"{backup_class.capitalize()} backup failed: {short_detail(run.get('detail'))}"))
         if not restore_paused:
             is_late, since, had_success = late_full_backup(full_schedule, current)
@@ -135,7 +135,11 @@ def evaluate_backup_health(
             findings.append(BackupFinding("no_usable_history", "error", NO_USABLE_HISTORY_MESSAGE))
 
     error_code = scheduled.get("last_error_code") if isinstance(scheduled, dict) else None
-    if isinstance(error_code, str) and error_code and not full_failed and not full_disabled:
+    # The scheduler's full class and the one-shot job write the same file, each run with its
+    # start time. The scheduler's own failure is reported above, or ended by switching it off.
+    failed_at = parse_utc(scheduled.get("last_failure_at")) if isinstance(scheduled, dict) else None
+    own = own_run_at is not None and failed_at is not None and abs(failed_at - own_run_at) <= timedelta(minutes=2)
+    if isinstance(error_code, str) and error_code and not own:
         findings.append(BackupFinding("scheduled_failed", "error", f"Scheduled full backup failed: {short_detail(error_code)}"))
     return findings
 

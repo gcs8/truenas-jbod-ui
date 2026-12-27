@@ -1599,6 +1599,12 @@ class BackupHealthTruthTests(unittest.TestCase):
         self.assertEqual(evaluate_backup_health(archive=None, scheduled=one_shot, archive_expected=False, scheduled_expected=True, now=t0), [])
         self.assertIn("21 days ago", one_shot_age_notice(one_shot, now=t0) or "")
         failed = evaluate_backup_health(archive=None, scheduled={**one_shot, "last_error_code": "RuntimeError"}, archive_expected=False, scheduled_expected=True, now=t0)
+        # Both jobs share the file. Only the scheduler's own failure ends when its full class is off.
+        off = {"classes": {"full": {"at": t0.isoformat(), "ok": False}}, "full_schedule": {"enabled": False}}
+        for minutes, codes in ((0, []), (90, ["scheduled_failed"])):
+            error = {**one_shot, "last_error_code": "RuntimeError", "last_failure_at": (t0 + timedelta(minutes=minutes)).isoformat()}
+            found = evaluate_backup_health(archive=off, scheduled=error, archive_expected=False, scheduled_expected=True, now=t0)
+            self.assertEqual([finding.code for finding in found], codes)
         self.assertEqual([(f.code, f.tone, f.message) for f in failed], [("scheduled_failed", "error", "Scheduled full backup failed: RuntimeError")])
 
         # No usable backup with History said once, suppressed when lost_history already reports (#2075).
