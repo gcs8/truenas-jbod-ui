@@ -7,7 +7,9 @@ Previous release tag: `v0.24.9`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-Status: **ready for the tag, not published.** The owner decides about the tag, the image and the update of the production installation.
+Published on December 27, 2026, at 9:34 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.10), tag `v0.24.10` on `6b10d9701ae60e99438532b67d96a72890118e6b`.
+
+**Owner decision,** December 27, 2026: publish, and then update the production installation. That update follows this page.
 
 Source freeze: `3170a427b671b0de614dc8f088cfb8c2f99de22a` on `main`. [#2158](https://github.com/gcs8/truenas-jbod-ui/pull/2158) set the version and collected the changelog. Its tree equals the reviewed head `6df6a4777586c12cbf339f9b4eee2e6ef42dc019`. All gates below ran on that commit. The artifact PR after it changes only docs, wiki, pictures and the demo, all outside the Docker build context. The image IDs below belong to local QA builds and are not registry digests.
 
@@ -74,8 +76,8 @@ All 6 non-closeout PRs on `main` since `v0.24.9` (plus #2138, `no-changelog`, wh
 | Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v0249). | Pass | |
 | Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.9 to the wiki, the changelog and the release notes. Demo rebuilt from the freeze commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.10 --public-demo-only` passed. | Pass | |
-| Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Follows the tag: digest, source revision, package versions, and the version tags and `latest` on the same digest. | Blocked | |
+| Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: 6b10d9701ae60e99438532b67d96a72890118e6b; External wiki commit: 6eaf3fb6731779f86a21dde2dcb50d776198b803; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52123788832) succeeded on the tagged commit and checked that the [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
+| GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52123648925) succeeded on the tagged commit. `v0.24.10`, `0.24.10` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:e3becfc7f1b87b8803a0264260a2ac70af06f01a260ada08dd96343a015845be`. Its `linux/amd64` image has OCI revision `6b10d9701ae60e99438532b67d96a72890118e6b` and version `0.24.10`. | Pass | |
 | Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
 | Post-release reopen | yes | Follows the deployments. | Blocked | |
 
@@ -107,4 +109,5 @@ The time of a full History pass swings between single passes: 207 s and 295 s in
 - The first QA round stopped before the restores, because its instructions didn't cover the retired test installation on the QA host. Its image and folder were removed and the Linux gates ran again from the start. The Windows result of that round is used.
 - The older archive has no runtime overrides or SAS Fabric aliases. Existing host keys were used and no new one was learned.
 - No migration rehearsal with a database larger than production ran. The schema is unchanged.
+- The checklist keeps the disposable QA stack until the check after the publication. It was removed before the tag, as for v0.24.9. Ryoko (maintainer agent) accepted this: a test installation in Kubernetes checks the published image instead.
 - All temporary containers, networks, volumes, images and exports are gone. The three retired containers have their names back and are stopped, and the lists of the QA host match those from before the round.
