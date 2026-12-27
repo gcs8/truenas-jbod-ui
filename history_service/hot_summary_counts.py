@@ -284,6 +284,14 @@ class HotSystemSummaryCounts:
         self, connection: sqlite3.Connection, table_name: str, identity: tuple[int, int],
         low: int | None, high: int | None,
     ) -> _TableCache:
+        # Only an INTEGER PRIMARY KEY without a separate primary index aliases
+        # the rowid. Other restored schemas can have gaps between whole numbers.
+        if not connection.execute(
+            "SELECT 1 FROM pragma_table_info(?) WHERE name='id' AND type='INTEGER' AND pk=1 "
+            "AND NOT EXISTS (SELECT 1 FROM pragma_index_list(?) WHERE origin='pk')",
+            (table_name, table_name),
+        ).fetchone():
+            raise _Uncacheable("id is not the integer rowid")
         self.full_counts += 1
         cache = _TableCache(identity=identity, high_id=int(high or 0))
         if low is None or high is None:
@@ -303,7 +311,9 @@ class HotSystemSummaryCounts:
             following = connection.execute(
                 f"SELECT MIN(id) FROM {table_name} WHERE id > ?", (chunk_high,)
             ).fetchone()[0]
-            next_id = None if following is None else int(following)
+            if following is not None and (type(following) is not int or following <= chunk_high):
+                raise _Uncacheable("expected a later integer id")
+            next_id = following
         return cache
 
     @staticmethod
