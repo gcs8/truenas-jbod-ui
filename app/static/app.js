@@ -1330,7 +1330,10 @@
 
   async function clearEnclosureAlias() {
     if (!enclosureAliasInput) return;
+    const scopeKey = currentEnclosureAliasScopeKey();
     if (!(await confirmActionDialog("Remove enclosure name?", "Remove this enclosure name? The name reported by the hardware will be shown instead.", "Remove name", enclosureAliasClearButton))) return;
+    // Unlike window.confirm, the dialog lets the page go on, for example with the Back button.
+    if (scopeKey !== currentEnclosureAliasScopeKey()) return;
     enclosureAliasInput.value = "";
     await submitEnclosureAlias();
   }
@@ -11993,6 +11996,7 @@
         setStatus("Mapping import canceled after preview.");
         return;
       }
+      if (!mutationContextIsCurrent(mutation)) return;
       setStatus(`Importing confirmed mappings from ${file.name}...`);
       const result = await sendScopedRequest("/api/mappings/import", {
         method: "POST",

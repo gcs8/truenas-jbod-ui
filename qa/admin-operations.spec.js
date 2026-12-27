@@ -584,8 +584,8 @@ test.describe("admin backups library", () => {
       },
       body: Buffer.from("synthetic"),
     }));
-    await showRuntime(page, runtime);
     await gotoAdmin(page);
+    await showRuntime(page, runtime);
 
     // Stopping a container asks first, explains impact, focuses Cancel, and Escape cancels cleanly.
     const stopHistory = page.locator('[data-runtime-action="stop"][data-container-key="history"]');

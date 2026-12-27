@@ -8376,6 +8376,7 @@
       const prompt = previous ? `Replace the saved host key ${previous} for ${host}:${port}?`
         : `Trust this host key for ${host}:${port}?`;
       if (!(await confirmActionDialog(previous ? "Replace saved SSH host key?" : "Trust SSH host key?", `${prompt}\n\n${fingerprint}\n\nContinue only if you independently verified this fingerprint.`, previous ? "Replace host key" : "Trust host key", button))) return;
+      if (!owner.owns() || state.sessionStopped) return;
       button.classList.add("hidden");
       button.onclick = null;
       elements.setupPreflightButton.disabled = true;

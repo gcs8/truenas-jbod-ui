@@ -693,11 +693,13 @@ test("a rejected alias write reports the server detail and keeps the editor open
 
 test("remove-name control asks first, then clears the draft and submits the clear operation", async () => {
   const input = { value: "Archive East" };
+  const scope = "shelf-a";
   let submissions = 0;
   const questions = [];
   const { clearEnclosureAlias } = loadFunctions(["clearEnclosureAlias"], {
     enclosureAliasInput: input,
     enclosureAliasClearButton: null,
+    currentEnclosureAliasScopeKey: () => scope,
     async submitEnclosureAlias() { submissions += 1; },
     confirmActionDialog: async (_title, message) => { questions.push(message); return true; },
   });
@@ -713,12 +715,32 @@ test("remove-name control asks first, then clears the draft and submits the clea
 
 test("declining the remove-name question keeps the draft and saves nothing", async () => {
   const input = { value: "Archive East" };
+  const scope = "shelf-a";
   let submissions = 0;
   const { clearEnclosureAlias } = loadFunctions(["clearEnclosureAlias"], {
     enclosureAliasInput: input,
     enclosureAliasClearButton: null,
+    currentEnclosureAliasScopeKey: () => scope,
     async submitEnclosureAlias() { submissions += 1; },
     confirmActionDialog: async () => false,
+  });
+
+  await clearEnclosureAlias();
+
+  assert.equal(input.value, "Archive East");
+  assert.equal(submissions, 0);
+});
+
+test("a name question answered after the page moved to another shelf removes nothing", async () => {
+  const input = { value: "Archive East" };
+  let scope = "shelf-a";
+  let submissions = 0;
+  const { clearEnclosureAlias } = loadFunctions(["clearEnclosureAlias"], {
+    enclosureAliasInput: input,
+    enclosureAliasClearButton: null,
+    currentEnclosureAliasScopeKey: () => scope,
+    async submitEnclosureAlias() { submissions += 1; },
+    confirmActionDialog: async () => { scope = "shelf-b"; return true; },
   });
 
   await clearEnclosureAlias();
