@@ -1618,6 +1618,10 @@ class BackupHealthTruthTests(unittest.TestCase):
                     scheduler_full={"enabled": False, "last_run": off["classes"]["full"]},
                 )
             self.assertEqual(len(problems), len(codes), "the Backups page agrees with /healthz")
+        worked = {"classes": {"full": {"at": t0.isoformat(), "ok": True}}, "full_schedule": {"enabled": False}}
+        error = {**one_shot, "last_error_code": "RuntimeError", "last_failure_at": (t0 + timedelta(minutes=1)).isoformat()}
+        found = evaluate_backup_health(archive=worked, scheduled=error, archive_expected=False, scheduled_expected=True, now=t0)
+        self.assertEqual([finding.code for finding in found], ["scheduled_failed"])
         healthy = {"enabled": True, "last_run": {"at": t0.isoformat(), "ok": True}}
         for path, expected in ((None, []), ("/missing/scheduled-backup.json", [MISSING_SCHEDULED_REPORT])):
             warnings, _, _ = status_file_summary(archive_path=None, scheduled_path=path, scheduler_full=healthy, restore_paused=False)

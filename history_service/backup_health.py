@@ -107,7 +107,8 @@ def evaluate_backup_health(
         classes = archive.get("classes") if isinstance(archive.get("classes"), dict) else {}
         full_schedule = archive.get("full_schedule")
         full_disabled = isinstance(full_schedule, dict) and full_schedule.get("enabled") is False
-        own_run_at = parse_utc(classes["full"].get("at")) if isinstance(classes.get("full"), dict) else None
+        full_run = classes.get("full")
+        own_run_at = parse_utc(full_run.get("at")) if isinstance(full_run, dict) and full_run.get("ok") is False else None
         disabled = {"full": full_disabled, "config": archive.get("config_enabled") is False}
         for backup_class in ("config", "full"):
             run = classes.get(backup_class)
