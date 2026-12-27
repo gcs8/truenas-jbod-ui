@@ -1140,6 +1140,7 @@ class StorageViewRuntimeSlot(BaseModel):
     # False, like SlotView.presence_known.
     presence_known: bool = Field(default=True, exclude_if=lambda value: value is True)
     state: str = "empty"
+    non_identify_state: SlotState | None = Field(default=None, exclude_if=lambda value: value is None)
     source: Literal["snapshot_slot", "inventory_candidate", "manual_mapping", "placeholder"] = "placeholder"
     # The view draws a layout whose bay order is unvalidated (#1068): this bay
     # names a disk only from a saved manual mapping and is never linked to the

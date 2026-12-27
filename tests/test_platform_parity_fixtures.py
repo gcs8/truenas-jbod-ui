@@ -256,6 +256,7 @@ class PlatformParityFixtureTests(unittest.IsolatedAsyncioTestCase):
             records = service._build_linux_disk_records(ssh_data)
             by_device = {record.device_name: record for record in records}
 
+            self.assertIsNone(by_device["nvme0"].health)
             self.assertIn("md127", ssh_data.linux_mdadm_arrays)
             self.assertEqual(ssh_data.linux_mdadm_arrays["md127"].name, "linux-parity:nvme-data")
             self.assertEqual(by_device["nvme0"].path_device_name, "nvme0n2")
@@ -265,6 +266,29 @@ class PlatformParityFixtureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_device["nvme0"].smart_devices, ["nvme0n2", "nvme0n1"])
             self.assertEqual(by_device["nvme1"].path_device_name, "nvme1n1")
             self.assertEqual(by_device["nvme1"].pool_name, "/srv/nvme-array")
+
+    def test_card_evidence_reaches_live_and_saved_bays(self) -> None:
+        from app.config import StorageViewConfig
+        from app.services.inventory import ESXI_AOC_SLG4_2H8M2_PROFILE_ID
+
+        system = SystemConfig(id="card", default_profile_id=ESXI_AOC_SLG4_2H8M2_PROFILE_ID,
+                              truenas=TrueNASConfig(platform="esxi"), ssh=SSHConfig(enabled=True))
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), AsyncMock(), temp)
+        view = StorageViewConfig(id="boot", label="Boot", kind="boot_devices", template_id="boot-devices-2")
+        for word, detail, state in (
+            ("", {}, "unknown"), ("Onln", {}, "healthy"), ("Msng", {}, "fault"), ("UBUnsp", {}, "fault"),
+            ("Onln", {"SMART Alert": True}, "fault"), ("Onln", {"Predictive Failure Count": "1"}, "fault"),
+        ):
+            with self.subTest(word=word, detail=detail):
+                row = {"EID:Slt": "8:0", "SN": "SANITIZED-CARD", "State": word, **detail}
+                payload = {"Controllers": [{"Response Data": {"Drive /c0/e8/s0": [row]}}]}
+                ssh = ParsedSSHData(esxi_storcli_physical_drives=parse_storcli_physical_drives(json.dumps(payload)))
+                live = service._correlate_esxi_host(ssh, [], None, None)[0][0]
+                candidate = service._serialize_storage_view_candidate(service._build_esxi_disk_records(ssh)[0])
+                saved = service._build_candidate_runtime_slot(view, 0, "00", 1, candidate)
+                self.assertEqual((live.state.value, service._storage_view_runtime_slot_state(saved).value), (state, state))
+                self.assertNotEqual(service._build_esxi_smart_summary(live).smart_health_status, "PASSED")
 
     def test_esxi_non_c0_storcli_fixture_maps_controller_and_virtual_drive(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -639,7 +663,8 @@ class PlatformParityFixtureTests(unittest.IsolatedAsyncioTestCase):
                         f"{dev} slot {slot_number} resolved {view.device_name!r}, expected {device!r}",
                     )
                     self.assertTrue(view.present, f"{dev} slot {slot_number} should be present")
-                    self.assertEqual(view.state, SlotState.healthy)
+                    # Capture has no pool; bays whose SES says OK stay healthy, Noncritical stays unknown.
+                    self.assertEqual(view.state, SlotState.healthy if view.health == "OK" else SlotState.unknown)
 
                 empty_views = [view for view in resolved.values() if view.slot not in gt]
                 self.assertEqual(len(empty_views), 84 - len(gt))
