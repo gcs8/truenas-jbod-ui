@@ -562,10 +562,10 @@ docker compose pull enclosure-admin
 docker compose up -d enclosure-admin
 ```
 
-Then open:
+Then open (use the host's IP address or `localhost`, or list a hostname in `ADMIN_ALLOWED_HOSTS` in `.env` so Admin accepts saves):
 
 ```text
-http://your-docker-host:8082
+http://<docker-host-ip>:8082
 ```
 
 ## The browser keeps showing old UI

@@ -136,6 +136,7 @@
 
   const elements = {
     banner: document.getElementById("admin-status-banner"),
+    originNotice: document.getElementById("admin-origin-notice"),
     sessionBanner: document.getElementById("admin-session-banner"),
     configurationWarnings: document.getElementById("admin-configuration-warnings"),
     configurationWarningList: document.getElementById("admin-configuration-warning-list"),
@@ -885,15 +886,16 @@
         elements.releaseNote.textContent = summary;
       }
     }
+    const configured = String(state.admin?.public_origin || "").trim();
+    let configuredOrigin = "";
+    try {
+      configuredOrigin = configured ? new URL(configured).origin : "";
+    } catch (error) {
+      configuredOrigin = "";
+    }
+    const pageOrigin = typeof window !== "undefined" ? String(window.location?.origin || "") : "";
+    const showLink = Boolean(configuredOrigin) && configuredOrigin !== pageOrigin;
     if (elements.adminOriginLink) {
-      const configured = String(state.admin.public_origin || "").trim();
-      let configuredOrigin = "";
-      try {
-        configuredOrigin = configured ? new URL(configured).origin : "";
-      } catch (error) {
-        configuredOrigin = "";
-      }
-      const showLink = Boolean(configuredOrigin) && configuredOrigin !== String(window.location.origin || "");
       if (showLink) {
         const originUrl = new URL(window.location.pathname || "/", configuredOrigin);
         if (state.currentAdminView !== "operations") {
@@ -903,6 +905,14 @@
         elements.adminOriginLink.textContent = `Open at ${configuredOrigin}`;
       }
       elements.adminOriginLink.classList.toggle("hidden", !showLink);
+    }
+    if (elements.originNotice) {
+      const originWarning = String(state.admin?.write_origin_notice || "").trim()
+        || (showLink && pageOrigin && pageOrigin !== "null"
+          ? `Saving is blocked at ${pageOrigin}. Open Admin at ${configuredOrigin}, or set ADMIN_PUBLIC_ORIGIN=${pageOrigin} and restart Admin. You can still read this page.`
+          : "");
+      elements.originNotice.textContent = originWarning;
+      elements.originNotice.classList.toggle("hidden", !originWarning);
     }
   }
 
@@ -2015,12 +2025,13 @@
     }
 
     const selectedSystem = getSystemById(state.selectedExistingSystemId);
+    const deleteBlocked = String(selectedSystem?.delete_blocked_reason || "").trim();
     if (elements.existingSystemDeleteButton) {
-      elements.existingSystemDeleteButton.disabled = !selectedSystem;
+      elements.existingSystemDeleteButton.disabled = !selectedSystem || Boolean(deleteBlocked);
     }
     if (elements.existingSystemDeleteHistoryToggle) {
-      elements.existingSystemDeleteHistoryToggle.disabled = !selectedSystem;
-      if (!selectedSystem) {
+      elements.existingSystemDeleteHistoryToggle.disabled = !selectedSystem || Boolean(deleteBlocked);
+      if (!selectedSystem || deleteBlocked) {
         elements.existingSystemDeleteHistoryToggle.checked = false;
       }
     }
@@ -2033,6 +2044,8 @@
     if (elements.existingSystemHelp) {
       if (!selectedSystem) {
         elements.existingSystemHelp.textContent = "No systems yet. Fill in the form to add the first one.";
+      } else if (deleteBlocked) {
+        elements.existingSystemHelp.textContent = `${isEditingLoadedSystem() ? `Editing ${selectedSystem.label || selectedSystem.id}. ` : ""}${deleteBlocked}`;
       } else if (isEditingLoadedSystem()) {
         elements.existingSystemHelp.textContent = `Editing ${selectedSystem.label || selectedSystem.id}.`;
       } else {
@@ -8582,6 +8595,10 @@
     const selectedSystem = getSystemById(elements.existingSystemSelect?.value || state.selectedExistingSystemId);
     if (!selectedSystem) {
       setBanner("Choose a saved system first.", "error");
+      return;
+    }
+    if (selectedSystem.delete_blocked_reason) {
+      setBanner(selectedSystem.delete_blocked_reason, "error");
       return;
     }
 

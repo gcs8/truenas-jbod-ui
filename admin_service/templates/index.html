@@ -51,6 +51,7 @@
     Make the folder writable for Admin. If something else supplies the settings, set <code>ADMIN_CONFIG_SOURCE=managed</code>.
   </div>
   {% endif %}
+  <div id="admin-origin-notice" class="status-banner is-warning{% if not write_origin_notice %} hidden{% endif %}" role="alert" aria-live="polite">{{ write_origin_notice or "" }}</div>
   <div id="admin-session-banner" class="status-banner hidden" role="alert" aria-live="assertive"></div>
 
   <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">Ready.</div>

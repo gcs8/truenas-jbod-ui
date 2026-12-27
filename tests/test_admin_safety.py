@@ -423,3 +423,87 @@ class PurgeProofTests(unittest.TestCase):
         self.assertEqual(self.store.list_history_system_summaries(), [])
         with self.assertRaises(HTTPException):
             self.run_with_store(self.purge({"preview_token": preview["purge_preview_token"], "confirm_irreversible": True}))
+
+
+class AdminOriginNoticeTests(unittest.TestCase):
+    """#1972: unlisted hosts warn on load with the exact setting while POST stays 403."""
+
+    def test_unlisted_host_warns_on_load_with_exact_setting_and_still_refuses_writes(self) -> None:
+        import importlib.util
+        import os
+        if importlib.util.find_spec("fcntl") is None:
+            self.skipTest("Admin app startup requires POSIX fcntl")
+        import tests.admin_test_env  # noqa: F401
+        from admin_service.config import get_admin_settings
+        from admin_service.main import create_app
+        from app.config import get_settings
+
+        async def no_runtime(*_args, **_kwargs) -> dict:
+            return {"available": False, "containers": []}
+
+        async def request(app, method: str, path: str, headers: dict[str, str], body: bytes = b"") -> tuple[int, str]:
+            messages: list[dict] = []
+            sent = False
+
+            async def receive() -> dict:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict) -> None:
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                    "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
+                    "query_string": b"", "root_path": "",
+                    "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+                    "client": ("192.0.2.5", 12345), "server": ("nas-admin.example.test", 8082),
+                },
+                receive, send,
+            )
+            status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+            raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+            return status, raw.decode("utf-8", errors="replace")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.yaml"
+            cfg.write_text("systems: []\n", encoding="utf-8")
+            base_env = {
+                "APP_CONFIG_PATH": str(cfg),
+                "HISTORY_SQLITE_PATH": str(root / "history.db"),
+                "ADMIN_HOST_PREP_TEMP_DIR": str(root / "host-prep"),
+                "BACKUP_CONFIG_ENABLED": "false",
+            }
+            with patch("admin_service.route_support.build_runtime_payload", no_runtime):
+                with patch.dict(os.environ, base_env, clear=True):
+                    get_settings.cache_clear()
+                    get_admin_settings.cache_clear()
+                    app = create_app()
+                    status_get, html = asyncio.run(request(app, "GET", "/", {"Host": "nas-admin.example.test:8082"}))
+                    status_state, state_raw = asyncio.run(request(app, "GET", "/api/admin/state", {"Host": "nas-admin.example.test:8082"}))
+                    status_post, _ = asyncio.run(request(
+                        app, "POST", "/api/admin/system-setup",
+                        {"Host": "nas-admin.example.test:8082", "Origin": "http://nas-admin.example.test:8082", "Content-Type": "application/json"},
+                        b"{}",
+                    ))
+                    _, ip_state = asyncio.run(request(app, "GET", "/api/admin/state", {"Host": "192.0.2.10:8082"}))
+                    _, local_state = asyncio.run(request(app, "GET", "/api/admin/state", {"Host": "localhost:8082"}))
+                self.assertEqual((status_get, status_state, status_post), (200, 200, 403))
+                self.assertIn("ADMIN_ALLOWED_HOSTS=nas-admin.example.test", html)
+                self.assertIn("ADMIN_ALLOWED_HOSTS=nas-admin.example.test", json.loads(state_raw)["admin"]["write_origin_notice"])
+                self.assertIsNone(json.loads(ip_state)["admin"]["write_origin_notice"])
+                self.assertIsNone(json.loads(local_state)["admin"]["write_origin_notice"])
+
+                with patch.dict(os.environ, {**base_env, "ADMIN_ALLOWED_HOSTS": "nas-admin.example.test"}, clear=True):
+                    get_settings.cache_clear()
+                    get_admin_settings.cache_clear()
+                    app = create_app()
+                    _, allowed_state = asyncio.run(request(app, "GET", "/api/admin/state", {"Host": "nas-admin.example.test:8082"}))
+                self.assertIsNone(json.loads(allowed_state)["admin"]["write_origin_notice"])
+            get_settings.cache_clear()
+            get_admin_settings.cache_clear()
