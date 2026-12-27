@@ -46,7 +46,7 @@
     {"service":"ui","method":"POST","path":"/api/storage-views/{view_id}/slots/smart-batch","class":"read-post","query_classes":{"fresh":"appliance-load"},"why":"Batch SMART summary read for a storage view; fresh=true reads the appliance.","fingerprint":"98e083e95b6c2f3a22603a7a"},
     {"service":"ui","method":"GET","path":"/api/history/status","class":"read","why":"History sidecar status.","fingerprint":"18d20e8df92a5272e2613465"},
     {"service":"ui","method":"POST","path":"/api/history/refresh","class":"forbidden","why":"Starts a history collection pass that polls every appliance.","fingerprint":"16b76d69bbb03d1278f33081"},
-    {"service":"ui","method":"POST","path":"/api/history/scopes/bundle","class":"read-post","why":"Batch history read for a scope.","fingerprint":"091f3c77f2e211241d6f2afb"},
+    {"service":"ui","method":"POST","path":"/api/history/scopes/bundle","class":"read-post","why":"Batch history read for a scope.","fingerprint":"5dc4290de880fe30e4798945"},
     {"service":"ui","method":"GET","path":"/api/slots/{slot}/history","class":"read","why":"Bay history read.","fingerprint":"ac3efb8605dccf825efa2aca"},
     {"service":"ui","method":"GET","path":"/api/history/scope","class":"read","why":"Scope history read.","fingerprint":"a5f2e5cc3f4f1768e5bbb25a"},
     {"service":"ui","method":"GET","path":"/api/storage-views/{view_id}/history","class":"read","why":"Storage-view history read.","fingerprint":"100f2486f160111ff18d661d"},

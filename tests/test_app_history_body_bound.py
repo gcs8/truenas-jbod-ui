@@ -3,10 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from collections import deque
-from contextlib import AsyncExitStack
 from unittest.mock import ANY, AsyncMock, patch
-
-from starlette.middleware.exceptions import ExceptionMiddleware
 
 from app import main as app_main
 from app import routes as app_routes
@@ -14,11 +11,12 @@ from app import routes as app_routes
 MAX_HISTORY_SCOPES_REQUEST_BYTES = 64 * 1024
 
 
-class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
+class MainRequestBodyBoundTests(unittest.IsolatedAsyncioTestCase):
     async def _post(
         self,
         chunks: list[bytes],
         *,
+        path: str = "/api/history/scopes/bundle",
         content_length: int | None = None,
         content_type: bytes | None = b"application/json",
     ) -> tuple[int, dict[str, object], int]:
@@ -43,7 +41,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
         async def send(message: dict[str, object]) -> None:
             response_messages.append(message)
 
-        headers: list[tuple[bytes, bytes]] = []
+        headers = [(b"host", b"localhost"), (b"origin", b"http://localhost")]
         if content_type is not None:
             headers.append((b"content-type", content_type))
         if content_length is not None:
@@ -53,26 +51,15 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             "http_version": "1.1",
             "method": "POST",
             "scheme": "http",
-            "path": "/api/history/scopes/bundle",
-            "raw_path": b"/api/history/scopes/bundle",
+            "path": path,
+            "raw_path": path.encode(),
             "query_string": b"",
             "headers": headers,
             "client": ("127.0.0.1", 12345),
             "server": ("testserver", 80),
             "app": app_main.app,
         }
-        asgi_app = ExceptionMiddleware(
-            app_main.app.router,
-            handlers={
-                exception_type: handler
-                for exception_type, handler in app_main.app.exception_handlers.items()
-                if exception_type is not Exception
-            },
-        )
-        async with AsyncExitStack() as middleware_stack, AsyncExitStack() as inner_stack:
-            scope["fastapi_middleware_astack"] = middleware_stack
-            scope["fastapi_inner_astack"] = inner_stack
-            await asgi_app(scope, receive, send)
+        await app_main.app(scope, receive, send)
 
         start = next(message for message in response_messages if message["type"] == "http.response.start")
         body = b"".join(
@@ -81,6 +68,28 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             if message["type"] == "http.response.body"
         )
         return int(start["status"]), json.loads(body), receive_calls
+
+    async def test_notice_limit_applies_before_json_parsing_without_a_length(self) -> None:
+        path = "/api/upgrade-notice/dismiss"
+        body = b'{"version":"1"}'.ljust(8192)
+        with patch.object(app_routes.upgrade_notice, "dismiss_notice", return_value=True) as dismiss:
+            self.assertEqual((await self._post([body], path=path))[0], 200)
+            status, payload, reads = await self._post([body, b"!", b"unread"], path=path)
+        self.assertEqual((status, reads), (413, 2))
+        self.assertIn("8192", payload["detail"])
+        dismiss.assert_called_once()
+
+    async def test_both_import_steps_count_assignments_before_validating_rows(self) -> None:
+        row = {"slot": 0, "notes": 'escaped " and ], comma'}
+        bundle = {"mappings": [row, None]}
+        with patch.object(app_main, "MAX_IMPORTED_MAPPINGS", 1):
+            for suffix, doc in (("/preview", bundle), ("", {"bundle": bundle})):
+                path = "/api/mappings/import" + suffix
+                body = json.dumps(doc).encode()
+                end = body.index(b", null") + 1
+                status, payload, reads = await self._post([bytes([b]) for b in body], path=path)
+                self.assertEqual((status, reads), (413, end))
+                self.assertIn("1 bay", payload["detail"])
 
     async def test_declared_oversize_is_rejected_without_receive_or_backend_work(self) -> None:
         with patch.object(app_routes, "get_history_backend") as get_history_backend:
@@ -94,7 +103,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             payload,
             {
                 "ok": False,
-                "detail": "History request is too large.",
+                "detail": "The request body cannot exceed 65536 bytes.",
                 "request_id": ANY,
             },
         )
@@ -112,7 +121,7 @@ class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
             payload,
             {
                 "ok": False,
-                "detail": "History request is too large.",
+                "detail": "The request body cannot exceed 65536 bytes.",
                 "request_id": ANY,
             },
         )
