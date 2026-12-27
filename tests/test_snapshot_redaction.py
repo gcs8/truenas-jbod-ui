@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import re
+import typing
 import unittest
+import zipfile
+from dataclasses import asdict, fields
 from datetime import datetime, timezone
+from enum import Enum
+
+from pydantic import BaseModel
 
 from app.config import Settings, SystemConfig, TrueNASConfig
 from app.models.domain import (
     EnclosureOption,
+    InventorySnapshot,
+    SmartSummaryView,
+    SlotView,
     StorageViewBindingRequest,
     StorageViewRuntimePayload,
     StorageViewRuntimeSlot,
@@ -17,7 +28,233 @@ from app.models.domain import (
 from app.route_support import templates
 from app.services.snapshot_export import SnapshotExportService, collect_configured_hostnames
 from app.services.snapshot_redaction import SnapshotRedactor
+from history_service.domain import MetricSample, SlotStateRecord, build_slot_events, isoformat_utc
 from tests.test_snapshot_export import FakeHistoryBackend, build_request, build_snapshot
+
+# The text fields of a snapshot, a saved view, a SMART summary and a History row that stay as they are.
+# A new text field fails the test below. If it can hold a serial number, a disk ID, a host or a system, shelf or node
+# name, see the *_NAMES lists in app/services/snapshot_redaction.py. If not, add it here.
+FIELDS_THAT_STAY = {
+    "EnclosureOption": "profile_id",
+    "EnclosureProfileView": "id label eyebrow summary panel_title edge_label face_style latch_edge bay_size face_variant slot_hints",
+    "InventorySnapshot": "selected_system_platform warnings stale_notice",
+    "InventorySummary": "enclosure_source",
+    "MetricSample": "slot_label metric_name device_name model state persistent_id_label",
+    "MultipathMember": "device_name state mode controller_label",
+    "MultipathView": "name device_name mode state provider_state path_device_name alternate_path_device bus",
+    "ObservedBayPaths": "source",
+    "PlatformCapability": "label summary sources requirements",
+    "SasPortView": "attached_type attached_reason negotiated_link_rate",
+    "SlotStateRecord": (
+        "slot_label state device_name model pool_name vdev_name health persistent_id_label topology_label multipath_device "
+        "multipath_mode multipath_state multipath_primary_path multipath_alternate_path multipath_active_paths "
+        "multipath_passive_paths multipath_failed_paths multipath_other_paths multipath_active_controllers "
+        "multipath_passive_controllers multipath_failed_controllers metric_observations_json"
+    ),
+    "SlotView": (
+        "slot_label device_name smart_device_names smart_device_type model size_human persistent_id_label pool_name vdev_name "
+        "vdev_class topology_label health last_smart_test_type last_smart_test_status transport_protocol sg_device scsi_hctl "
+        "phy_identifier target_port_protocol led_backend led_reason ssh_ses_device mapping_source mapping_reason "
+        "mapping_revision mapping_clear_revision notes"
+    ),
+    "SmartSummaryView": (
+        "unavailable_since smart_health_status smart_health_words last_test_type last_test_status form_factor firmware_version "
+        "protocol_version transport_protocol negotiated_link_rate smartctl_status_flags unread_fields message"
+    ),
+    "SourceStatus": "message",
+    "StorageViewBindingRequest": "pool_names pcie_addresses device_names",
+    "StorageViewRuntimePayload": "view_order default_selection",
+    "StorageViewRuntimeSlot": (
+        "slot_label state match_reasons placement_key device_name smart_device_names smart_device_type pool_name vdev_name "
+        "vdev_class model bus size_human persistent_id_label health last_smart_test_type last_smart_test_status description "
+        "slot_size"
+    ),
+    "StorageViewRuntimeView": (
+        "id label template_id profile_id profile_label eyebrow summary panel_title edge_label face_style face_variant latch_edge "
+        "bay_size template_label notes warnings"
+    ),
+    "SystemOption": "platform",
+}
+# Copies and raw rows: they hold what other fields hold, and the test fills them by hand.
+FIELDS_FILLED_BY_HAND = {
+    "slot_layout", "layout_rows", "search_text", "led_notices", "operator_context", "raw_status", "platform_context",
+    "ssh_ses_targets", "candidate_id", "disk_identity_key", "unplaced_drives", "layout_overrides", "render",
+    "sata_phy_events",  # A counter name and digits only.
+}
+
+DISK_ID = re.compile(r"serial|gptid|lun|logical_unit|sas|wwn|wwid|naa|eui|guid|uuid|scsiId|vpd|transport|identifier$", re.IGNORECASE)
+
+
+class SharedCopyTests(unittest.TestCase):
+    """A finished redacted copy has no identifier of any field in it, in any spelling."""
+
+    def mark(self, name: str) -> str:
+        count = len(self.marks)
+        text = f"5000C5{count:010x}" if name in {"logical_unit_id", "lunid", "sas_address"} else f"Mark{count:03d}x{count:03d}Zq"
+        if DISK_ID.search(name):
+            self.disks.append(text)
+        self.marks[text] = name
+        return text
+
+    def fill(self, model: typing.Any, **given: typing.Any) -> typing.Any:
+        """The model with a mark in every text field, and one of the marks so far in the fields that stay."""
+        stays = FIELDS_THAT_STAY.get(model.__name__, "").split()
+        annotations = ({name: field.annotation for name, field in model.model_fields.items()} if issubclass(model, BaseModel)
+                       else {name: hint for name, hint in typing.get_type_hints(model).items() if name in {f.name for f in fields(model)}})
+        self.assertLessEqual({*stays, *given}, set(annotations), model.__name__)
+        values = dict(given)
+        for name, annotation in annotations.items():
+            child = None if name in given or name in FIELDS_FILLED_BY_HAND else self.value(annotation, name, name in stays)
+            if child is not None:
+                values[name] = child
+        return model(**values)
+
+    def value(self, annotation: typing.Any, name: str, stays: bool) -> typing.Any:
+        origin, parts = typing.get_origin(annotation), typing.get_args(annotation)
+        if annotation is str:
+            if not stays:
+                return self.mark(name)
+            self.mentions += 1
+            if self.mentions % 4 == 0:
+                return f"see {list(self.marks)[self.mentions % len(self.marks)]}"
+            known = self.disks[self.mentions % len(self.disks)]
+            return (f"see {known},", f"a_{known.lower()}", f"({known.upper()})")[self.mentions % 3]
+        if origin is list:
+            child = self.value(parts[0], name, stays)
+            return None if child is None else [child]
+        if origin is dict:
+            child = self.value(parts[1], name, stays)
+            return None if child is None else {1 if parts[0] is int else "api": child}
+        if origin is typing.Literal:
+            return parts[0]
+        if parts:
+            return self.value(next(part for part in parts if part is not type(None)), name, stays)
+        if annotation in (int, bool):
+            return annotation(1)
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel) and not issubclass(annotation, Enum):
+            return self.fill(annotation)
+        return None
+
+    def export(self, packaging: str, redact: bool = True) -> tuple[str, SlotView]:
+        self.marks: dict[str, str] = {}
+        self.disks: list[str] = []
+        self.mentions = 0
+        serial = self.mark("serial")
+        first, second = self.mark("node"), self.mark("node")
+        snapshot = self.fill(InventorySnapshot, slots=[self.fill(SlotView)], layout_rows=[[0]])
+        slot = snapshot.slots[0]
+        slot.slot = 0
+        snapshot.enclosures[0].slot_layout = [[0]]
+        view = self.fill(StorageViewRuntimePayload)
+        view.views[0].slot_layout = [[0]]
+        view.views[0].slots[0].candidate_id = view.views[0].slots[0].serial
+        view.views[0].unplaced_drives = [{"serial": self.mark("serial"), "device_name": "sda"}]
+        slot.operator_context = {name: self.mark(name) for name in (
+            "selected_view_label", "cluster_master_label", "presented_by_label", "pool_owner_label", "fence_owner_label",
+            "pool_device_node_label")} | {"visible_on_labels": [self.mark("label")], "notes": [f"Pool is active on {second}."]}
+        snapshot.platform_context = {
+            "cluster_id": self.mark("id"), "cluster_node_ids": [first, second], "cluster_node_labels": [self.mark("a"), self.mark("b")],
+            "peer_labels": [self.mark("label")], "master_system_id": second, "master_label": self.mark("label"),
+            "bmc": {"system_serial": self.mark("serial"), "listed_drives": [{"slot_number": 1, "serial": self.mark("serial")}]},
+            "details": {"sections": [{"entries": [
+                {"label": label, "value": self.mark(label), "copyable": True} for label in ("Serial Number", "SAS Address", "WWN", "SCSI NAA")
+            ]}]},
+        }
+        saved, reported = self.mark("serial"), self.mark("serial")
+        slot.ssh_ses_targets = [{"ssh_host": self.mark("ssh_host"), "ses_device": "/dev/sg1"}]
+        slot.raw_status = {
+            "quantastor_ssh_hosts_by_system_id": {first: "192.0.2.17", second: self.mark("host")},
+            "quantastor_reported_by_system_ids": [first, self.mark("id")],
+            "disk_raw": {name: self.mark(name) for name in (
+                "serialNumber", "serialNum", "scsiId", "wwid", "sasAddress", "vpd83Id", "storageSystemId", "hostname", "zfs_guid")},
+            "bmc_serial": serial, "serial_hint": self.mark("serial"), "gptid_hint": self.mark("gptid"),
+            "assignment_warning": f"Bay 1: saved assignment {saved}. Reported here: {reported}. The note was saved for {saved}.",
+            "assignment_readings": {"serials": [reported]},
+            "saved_assignment": {"serial": saved, "device_name": "sda", "gptid": f"gptid/{self.mark('gptid')}"},
+        }
+        new = self.fill(SlotStateRecord, present=True, identify_active=False)
+        bay = ("system_id", "system_label", "enclosure_key", "enclosure_id", "enclosure_label")
+        old = self.fill(SlotStateRecord, present=True, identify_active=True, **{name: getattr(new, name) for name in bay})
+        sample = self.fill(MetricSample, observed_at=isoformat_utc(), value_real=None)
+        events = [asdict(event) for event in build_slot_events(old, new, isoformat_utc())]
+        self.assertEqual(len(events), 4)
+        # A name is written in one way. A serial number or disk ID also stands in lower and upper case, as the key of a
+        # raw row, and with what other tools write around it.
+        slot.raw_status["names"] = [f"{text}: read" for text in self.marks]
+        for text in self.disks:
+            slot.raw_status[f"note {text}"] = [f"was {text}", f"now ({text.lower()})", f"{text.upper()}: read"]
+            slot.raw_status[text.lower()] = 1
+            if text.startswith("5000C5"):
+                slot.raw_status[f"note {text}"] += [f"wwn-0x{text.lower()}", f"scsi-3{text}", f"naa.{text}"]
+        slot.search_text = " ".join(self.marks).lower()
+
+        class Backend(FakeHistoryBackend):
+            async def get_slot_history(self, *args: typing.Any) -> dict[str, object]:
+                payload = await super().get_slot_history(*args)
+                payload["metrics"]["temperature_c"] = [asdict(sample) | {"value": 30}]  # type: ignore[index]
+                return payload | {"events": events}
+
+        smart = {"0": self.fill(SmartSummaryView).model_dump(mode="json")}
+        copy = asyncio.run(SnapshotExportService(Settings(), Backend(), templates).build_enclosure_snapshot_export(  # type: ignore[arg-type]
+            request=build_request(), snapshot=snapshot, smart_summary_cache=smart, storage_view_runtime=view,
+            selected_slot=0, history_window_hours=24, io_chart_mode="total", redact_sensitive=redact, packaging=packaging))
+        text = copy.filename
+        if packaging == "zip":
+            with zipfile.ZipFile(io.BytesIO(copy.content)) as archive:
+                for name in archive.namelist():
+                    text += name + archive.read(name).decode()
+        else:
+            text += copy.content.decode()
+        return text, slot
+
+    def left(self, text: str) -> dict[str, str]:
+        text = text.lower()
+        return {mark: name for mark, name in self.marks.items() if mark.lower() in text}
+
+    def test_no_identifier_is_left_in_a_redacted_copy(self) -> None:
+        for packaging in ("html", "zip"):
+            with self.subTest(packaging):
+                text, slot = self.export(packaging)
+                self.assertEqual(self.left(text), {})
+                found = re.search(r'"search_text": "([^"]+)"', text)
+                assert found is not None and slot.serial is not None
+                self.assertIn(f"...{slot.serial[-4:].lower()}", found[1])  # The visible ending still finds the bay.
+        # The same search finds every mark in a copy that keeps them.
+        text, _ = self.export("html", redact=False)
+        self.assertEqual(self.left(text), self.marks)
+
+    def test_words_and_parts_of_words_stay(self) -> None:
+        snapshot = build_snapshot()
+        snapshot.slots[0].serial = "UNAVAILABLE"
+        snapshot.slots[0].raw_status = {"serial_hint": "AB12", "bmc_serial": "DISK42", "serialNumber": "OFFLINE", "host": "localhost"}
+        snapshot.warnings = ["SMART is unavailable in bay ab12 of localhost", "xdisk42 and disk420 are offline", "disk42 and DISK42"]
+        redacted = SnapshotRedactor(snapshot, {}, {}).redact_snapshot(snapshot)
+        self.assertEqual(redacted.warnings, [*snapshot.warnings[:2], "...SK42 and ...SK42"])
+
+    def test_a_shelf_name_does_not_change_its_layout(self) -> None:
+        snapshot = build_snapshot()
+        snapshot.enclosures[0].label = "CSE-846"
+        snapshot.slots[0].raw_status = {"profile": "supermicro-cse-846-24", "note": "shelf CSE-846"}
+        redacted = SnapshotRedactor(snapshot, {}, {}).redact_snapshot(snapshot)
+        self.assertEqual(redacted.slots[0].raw_status, {"profile": "supermicro-cse-846-24", "note": "shelf enc-01"})
+
+    def test_spellings_and_nodes_keep_one_name(self) -> None:
+        snapshot = build_snapshot()
+        snapshot.slots[0].serial = "SYN1234X9Z"
+        snapshot.slots[0].raw_status = {
+            "serial_hint": "SYN9994X9Z", "quantastor_ssh_hosts_by_system_id": {"node-7a": "192.0.2.17", "node-7b": "192.0.2.18"},
+            "syn1234x9z": 1, "SYN1234X9Z": 2}
+        snapshot.platform_context = {"cluster_node_ids": ["node-7a", "node-7b"], "cluster_node_labels": ["Left", "Right"]}
+        snapshot.warnings = ["node-7b lost syn1234x9z", "Right lost SYN1234X9Z"]
+        history = {"0": {"disk_identity_key": "syn1234x9z|gptid|gptid/synthetic-0001"}}
+        redactor = SnapshotRedactor(snapshot, history, {})
+        redacted = redactor.redact_snapshot(snapshot)
+        raw, nodes = redacted.slots[0].raw_status, redacted.platform_context["cluster_node_ids"]
+        self.assertEqual(nodes, redacted.platform_context["cluster_node_labels"])
+        self.assertEqual(raw["quantastor_ssh_hosts_by_system_id"], dict(zip(nodes, ["x.x.x.17", "x.x.x.18"], strict=True)))
+        self.assertEqual((raw["SY...4X9Z"], raw["SY...4X9Z-2"]), (1, 2))
+        self.assertEqual(redacted.warnings, [f"{nodes[1]} lost SY...4X9Z"] * 2)
+        self.assertEqual(redactor.redact_history_cache(history)["0"]["disk_identity_key"], "sy...4x9z|gptid|gpti...0001")
 
 
 class SnapshotRedactorIdentifierKeyTests(unittest.TestCase):
