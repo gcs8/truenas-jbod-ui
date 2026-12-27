@@ -6995,11 +6995,11 @@ sys.stdout.flush()
             patch.object(self.backup_service, "_run_7z_command", side_effect=self._fake_7z_command),
         ):
             artifact = self.backup_service.export_bundle(**options)
-            debug = self.backup_service.export_debug_bundle(scrub_secrets=False, **options)
-            for manifest in (artifact.manifest, debug.manifest):
-                self.assertCountEqual([f["source_path"] for f in manifest["files"]], list(map(str, paths)))
-                self.assertIn("outside", manifest["warnings"][0])
-                self.assertIn(str(self.known_hosts_path), manifest["warnings"][0])
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                self.backup_service.export_debug_bundle(scrub_secrets=False, **options)
+            self.assertCountEqual([f["source_path"] for f in artifact.manifest["files"]], list(map(str, paths)))
+            self.assertIn("outside", artifact.manifest["warnings"][0])
+            self.assertIn(str(self.known_hosts_path), artifact.manifest["warnings"][0])
             for path in paths:
                 path.unlink()
             write_yaml(config, {"systems": systems[:1]})

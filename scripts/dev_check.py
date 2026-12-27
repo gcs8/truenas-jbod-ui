@@ -239,6 +239,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_backup_archive_journal",
             "tests.test_backup_deletion_claims",
             "tests.test_backup_details",
+            "tests.test_backup_full_keys",
             "tests.test_backup_integration",
             "tests.test_backup_fetch_workspace_reclaim",
             "tests.test_backup_json_entry_bounds",

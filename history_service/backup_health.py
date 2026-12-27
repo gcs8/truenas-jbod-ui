@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from history_service.backup_archive.cron import CronError, CronSchedule
 
+KEY_LABELS = {"ssh_keys": "SSH keys", "tls_trust": "TLS trust", "known_hosts": "known hosts"}
 _FUTURE_SLACK = timedelta(minutes=5)
 MISSING_ARCHIVE_REPORT = "Backup archive report is missing or unreadable. If this is a new setup, the first backup may still be due; otherwise check the backup scheduler."
 MISSING_SCHEDULED_REPORT = "Scheduled full backup report is missing or unreadable. If this is a new setup, the first backup may still be due; otherwise check the backup job."
@@ -115,6 +116,11 @@ def evaluate_backup_health(
             run = classes.get(backup_class)
             if not disabled[backup_class] and isinstance(run, dict) and run.get("ok") is False:
                 findings.append(BackupFinding("class_failed", "error", f"{backup_class.capitalize()} backup failed: {short_detail(run.get('detail'))}"))
+        if not full_disabled and isinstance(full_run, dict) and full_run.get("ok") is True:
+            unreadable = full_run.get("unreadable")
+            omitted = [label for k, label in KEY_LABELS.items() if isinstance(unreadable, list) and k in unreadable]
+            if omitted:
+                findings.append(BackupFinding("keys_unreadable", "warning", f"Not backed up: {', '.join(omitted)}. Check file access."))
         if not restore_paused:
             is_late, since, had_success = late_full_backup(full_schedule, current)
             if is_late and since is not None:
