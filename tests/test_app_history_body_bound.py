@@ -11,7 +11,7 @@ from app import routes as app_routes
 MAX_HISTORY_SCOPES_REQUEST_BYTES = 64 * 1024
 
 
-class MainRequestBodyBoundTests(unittest.IsolatedAsyncioTestCase):
+class MainHistoryScopesBodyBoundTests(unittest.IsolatedAsyncioTestCase):
     async def _post(
         self,
         chunks: list[bytes],
@@ -84,8 +84,11 @@ class MainRequestBodyBoundTests(unittest.IsolatedAsyncioTestCase):
         confirmed = {"bundle": bundle, "expected_revision": "0" * 64, "import_digest": "0" * 64, "confirmed": True}
         for suffix, document in (("/preview", bundle), ("", confirmed)):
             status, payload, _ = await self._post([json.dumps(document).encode()], path="/api/mappings/import" + suffix)
-            self.assertEqual(status, 422)
-            self.assertIn("65536", json.dumps(payload))
+            self.assertEqual(status, 413)
+            self.assertIn("65536", payload["detail"])
+        # A file full of broken rows names the first one, not every one.
+        status, payload, _ = await self._post([json.dumps({"mappings": [{}] * 1000}).encode()], path="/api/mappings/import/preview")
+        self.assertEqual((status, len(payload["detail"]) < 3000), (422, True))
 
     async def test_declared_oversize_is_rejected_without_receive_or_backend_work(self) -> None:
         with patch.object(app_routes, "get_history_backend") as get_history_backend:

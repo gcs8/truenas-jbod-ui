@@ -7,7 +7,8 @@ import re
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, FailFast, Field, field_validator, model_validator
+from starlette.exceptions import HTTPException
 
 from app.models.smart_health import gives_reason, shorten_words, smart_health_result
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
@@ -763,16 +764,18 @@ class MappingBundle(BaseModel):
     system_id: str | None = None
     enclosure_id: str | None = None
     revision: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
-    mappings: list[ManualMapping] = Field(default_factory=list)
+    mappings: Annotated[list[ManualMapping], FailFast()] = Field(default_factory=list)
 
 
-def _limit_import(bundle: MappingBundle) -> MappingBundle:
-    if len(bundle.mappings) > 65_536:  # Sixteen fully assigned shelves of 4,096 bays.
-        raise ValueError("Import at most 65536 bay assignments at a time.")
+def _limit_import(bundle: Any) -> Any:
+    """Count before any row is read. An HTTP error doesn't repeat the whole import in its answer."""
+    rows = bundle.get("mappings") if isinstance(bundle, dict) else None
+    if isinstance(rows, list) and len(rows) > 65_536:  # Sixteen fully assigned shelves of 4,096 bays.
+        raise HTTPException(413, "Import at most 65536 bay assignments at a time.")
     return bundle
 
 
-ImportedMappingBundle = Annotated[MappingBundle, AfterValidator(_limit_import)]
+ImportedMappingBundle = Annotated[MappingBundle, BeforeValidator(_limit_import)]
 
 
 class MappingImportConfirmation(BaseModel):
