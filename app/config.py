@@ -1406,7 +1406,8 @@ def runtime_behavior_settings_payload(settings: Settings | None = None) -> dict[
         fields.append({
             "key": f"admin.{key}", "label": label, "type": "url", "writable": not locked, "source": source,
             "value": getattr(effective_settings.admin, key) or "", "owner": ".env" if locked else "admin",
-            "description": "Address the main UI checks." if key == "service_url" else "Where System Setup opens.",
+            "description": "Address the main UI checks. ADMIN_SERVICE_URL in the main UI's environment wins." if key == "service_url"
+            else "Where System Setup opens. ADMIN_PUBLIC_URL in the main UI's environment wins.",
         })
     return {
         "owner_labels": {

@@ -140,6 +140,8 @@ services:
     env_file:
       - .env
     environment:
+      # Same as for enclosure-ui, so that Admin shows the address the main UI really uses.
+      ADMIN_SERVICE_URL: http://enclosure-admin:8002
       # Spool inbound uploads on the dedicated admin-only volume, not history or /tmp.
       TMPDIR: /app/host-prep
       ADMIN_HOST_PREP_TEMP_DIR: ${ADMIN_HOST_PREP_TEMP_DIR:-/app/host-prep}

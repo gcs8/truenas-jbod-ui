@@ -280,6 +280,8 @@ class EnvSettingsTests(unittest.TestCase):
         for name in ("docker-compose.yml", "docker-compose.dev.yml"):
             services = yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))["services"]
             scheduler = services["enclosure-backup-scheduler"]["environment"]
+            # Admin must know that the main UI's own environment decides this address.
+            self.assertEqual(*(services[service]["environment"]["ADMIN_SERVICE_URL"] for service in ("enclosure-ui", "enclosure-admin")))
             for service in ("enclosure-backup", "enclosure-backup-scheduler"):
                 environment = services[service]["environment"]
                 self.assertEqual(environment["APP_CONFIG_PATH"], "${APP_CONFIG_PATH:-/app/config/config.yaml}")

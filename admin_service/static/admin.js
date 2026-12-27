@@ -1314,7 +1314,9 @@
       .forEach((input) => {
         const key = input.dataset.runtimeBehaviorKey || "";
         const remove = elements.runtimeBehaviorFields.querySelector?.(`[data-remove-address="${key}"]:checked`);
-        if (key.startsWith("admin.") && input.value === input.defaultValue && !remove) return;
+        // The form can outlive a save, so compare with what was saved last.
+        const saved = state.runtimeBehaviorBaseline?.find((field) => field.key === key)?.value ?? input.defaultValue;
+        if (key.startsWith("admin.") && input.value === saved && !remove) return;
         values[key] = input.value;
       });
     delete values[""];

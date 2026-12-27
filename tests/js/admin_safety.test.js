@@ -235,6 +235,15 @@ test("saving a removal clears its box and lets the form refresh again", async ()
   assert.deepEqual(posts, [{"admin.service_url": ""}, {}], "the removal is sent once");
 });
 
+test("an address edit is compared with the last save, not with the first drawing of the form", () => {
+  const input = {dataset: {runtimeBehaviorKey: "admin.public_url"}, defaultValue: "", value: ""};
+  const state = {runtimeBehaviorBaseline: [{key: "admin.public_url", value: "https://admin.example.test"}]};
+  const {collectRuntimeBehaviorValues} = load(["collectRuntimeBehaviorValues"], {state, elements: {runtimeBehaviorFields: {querySelectorAll: () => [input]}}});
+  assert.deepEqual({...collectRuntimeBehaviorValues()}, {"admin.public_url": ""}, "cleared again after a save");
+  input.value = "https://admin.example.test";
+  assert.deepEqual({...collectRuntimeBehaviorValues()}, {});
+});
+
 async function timingSaveProbe(response) {
   const original = {fields: timingFields()};
   const runtime = {containers: ["keep"]};
