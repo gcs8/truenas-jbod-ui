@@ -1331,7 +1331,7 @@
   async function clearEnclosureAlias() {
     if (!enclosureAliasInput) return;
     const scopeKey = currentEnclosureAliasScopeKey();
-    if (!(await confirmActionDialog("Remove enclosure name?", "Remove this enclosure name? The name reported by the hardware will be shown instead.", "Remove name", enclosureAliasClearButton))) return;
+    if (!(await confirmActionDialog("Remove enclosure name?", "Remove this enclosure name? The name reported by the hardware will be shown instead.", "Remove name", enclosureAliasClear))) return;
     // Unlike window.confirm, the dialog lets the page go on, for example with the Back button.
     if (scopeKey !== currentEnclosureAliasScopeKey()) return;
     enclosureAliasInput.value = "";
