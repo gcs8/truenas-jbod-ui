@@ -112,7 +112,7 @@ test("attention score context provides constant-time view comparisons", () => {
 // Load production functions, not stand-ins for nullable SMART conversion.
 function loadMetricFunctions(context = {}) {
   const names = [
-    "heatmapSmartNumber", "smartFieldNotRead", "heatmapEntryOccupied", "heatmapSlotState",
+    "slotOccupancy", "heatmapSmartNumber", "smartFieldNotRead", "heatmapEntryOccupied", "heatmapSlotState",
     "heatmapMetricNumber", "attentionScoreInputState", "heatmapMissingText", "buildAttentionScoreContext", "attentionPeerWriteMedian",
     "heatmapTemperatureAverage", "computeTemperatureDelta", "countRisk",
     "computeAttentionScore", "roundHeatmapValue", "heatmapReadWriteRatio",
@@ -146,6 +146,7 @@ function loadMetricFunctions(context = {}) {
     HEATMAP_DEFAULT_SCALE_SENSITIVITY: 1, HEATMAP_DEFAULT_METRIC: "attention_score",
     heatmapSampleCache: new WeakMap(),
     heatmapTimelineActive: () => false,
+    displaySlotState: require("../../app/static/ui_shared_helpers").displaySlotState,
     escapeHtml: (value) => String(value),
     ...context,
   });

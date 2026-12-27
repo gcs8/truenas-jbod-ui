@@ -259,8 +259,18 @@ class SataPhyEventView(BaseModel):
         return self
 
 
+class SlotSmartHealth(BaseModel):
+    """Last clear SMART health reading for the disk currently in a bay (#1960)."""
+
+    result: Literal["healthy", "failed"]
+    words: str | None = None
+    read_at: datetime
+    current: bool = True
+
+
 class SmartSummaryView(BaseModel):
     available: bool = False
+    read_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     layout_bounds: Literal["verified", "unavailable"] | None = None
     unavailable_since: str | None = Field(default=None, exclude_if=lambda value: value is None)
     unavailable_reason: Literal["absent", "refused", "unavailable"] | None = Field(
@@ -438,6 +448,7 @@ class SlotView(BaseModel):
     vdev_class: str | None = None
     topology_label: str | None = None
     health: str | None = None
+    smart_health: SlotSmartHealth | None = Field(default=None, exclude_if=lambda value: value is None)
     multipath: MultipathView | None = None
     observed_paths: ObservedBayPaths | None = Field(default=None, exclude_if=lambda value: value is None)
     temperature_c: int | None = None
@@ -1164,6 +1175,7 @@ class StorageViewRuntimeSlot(BaseModel):
     gptid: str | None = None
     persistent_id_label: str | None = None
     health: str | None = None
+    smart_health: SlotSmartHealth | None = Field(default=None, exclude_if=lambda value: value is None)
     temperature_c: int | None = None
     last_smart_test_type: str | None = None
     last_smart_test_status: str | None = None

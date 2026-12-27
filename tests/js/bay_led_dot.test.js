@@ -144,6 +144,7 @@ test("a bay's accessible name and tooltip say when its locate light is on", () =
     formatSesHostValue: () => "n/a",
     formatSesStateValue: () => "n/a",
     formatLogicalUnitIdValue: () => "n/a",
+    displaySlotState: require("../../app/static/ui_shared_helpers").displaySlotState,
     getLiveBackedStorageViewSlot: (view, slot) => view.live?.[slot.slot_index] || null,
   };
   const { slotAccessibleName, buildTooltipLines, buildStorageViewTooltipLines } = loadFunctions(

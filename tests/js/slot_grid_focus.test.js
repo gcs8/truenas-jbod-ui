@@ -224,6 +224,9 @@ test("search filtering toggles existing tiles without rebuilding the grid", () =
 test("live slot search compares normalized text case-insensitively", () => {
   const passesFilter = loadFunction("passesFilter", {
     state: { search: "m06000000" },
+    getSmartSummaryEntry: () => null,
+    slotOccupancy: () => "present",
+    displaySlotState: require("../../app/static/ui_shared_helpers").displaySlotState,
   });
 
   assert.equal(passesFilter({ search_text: "Bay 001 M06000000" }), true);

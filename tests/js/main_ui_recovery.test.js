@@ -360,10 +360,10 @@ test("search reports how many bays match, offers a clear control, and selects a 
 });
 
 test("bay tiles get a short accessible name and point at the tooltip for the rest", () => {
-  const { isSlotHealthNotReported } = require("../../app/static/ui_shared_helpers");
+  const { displaySlotState } = require("../../app/static/ui_shared_helpers");
   const { slotAccessibleName, slotNameLead } = loadFunctions(["slotOccupancy", "slotAccessibleName", "slotNameLead", "stateLabel", "formatSlotHealth"], {
     currentPlatform: () => "core",
-    isSlotHealthNotReported,
+    displaySlotState,
   });
   // #1110: the name is the tile's own text (number, device, pool, heat value)
   // followed by what the tile does not show; these are the trailing facts.
@@ -377,7 +377,7 @@ test("bay tiles get a short accessible name and point at the tooltip for the res
   assert.equal(slotNameLead({ slot_label: "Disk 1", physical_location_known: false }), "");
 
   const renderGrid = functionSource("renderGrid");
-  assert.match(renderGrid, /bayName\(tile, slotAccessibleName\(slot\), slotNameLead\(slot\)\)/);
+  assert.match(renderGrid, /bayName\(tile, slotAccessibleName\(slot(?:, smartEntry)?\), slotNameLead\(slot\)\)/);
   assert.match(renderGrid, /tile\.setAttribute\("aria-describedby", "slot-tooltip"\)/);
   assert.doesNotMatch(functionSource("refreshHeatmapTileOverlays"), /bayName\(tile\)/, "the native content name follows a refreshed heat badge");
   assert.doesNotMatch(APP_SOURCE, /function slotTooltip\(/, "the multi-line tooltip is no longer an accessible name");

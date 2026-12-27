@@ -288,7 +288,7 @@ test("temperature exposes its band legend without an observed-range colour contr
 function contextApi(state, entries) {
   return loadFunctions([
     ...BAND_FUNCTIONS,
-    "heatmapSmartNumber", "smartFieldNotRead", "heatmapEntryOccupied", "heatmapSlotState", "heatmapMetricNumber",
+    "slotOccupancy", "heatmapSmartNumber", "smartFieldNotRead", "heatmapEntryOccupied", "heatmapSlotState", "heatmapMetricNumber",
     "attentionScoreInputState", "heatmapMissingText", "buildAttentionScoreContext", "attentionPeerWriteMedian", "heatmapTemperatureAverage",
     "computeTemperatureDelta", "countRisk", "computeAttentionScore", "roundHeatmapValue",
     "heatmapReadWriteRatio", "formatReadWriteRatioValue", "computeAnnualizedBytes", "heatmapAnnualizedBytes",
@@ -301,6 +301,7 @@ function contextApi(state, entries) {
     HEATMAP_MIN_SCALE_SENSITIVITY: 0.5, HEATMAP_MAX_SCALE_SENSITIVITY: 2,
     HEATMAP_DEFAULT_SCALE_SENSITIVITY: 1, HEATMAP_DEFAULT_METRIC: "attention_score",
     heatmapTimelineActive: () => false,
+    displaySlotState: require("../../app/static/ui_shared_helpers").displaySlotState,
     formatMetricBytes: (value) => `${value} B`,
     formatHistoryRateValue: (value) => `${value} B/hr`,
     state,

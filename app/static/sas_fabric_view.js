@@ -1571,9 +1571,9 @@
     return fields.some((field) => unread.includes(field));
   }
 
-  // The disk Health fact: SMART health and temperature, else the inventory's.
-  function smartHealthFact(summary, slot) {
-    return uiShared.formatSmartHealthFact(summary, slot, slotOccupancy(slot));
+  // The disk Health fact: confirmed fault, else SMART health and temperature, else the inventory's.
+  function smartHealthFact(summary, slot, smartEntry = null, faultText = null) {
+    return uiShared.formatSmartHealthFact(summary, slot, slotOccupancy(slot), smartEntry, faultText);
   }
 
   function smartSummaryLine(summary, entry = null) {
@@ -1586,52 +1586,35 @@
     const summary = smartSummaryForSlot(slotNumber);
     const key = smartCacheKey(slotNumber);
     const entry = key ? state.smartSummaries?.[key] || null : null;
+    const smartFact = uiShared.effectiveSmartHealth(slot, entry);
     const loading = Boolean(entry?.loading || (key && state.smartRequests[key]));
     const canRetry = Boolean(entry?.timedOut && !entry.loading && !entry.refreshing && !state.offline);
     const retryBtn = canRetry ? ' <button type="button" class="button secondary small" id="fabric-smart-retry-button">Retry SMART</button>' : "";
     const retryNote = (entry?.loading || entry?.refreshing) && entry.retryNote ? `<p class="fabric-empty-note">${escapeHtml(entry.retryNote)}</p>` : "";
     if (!summary && loading) return `<div class="fabric-identity-card"><span>${escapeHtml(entry?.retryNote || "Loading selected-disk SMART...")}</span></div>`;
+    if (!summary && smartFact) {
+      const factHealth = uiShared.formatSmartHealthText({ smart_health_status: smartFact.result === "failed" ? "FAILED" : (smartFact.words || "PASSED"), smart_health_words: smartFact.words });
+      const factTime = smartFact.readAt ? formatTimestamp(new Date(smartFact.readAt).toISOString()) : "";
+      return `<div class="fabric-identity-card fabric-smart-card"><div>${factHealth ? `<span><em>Health</em>${escapeHtml(factHealth)}</span>` : ""}${factTime ? `<span><em>Read</em>${escapeHtml(factTime)}</span>` : ""}</div></div>`;
+    }
     if (!summary) return '<div class="fabric-identity-card"><span class="fabric-empty-note">SMART detail has not loaded yet.</span></div>';
     if (summary.available === false) return `<div class="fabric-identity-card"><span class="fabric-empty-note">${escapeHtml(summary.message || "SMART detail is unavailable for this disk.")}${retryBtn}</span></div>`;
     const keptText = uiShared.smartKeptReadingNote(entry, formatTimestamp);
     const keptNote = keptText ? `<p class="fabric-empty-note">${escapeHtml(keptText)}${retryBtn}</p>` : "";
-    // Each fact: its reading, "not read" when it was refused, else left out.
     const notRead = (field, text = "not read") => (smartFieldNotRead(summary, field) ? text : null);
-    const lastTest = notRead("last_test_type") || notRead("last_test_status")
-      || [summary.last_test_type, summary.last_test_status].filter(Boolean).join(" / ");
-    const ioTotals = [
-      formatSmartBytes(summary.bytes_read) ? `R ${formatSmartBytes(summary.bytes_read)}` : notRead("bytes_read", "R not read"),
-      formatSmartBytes(summary.bytes_written) ? `W ${formatSmartBytes(summary.bytes_written)}` : notRead("bytes_written", "W not read"),
-    ].filter(Boolean).join(" / ");
-    const errorCounts = [
-      summary.media_errors != null ? `media ${formatInteger(summary.media_errors)}` : notRead("media_errors", "media not read"),
-      summary.non_medium_errors != null ? `non-medium ${formatInteger(summary.non_medium_errors)}` : null,
-      summary.interface_crc_errors != null
-        ? `CRC ${formatInteger(summary.interface_crc_errors)}` : notRead("interface_crc_errors", "CRC not read"),
-    ].filter(Boolean).join(" / ");
-    const transport = [
-      summary.transport_protocol || notRead("transport_protocol") || slot?.transport_protocol,
-      summary.negotiated_link_rate || notRead("negotiated_link_rate", "link rate not read"),
-      summary.sas_address || notRead("sas_address", "SAS address not read") || slot?.sas_address,
-    ].filter(Boolean).join(" / ");
+    const lastTest = notRead("last_test_type") || notRead("last_test_status") || [summary.last_test_type, summary.last_test_status].filter(Boolean).join(" / ");
+    const ioTotals = [formatSmartBytes(summary.bytes_read) ? `R ${formatSmartBytes(summary.bytes_read)}` : notRead("bytes_read", "R not read"), formatSmartBytes(summary.bytes_written) ? `W ${formatSmartBytes(summary.bytes_written)}` : notRead("bytes_written", "W not read")].filter(Boolean).join(" / ");
+    const errorCounts = [summary.media_errors != null ? `media ${formatInteger(summary.media_errors)}` : notRead("media_errors", "media not read"), summary.non_medium_errors != null ? `non-medium ${formatInteger(summary.non_medium_errors)}` : null, summary.interface_crc_errors != null ? `CRC ${formatInteger(summary.interface_crc_errors)}` : notRead("interface_crc_errors", "CRC not read")].filter(Boolean).join(" / ");
+    const transport = [summary.transport_protocol || notRead("transport_protocol") || slot?.transport_protocol, summary.negotiated_link_rate || notRead("negotiated_link_rate", "link rate not read"), summary.sas_address || notRead("sas_address", "SAS address not read") || slot?.sas_address].filter(Boolean).join(" / ");
     const health = uiShared.formatSmartHealthText(summary) || notRead("smart_health_status");
+    const readStamp = !keptNote && (smartFact?.readAt || entry?.readAt) ? formatTimestamp(new Date(smartFact?.readAt || entry.readAt).toISOString()) : "";
     const temperature = summary.temperature_c != null ? `${summary.temperature_c} C` : notRead("temperature_c");
     const firmware = summary.firmware_version || notRead("firmware_version");
-    return `
-      <div class="fabric-identity-card fabric-smart-card">
-        ${retryNote || keptNote}
-        <div>
-          ${health ? `<span><em>Health</em>${escapeHtml(health)}</span>` : ""}
-          ${temperature ? `<span><em>Temp</em>${escapeHtml(temperature)}</span>` : ""}
-          ${formatSmartPowerOnFact(summary) ? `<span><em>Power on</em>${escapeHtml(formatSmartPowerOnFact(summary))}</span>` : ""}
-          ${lastTest ? `<span><em>Last test</em>${escapeHtml(lastTest)}</span>` : ""}
-          ${ioTotals ? `<span><em>I/O totals</em>${escapeHtml(ioTotals)}</span>` : ""}
-          ${errorCounts ? `<span><em>Errors</em>${escapeHtml(errorCounts)}</span>` : ""}
-          ${transport ? `<span><em>Transport</em>${escapeHtml(transport)}</span>` : ""}
-          ${firmware ? `<span><em>Firmware</em>${escapeHtml(firmware)}</span>` : ""}
-        </div>
-      </div>
-    `;
+    const facts = [
+      ["Health", health], ["Read", readStamp], ["Temp", temperature], ["Power on", formatSmartPowerOnFact(summary)],
+      ["Last test", lastTest], ["I/O totals", ioTotals], ["Errors", errorCounts], ["Transport", transport], ["Firmware", firmware],
+    ].filter(([, value]) => value).map(([label, value]) => `<span><em>${label}</em>${escapeHtml(value)}</span>`).join("");
+    return `<div class="fabric-identity-card fabric-smart-card">${retryNote || keptNote}<div>${facts}</div></div>`;
   }
 
   function ensureSelectedSmartSummary() {
@@ -1662,12 +1645,10 @@
       .then((summary) => {
         if (!stillCurrent()) return;
         state.smartSummaries[key] = uiShared.settleSmartSummaryEntry(owner, summary, null, { timeoutMs: SMART_SUMMARY_REQUEST_TIMEOUT_MS });
-        uiShared.syncSlotFromSmart(slotByNumber(slotNumber), state.smartSummaries[key], slotOccupancy(slotByNumber(slotNumber)));
       })
       .catch((error) => {
         if (!stillCurrent()) return;
         state.smartSummaries[key] = uiShared.settleSmartSummaryEntry(owner, null, error, { timeoutMs: SMART_SUMMARY_REQUEST_TIMEOUT_MS });
-        uiShared.syncSlotFromSmart(slotByNumber(slotNumber), state.smartSummaries[key], slotOccupancy(slotByNumber(slotNumber)));
       })
       .finally(() => {
         const accepted = state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
@@ -3106,7 +3087,8 @@
     const slot = slotByNumber(slotNumber);
     const smartSummary = smartSummaryForSlot(slotNumber);
     const smartEntry = smartSummaryEntryForSlot(slotNumber);
-    uiShared.syncSlotFromSmart(slot, smartEntry, slotOccupancy(slot));
+    const bayDisplay = uiShared.displaySlotState(slot, smartEntry, slotOccupancy(slot), { fallbackLabel: slot?.health || slot?.state });
+    const pathFaultText = ["critical", "warning"].includes(seed.pathState?.health_grade) ? seed.pathState.health_text : null;
     const hostNode = nodes.get("host") || {
       id: "host",
       kind: "host",
@@ -3355,7 +3337,7 @@
         subtitle: diskSubtitle,
         facts: [
           ["Pool / vdev", [slot?.pool_name, slot?.vdev_name].filter(Boolean).join(" / ")],
-          ["Health", smartHealthFact(smartSummary, slot)],
+          ["Health", smartHealthFact(smartSummary, slot, smartEntry, pathFaultText)],
           ["SAS / LUN", mprDevice?.sas_address || diskSasAddress || diskLun],
           ["SMART", smartSummaryLine(smartSummary, smartEntry)],
           ["Member", mprDevice?.member_device_name || seed.device_name],
@@ -3378,7 +3360,7 @@
           ["Transport", [slot?.transport_protocol, slot?.scsi_hctl, slot?.sg_device].filter(Boolean).join(" / ")],
           ["Attached SAS", slot?.attached_sas_address],
         ],
-        status: uiShared.slotHealthDisplay(slot, smartEntry, slotOccupancy(slot), slot?.health || slot?.state || stateName).tone,
+        status: bayDisplay.tone,
         traceId: trace.id,
       }),
     ];
@@ -3599,8 +3581,7 @@
     const pathLabel = displayLabel(pathNode) || pathStates[0]?.ses_device || pathStates[0]?.path_id || pathStates[0]?.path_type;
     const smartSummary = smartSummaryForSlot(slotNumber);
     const smartEntry = smartSummaryEntryForSlot(slotNumber);
-    uiShared.syncSlotFromSmart(slot, smartEntry, slotOccupancy(slot));
-    const bayHero = uiShared.slotHealthDisplay(slot, smartEntry, slotOccupancy(slot), stateName, stateName);
+    const bayHero = uiShared.displaySlotState(slot, smartEntry, slotOccupancy(slot), { fallbackLabel: stateName });
     return `
       <div class="fabric-selected-bay">
         <section class="fabric-selected-bay-hero status-${classToken(bayHero.tone)}">
@@ -3614,6 +3595,7 @@
 
         <div class="fabric-inspector-fact-grid">
           ${inspectorFact("Device", compactDevice || deviceName, { wide: true })}
+          ${slot?.health && slot.health !== bayHero.label ? inspectorFact("Source health", slot.health) : ""}
           ${inspectorFact("Model", bayModel)}
           ${inspectorFact("Serial", baySerial)}
           ${inspectorFact("Size", baySize)}

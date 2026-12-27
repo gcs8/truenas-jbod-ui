@@ -5,6 +5,8 @@
   const BUSY_READ_RETRY_LIMIT = 3;
   const BUSY_READ_RETRY_MAX_DELAY_MS = 10000;
   const SMART_SUMMARY_REQUEST_TIMEOUT_MS = 15000;
+  const SMART_HEALTH_WINDOW_MS = 3600000;
+  const PLACEHOLDER_HEALTH_WORDS = new Set(["unknown", "unknown!", "n/a", "none", "not read", "not reported", "unavailable"]);
 
   function normalizeWritePolicy(raw) {
     if (!raw || typeof raw !== "object") {
@@ -92,17 +94,20 @@
     return words && words !== "FAILED!" ? `${status} (${words})` : words || status;
   }
 
-  // Only a complete SMART answer replaces a prior reading (#1950, #1999). A
-  // timeout, busy 503, refusal, unavailable payload, or partial reading without
-  // health keeps the last reading with its original readAt; a known FAILED is
-  // cleared only by a clear healthy reading (or updated by a newer FAILED).
+  // A complete SMART answer replaces a prior reading; a partial answer without
+  // health replaces all fresh measurements while keeping only the older health
+  // and its own timestamp (#1950, #1999).
   function settleSmartSummaryEntry(owner, data, error = null, options = {}) {
     const now = options.now ?? Date.now();
     const timeoutMs = options.timeoutMs ?? (typeof SMART_SUMMARY_REQUEST_TIMEOUT_MS === "number" ? SMART_SUMMARY_REQUEST_TIMEOUT_MS : 15000);
     const maxDelayMs = options.maxDelayMs ?? (typeof BUSY_READ_RETRY_MAX_DELAY_MS === "number" ? BUSY_READ_RETRY_MAX_DELAY_MS : 10000);
     const emptyMessage = options.emptyMessage ?? "SMART detail returned an empty payload.";
     const prevData = owner?.data && owner.data.available !== false ? owner.data : null;
+    const prevHealthReadAt = owner?.healthReadAt ?? owner?.readAt;
+    const parsedDataReadAt = data?.read_at ? Date.parse(data.read_at) : Number.NaN;
+    const dataReadAt = Number.isFinite(parsedDataReadAt) ? parsedDataReadAt : now;
     let failure = null;
+    let partialHealth = false;
     if (error) {
       failure = smartSummaryFailureMessage(error, timeoutMs);
     } else if (!data) {
@@ -116,19 +121,33 @@
         const nextHealth = String(data.smart_health_status || "").trim().toUpperCase();
         if (unread.includes("smart_health_status") || !nextHealth || nextHealth === "N/A") {
           failure = data.message || "SMART returned a partial reading without health status.";
+          partialHealth = true;
         } else if (prevHealth === "FAILED" && !["FAILED", "PASSED", "PASS", "OK", "HEALTHY"].includes(nextHealth)) {
           failure = data.message || `SMART returned an unclear health result (${data.smart_health_status}).`;
+          partialHealth = true;
         }
       }
     }
     const busyDelay = busyReadRetryDelayMs(error, maxDelayMs);
     const kept = Boolean(failure && prevData);
     const validNew = !failure && data && data.available !== false;
+    let nextData = validNew ? data : (prevData || (data && data.available === false ? data : { available: false, message: failure }));
+    if (partialHealth && prevData && data) {
+      const unread = Array.isArray(data.unread_fields) ? data.unread_fields.filter((f) => f !== "smart_health_status") : [];
+      nextData = {
+        ...data,
+        smart_health_status: prevData.smart_health_status,
+        ...(prevData.smart_health_words ? { smart_health_words: prevData.smart_health_words } : {}),
+        unread_fields: unread,
+      };
+    }
     return {
       loading: false,
       refreshing: false,
-      data: validNew ? data : (prevData || (data && data.available === false ? data : { available: false, message: failure })),
-      readAt: validNew ? now : (prevData ? owner.readAt : undefined),
+      data: nextData,
+      readAt: (validNew || partialHealth) ? dataReadAt : (prevData ? owner.readAt : undefined),
+      ...(partialHealth && prevHealthReadAt !== undefined ? { healthReadAt: prevHealthReadAt }
+        : (!validNew && prevData && owner?.healthReadAt !== undefined ? { healthReadAt: owner.healthReadAt } : {})),
       requestedAt: now,
       ...(owner && "generation" in owner ? { generation: owner.generation } : {}),
       ...(kept ? { keptAfter: failure } : {}),
@@ -140,8 +159,9 @@
 
   function smartKeptReadingNote(entry, formatTime, defaultTimeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
     if (!entry?.keptAfter || entry.data?.available === false) return null;
-    const lastReading = entry.readAt
-      ? `the reading from ${formatTime(new Date(entry.readAt).toISOString())}`
+    const ts = entry.healthReadAt ?? entry.readAt;
+    const lastReading = ts
+      ? `the reading from ${formatTime(new Date(ts).toISOString())}`
       : "the last reading";
     if (entry.timedOut) {
       return `SMART did not answer within ${Math.round((entry.timeoutMs ?? defaultTimeoutMs) / 1000)} s; showing ${lastReading}.`;
@@ -210,6 +230,9 @@
       refreshing: Boolean(prevData),
       data: prevData,
       readAt: prevData ? previous.readAt : undefined,
+      ...(prevData && previous.healthReadAt !== undefined ? { healthReadAt: previous.healthReadAt } : {}),
+      ...(prevData && previous.keptAfter ? { keptAfter: previous.keptAfter } : {}),
+      ...(prevData && previous.timedOut ? { timedOut: previous.timedOut, timeoutMs: previous.timeoutMs } : {}),
       requestedAt: Date.now(),
       ...(generation !== undefined ? { generation } : {}),
     };
@@ -244,61 +267,75 @@
       formatPowerOn?.(summary) || (powerOnNotRead?.(summary) ? "power on not read" : null),
     ].filter(Boolean).join(" / ");
     if (!entry?.keptAfter) return base;
-    const when = entry.readAt && formatTime ? `from ${formatTime(new Date(entry.readAt).toISOString())}` : "older";
+    const ts = entry.healthReadAt ?? entry.readAt;
+    const when = ts && formatTime ? `from ${formatTime(new Date(ts).toISOString())}` : "older";
     return base ? `${base} (older reading ${when})` : `older reading ${when}`;
   }
 
-  function isSmartEntryFailed(smartEntry) {
-    return String(smartEntry?.data?.smart_health_status || "").trim().toUpperCase() === "FAILED";
+  function isSmartEntryFailed(smartEntry, slot = null) {
+    const data = smartEntry?.data;
+    return String(data?.smart_health_status || "").trim().toUpperCase() === "FAILED"
+      || Number(data?.predictive_errors) > 0
+      || (!smartEntry && slot?.smart_health?.result === "failed");
   }
 
   function isSlotHealthNotReported(slot, occupancy) {
     return Boolean(slot && !slot.health && occupancy === "present" && (slot.non_identify_state || slot.state) === "unknown");
   }
 
-  function syncSlotFromSmart(slot, smartEntry, occupancy, isViewSlot = false) {
-    if (!slot || occupancy !== "present") return false;
-    const prevBase = slot.non_identify_state || slot.state;
-    const smartOwned = slot.health === "SMART passed" || slot.health === "SMART failed";
-    if (!smartOwned && (prevBase !== "unknown" || slot.health)) return false;
-    const data = smartEntry?.data;
-    if (!data) return false;
-    const raw = slot.raw_status;
-    const sesBad = Boolean(raw && (raw.ses_disabled || raw.ses_fault_requested || raw.ses_fault_sensed || raw.ses_predicted_failure));
-    let nextHealth = null, nextBase = "unknown";
-    if (isSmartEntryFailed(smartEntry)) {
-      nextHealth = "SMART failed";
-      nextBase = "fault";
-    } else if (!sesBad && data.available !== false && !data.unavailable_since && !data.unavailable_reason && !smartEntry.keptAfter && !smartEntry.transient
-      && ["PASSED", "PASS", "OK", "HEALTHY"].includes(String(data.smart_health_status || "").trim().toUpperCase())) {
-      nextHealth = "SMART passed";
-      nextBase = "healthy";
+  function effectiveSmartHealth(slot, smartEntry, now = Date.now()) {
+    const sh = slot?.smart_health;
+    const serverReadAt = sh?.read_at ? (Date.parse(sh.read_at) || 0) : 0;
+    const serverFact = sh?.result ? { result: sh.result, words: sh.words || null, readAt: serverReadAt, current: Boolean(sh.current) } : null;
+    if (!smartEntry || smartEntry.loading) return serverFact;
+    const data = smartEntry.data;
+    const status = String(data?.smart_health_status || "").trim().toUpperCase();
+    const predictiveFailed = Number(data?.predictive_errors) > 0;
+    const entryReadAt = Number(predictiveFailed ? smartEntry.readAt : (smartEntry.healthReadAt ?? smartEntry.readAt)) || 0;
+    const entryResult = data && data.available !== false
+      ? ((status === "FAILED" || predictiveFailed) ? "failed" : ["PASSED", "PASS", "OK", "HEALTHY"].includes(status) ? "healthy" : null)
+      : null;
+    const badAttempt = Boolean(smartEntry.keptAfter || smartEntry.transient || data?.available === false || data?.unavailable_since || data?.unavailable_reason || !entryResult);
+    const words = predictiveFailed && status !== "FAILED" ? "predicted failure" : (data?.smart_health_words || data?.smart_health_status || null);
+    if (serverFact) {
+      if (entryResult && (predictiveFailed || !badAttempt) && entryReadAt > serverReadAt) {
+        return { result: entryResult, words, readAt: entryReadAt, current: entryResult === "failed" || (!badAttempt && now - entryReadAt <= SMART_HEALTH_WINDOW_MS) };
+      }
+      return serverFact.result === "healthy" && badAttempt && (Number(smartEntry.requestedAt) || 0) > serverReadAt ? { ...serverFact, current: false } : serverFact;
     }
-    const nextState = slot.identify_active ? "identify" : (isViewSlot && nextBase === "healthy" ? "matched" : nextBase);
-    if ((slot.health ?? null) === nextHealth && prevBase === nextBase && slot.state === nextState) return false;
-    slot.health = nextHealth;
-    slot.non_identify_state = nextBase;
-    slot.state = nextState;
-    return true;
+    return entryResult ? { result: entryResult, words, readAt: entryReadAt, current: entryResult === "failed" || (!badAttempt && (!entryReadAt || now - entryReadAt <= SMART_HEALTH_WINDOW_MS)) } : null;
   }
 
-  function slotHealthDisplay(slot, smartEntry, occupancy, fallbackLabel, fallbackTone = fallbackLabel) {
-    if (isSlotHealthNotReported(slot, occupancy)) return { label: "Health not reported", tone: "unknown" };
-    const base = slot?.non_identify_state || slot?.state;
-    if (slot?.health === "SMART passed" && (base === "healthy" || base === "matched")) return { label: "SMART passed", tone: "healthy" };
-    if (slot?.health === "SMART failed" && base === "fault") return { label: "SMART failed", tone: "failed" };
-    if (isSmartEntryFailed(smartEntry)) return { label: "FAILED", tone: "failed" };
-    return { label: fallbackLabel, tone: fallbackTone };
+  function displaySlotState(slot, smartEntry, occupancy, { fallbackLabel = "", isViewSlot = false, now = Date.now() } = {}) {
+    const smartFact = occupancy === "present" ? effectiveSmartHealth(slot, smartEntry, now) : null;
+    const serverBase = slot?.non_identify_state || (slot?.state === "matched" ? "healthy" : slot?.state) || "unknown";
+    let base = serverBase;
+    const healthWord = String(slot?.health || "").trim();
+    const placeholder = !healthWord || PLACEHOLDER_HEALTH_WORDS.has(healthWord.toLowerCase());
+    const raw = slot?.raw_status;
+    const sesBad = Boolean(raw && (raw.ses_disabled || raw.ses_fault_requested || raw.ses_predicted_failure || (raw.ses_fault_sensed && !/^non[-\s]?critical$/i.test(String(raw.status || "").trim()))));
+    const sesGood = Boolean(raw && typeof raw.status === "string" && /^(ok|good|healthy|normal|online|optimal)\b/i.test(raw.status.trim()) && !sesBad);
+    if (occupancy === "present") {
+      if (smartFact?.result === "failed") base = "fault";
+      else if (serverBase === "fault" && slot?.smart_health?.result === "failed" && smartFact?.result === "healthy" && smartFact.current && !sesBad) base = "healthy";
+      else if (serverBase === "healthy" && placeholder && !sesGood && slot?.smart_health?.result === "healthy" && smartFact && !smartFact.current) base = "unknown";
+      else if (serverBase === "unknown" && placeholder && !sesBad && smartFact?.result === "healthy" && smartFact.current) base = "healthy";
+    }
+    const smartFailed = smartFact?.result === "failed";
+    const smartPassed = base === "healthy" && placeholder && !sesGood && smartFact?.result === "healthy" && smartFact.current;
+    const notReported = occupancy === "present" && base === "unknown" && !healthWord;
+    const visualState = slot?.identify_active ? "identify" : (isViewSlot && base === "healthy" && slot?.state === "matched" ? "matched" : base);
+    const label = notReported ? "Health not reported" : smartFailed ? (healthWord ? "FAILED" : "SMART failed") : smartPassed ? "SMART passed" : (fallbackLabel || healthWord || base);
+    return { base, visualState, tone: base, label, smartFailed, smartPassed, notReported, smartFact };
   }
 
-  function formatSmartHealthFact(summary, slot, occupancy) {
+  function formatSmartHealthFact(summary, slot, occupancy, smartEntry = null, faultText = null) {
+    const display = displaySlotState(slot, smartEntry || (summary ? { data: summary } : null), occupancy);
     const unread = Array.isArray(summary?.unread_fields) ? summary.unread_fields : [];
-    const health = formatSmartHealthText(summary)
-      || (unread.includes("smart_health_status") ? "SMART health not read"
-        : isSlotHealthNotReported(slot, occupancy) ? "Health not reported" : slot?.health || slot?.state);
-    const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
-      : unread.includes("temperature_c") ? "temperature not read"
-        : slot?.temperature_c ? `${slot.temperature_c} C` : null;
+    const health = display.base === "fault" && !display.smartFailed
+      ? [slot?.health, faultText || "fault"].filter(Boolean).join(" / ")
+      : formatSmartHealthText(summary) || (unread.includes("smart_health_status") ? "SMART health not read" : display.smartFailed ? "SMART failed" : display.smartPassed ? "SMART passed" : display.notReported ? "Health not reported" : slot?.health || slot?.state);
+    const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C` : unread.includes("temperature_c") ? "temperature not read" : slot?.temperature_c ? `${slot.temperature_c} C` : null;
     return [health, temperature].filter(Boolean).join(" / ");
   }
 
@@ -309,7 +346,7 @@
     waitMs, retryBusyRead, isSmartSummaryTimeout, smartSummaryFailureMessage,
     formatSmartHealthText, formatSmartHealthFact, formatSmartSummaryLine, smartSummaryEntryNeedsRead,
     startSmartSummaryRead, settleSmartSummaryEntry, smartKeptReadingNote,
-    isSmartEntryFailed, isSlotHealthNotReported, syncSlotFromSmart, slotHealthDisplay,
+    isSmartEntryFailed, isSlotHealthNotReported, effectiveSmartHealth, displaySlotState,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.TnjUiShared = api;

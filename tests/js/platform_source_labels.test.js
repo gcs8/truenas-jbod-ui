@@ -247,13 +247,13 @@ test("the Bays banner and the slot details row use the platform-aware label", ()
 });
 
 test("a mount every bay shares is replaced on the tile by a per-disk line", () => {
-  const { isSlotHealthNotReported } = require("../../app/static/ui_shared_helpers");
+  const { displaySlotState } = require("../../app/static/ui_shared_helpers");
   const { sharedMountPoolName, liveSlotSecondaryLabel } = loadFunctions([
     "slotOccupancy",
     "sharedMountPoolName",
     "liveSlotSecondaryLabel",
     "stateLabel",
-  ], { isSlotHealthNotReported });
+  ], { displaySlotState });
   const disk = (slot, extra = {}) => ({
     slot,
     state: "healthy",
@@ -285,5 +285,5 @@ test("a mount every bay shares is replaced on the tile by a per-disk line", () =
   assert.equal(sharedMountPoolName([disk(0), { slot: 1, state: "empty" }], "linux"), null);
   assert.equal(liveSlotSecondaryLabel(mixed[1], null), "/volume/other");
 
-  assert.match(APP_SOURCE, /buildLiveSlotTileMarkup\(slot, sharedMount\)/);
+  assert.match(APP_SOURCE, /buildLiveSlotTileMarkup\(slot, sharedMount(?:, smartEntry)?\)/);
 });

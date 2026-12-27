@@ -3127,11 +3127,15 @@ button.fabric-trace-crumb:hover {
   min-width: 0;
   padding: 12px;
   border: 1px solid rgba(85, 214, 235, 0.24);
-  border-left: 4px solid rgba(76, 216, 164, 0.86);
+  border-left: 4px solid var(--unknown);
   border-radius: 8px;
   background:
     linear-gradient(180deg, rgba(85, 214, 235, 0.075), rgba(255, 255, 255, 0.018)),
     rgba(13, 19, 25, 0.94);
+}
+
+.fabric-selected-bay-hero.status-healthy {
+  border-left-color: rgba(76, 216, 164, 0.86);
 }
 
 .fabric-selected-bay-hero.status-fail,

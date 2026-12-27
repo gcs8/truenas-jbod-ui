@@ -150,9 +150,10 @@ test("an NVMe carrier saved view is drawn by the dedicated board branch only", (
       throw new Error("the generic tile callback must not run for an NVMe carrier");
     },
     isSmartEntryFailed: require("../../app/static/ui_shared_helpers").isSmartEntryFailed,
+    displaySlotState: require("../../app/static/ui_shared_helpers").displaySlotState,
     getStorageViewSmartSummaryEntry: () => null,
   });
-  vm.runInContext(`${functionSource("applySmartFaultToTile")}\n${functionSource("renderStorageViewGrid")}\nthis.__render = renderStorageViewGrid;`, sandbox);
+  vm.runInContext(`${functionSource("slotOccupancy")}\n${functionSource("applySmartFaultToTile")}\n${functionSource("renderStorageViewGrid")}\nthis.__render = renderStorageViewGrid;`, sandbox);
   const target = fakeElement("div");
   sandbox.__render(view, target);
 

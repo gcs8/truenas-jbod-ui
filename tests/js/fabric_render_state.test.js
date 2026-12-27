@@ -1227,22 +1227,21 @@ test("two-NVMe Linux example shows the same words and colours on main page and S
     appendHeatmapTooltipLines: (lines) => lines, formatSesHostValue: () => "n/a", formatSesStateValue: () => "n/a",
   });
   vm.runInContext(
-    ["slotOccupancy", "stateLabel", "slotLocationLabel", "isPlaceholderHintLabel", "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "promoteSlotFromSmart", "applySmartFaultToTile"]
+    ["slotOccupancy", "stateLabel", "slotLocationLabel", "isPlaceholderHintLabel", "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "applySmartFaultToTile"]
       .map(extractApp).join("\n")
-      + "\nthis.api = { slotOccupancy, stateLabel, liveSlotSecondaryLabel, buildTooltipLines, promoteSlotFromSmart, applySmartFaultToTile };",
+      + "\nthis.api = { slotOccupancy, stateLabel, liveSlotSecondaryLabel, buildTooltipLines, applySmartFaultToTile };",
     mainBox,
   );
-  const mainSnapshot = (slot, entry) => {
-    mainBox.api.promoteSlotFromSmart(slot, entry, false);
+  const mainSnapshot = (slot, entry, nowMs = Date.parse("2026-11-11T12:20:00Z")) => {
+    const display = uiShared.displaySlotState(slot, entry, mainBox.api.slotOccupancy(slot), { fallbackLabel: mainBox.api.stateLabel(slot), now: nowMs });
     tileClasses.clear();
     tileClasses.add("slot-tile");
-    tileClasses.add(`state-${slot.state}`);
-    mainBox.api.applySmartFaultToTile(mainTile, entry);
-    const pill = uiShared.slotHealthDisplay(slot, null, mainBox.api.slotOccupancy(slot), mainBox.api.stateLabel(slot), slot.state);
+    tileClasses.add(`state-${display.visualState}`);
+    mainBox.api.applySmartFaultToTile(mainTile, entry, slot);
     return {
-      colour: slot.state === "unknown" ? "blue" : slot.state === "healthy" ? "green" : slot.state === "fault" ? "red" : slot.state,
-      label: pill.label,
-      tileSecondary: mainBox.api.liveSlotSecondaryLabel(slot, null),
+      colour: display.base === "unknown" ? "blue" : display.base === "healthy" ? "green" : display.base === "fault" ? "red" : display.base,
+      label: display.label,
+      tileSecondary: mainBox.api.liveSlotSecondaryLabel(slot, null, entry),
       smartText: formatters.formatSmartHealthStatusValue(entry),
       keptNote: entry?.keptAfter ? uiShared.smartKeptReadingNote(entry, (v) => String(v)) : null,
       timedOut: Boolean(entry?.timedOut),

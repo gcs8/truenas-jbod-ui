@@ -3251,6 +3251,25 @@ class HistoryStore:
             return
         self._execute_write(lambda connection: self._insert_event_rows(connection, events))
 
+    def health_truth_upgrade_cutover(self, observed_at: str) -> str:
+        """One durable cutover timestamp so legacy synthetic-ONLINE rows settle quietly once."""
+        if (cached := getattr(self, "_health_truth_upgrade_cutover", None)) is not None:
+            return cached
+        sql = "SELECT backup_at FROM history_maintenance_state WHERE name = ?"
+        with closing(self._connect()) as connection:
+            if (row := connection.execute(sql, ("health_truth_upgrade_cutover",)).fetchone()) is not None:
+                self._health_truth_upgrade_cutover = str(row["backup_at"])
+                return self._health_truth_upgrade_cutover
+
+        def record(connection: sqlite3.Connection) -> str:
+            if (existing := connection.execute(sql, ("health_truth_upgrade_cutover",)).fetchone()) is not None:
+                return str(existing["backup_at"])
+            connection.execute("INSERT INTO history_maintenance_state (name, backup_at, state) VALUES (?, ?, 'ready')", ("health_truth_upgrade_cutover", observed_at))
+            return observed_at
+
+        self._health_truth_upgrade_cutover = self._execute_write(record)
+        return self._health_truth_upgrade_cutover
+
     def get_slot_states(self, system_id: str, enclosure_id: str | None) -> dict[int, SlotStateRecord]:
         """Load every current slot-state row for one scope with a single connection."""
 
@@ -5448,6 +5467,8 @@ class HistoryStore:
         }
         if "metric_observations_json" in row.keys():
             values["metric_observations_json"] = row["metric_observations_json"]
+        if "last_seen_at" in row.keys():
+            values["last_seen_at"] = row["last_seen_at"]
         for column_name in ("system_id", "enclosure_key", "slot_label"):
             values[column_name] = str(values[column_name])
         values["slot"] = int(values["slot"])

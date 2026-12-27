@@ -185,7 +185,8 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
-from app.services.disk_health import health_is_bad, health_is_good, without_denied_faults
+from app.services.disk_health import decide_occupied_slot_state, health_is_bad, health_is_good, is_latched_noncritical_fault_sensed, is_noncritical_text, raw_fault_evidence, without_denied_faults
+from app.services.smart_health_facts import SmartHealthFactStore, parse_read_at
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -1173,6 +1174,7 @@ class _ManualOnlyStorageViewSlots:
             gptid=live.gptid,
             persistent_id_label=live.persistent_id_label,
             health=live.health,
+            smart_health=live.smart_health,
             temperature_c=live.temperature_c,
             last_smart_test_type=live.last_smart_test_type,
             last_smart_test_status=live.last_smart_test_status,
@@ -1951,8 +1953,7 @@ class InventoryService(
         self._led_targets_retired_at_sequence = -1
         self._smart_cache: dict[SmartCacheKey, SmartSummaryView] = {}
         self._smart_cache_until: dict[SmartCacheKey, datetime] = {}
-        self._smart_cache_live: dict[tuple[str, int], tuple[SmartCacheKey, str, SmartSummaryView]] = {}
-        self._smart_health_applied: tuple[InventorySnapshot, InventorySnapshot] | None = None
+        self._smart_health_facts = SmartHealthFactStore()
         self._smart_negative_cache: OrderedDict[
             SmartCacheKey,
             tuple[SmartSummaryView, datetime],
@@ -2148,6 +2149,8 @@ class InventoryService(
         self._quantastor_preferred_ses_host = previous._quantastor_preferred_ses_host
         if self._ssh_budget is not previous._ssh_budget:
             self._optional_ssh_backoff_until.update(previous._optional_ssh_backoff_until)
+        if (facts := getattr(previous, "_smart_health_facts", None)) is not None:
+            self._smart_health_facts = facts.copy()
         if not keep_snapshots:
             return
         self._host_read = previous._host_read
@@ -4060,14 +4063,8 @@ class InventoryService(
             candidate_payloads_by_target,
             ses_snapshots_by_view_id={key: self.apply_cached_smart_health(snap) for key, snap in ses_snapshots_by_view_id.items()},
         )
-        if self._smart_cache_live:
-            self._evict_expired_smart_cache_entries()
-            for view in runtime_views:
-                for runtime_slot in view.slots:
-                    if slot_occupancy(runtime_slot) == "present" and runtime_slot.state == SlotState.unknown.value and not runtime_slot.health:
-                        updated = self._slot_with_cached_smart_health(self._build_slot_view_from_storage_view_runtime_slot(view, runtime_slot))
-                        if updated.health:
-                            runtime_slot.health, runtime_slot.state = updated.health, SlotState.fault.value if updated.state == SlotState.fault else "matched"
+        if facts := getattr(self, "_smart_health_facts", None):
+            facts.apply_to_runtime_views(runtime_views, self.system.truenas.platform, STORAGE_VIEW_SLOT_NUMBER_BASE)
         if self.system.truenas.platform in {"esxi", "ipmi"}:
             ssh_data = self._parsed_ssh_data_for_enclosure(source_bundle, active_snapshot.selected_enclosure_id)
             mark_unread_view_bays(
@@ -4724,6 +4721,7 @@ class InventoryService(
                     gptid=slot.gptid if slot else None,
                     persistent_id_label=slot.persistent_id_label if slot else None,
                     health=slot.health if slot else None,
+                    smart_health=slot.smart_health if slot else None,
                     temperature_c=slot.temperature_c if slot else None,
                     last_smart_test_type=slot.last_smart_test_type if slot else None,
                     last_smart_test_status=slot.last_smart_test_status if slot else None,
@@ -4912,9 +4910,9 @@ class InventoryService(
             target_system_id=target_system_id,
             target_system_label=target_system_label or candidate.get("storage_system_label"),
             occupied=True,
-            # Same rule as an enclosure bay: bad disk or pool member health is a Fault (#949).
+            # Same rule as an enclosure bay: bad disk, controller alert, or pool member health is a Fault (#949).
             state=(
-                SlotState.fault.value if self._health_is_bad(candidate.get("health"))
+                SlotState.fault.value if candidate.get("fault") or self._health_is_bad(candidate.get("health"))
                 else "matched" if health_is_good(candidate.get("health"))
                 else SlotState.unknown.value
             ),
@@ -6055,10 +6053,12 @@ class InventoryService(
             return None
         if not entry.smart_fields:
             return None
-        return self._merge_smart_summary(
+        summary = self._merge_smart_summary(
             slot_view,
             self._stored_smart_summary(entry.saved_smart_fields()),
         )
+        summary.read_at = parse_read_at(entry.smart_updated_at)
+        return summary
 
     def _build_slot_detail_entry(
         self,
@@ -7117,12 +7117,14 @@ class InventoryService(
         # Only admitted views observe identity. Share the final-write fence with
         # retained SMART writers, without holding it over disk I/O.
         changed = set()
+        facts = getattr(self, "_smart_health_facts", None)
+        contradicted = facts.observe_slots(slots) if facts is not None else set()
         with self._smart_persistence_lock:
             for slot in slots:
                 key = self._smart_cache_key(slot)
                 scope, identity = key[:4], key[5]
                 previous, generation = self._smart_disk_identities.get(scope, (identity, 0))
-                if previous != identity:
+                if previous != identity or (scope[2], scope[3]) in contradicted:
                     generation += 1
                     changed.add(scope)
                 self._smart_disk_identities[scope] = (identity, generation)
@@ -7133,10 +7135,6 @@ class InventoryService(
                     # Detach, do not cancel retained owners. New occupants (even
                     # A -> B -> A) must not join a prior generation's request.
                     cache.pop(key, None)
-        if changed:
-            for scope in changed:
-                self._smart_cache_live.pop((scope[2], scope[3]), None)
-            self._smart_health_applied = None
 
     def _smart_disk_is_current(self, key: SmartCacheKey) -> bool:
         return self._smart_disk_identities.get(key[:4], (key[5], 0))[0] == key[5]
@@ -7191,7 +7189,11 @@ class InventoryService(
         if not self._smart_request_is_current(cache_key, expected_generation):
             return False
         if summary.unavailable_reason or summary.available is False:
-            self._remove_smart_cache_keys([cache_key])
+            self._remove_smart_cache_keys(
+                [key for key in set(self._smart_cache) | set(self._smart_cache_until) if key[:4] == cache_key[:4]]
+            )
+            if (facts := getattr(self, "_smart_health_facts", None)) is not None:
+                facts.record_attempt(slot_view, summary)
             return True
         return self._store_smart_summary_cache(slot_view, summary, expected_generation=expected_generation, cache_key=cache_key)
 
@@ -7213,7 +7215,6 @@ class InventoryService(
             summary,
             utcnow() + timedelta(seconds=SMART_NEGATIVE_CACHE_TTL_SECONDS),
         )
-        self._smart_health_applied = None
         while len(self._smart_negative_cache) > SMART_NEGATIVE_CACHE_MAX_ENTRIES:
             self._smart_negative_cache.popitem(last=False)
         return True
@@ -7379,6 +7380,8 @@ class InventoryService(
                 summary,
                 expected_generation=generation_token,
             )
+            if (facts := getattr(self, "_smart_health_facts", None)) is not None:
+                facts.record_attempt(slot_view, summary)
         elif self._smart_cache_generation_token(cache_key) == generation_token:
             self._smart_negative_cache.pop(cache_key, None)
         return summary
@@ -9362,6 +9365,7 @@ class InventoryService(
             "persistent_id_label": persistent_id_label,
             "vdev_name": pool_member.vdev_name if pool_member else None,
             "health": self._storage_view_health(disk.health, pool_member.health if pool_member else None),
+            "fault": bool(raw_fault_evidence(disk.raw, disk.health, pool_member.health if pool_member else None)),
             "temperature_c": disk.temperature_c,
             "last_smart_test_type": disk.last_smart_test_type,
             "last_smart_test_status": disk.last_smart_test_status,
@@ -12314,7 +12318,8 @@ class InventoryService(
         )
         trim_supported = self._storcli_bool(raw_drive.get("unmap_capable"))
         media_errors = raw_drive.get("media_errors") if isinstance(raw_drive.get("media_errors"), int) else None
-        predictive_errors = raw_drive.get("predictive_errors") if isinstance(raw_drive.get("predictive_errors"), int) else None
+        raw_predictive = raw_drive.get("predictive_errors") if raw_drive.get("predictive_errors") is not None else inner_drive.get("predictive_errors")
+        predictive_errors = raw_predictive if isinstance(raw_predictive, int) and not isinstance(raw_predictive, bool) else (int(raw_predictive.strip()) if isinstance(raw_predictive, str) and raw_predictive.strip().isdigit() else None)
         non_medium_errors = raw_drive.get("other_errors") if isinstance(raw_drive.get("other_errors"), int) else None
         transport_protocol = normalize_text(raw_drive.get("interface"))
         normalized_transport = (transport_protocol or "").upper()
@@ -15969,25 +15974,11 @@ class InventoryService(
             )
             if not identify_active and slot in ssh_data.unifi_led_states:
                 identify_active = ssh_data.unifi_led_states[slot]
-        storcli_drive = raw_slot_status.get("storcli_physical_drive")
-        if isinstance(storcli_drive, dict) and isinstance(storcli_drive.get("storcli_physical_drive"), dict):
-            storcli_drive = storcli_drive["storcli_physical_drive"]
-        storcli_alert = isinstance(storcli_drive, dict) and (
-            self._storcli_bool(storcli_drive.get("smart_alert")) is True
-            or (isinstance(storcli_drive.get("predictive_errors"), int) and storcli_drive["predictive_errors"] > 0)
-        )
-        health_values = (
-            disk.health if disk else None,
-            zpool.health if zpool else None,
-            normalize_text(raw_slot_status.get("status")),
-            normalize_text(raw_slot_status.get("value")),
-        )
-        faulty = (
-            self._haystack_contains(without_denied_faults(status_haystack), "fault")
-            or storcli_alert
-            or raw_slot_status.get("ses_predicted_failure") is True
-            or self._health_is_bad(*health_values)
-        )
+        raw_status_text = normalize_text(raw_slot_status.get("status"))
+        slot_health = disk.health if disk and disk.health else zpool.health if zpool else (None if is_latched_noncritical_fault_sensed(raw_slot_status) and is_noncritical_text(raw_status_text) else raw_slot_status.get("status"))
+        health_raw = raw_slot_status if not (disk and disk.raw) else {**raw_slot_status, **({"disk_raw": disk.raw} if "disk_raw" not in raw_slot_status else {}), **({"vendor_raw": disk.raw["vendor_raw"]} if disk.raw.get("vendor_raw") and "vendor_raw" not in raw_slot_status else {})}
+        decided_state = decide_occupied_slot_state(slot_health, health_raw, platform=self.system.truenas.platform, extra_values=(zpool.health if zpool else None, raw_status_text, normalize_text(raw_slot_status.get("value"))), base_fault=self._haystack_contains(without_denied_faults(status_haystack), "fault"))
+        faulty = decided_state == SlotState.fault
         raw_present = raw_slot_status.get("present") if isinstance(raw_slot_status.get("present"), bool) else None
         bmc_present = raw_present is True and any(
             raw_slot_status.get(key) is not None
@@ -16051,7 +16042,7 @@ class InventoryService(
         elif quantastor_ses_empty or empty:
             non_identify_state = SlotState.empty
         elif disk or bmc_present:
-            non_identify_state = SlotState.healthy if health_is_good(*health_values) else SlotState.unknown
+            non_identify_state = decided_state
         elif mapping:
             non_identify_state = SlotState.unmapped
         else:
@@ -16277,6 +16268,8 @@ class InventoryService(
             )
             enriched_raw_status["transport_address"] = linux_scsi_summary.get("transport_address")
 
+        if disk and disk.raw.get("vendor_raw") and "vendor_raw" not in enriched_raw_status:
+            enriched_raw_status["vendor_raw"] = disk.raw["vendor_raw"]
         return SlotView(
             slot=slot,
             slot_label=slot_label,
@@ -16310,7 +16303,7 @@ class InventoryService(
             vdev_name=zpool.vdev_name if zpool else None,
             vdev_class=zpool.vdev_class if zpool else None,
             topology_label=zpool.topology_label if zpool else None,
-            health=disk.health if disk and disk.health else zpool.health if zpool else raw_slot_status.get("status"),
+            health=slot_health,
             multipath=multipath,
             temperature_c=disk.temperature_c if disk else None,
             last_smart_test_type=disk.last_smart_test_type if disk else None,

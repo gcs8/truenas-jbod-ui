@@ -6,10 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from app.models.domain import InventorySnapshot, SlotState, SlotView, SmartSummaryView, SourceStatus, slot_occupancy, utcnow
-from app.models.smart_health import smart_health_result
-from app.services.disk_health import disk_health
-from app.services.parsers import ParsedSSHData, canonicalize_ssh_command, normalize_text
+from app.models.domain import InventorySnapshot, SlotView, SmartSummaryView, SourceStatus, utcnow
+from app.services.parsers import ParsedSSHData, canonicalize_ssh_command
 
 if TYPE_CHECKING:
     from app.services.inventory_sources import InventorySourceBundle
@@ -270,11 +268,6 @@ class InventorySnapshotReadMixin:
             removed = cache_key in self._smart_cache or cache_key in self._smart_cache_until or removed
             self._smart_cache.pop(cache_key, None)
             self._smart_cache_until.pop(cache_key, None)
-            bay = (cache_key[2], cache_key[3])
-            if (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
-                self._smart_cache_live.pop(bay, None)
-        if removed:
-            self._smart_health_applied = None
         return removed
 
     def _evict_expired_smart_cache_entries(self) -> None:
@@ -297,7 +290,6 @@ class InventorySnapshotReadMixin:
             for cache_key, (_summary, expires_at) in tuple(negative.items()):
                 if expires_at <= now:
                     negative.pop(cache_key, None)
-            self._smart_health_applied = None
 
     def _store_smart_summary_cache(
         self,
@@ -318,53 +310,19 @@ class InventorySnapshotReadMixin:
         ):
             return False
         self._evict_expired_smart_cache_entries()
+        now = utcnow()
+        if expires_at is None:
+            if summary.read_at is None:
+                summary.read_at = now
+            if (facts := getattr(self, "_smart_health_facts", None)) is not None:
+                facts.record_attempt(slot_view, summary, read_at=summary.read_at)
         self._smart_cache[cache_key] = summary
         self._smart_cache_until[cache_key] = expires_at or (
-            utcnow() + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
+            now + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
         )
-        bay = (cache_key[2], cache_key[3])
-        result = smart_health_result(summary.smart_health_status) if expires_at is None and summary.available and not summary.unavailable_since and not summary.unavailable_reason else None
-        if result in {"healthy", "failed"}:
-            self._smart_cache_live[bay] = (cache_key, result, summary)
-        elif (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
-            self._smart_cache_live.pop(bay, None)
         self._smart_negative_cache.pop(cache_key, None)
-        self._smart_health_applied = None
         return True
 
-    def _slot_with_cached_smart_health(self, slot: SlotView) -> SlotView:
-        """Use a current live SMART reading of this disk when no other source reported health (#1960)."""
-        if (slot.non_identify_state or slot.state) != SlotState.unknown or slot_occupancy(slot) != "present":
-            return slot
-        live = self._smart_cache_live.get((normalize_text(slot.enclosure_id) or "__default__", slot.slot))
-        if live is None:
-            return slot
-        key, result, summary = live
-        disk_id = self._smart_disk_identity(slot)
-        if (
-            disk_id[0] in {"empty", "unknown"}
-            or disk_id != key[5]
-            or key in self._smart_negative_cache
-            or not self._smart_disk_is_current(key)
-            or self._smart_summary_identity_conflicts(slot, summary)
-        ):
-            return slot
-        if result == "failed":
-            return slot.model_copy(update={"state": SlotState.identify if slot.identify_active else SlotState.fault, "non_identify_state": SlotState.fault, "health": slot.health or "SMART failed"})
-        if result == "healthy" and slot.health is None and (not slot.raw_status or disk_health(slot, self.system.truenas.platform)["health_grade"] == "not_read"):
-            return slot.model_copy(update={"state": SlotState.identify if slot.identify_active else SlotState.healthy, "non_identify_state": SlotState.healthy, "health": "SMART passed"})
-        return slot
-
     def apply_cached_smart_health(self, snapshot: InventorySnapshot) -> InventorySnapshot:
-        if not getattr(self, "_smart_cache_live", None) or not snapshot.slots:
-            return snapshot
-        self._evict_expired_smart_cache_entries()
-        if not self._smart_cache_live:
-            return snapshot
-        applied = getattr(self, "_smart_health_applied", None)
-        if applied is not None and applied[0] is snapshot:
-            return applied[1]
-        updated = [self._slot_with_cached_smart_health(slot) for slot in snapshot.slots]
-        result = snapshot if all(new is old for new, old in zip(updated, snapshot.slots)) else snapshot.model_copy(update={"slots": updated})
-        self._smart_health_applied = (snapshot, result)
-        return result
+        facts = getattr(self, "_smart_health_facts", None)
+        return facts.apply_to_snapshot(snapshot, self.system.truenas.platform) if facts else snapshot
