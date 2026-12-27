@@ -103,6 +103,7 @@ from history_service.lost_history import (
     live_history,
     newest_own_copy,
 )
+from history_service import work_folders
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
@@ -292,6 +293,7 @@ class BackupScheduler:
         except BaseException:
             self.catalog.close()
             raise
+        self._clean_abandoned_backups()
         self._load_status()
         self.journal: ChangeJournal | None = None
         self.coalescer: ConfigBackupCoalescer | None = None
@@ -604,6 +606,24 @@ class BackupScheduler:
                     self._save_meta({**self._meta, record.artifact_id: cleared})
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
+
+    def _clean_abandoned_backups(self) -> None:
+        keep: dict[str, set[str]] = {}
+        for record in self._pending_publications():
+            if isinstance(name := (self._metadata_snapshot(record.artifact_id).get("publication") or {}).get("temporary_name"), str):
+                keep.setdefault(record.backup_class, set()).add(name)
+        for cls in BACKUP_CLASSES:
+            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep.get(cls, ()))
+        for target in self.policy.enabled_targets():
+            if target.settings.provider != "filesystem":
+                continue
+            try:
+                self._target_disks().require(target)
+                validate_filesystem_target_roots((target,), self.paths.local_dir)
+                for cls in BACKUP_CLASSES:
+                    work_folders.remove_abandoned_backups(Path(os.path.realpath(target.settings.root)) / cls, partials=True)
+            except Exception as exc:  # noqa: BLE001 - an unavailable target must not stop startup
+                logger.warning("Could not check unfinished backup files on %s (%s).", target.target_id, type(exc).__name__)
 
     def _load_status(self) -> None:
         if self.paths.status_file is None:

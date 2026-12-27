@@ -57,6 +57,7 @@ from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import paramiko
 
+from history_service import work_folders
 from history_service.backup_archive.errors import describe_error
 from history_service.backup_archive.settings import (
     ArchiveConfigError,
@@ -570,14 +571,23 @@ class LocalDirectoryTarget(_TargetBase):
         flags = (
             os.O_WRONLY
             | os.O_CREAT
-            | os.O_TRUNC
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_NOFOLLOW", 0)
         )
         with _open_local_source(local_path) as (source, _size):
-            descriptor = os.open(partial, flags, 0o600)
+            for _ in range(8):
+                descriptor = os.open(partial, flags, 0o600)
+                locked = work_folders.lock_open_file(partial, descriptor)
+                if locked is True:
+                    break
+                os.close(descriptor)
+                if locked is None:
+                    raise ArchiveTransportError("Another transfer is already writing this archive.")
+            else:
+                raise ArchiveTransportError("Could not lock the temporary archive file.")
             try:
-                with os.fdopen(descriptor, "wb") as target:
+                os.ftruncate(descriptor, 0)
+                with os.fdopen(os.dup(descriptor), "wb") as target:
                     size, sha = _copy_stream(source, target.write)
                     target.flush()
                     os.fsync(target.fileno())
@@ -587,11 +597,12 @@ class LocalDirectoryTarget(_TargetBase):
                 self.before_mutation()
                 os.replace(partial, final)
             except BaseException:
-                try:
-                    os.unlink(partial)
-                except FileNotFoundError:
-                    pass
+                with suppress(OSError):
+                    if work_folders._is_open_folder(partial, descriptor):
+                        os.unlink(partial)
                 raise
+            finally:
+                os.close(descriptor)
         stored = StoredObject(name=name, size=size, sha256=sha, verified=False)
         try:
             # Existence is not durability evidence: a previous job/target may

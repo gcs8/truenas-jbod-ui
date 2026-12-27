@@ -1778,6 +1778,149 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 self.assertEqual(len(combined.splitlines()), 1, combined)
                 self.assertIn("Configuration error: APP_LOG_LEVEL in .env must be one of", combined)
 
+    def test_killed_full_backup_leftovers_are_removed_at_next_start(self) -> None:
+        import signal
+        import time
+        from history_service import scheduled_backup as sb_mod
+        from history_service import scheduled_backup_main, work_folders
+        from history_service.backup_archive import transport as tr_mod
+        from history_service.backup_archive.policy import load_backup_policy
+        from history_service.backup_scheduler.main import build_scheduler
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        root = self.dest.parent
+        fs_target = root / "fs-target"
+        fs_target.mkdir()
+        targets_json = json.dumps([
+            {"target_id": "fs1", "label": "FS1", "provider": "filesystem", "root": str(fs_target), "enabled": True}
+        ])
+        with patch.dict(os.environ, BACKUP_TARGETS_JSON=targets_json):
+            # Seed one finished FULL in scheduler local + filesystem target and one in one-shot.
+            self._both_jobs(success=True)
+            local_full = root / "local" / "full"
+            remote_full = fs_target / "full"
+            finished = {
+                p: p.read_bytes()
+                for folder in (local_full, remote_full, self.dest)
+                for p in folder.iterdir()
+                if p.name.startswith("jbod-scheduled-backup-")
+            }
+            self.assertEqual(len(finished), 3)
+
+            def fork_until_marker(marker: Path, fn) -> tuple[int, Path | None]:
+                resume = marker.with_suffix(".go")
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        fn(marker, resume)
+                    finally:
+                        os._exit(0)
+                deadline = time.monotonic() + 30.0
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists(), f"child never reached {marker.name}")
+                return pid, resume
+
+            # 1) SIGKILL scheduler mid-.tmp write and mid-filesystem-.partial write, then restart.
+            for label, hook_target, pattern in (
+                ("local-tmp", (sb_mod.shutil, "copyfileobj"), "*.tmp"),
+                ("fs-partial", (tr_mod, "_copy_stream"), "*.partial"),
+            ):
+                marker = root / f"kill-{label}.sig"
+
+                def run_and_pause(sig: Path, _go: Path, target=hook_target) -> None:
+                    real = getattr(target[0], target[1])
+
+                    def pause(*args, **kwargs):
+                        if target[1] == "copyfileobj":
+                            args[1].write(args[0].read(4096))
+                            args[1].flush()
+                        else:
+                            args[1](args[0].read(4096))
+                        sig.write_text("ready")
+                        time.sleep(60)
+                        return real(*args, **kwargs)
+
+                    with patch.object(target[0], target[1], side_effect=pause):
+                        with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as sched:
+                            sched.run_now("full")
+
+                pid, _ = fork_until_marker(marker, run_and_pause)
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                folder = local_full if label == "local-tmp" else remote_full
+                leftovers = list(folder.glob(pattern))
+                self.assertEqual(len(leftovers), 1)
+                expected_bytes = leftovers[0].stat().st_size
+                with self.assertLogs(work_folders.logger, level="INFO") as logs:
+                    with closing(build_scheduler(load_backup_policy(self.config, os.environ))):
+                        pass
+                self.assertEqual(list(folder.glob(pattern)), [])
+                self.assertIn(f"Removed 1 unfinished backup file ({expected_bytes} bytes)", "\n".join(logs.output))
+
+            # 2) SIGKILL one-shot mid-.tmp write, then restart one-shot.
+            oneshot_sig = root / "kill-oneshot.sig"
+
+            def run_oneshot_pause(sig: Path, _go: Path) -> None:
+                def pause(fsrc, fdst, length=1024 * 1024):
+                    fdst.write(fsrc.read(2048))
+                    fdst.flush()
+                    sig.write_text("ready")
+                    time.sleep(60)
+
+                with patch.object(sb_mod.shutil, "copyfileobj", side_effect=pause):
+                    scheduled_backup_main.main()
+
+            pid, _ = fork_until_marker(oneshot_sig, run_oneshot_pause)
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            leftovers = list(self.dest.glob("*.tmp"))
+            self.assertEqual(len(leftovers), 1)
+            expected_bytes = leftovers[0].stat().st_size
+            with patch.object(scheduled_backup_main, "configure_service_logging"), self.assertLogs(work_folders.logger, level="INFO") as logs:
+                self.assertEqual(scheduled_backup_main.main(), 0)
+            self.assertEqual(list(self.dest.glob("*.tmp")), [])
+            self.assertIn(f"Removed 1 unfinished backup file ({expected_bytes} bytes)", "\n".join(logs.output))
+
+            # 3) Active writer holds its .tmp while an abandoned .tmp sits beside it: restart removes only the abandoned one.
+            conc_sig = root / "conc.sig"
+
+            def run_active_writer(sig: Path, go: Path) -> None:
+                real_copy = sb_mod.shutil.copyfileobj
+
+                def pause_then_finish(fsrc, fdst, length=1024 * 1024):
+                    fdst.write(fsrc.read(1024))
+                    fdst.flush()
+                    sig.write_text("ready")
+                    while not go.exists():
+                        time.sleep(0.01)
+                    real_copy(fsrc, fdst, length)
+
+                with patch.object(sb_mod.shutil, "copyfileobj", side_effect=pause_then_finish):
+                    with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as sched:
+                        sched.run_now("full")
+
+            pid, resume = fork_until_marker(conc_sig, run_active_writer)
+            try:
+                abandoned = local_full / f".jbod-scheduled-backup-20261226T000000Z-deadbeef.tar.zst.enc.{'9' * 32}.tmp"
+                abandoned.write_bytes(b"z" * 512)
+                self.assertEqual(len(list(local_full.glob("*.tmp"))), 2)
+                with self.assertLogs(work_folders.logger, level="INFO") as logs:
+                    with closing(build_scheduler(load_backup_policy(self.config, os.environ))):
+                        pass
+                self.assertFalse(abandoned.exists())
+                self.assertEqual(len(list(local_full.glob("*.tmp"))), 1)
+                self.assertIn("Removed 1 unfinished backup file (512 bytes)", "\n".join(logs.output))
+            finally:
+                assert resume is not None
+                resume.write_text("go")
+                _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertEqual(list(local_full.glob("*.tmp")), [])
+            for path, content in finished.items():
+                self.assertEqual(path.read_bytes(), content)
+
 
 if __name__ == "__main__":
     unittest.main()
