@@ -325,6 +325,39 @@ class SharedCopyTests(unittest.TestCase):
                         self.assertNotIn(f"in shelf {name}", drawn["slots"][0]["notes"])
                         self.assertEqual(drawn["slots"][0]["serial"], f"...{serial[-4:]}")
 
+    def test_the_profile_of_an_unknown_shelf_names_no_shelf_or_system(self) -> None:
+        shelf, label, system = f"ses0-{'50030480'}11223344", "Rack Two Shelf", "store-02.corp.example"
+        snapshot = build_snapshot()
+        snapshot.selected_system_id, snapshot.selected_system_label = "store-id-24", system
+        snapshot.enclosures = [EnclosureOption(id=shelf, label=label, profile_id=f"runtime-{shelf}", slot_count=1)]
+        snapshot.selected_enclosure_id, snapshot.selected_enclosure_label = shelf, label
+        profile = ProfileRegistry(Settings()).get("supermicro-cse-946-top-60")
+        assert profile is not None
+        snapshot.selected_profile = profile.model_copy(update={
+            "id": f"runtime-{shelf}", "label": label, "panel_title": label, "eyebrow": system, "summary": f"On {system} 192.0.2.55"})
+        for packaging in ("html", "zip"):
+            text = self.finish(snapshot, packaging)
+            self.assertEqual([name for name in (shelf, label, system, "192.0.2.55") if name.lower() in text.lower()], [])
+            drawn = json.JSONDecoder().raw_decode(text.split("    snapshot: ", 1)[1])[0]["selected_profile"]
+            self.assertEqual((drawn["face_style"], drawn["eyebrow"]), (profile.face_style, "host-02"))
+
+    def test_device_names_hide_short_serials_and_words_too(self) -> None:
+        wwn = f"{'5000c500'}deadbeef"
+        for serial in ("84920173", "2024051901", "S1A2B3C", "WD-ABCDEFGH", "ZFLQKMNP", "7654321", "54321"):
+            with self.subTest(serial):
+                snapshot = build_snapshot()
+                slot = snapshot.slots[0]
+                slot.serial, slot.device_name = serial, f"diskid/DISK-{serial}p2"
+                slot.smart_device_names = [f"/dev/disk/by-id/ata-SYN8000_{serial}", f"t10.ATA_____SYN8000________{serial}"]
+                slot.raw_status = {"serial_lunid": f"{serial}_{wwn}", "Inquiry Data": f"SYNTH SYN8000   E004{serial}"}
+                slot.search_text = f"diskid/disk-{serial.lower()}p2"
+                for packaging in ("html", "zip"):
+                    drawn = json.JSONDecoder().raw_decode(self.finish(snapshot, packaging).split("    snapshot: ", 1)[1])[0]["slots"][0]
+                    text = json.dumps(drawn).lower()
+                    self.assertEqual([value for value in (serial.lower(), wwn) if value in text], [])
+                    self.assertIn(serial[-4:].lower(), drawn["search_text"])
+                    self.assertIn("SYN8000", drawn["smart_device_names"][0])
+
     def test_health_state_model_and_sentences_stay(self) -> None:
         for serial in ("DEGRADED", "CRITICAL", "HEALTHY", "ONLINE", "SUPERMICRO", "FIRMWARE", "12345", "1234567", "SYN16000NM001G-2KK103"):
             with self.subTest(serial):

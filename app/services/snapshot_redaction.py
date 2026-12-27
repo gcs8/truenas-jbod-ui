@@ -10,7 +10,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app.models.domain import InventorySnapshot
-from app.services.identifier_search import IdentifierSearch
+import app.services.profile_registry as profile_registry
+from app.services.identifier_search import _PLACEHOLDERS, IdentifierSearch
 
 
 # Locate whole address candidates; ip_address validates them before masking.
@@ -50,9 +51,16 @@ FIELD_KINDS = (
 )
 # These decide how the page is drawn. A name in them is that of a layout, never of a system or disk.
 LAYOUT_FIELDS = {
-    "selected_profile", "profile_id", "template_id", "face_style", "face_variant", "latch_edge", "bay_size", "platform",
+    "template_id", "face_style", "face_variant", "latch_edge", "bay_size", "platform",
     "selected_system_platform",
 }
+# The profile of an unknown shelf is named after the shelf and shows its system, so only these IDs stay.
+BUILT_IN_PROFILES = {value for name, value in vars(profile_registry).items() if name.endswith("_PROFILE_ID")}
+# In a device name every known serial number counts, also a short one or a word.
+DEVICE_NAME = re.compile(
+    r"(?:diskid/disk-|(?:ata|scsi|nvme|usb)-|t10\.|mpath-|(?:multipath|mapper)/|\{\$?serial(?:_lunid)?\}\$?)[^\s,;()'\"|]+", re.IGNORECASE)
+DEVICE_NAME_FIELDS = {"serial_lunid", "Inquiry Data"}
+SHORTEST_SERIAL = 5
 SEARCHED_FIELDS = (
     "slot_label", "device_name", "serial", "model", "gptid", "logical_unit_id", "pool_name", "vdev_name", "vdev_class",
     "sas_address", "enclosure_name", "enclosure_label", "notes",
@@ -78,6 +86,7 @@ class SnapshotRedactor(IdentifierSearch):
         _precomputed_snapshot_dumps: _ModelDumpCache | None = None,
     ) -> None:
         super().__init__()
+        self._serials_by_start: dict[str, dict[int, set[str]]] | None = None
         self._precomputed_snapshot_dumps: _ModelDumpCache = _precomputed_snapshot_dumps or {}
         self._token_replacements: list[tuple[str, str]] = []
         self._token_pattern_cache: dict[tuple[str, bool, bool], re.Pattern[str]] = {}
@@ -170,7 +179,7 @@ class SnapshotRedactor(IdentifierSearch):
                     new_key = self._redact_string(key, ("system_id",)) if self._is_system_map(path) else self.sweep_text(key)
                 while new_key in redacted:  # Two identifiers with one mask: keep both entries.
                     new_key = f"{new_key}-2"
-                redacted[new_key] = item if key in LAYOUT_FIELDS else self.redact_object(item, _item_path(value, key, path))
+                redacted[new_key] = item if self._draws_the_page(key, item, path) else self.redact_object(item, _item_path(value, key, path))
             if redacted.get("search_text"):
                 redacted["search_text"] = self._search_text(redacted)
             return redacted
@@ -181,6 +190,37 @@ class SnapshotRedactor(IdentifierSearch):
                 return self._redact_details_json(value, path)
             return self._redact_string(value, path)
         return value
+
+    @staticmethod
+    def _draws_the_page(key: Any, item: Any, path: tuple[Any, ...]) -> bool:
+        return key in LAYOUT_FIELDS or (
+            isinstance(item, str) and item in BUILT_IN_PROFILES
+            and (key == "profile_id" or (key == "id" and path[-1:] == ("selected_profile",))))
+
+    def _sweep_device_names(self, text: str, field: Any) -> str:
+        if self._serials_by_start is None:
+            self._serials_by_start = {}
+            for plain, (_, _, kind) in self._known.items():
+                if kind == "serial" and len(plain) >= SHORTEST_SERIAL and plain not in _PLACEHOLDERS and plain not in self._models:
+                    self._serials_by_start.setdefault(plain[:SHORTEST_SERIAL], {}).setdefault(len(plain), set()).add(plain)
+
+        def sweep(match: re.Match[str]) -> str:
+            name, lowered, parts, end, position = match[0], match[0].lower(), [], 0, 0
+            while position <= len(name) - SHORTEST_SERIAL:
+                by_length = self._serials_by_start.get(lowered[position:position + SHORTEST_SERIAL], {})
+                found = [lowered[position:position + length] for length, serials in by_length.items()
+                         if lowered[position:position + length] in serials]
+                if found:
+                    plain = max(found, key=len)
+                    parts += name[end:position], self._alias(plain)
+                    end = position = position + len(plain)
+                else:
+                    position += 1
+            return "".join((*parts, name[end:]))
+
+        if not text.isascii():
+            return text
+        return re.sub(r"(?s).+", sweep, text) if field in DEVICE_NAME_FIELDS else DEVICE_NAME.sub(sweep, text)
 
     def _how_to_find(self, plain: str) -> bool | None:
         # A serial number of letters only may be a word, such as DEGRADED. Then only disk fields hide it.
@@ -245,7 +285,7 @@ class SnapshotRedactor(IdentifierSearch):
             if self._is_system_map(path):
                 yield from ((("system_id",), key) for key in value)
             for key, item in value.items():
-                if key in LAYOUT_FIELDS:
+                if self._draws_the_page(key, item, path):
                     continue
                 if key == "details_json" and isinstance(item, str):
                     try:
@@ -275,6 +315,9 @@ class SnapshotRedactor(IdentifierSearch):
             else:
                 self._learn_name(str(field), text)
                 self._learn_from_text(f"{{serial_lunid}}{text}" if field == "serial_lunid" else text)
+                if field == "serial_lunid" and "_" in text:  # Also with a short serial number.
+                    for kind, part in zip(("serial", "gptid"), text.rsplit("_", 1), strict=True):
+                        self._learn(kind, part.strip())
 
     @staticmethod
     def _is_system_map(path: tuple[Any, ...]) -> bool:
@@ -642,7 +685,7 @@ class SnapshotRedactor(IdentifierSearch):
             parts = zip(normalized.split("|"), ("serial", "", "gptid"), strict=True)
             return "|".join(self._redact_string(part, (kind,)) for part, kind in parts).lower()
 
-        redacted = self.sweep_text(value)
+        redacted = self.sweep_text(self._sweep_device_names(value, path[-1] if path else None))
         prefilter, token_rules, has_configured = self._get_compiled_token_plan()
         if prefilter is None or prefilter.search(redacted) is not None:
             redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
