@@ -73,7 +73,7 @@ All 34 non-closeout changes on `main` since `v0.24.8` (plus #2111, `no-changelog
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.8 to the wiki, the changelog and the release notes. Demo rebuilt from the final commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.9 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: b1a1846a5c372bee4165935cf442a031712be3a5; External wiki commit: e5a71260b81a30f2df64c6fe43712afcf79ea4be; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52025253332) succeeded on the tagged commit. The [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
 | GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52024398427) succeeded on the tagged commit. `v0.24.9`, `0.24.9` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:465db21a1b142fa3bebcaf8aac31b091859e6b5d27477a2bfef00d356107b4e3`. Its `linux/amd64` image has OCI revision `b1a1846a5c372bee4165935cf442a031712be3a5` and version `0.24.9`. | Pass | |
-| Deployment refresh/sniff tests | yes | The QA installation ran the published image first. Production was updated on December 26, 2026, at 7:25 PM ET with one restart of 29 s, after a verified and protected FULL. Bays and outside access matched the state before. The first two hourly History passes took 123 s and 143 s. v0.24.10 replaced it on December 27. | Pass | |
+| Deployment refresh/sniff tests | yes | The QA installation ran the published image first. Production was updated on December 26, 2026, at 7:25 PM ET with one restart of 29 s, after a verified and protected FULL. Bays and outside access matched the state before. The first two hourly History passes took 123 s and 143 s. v0.24.10 replaced it on December 27. See [Production update](#production-update). | Pass | |
 | Post-release reopen | yes | Development continued on `main` after `v0.24.9` and led to v0.24.10. The application version stayed `0.24.9` until its freeze. | Pass | |
 
 ## Version
@@ -106,3 +106,17 @@ The slow values swing between runs. In the first round, on `16626706`, the pass 
 - No migration rehearsal with a database larger than production ran. The schema is unchanged.
 - All temporary containers, networks, volumes, images and exports are gone. Containers, networks, volumes and folders on the QA host match the list from before the round.
 - The checklist's `gh pr list --limit 1000` no longer returns every merged pull request. A limit of 3,000 was used.
+
+## Production update
+
+December 26, 2026, 7:25 PM ET, from v0.24.8 to v0.24.9.
+
+Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
+
+| Item | Value |
+| --- | --- |
+| Deployment contract | Kubernetes, not Compose: one StatefulSet with one pod, containers `ui`, `history`, `admin` and `backup-scheduler`, image pinned by digest, changed through a reviewed GitOps pull request, sync without pruning |
+| Image in all four containers | `sha256:465db21a1b142fa3bebcaf8aac31b091859e6b5d27477a2bfef00d356107b4e3`, read back from the running pod, 0 restarts, all ready |
+| Digest before the update, for going back | `sha256:217b5b8368b230535b08a90620f135d7e49ae3c9afbc98939f59fea9ed799bc0` |
+| Backup receipt | Encrypted FULL in two places, 228,852,837 bytes, same SHA-256, both verified and protected |
+| Rollback | Not needed and not carried out. Way back: revert the GitOps change and recreate the pod |

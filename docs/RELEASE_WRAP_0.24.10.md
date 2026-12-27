@@ -121,3 +121,13 @@ On December 27, 2026, at 10:06 AM ET, from v0.24.9 to v0.24.10, with one restart
 - **History passes over all systems:** 98 s and 145 s, without an error. With v0.24.9: 123 s and 143 s.
 - **Log of the first 70 minutes:** no error, no restart, no refused SSH channel. There is no matching count for v0.24.9 in production, so this alone doesn't prove #2139; #2134 stays open for the comparison on the appliance.
 - **As before the update:** no StorCLI on the ESXi host, QuantaStor refuses one group query, some SSH commands fail on UNVR and UNVR Pro, and SMART health of the NVMe disks of the CORE system can't be read.
+
+Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
+
+| Item | Value |
+| --- | --- |
+| Deployment contract | Kubernetes, not Compose: one StatefulSet with one pod, containers `ui`, `history`, `admin` and `backup-scheduler`, image pinned by digest, changed through a reviewed GitOps pull request, sync without pruning |
+| Image in all four containers | `sha256:e3becfc7f1b87b8803a0264260a2ac70af06f01a260ada08dd96343a015845be`, read back from the running pod, 0 restarts, all ready |
+| Digest before the update, for going back | `sha256:465db21a1b142fa3bebcaf8aac31b091859e6b5d27477a2bfef00d356107b4e3` |
+| Backup receipt | Encrypted FULL in two places, 229,098,306 bytes, same SHA-256, both verified and protected |
+| Rollback | Not needed and not carried out. Way back: revert the GitOps change and recreate the pod |
