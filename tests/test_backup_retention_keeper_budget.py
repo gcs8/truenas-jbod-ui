@@ -1292,7 +1292,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
         lacks = "the newest full backup does not contain Mappings. Older copies that do are kept for that reason."
         stays = "2 older copies stay listed because newer ones are not known to contain everything they had."
         self.assertEqual(scheduler.library()["notices"], [f"Local: {lacks}", f"Office NAS: {lacks}", stays])
-        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
+        self.assertEqual(backup_archive_problems(self._paths.status_file, now=self.now), [])
         scheduler.close()
         local = self.make({"full": {"enabled": True, "local_keep": 1}})
         newest = self.night(local, "mapping_file")
@@ -1316,7 +1316,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
         for night in range(40):
             for kind in ("full", "config"):
                 old[kind] = old[kind][:2] + [*old[kind][2:], self.night(scheduler, "mapping_file", kind=kind)][-2:]
-                self.assertEqual(backup_archive_problems(self._paths.status_file), [], (night, kind))
+                self.assertEqual(backup_archive_problems(self._paths.status_file, now=self.now), [], (night, kind))
         for kind, names in old.items():
             self.survivors(scheduler, names, kind=kind)
         notices = scheduler.library()["notices"]
@@ -1366,7 +1366,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
                     if kind == "config":
                         self.night(scheduler, kind=kind)
                     with self.subTest(state=state, kind=kind):
-                        problems = " ".join(backup_archive_problems(self._paths.status_file))
+                        problems = " ".join(backup_archive_problems(self._paths.status_file, now=self.now))
                         (self.assertIn if state == "unreadable" else self.assertNotIn)(name, problems)
                         self.assertEqual(bool(problems), state == "unreadable")
         self.survivors(scheduler, [name, newest], locations=("nas",))
@@ -1394,11 +1394,11 @@ class CoverageSchedulerTests(SchedulerTestBase):
         # A day old: from now on it is a copy without a replacement.
         for _ in range(3):
             self.night(scheduler, kind="config")
-            self.assertIn(names[1], " ".join(backup_archive_problems(self._paths.status_file)))
+            self.assertIn(names[1], " ".join(backup_archive_problems(self._paths.status_file, now=self.now)))
         newest = self.night(scheduler)
         self.survivors(scheduler, [newest], locations=("nas",))
         self.night(scheduler, kind="config")
-        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
+        self.assertEqual(backup_archive_problems(self._paths.status_file, now=self.now), [])
         self.assertIsNone(scheduler.library()["grooming"]["detail"])
 
     def test_the_notice_gives_the_reason_only_when_it_is_the_reason(self):
@@ -1480,11 +1480,11 @@ class CoverageSchedulerTests(SchedulerTestBase):
             self.assertEqual(reads, [damaged.artifact_id])
             for _ in range(5):
                 self.night(scheduler, kind="config")
-                self.assertIn(name, " ".join(backup_archive_problems(self._paths.status_file)))
+                self.assertIn(name, " ".join(backup_archive_problems(self._paths.status_file, now=self.now)))
             self.assertEqual(reads, [damaged.artifact_id])
             newest = self.night(scheduler)
         self.survivors(scheduler, [newest], locations=("nas",))
-        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
+        self.assertEqual(backup_archive_problems(self._paths.status_file, now=self.now), [])
 
     def test_a_failure_in_one_class_is_not_reported_for_the_other(self):
         rule = {"enabled": True, "local_keep": 9, "remote_keep": 2}

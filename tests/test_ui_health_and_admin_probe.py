@@ -581,7 +581,15 @@ class HealthzTests(unittest.TestCase):
                     status, body = self.call_healthz(None)
                     self.assertEqual(status, 200)
                     self.assertEqual(body["status"], "degraded")
-                    self.assertEqual(body["problems"], ["Backup status unavailable"])
+                    expected = (
+                        "Scheduled full backup report"
+                        if "SCHEDULED_BACKUP_STATUS_FILE" in config
+                        else "Backup archive report"
+                    )
+                    self.assertEqual(len(body["problems"]), 1)
+                    self.assertIn(expected, body["problems"][0])
+                    self.assertIn("first backup may still be due", body["problems"][0])
+                    self.assertNotIn(temp, body["problems"][0])
 
     def test_default_archive_path_alone_does_not_enable_backups(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -613,7 +621,8 @@ class HealthzTests(unittest.TestCase):
                     path.chmod(0o600)
                     status, body = self.call_healthz(None)
                     self.assertEqual(status, 200)
-                    self.assertEqual(body["problems"], ["Backup status unavailable"])
+                    self.assertEqual(len(body["problems"]), 1)
+                    self.assertIn("Backup archive report", body["problems"][0])
 
     def test_missing_full_status_preserves_archive_failures(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -627,7 +636,9 @@ class HealthzTests(unittest.TestCase):
             with patch.dict(os.environ, config, clear=True):
                 status, body = self.call_healthz(None)
                 self.assertEqual(status, 200)
-                self.assertEqual(body["problems"], ["Backup status unavailable", "Full backup failed: no details recorded"])
+                self.assertEqual(len(body["problems"]), 2)
+                self.assertIn("Scheduled full backup report", body["problems"][0])
+                self.assertEqual(body["problems"][1], "Full backup failed: no details recorded")
 
     def test_empty_cache_is_waiting_not_a_problem(self) -> None:
         status, body = self.call_healthz(None)
@@ -1509,6 +1520,98 @@ class InventoryRefreshWarningTests(unittest.TestCase):
                 thread.join(timeout=5)
         self.assertEqual(len(calls), 1)
         self.assertEqual(results, [[CHOWN_SENTENCE], [CHOWN_SENTENCE]])
+
+
+class BackupHealthTruthTests(unittest.TestCase):
+    def test_schedule_lateness_exemptions_dst_and_legacy_status_files(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from history_service.backup_health import (
+            NO_USABLE_HISTORY_MESSAGE,
+            archive_status_valid,
+            evaluate_backup_health,
+            late_full_backup,
+            one_shot_age_notice,
+        )
+
+        # Daily 03:00 UTC: one missed run + 4h margin = 52h.
+        t0 = datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
+        daily = {"enabled": True, "schedule": "0 3 * * *", "tz": "UTC", "started_at": t0.isoformat(), "last_ok_at": t0.isoformat()}
+        self.assertFalse(late_full_backup(daily, t0 + timedelta(hours=51, minutes=59))[0])
+        is_late, since, had_ok = late_full_backup(daily, t0 + timedelta(hours=52, minutes=1))
+        self.assertEqual((is_late, since, had_ok), (True, t0, True))
+        # Hourly (2h + 10m) and weekly (14d + 6h) scale from the plan.
+        hourly = {**daily, "schedule": "0 * * * *"}
+        self.assertFalse(late_full_backup(hourly, t0 + timedelta(hours=2, minutes=9))[0])
+        self.assertTrue(late_full_backup(hourly, t0 + timedelta(hours=2, minutes=11))[0])
+        weekly = {**daily, "schedule": "0 3 * * 4"}  # 2026-12-10 is Thursday
+        self.assertFalse(late_full_backup(weekly, t0 + timedelta(days=14, hours=5, minutes=59))[0])
+        self.assertTrue(late_full_backup(weekly, t0 + timedelta(days=14, hours=6, minutes=1))[0])
+
+        # Never an alarm on: new install before first run, switched-off class, restore pause, asleep-then-caught-up.
+        new_install = {"enabled": True, "schedule": "0 3 * * *", "tz": "UTC", "started_at": t0.isoformat(), "last_ok_at": None}
+        self.assertFalse(late_full_backup(new_install, t0 + timedelta(hours=30))[0])
+        self.assertTrue(late_full_backup(new_install, t0 + timedelta(hours=53))[0])
+        self.assertEqual(
+            evaluate_backup_health(
+                archive={"schema_version": 1, "config_enabled": False, "full_schedule": {**daily, "enabled": False}, "classes": {"full": {"ok": False}}, "targets": {}},
+                scheduled=None, archive_expected=True, scheduled_expected=False, now=t0 + timedelta(days=10),
+            ),
+            [],
+        )
+        self.assertEqual(
+            evaluate_backup_health(
+                archive={"schema_version": 1, "full_schedule": daily, "no_usable_history": True, "classes": {}, "targets": {}},
+                scheduled=None, archive_expected=True, scheduled_expected=False, now=t0 + timedelta(days=10), restore_paused=True,
+            ),
+            [],
+        )
+        # Host asleep for one night (Dec 11 skipped) and catches up Dec 12 03:00.
+        self.assertFalse(late_full_backup(daily, datetime(2026, 12, 12, 2, 59, tzinfo=timezone.utc))[0])
+        caught_up = {**daily, "last_ok_at": datetime(2026, 12, 12, 3, 0, tzinfo=timezone.utc).isoformat()}
+        self.assertFalse(late_full_backup(caught_up, datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc))[0])
+
+        # DST spring-forward (2026-03-08, 02:30 skipped in America/New_York) and fall-back (2026-11-01, 25h day).
+        spring_sat = datetime(2026, 3, 7, 7, 30, tzinfo=timezone.utc)  # 02:30 EST
+        spring_plan = {"enabled": True, "schedule": "30 2 * * *", "tz": "America/New_York", "started_at": spring_sat.isoformat(), "last_ok_at": spring_sat.isoformat()}
+        self.assertFalse(late_full_backup(spring_plan, datetime(2026, 3, 9, 6, 30, tzinfo=timezone.utc))[0])
+        fall_sat = datetime(2026, 10, 31, 7, 0, tzinfo=timezone.utc)  # 03:00 EDT
+        fall_plan = {"enabled": True, "schedule": "0 3 * * *", "tz": "America/New_York", "started_at": fall_sat.isoformat(), "last_ok_at": fall_sat.isoformat()}
+        self.assertFalse(late_full_backup(fall_plan, datetime(2026, 11, 2, 11, 59, tzinfo=timezone.utc))[0])
+
+        # Upgrade from v0.24.8 / v0.24.9 status files (no full_schedule / config_enabled / no_usable_history): no false yellow.
+        for legacy in (
+            {"schema_version": 1, "updated_at": "2026-11-01T03:00:00+00:00", "classes": {"full": {"at": "2026-11-01T03:00:00+00:00", "ok": True}}, "targets": {}},
+            {"schema_version": 1, "updated_at": "2026-12-01T03:00:00+00:00", "classes": {}, "targets": {}, "grooming": {"at": "2026-12-01T03:00:00+00:00", "ok": True, "deleted": 0}},
+        ):
+            self.assertEqual(
+                evaluate_backup_health(archive=legacy, scheduled=None, archive_expected=True, scheduled_expected=False, now=t0 + timedelta(days=30)),
+                [],
+            )
+
+        # Strict validation (#2108): non-bool ok or non-dict grooming counts as unreadable.
+        self.assertFalse(archive_status_valid({"schema_version": 1, "classes": {"full": {}}, "targets": {}}))
+        self.assertFalse(archive_status_valid({"schema_version": 1, "classes": {}, "targets": {}, "grooming": "ok"}))
+        self.assertFalse(archive_status_valid({"schema_version": 1, "classes": {}, "targets": {}, "grooming": {"ok": "true"}}))
+
+        # One-shot age is neutral (never late), while recorded failure counts and clears on success (#1908).
+        one_shot = {"last_success_at": (t0 - timedelta(days=21)).isoformat(), "last_error_code": None}
+        self.assertEqual(evaluate_backup_health(archive=None, scheduled=one_shot, archive_expected=False, scheduled_expected=True, now=t0), [])
+        self.assertIn("21 days ago", one_shot_age_notice(one_shot, now=t0) or "")
+        failed = evaluate_backup_health(archive=None, scheduled={**one_shot, "last_error_code": "RuntimeError"}, archive_expected=False, scheduled_expected=True, now=t0)
+        self.assertEqual([(f.code, f.tone, f.message) for f in failed], [("scheduled_failed", "error", "Scheduled full backup failed: RuntimeError")])
+
+        # No usable backup with History said once, suppressed when lost_history already reports (#2075).
+        unusable = evaluate_backup_health(
+            archive={"schema_version": 1, "no_usable_history": True, "classes": {}, "targets": {}},
+            scheduled=None, archive_expected=True, scheduled_expected=False, now=t0,
+        )
+        self.assertEqual([f.message for f in unusable], [NO_USABLE_HISTORY_MESSAGE])
+        with_loss = evaluate_backup_health(
+            archive={"schema_version": 1, "no_usable_history": True, "lost_history": {"backup_at": None, "copy_at": None}, "classes": {}, "targets": {}},
+            scheduled=None, archive_expected=True, scheduled_expected=False, now=t0,
+        )
+        self.assertEqual([f.code for f in with_loss], ["lost_history"])
 
 
 if __name__ == "__main__":

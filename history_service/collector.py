@@ -811,7 +811,7 @@ class HistoryCollector:
                 )
             else:
                 try:
-                    latest_sidecar_backup_at = self._latest_backup_at()
+                    latest_sidecar_backup_at = self._latest_backup_at(run_started)
                     verified_full_at = self._verified_scheduler_full_backup_at(
                         run_started,
                         max_age=timedelta(
@@ -1817,7 +1817,7 @@ class HistoryCollector:
         """
 
         normalized_now = now.astimezone(timezone.utc)
-        latest_backup_at = None if backup_succeeded else self._latest_backup_at()
+        latest_backup_at = None if backup_succeeded else self._latest_backup_at(normalized_now)
         sidecar_backup_usable = latest_backup_at is not None and (
             timedelta(0) <= normalized_now - latest_backup_at <= self._usable_backup_max_age()
         )
@@ -1946,25 +1946,29 @@ class HistoryCollector:
             return True
         return interval_due(self.last_retention_attempt_at, self.settings.retention_interval_seconds, now)
 
-    def _latest_backup_at(self) -> datetime | None:
+    def _latest_backup_at(self, now: datetime | None = None) -> datetime | None:
+        cutoff = (now or utcnow()).astimezone(timezone.utc) + timedelta(minutes=5)
         if self.last_backup_at:
             try:
                 latest = datetime.fromisoformat(self.last_backup_at)
                 if latest.tzinfo is None:
                     latest = latest.replace(tzinfo=timezone.utc)
-                return latest.astimezone(timezone.utc)
+                latest = latest.astimezone(timezone.utc)
+                if latest <= cutoff:
+                    return latest
             except ValueError:
                 pass
-        latest = self.store.latest_backup_snapshot_at(self.settings.backup_dir)
+        latest = self.store.latest_backup_snapshot_at(self.settings.backup_dir, now=now)
         if not isinstance(latest, datetime):
             return None
-        return latest if latest.tzinfo else latest.replace(tzinfo=timezone.utc)
+        latest = latest if latest.tzinfo else latest.replace(tzinfo=timezone.utc)
+        return latest if latest <= cutoff else None
 
     def _backup_due(self, now: datetime, *, latest_backup_at: datetime | None = None) -> bool:
         interval_seconds = max(0, int(self.settings.backup_interval_seconds or 0))
         if interval_seconds <= 0:
             return True
-        latest = latest_backup_at or self._latest_backup_at()
+        latest = latest_backup_at or self._latest_backup_at(now)
         return interval_due(latest.isoformat() if latest else None, interval_seconds, now)
 
     @staticmethod

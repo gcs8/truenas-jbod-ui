@@ -2270,6 +2270,22 @@ test("a lost History is shown until someone decides, and starting over asks firs
   }
 });
 
+test("late backup warnings render in the warning tone beside red problems (#1968)", async () => {
+  const api = fakeApi({
+    "GET /api/admin/backups": () => ({
+      ...syntheticLibrary(),
+      warnings: ["Full backup is late: last successful full backup was 2026-12-10 03:00 UTC."],
+      problems: ["No usable backup with History: the last full backup known to contain History failed its last check."],
+    }),
+  });
+  const { elements, library } = mount({ api });
+  await library.load();
+  const warn = Array.from(elements.status.children).find((el) => /Full backup is late/.test(el.textContent));
+  const bad = Array.from(elements.status.children).find((el) => /No usable backup with History/.test(el.textContent));
+  assert.match(warn.className, /is-warning/);
+  assert.match(bad.className, /is-bad/);
+});
+
 test("the model script keeps the library's source rules", () => {
   const source = fs.readFileSync(MODEL_PATH, "utf8");
   const strings = (source.match(/text: "[^"]*"|`[A-Z][^`]*`/g) || []).join("\n").replace(/\$\{[^}]*\}/g, "");

@@ -1052,7 +1052,7 @@
     if (lifecycleState === "normal" || lifecycleState === "up") {
       return "is-normal";
     }
-    if (lifecycleState === "needs_restart") {
+    if (lifecycleState === "needs_restart" || lifecycleState === "degraded") {
       return "is-needs-restart";
     }
     if (lifecycleState === "down") {

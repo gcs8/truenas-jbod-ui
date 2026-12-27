@@ -624,7 +624,8 @@ class LostHistoryTests(unittest.TestCase):
                     self.archive.write_text(json.dumps(payload))
                 self.oneshot.unlink(missing_ok=True)
                 problems = backup_archive_problems(self.archive)
-                self.assertEqual(problems[0], "Backup status unavailable")
+                expected = "Backup archive report" if damaged else "Scheduled full backup report"
+                self.assertIn(expected, problems[0])
                 self.assertIn(GONE, problems[-1])
 
     def test_starting_over_keeps_the_failed_disks_of_the_new_history(self) -> None:

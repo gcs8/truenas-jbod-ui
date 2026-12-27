@@ -1779,5 +1779,136 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 self.assertIn("Configuration error: APP_LOG_LEVEL in .env must be one of", combined)
 
 
+class BackupTruthRuntimeTests(unittest.TestCase):
+    def test_scheduler_startup_report_clock_jump_unusable_history_and_admin_card(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+
+        from admin_service.services.runtime_health import _probe_scheduler
+        from app.services.backup_health import backup_archive_problems
+        from history_service.backup_archive.catalog import LOCAL_LOCATION, ArtifactRecord
+        from history_service.backup_archive.policy import policy_from_section
+        from history_service.backup_health import NO_USABLE_HISTORY_MESSAGE
+        from history_service.backup_scheduler.api import build_app
+        from history_service.backup_scheduler.service import BackupScheduler, SchedulerPaths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_dir = root / "status"
+            status_dir.mkdir(mode=0o750)
+            os.chmod(status_dir, 0o2750)
+            status_file = status_dir / "backup-archive.json"
+            clock = [datetime(2036, 1, 1, 3, 0, tzinfo=timezone.utc)]
+            policy = policy_from_section({"full": {"enabled": True, "schedule": "0 3 * * *"}}, source="test", environ={})
+            paths = SchedulerPaths(
+                local_dir=root / "local", state_dir=root / "state", journal_path=root / "j.jsonl",
+                status_file=status_file, passphrase_file=None, runner_status_dir=status_dir,
+            )
+            sched = BackupScheduler(
+                policy, SimpleNamespace(), paths,
+                app_gid=os.getegid(), config_groups=["config_file"], full_groups=["config_file", "history_db"],
+                snapshot_config=lambda: {}, clock=lambda: clock[0], local_tz=timezone.utc,
+            )
+            self.addCleanup(sched.close)
+            # Startup writes an initial valid report (#2108).
+            self.assertTrue(status_file.is_file())
+            # Backward clock jump recalculates next_full_at (#1968).
+            self.assertEqual(sched.next_full_at, datetime(2036, 1, 2, 3, 0, tzinfo=timezone.utc))
+            clock[0] = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+            sched.tick()
+            self.assertEqual(sched.next_full_at, datetime(2026, 12, 27, 3, 0, tzinfo=timezone.utc))
+
+            # Unusable History backup reported across /healthz, Backups page, and Admin card (#2075).
+            (paths.local_dir / "full").mkdir(parents=True, exist_ok=True)
+            name = "full/jbod-scheduled-backup-20261225T030000Z-11111111.tar.zst.enc"
+            (paths.local_dir / name).write_bytes(b"synthetic")
+            sched.catalog.add(ArtifactRecord(
+                artifact_id="a1", backup_class="full", location=LOCAL_LOCATION, name=name,
+                created_at=clock[0] - timedelta(days=1), size=9, sha256="a" * 64,
+                verified=True, contents=frozenset({"config_file", "history_db"}),
+            ))
+            sched._last_full_ok_at = clock[0] - timedelta(days=1)
+            sched._write_status()
+            with patch.dict(os.environ, {"BACKUP_ARCHIVE_STATUS_FILE": str(status_file)}, clear=True):
+                self.assertEqual(backup_archive_problems(status_file, now=clock[0]), [])
+            sched.catalog.mark_unverified("a1")
+            sched._write_status()
+            with patch.dict(os.environ, {"BACKUP_ARCHIVE_STATUS_FILE": str(status_file)}, clear=True):
+                self.assertEqual(backup_archive_problems(status_file, now=clock[0]), [NO_USABLE_HISTORY_MESSAGE])
+            self.assertEqual(sched.library()["problems"], [NO_USABLE_HISTORY_MESSAGE])
+            health_route = next(r for r in build_app(sched).routes if getattr(r, "path", None) == "/internal/healthz")
+            import asyncio
+            body = asyncio.run(health_route.endpoint())
+            self.assertEqual(body["status"], "degraded")
+            with patch("admin_service.services.runtime_health.BackupSchedulerClient.request", return_value=SimpleNamespace(status=200, payload=body)):
+                card = _probe_scheduler(999999999.0)
+            self.assertEqual((card["status"], card["label"]), ("degraded", "Degraded"))
+            self.assertIn("No usable backup with History", card["status_text"])
+            # Passing Verify clears it immediately.
+            sched.catalog.mark_verified("a1", size=9, sha256="a" * 64)
+            sched._write_status()
+            with patch.dict(os.environ, {"BACKUP_ARCHIVE_STATUS_FILE": str(status_file)}, clear=True):
+                self.assertEqual(backup_archive_problems(status_file, now=clock[0]), [])
+
+    def test_oneshot_failure_degrades_ui_healthz_and_fifo_does_not_block(self) -> None:
+        import time
+
+        from app.services.backup_health import backup_archive_problems
+        from history_service.backup_scheduler.service import read_archive_status
+        from history_service.scheduled_backup import read_scheduled_backup_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fifo = root / "status.fifo"
+            os.mkfifo(fifo)
+            started = time.monotonic()
+            self.assertIsNone(read_archive_status(fifo))
+            self.assertIsNone(read_scheduled_backup_status(fifo))
+            self.assertLess(time.monotonic() - started, 2.0)
+
+            sched_file = root / "scheduled.json"
+            payload = {
+                "schema_version": 1, "enabled": True, "included_groups": ["history_db"],
+                "success_count": 1, "failure_count": 1,
+                "last_attempt_at": "2026-12-26T03:00:00+00:00",
+                "last_success_at": "2026-12-25T03:00:00+00:00",
+                "last_failure_at": "2026-12-26T03:00:00+00:00",
+                "last_size_bytes": 4096, "last_sha256": "a" * 64,
+                "last_artifact_name": "jbod-scheduled-backup-20261225T030000Z-1234abcd.tar.zst.enc",
+                "last_absent_groups": [], "last_retention_removed": 0, "last_error_code": "RuntimeError",
+            }
+            sched_file.write_text(json.dumps(payload), encoding="utf-8")
+            sched_file.chmod(0o640)
+            with patch.dict(os.environ, {"SCHEDULED_BACKUP_STATUS_FILE": str(sched_file)}, clear=True):
+                self.assertEqual(backup_archive_problems(root / "absent.json"), ["Scheduled full backup failed: RuntimeError"])
+                payload["last_error_code"] = None
+                sched_file.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertEqual(backup_archive_problems(root / "absent.json"), [])
+
+    def test_history_daily_copy_ignores_future_dated_files_and_keeps_new_copy(self) -> None:
+        from history_service.collector import HistoryCollector
+        from history_service.config import HistorySettings
+        from history_service.store import HistoryStore
+
+        now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "backups"
+            bdir.mkdir()
+            store = HistoryStore(root / "history.db", initialize=True)
+            future = bdir / "history-20360101T030000Z.sqlite3"
+            future.write_bytes(b"placeholder")
+            ts = datetime(2036, 1, 1, 3, 0, tzinfo=timezone.utc).timestamp()
+            os.utime(future, (ts, ts))
+            self.assertIsNone(store.latest_backup_snapshot_at(bdir, now=now))
+            collector = HistoryCollector(
+                HistorySettings(sqlite_path=str(root / "history.db"), backup_dir=str(bdir), backup_interval_seconds=86400),
+                store,
+            )
+            self.assertTrue(collector._backup_due(now))
+            created = store.create_backup(bdir, snapshot_label=now.isoformat(), retention_count=1)
+            self.assertTrue(created.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
