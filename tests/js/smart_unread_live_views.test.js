@@ -98,8 +98,10 @@ const HELPERS = [
   "heatmapMissingText", "heatmapTooltipLines",
 ];
 const NAMES = [...new Set([...DETAIL_ROWS.map(([name]) => name), ...HELPERS])];
+const UI_SHARED = require("../../app/static/ui_shared_helpers");
 const sandbox = vm.createContext({
   ANNUALIZED_MIN_POWER_ON_HOURS: 720,
+  formatSmartHealthText: UI_SHARED.formatSmartHealthText,
   heatmapEntryOccupied: () => true,
   heatmapSlotState: (entry) => entry.slotState || "healthy",
   heatmapTemperatureAverage: () => null,
@@ -288,10 +290,13 @@ test("failed SMART marks the bay tile separately from its pool state, and unread
     formatSesHostValue: () => "n/a",
     formatSesStateValue: () => "n/a",
     escapeHtml: (value) => String(value ?? ""),
+    isSmartEntryFailed: UI_SHARED.isSmartEntryFailed,
+    isSlotHealthNotReported: UI_SHARED.isSlotHealthNotReported,
+    syncSlotFromSmart: UI_SHARED.syncSlotFromSmart,
   });
   vm.runInContext([
     "slotOccupancy", "stateLabel", "slotLocationLabel", "isPlaceholderHintLabel", "slotPrimaryLabel",
-    "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "smartEntryFailed", "promoteSlotFromSmart",
+    "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "promoteSlotFromSmart",
     "applySmartFaultToTile", "summarizeMappingHealth",
   ].map((name) => functionSource(name)).join("\n") + "\nthis.api = { slotPrimaryLabel, liveSlotSecondaryLabel, buildTooltipLines, promoteSlotFromSmart, applySmartFaultToTile, summarizeMappingHealth };", sandbox);
 

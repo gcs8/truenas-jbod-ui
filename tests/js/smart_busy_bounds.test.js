@@ -74,7 +74,7 @@ function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Inf
     getSmartCacheKey: (slot) => slot?.serial ?? null, getPreloadedSmartSummariesForEnclosureId: () => ({}), currentLiveEnclosureId: () => "enc",
     getStorageViewSmartCacheKey: (owner, slot) => `${owner.id}|${slot.slot_index}`, getSelectedStorageViewRuntime: () => (state.selectedStorageViewRuntimeId === view?.id ? view : null),
     getLiveBackedStorageViewSlot: () => null, getSelectedStorageViewRuntimeSlot: () => null, getSlotById: () => null, buildSelectionParams: () => new URLSearchParams(),
-    slotAccessibleName: nothing, buildStorageViewRuntimeTooltip: nothing, refreshGridTileAriaLabel: nothing, refreshHeatmapTileOverlays: nothing,
+    slotAccessibleName: nothing, buildStorageViewRuntimeTooltip: nothing, refreshGridTileAriaLabel: nothing, syncSmartFaultTiles: nothing, refreshHeatmapTileOverlays: nothing,
     updateSmartPrefetchViews: nothing, logSmartPrefetchFailure: nothing, completeUiPerfSmart: nothing, refreshHoveredTooltip: nothing, renderDetail: nothing,
     sendScopedRequest: (url, options) => answer(url, options.body ? JSON.parse(options.body).slots : [slotOf(url)]),
     fetchJson: (url) => answer(url, [slotOf(url)]),

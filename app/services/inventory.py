@@ -186,7 +186,7 @@ from app.services.sas_fabric import (
     storage_node_legacy_alias_ids,
 )
 from app.models.smart_health import smart_health_result
-from app.services.disk_health import disk_health, health_is_bad, health_is_good, without_denied_faults
+from app.services.disk_health import health_is_bad, health_is_good, without_denied_faults
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -1951,7 +1951,8 @@ class InventoryService(
         self._led_targets_retired_at_sequence = -1
         self._smart_cache: dict[SmartCacheKey, SmartSummaryView] = {}
         self._smart_cache_until: dict[SmartCacheKey, datetime] = {}
-        self._smart_cache_live: dict[SmartCacheKey, bool] = {}
+        self._smart_cache_live: dict[tuple[str, int], tuple[SmartCacheKey, str, SmartSummaryView]] = {}
+        self._smart_health_applied: tuple[InventorySnapshot, InventorySnapshot] | None = None
         self._smart_negative_cache: OrderedDict[
             SmartCacheKey,
             tuple[SmartSummaryView, datetime],
@@ -7118,13 +7119,17 @@ class InventoryService(
                     generation += 1
                     changed.add(scope)
                 self._smart_disk_identities[scope] = (identity, generation)
-        for cache in (self._smart_cache, self._smart_cache_until, self._smart_cache_live,
+        for cache in (self._smart_cache, self._smart_cache_until,
                       self._smart_negative_cache, self._smart_load_tasks, self._smart_refresh_tasks):
             for key in list(cache):
                 if key[:4] in changed:
                     # Detach, do not cancel retained owners. New occupants (even
                     # A -> B -> A) must not join a prior generation's request.
                     cache.pop(key, None)
+        if changed:
+            for scope in changed:
+                self._smart_cache_live.pop((scope[2], scope[3]), None)
+            self._smart_health_applied = None
 
     def _smart_disk_is_current(self, key: SmartCacheKey) -> bool:
         return self._smart_disk_identities.get(key[:4], (key[5], 0))[0] == key[5]
@@ -7173,7 +7178,11 @@ class InventoryService(
             removed = cache_key in self._smart_cache or cache_key in self._smart_cache_until or removed
             self._smart_cache.pop(cache_key, None)
             self._smart_cache_until.pop(cache_key, None)
-            self._smart_cache_live.pop(cache_key, None)
+            bay = (cache_key[2], cache_key[3])
+            if (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
+                self._smart_cache_live.pop(bay, None)
+        if removed:
+            self._smart_health_applied = None
         return removed
 
     def _evict_expired_smart_cache_entries(self) -> None:
@@ -7209,6 +7218,7 @@ class InventoryService(
             for cache_key, (_summary, expires_at) in tuple(negative.items()):
                 if expires_at <= now:
                     negative.pop(cache_key, None)
+            self._smart_health_applied = None
 
     def _store_smart_summary_cache(
         self,
@@ -7235,34 +7245,15 @@ class InventoryService(
         self._smart_cache_until[cache_key] = expires_at or (
             utcnow() + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
         )
-        if expires_at is None and not summary.unavailable_since and not summary.unavailable_reason:
-            self._smart_cache_live[cache_key] = True
-        else:
-            self._smart_cache_live.pop(cache_key, None)
+        bay = (cache_key[2], cache_key[3])
+        result = smart_health_result(summary.smart_health_status) if expires_at is None and summary.available and not summary.unavailable_since and not summary.unavailable_reason else None
+        if result in {"healthy", "failed"}:
+            self._smart_cache_live[bay] = (cache_key, result, summary)
+        elif (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
+            self._smart_cache_live.pop(bay, None)
         self._smart_negative_cache.pop(cache_key, None)
+        self._smart_health_applied = None
         return True
-
-    def _slot_with_cached_smart_health(self, slot: SlotView) -> SlotView:
-        """Use a current live SMART reading of this disk when no other source reported health (#1960)."""
-        if slot_occupancy(slot) != "present" or self._slot_identity_state(slot) != "known" or (slot.non_identify_state or slot.state) != SlotState.unknown:
-            return slot
-        key = self._smart_cache_key(slot)
-        summary = self._smart_cache.get(key) if key in self._smart_cache_live and key not in self._smart_negative_cache and self._smart_disk_is_current(key) else None
-        if summary is None or not summary.available or summary.unavailable_since or summary.unavailable_reason or self._smart_summary_identity_conflicts(slot, summary):
-            return slot
-        result = smart_health_result(summary.smart_health_status)
-        if result == "failed":
-            return slot.model_copy(update={"state": SlotState.identify if slot.identify_active else SlotState.fault, "non_identify_state": SlotState.fault, "health": slot.health or "SMART failed"})
-        if result == "healthy" and slot.health is None and disk_health(slot, self.system.truenas.platform)["health_grade"] == "not_read":
-            return slot.model_copy(update={"state": SlotState.identify if slot.identify_active else SlotState.healthy, "non_identify_state": SlotState.healthy, "health": "SMART passed"})
-        return slot
-
-    def apply_cached_smart_health(self, snapshot: InventorySnapshot) -> InventorySnapshot:
-        if not self._smart_cache_live or not snapshot.slots:
-            return snapshot
-        self._evict_expired_smart_cache_entries()
-        updated = [self._slot_with_cached_smart_health(slot) for slot in snapshot.slots]
-        return snapshot if all(new is old for new, old in zip(updated, snapshot.slots)) else snapshot.model_copy(update={"slots": updated})
 
     def _admit_smart_summary_to_saved_row(
         self,
@@ -7298,6 +7289,7 @@ class InventoryService(
             summary,
             utcnow() + timedelta(seconds=SMART_NEGATIVE_CACHE_TTL_SECONDS),
         )
+        self._smart_health_applied = None
         while len(self._smart_negative_cache) > SMART_NEGATIVE_CACHE_MAX_ENTRIES:
             self._smart_negative_cache.popitem(last=False)
         return True

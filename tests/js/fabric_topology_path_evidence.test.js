@@ -36,7 +36,7 @@ function page(fabric, snapshot = { slots: [] }, offline = false) {
   const element = () => ({ innerHTML: "", textContent: "", dataset: {}, className: "", title: "", closest: () => null });
   const sandbox = vm.createContext({
     URLSearchParams, setTimeout: () => 0, clearTimeout: () => {},
-    window: { location: { search: "" }, clearTimeout: () => {}, setTimeout: () => 0, SAS_FABRIC_BOOTSTRAP: { snapshot, fabric, offline } },
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), clearTimeout: () => {}, setTimeout: () => 0, SAS_FABRIC_BOOTSTRAP: { snapshot, fabric, offline } },
     document: { getElementById: (id) => elements.get(id) || elements.set(id, element()).get(id), querySelectorAll: () => [] },
   });
   for (const name of ["sas_fabric_transport.js", "sas_fabric_topology_layout.js", "sas_fabric_topology_ui.js", "sas_fabric_topology_evidence.js", "sas_fabric_topology.js"]) {

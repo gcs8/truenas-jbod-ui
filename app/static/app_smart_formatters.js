@@ -3,13 +3,15 @@
 // no requests. app.js takes its names from here, so base.html loads this
 // script first and the saved HTML copy inlines it before app.js.
 (function (root, factory) {
-  const api = factory();
+  const uiShared = typeof module === "object" && module.exports ? module.require("./ui_shared_helpers") : root.TnjUiShared;
+  const api = factory(uiShared);
   if (typeof module === "object" && module.exports) {
     module.exports = api;
   } else {
     root.AppSmartFormatters = api;
   }
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+})(typeof globalThis !== "undefined" ? globalThis : this, function (uiShared) {
+  const { formatSmartHealthText } = uiShared;
   const ANNUALIZED_MIN_POWER_ON_HOURS = 24 * 30;
 
   // A SMART field listed in the summary's unread_fields was reported in a form
@@ -428,14 +430,8 @@
   // The server turns every source's failure words into FAILED and keeps the
   // original words beside it. Words it does not know are no clear result.
   function formatSmartHealthStatusValue(smartEntry) {
-    const status = smartEntry?.data?.smart_health_status;
-    const words = smartEntry?.data?.smart_health_words;
-    if (status) {
-      if (!["FAILED", "PASSED", "PASS", "OK", "HEALTHY", "N/A"].includes(status.toUpperCase())) {
-        return `no clear result (${status})`;
-      }
-      return words && words !== "FAILED!" ? `${status} (${words})` : words || status;
-    }
+    const formatted = formatSmartHealthText(smartEntry?.data);
+    if (formatted) return formatted;
     if (smartFieldNotRead(smartEntry, "smart_health_status")) {
       return "not read";
     }

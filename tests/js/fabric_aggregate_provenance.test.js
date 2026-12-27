@@ -36,7 +36,7 @@ function load(data = fixture(2), instrument = false) {
     }
   }
   const elements = new Map();
-  const window = { location: { search: "" }, SAS_FABRIC_BOOTSTRAP: data };
+  const window = { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: data };
   const sandbox = vm.createContext({ Map: CountedMap, URLSearchParams, window, document: {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "" });

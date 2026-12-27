@@ -49,6 +49,7 @@ test("the module loads under CommonJS on its own and exports exactly the formatt
 
 test("in a browser realm the module sets one global and touches nothing else", () => {
   const sandbox = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/ui_shared_helpers.js"), "utf8"), sandbox);
   const before = Object.keys(sandbox).sort();
   vm.runInContext(fs.readFileSync(MODULE_PATH, "utf8"), sandbox);
   assert.deepEqual(Object.keys(sandbox).sort(), [...before, "AppSmartFormatters"].sort());

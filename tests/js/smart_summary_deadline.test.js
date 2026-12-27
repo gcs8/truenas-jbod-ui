@@ -42,6 +42,7 @@ function load(names, bindings = {}) {
     state: { snapshotMode: false, smartSummaries: {}, smartSummaryGeneration: 1, hoveredSlot: null, selectedSlot: null, heatmap: { enabled: false } },
     refreshHoveredTooltip: () => {},
     renderDetail: () => {},
+    syncSmartFaultTiles: () => {},
     refreshHeatmapTileOverlays: () => {},
     getSmartCacheKey: (slot) => `system|enc|${slot.slot}`,
     getSelectedLiveSlot: () => null, formatTimestamp: (v) => String(v), waitMs: async () => {}, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
@@ -56,7 +57,7 @@ function load(names, bindings = {}) {
 test("main page and Storage Fabric share one SMART summary deadline", () => {
   assert.ok(deadline(SHARED_SOURCE) > 0);
   assert.match(APP_SOURCE, /SMART_SUMMARY_REQUEST_TIMEOUT_MS\b[\s\S]*window\.TnjUiShared/);
-  assert.match(FABRIC_SOURCE, /const SMART_SUMMARY_REQUEST_TIMEOUT_MS = uiShared\.SMART_SUMMARY_REQUEST_TIMEOUT_MS \|\| 15000;/);
+  assert.match(FABRIC_SOURCE, /const SMART_SUMMARY_REQUEST_TIMEOUT_MS = uiShared\.SMART_SUMMARY_REQUEST_TIMEOUT_MS;/);
   assert.match(FABRIC_SOURCE, /signal: AbortSignal\.timeout\(SMART_SUMMARY_REQUEST_TIMEOUT_MS\)/);
   assert.doesNotMatch(FABRIC_SOURCE, /AbortSignal\.timeout\(\d/);
 });

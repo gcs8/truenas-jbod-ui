@@ -513,7 +513,7 @@ test("the Storage Fabric page registers Topology as a fifth mode and hands it th
   const elements = new Map();
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "?mode=topology" }, SAS_FABRIC_BOOTSTRAP: { snapshot: { slots: [] }, fabric }, SasFabricTopology: T },
+    window: { location: { search: "?mode=topology" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: { snapshot: { slots: [] }, fabric }, SasFabricTopology: T },
     document: {
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", dataset: {}, className: "", hidden: true, closest: () => null });

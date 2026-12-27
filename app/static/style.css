@@ -2426,10 +2426,15 @@ button.disk-path-card:hover,
 
 .disk-path-card.status-fail,
 .disk-path-card.status-failed,
+.disk-path-card.status-fault,
 .disk-path-card.status-degraded,
 .disk-path-card.status-missing,
 .disk-path-card.status-offline {
   border-left: 3px solid rgba(232, 92, 92, 0.9);
+}
+
+.disk-path-card.status-unknown {
+  border-left: 3px solid var(--unknown);
 }
 
 .disk-path-kind {
@@ -3131,10 +3136,15 @@ button.fabric-trace-crumb:hover {
 
 .fabric-selected-bay-hero.status-fail,
 .fabric-selected-bay-hero.status-failed,
+.fabric-selected-bay-hero.status-fault,
 .fabric-selected-bay-hero.status-degraded,
 .fabric-selected-bay-hero.status-missing,
 .fabric-selected-bay-hero.status-offline {
   border-left-color: rgba(232, 92, 92, 0.9);
+}
+
+.fabric-selected-bay-hero.status-unknown {
+  border-left-color: var(--unknown);
 }
 
 .fabric-selected-bay-hero strong {

@@ -42,7 +42,7 @@ this.helpers = { sasFabricCountPhrase, sasFabricCountSummary, sasFabricNoControl
 function loadFabricReader() {
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "" }, SAS_FABRIC_BOOTSTRAP: {} },
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: {} },
     document: {
       getElementById: () => ({ innerHTML: "", textContent: "", dataset: {}, className: "", closest: () => null }),
       querySelectorAll: () => [],

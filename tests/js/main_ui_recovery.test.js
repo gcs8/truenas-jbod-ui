@@ -360,8 +360,10 @@ test("search reports how many bays match, offers a clear control, and selects a 
 });
 
 test("bay tiles get a short accessible name and point at the tooltip for the rest", () => {
-  const { slotAccessibleName, slotNameLead } = loadFunctions(["slotAccessibleName", "slotNameLead", "stateLabel", "formatSlotHealth"], {
+  const { isSlotHealthNotReported } = require("../../app/static/ui_shared_helpers");
+  const { slotAccessibleName, slotNameLead } = loadFunctions(["slotOccupancy", "slotAccessibleName", "slotNameLead", "stateLabel", "formatSlotHealth"], {
     currentPlatform: () => "core",
+    isSlotHealthNotReported,
   });
   // #1110: the name is the tile's own text (number, device, pool, heat value)
   // followed by what the tile does not show; these are the trailing facts.

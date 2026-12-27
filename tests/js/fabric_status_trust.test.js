@@ -186,7 +186,7 @@ function loadDiskRenderers({ metrics = {}, slot = null, label = "Disk 1" } = {})
   const elements = new Map();
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "" }, SAS_FABRIC_BOOTSTRAP: {
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: {
       snapshot: { slots: slot ? [{ slot: 0, ...slot }] : [] }, fabric,
     } },
     document: {

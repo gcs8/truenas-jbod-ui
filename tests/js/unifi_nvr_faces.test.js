@@ -494,9 +494,11 @@ test("a saved chassis view prints its strips from its own bay labels, not the li
     };
     const withClassList = (tagName) => {
       const element = fakeElement(tagName);
-      element.classList = { add() {}, contains: () => false };
+      element.classList = { add() {}, toggle() {}, contains: () => false };
+      element.querySelector = () => null;
       return element;
     };
+    const { isSmartEntryFailed } = require("../../app/static/ui_shared_helpers");
     const sandbox = vm.createContext({
       document: { createElement: withClassList },
       grid: withClassList("div"),
@@ -520,6 +522,8 @@ test("a saved chassis view prints its strips from its own bay labels, not the li
       storageViewRuntimeSecondaryLabel: () => "",
       storageViewRuntimeTertiaryLabel: () => "",
       stateLabel: () => "",
+      isSmartEntryFailed,
+      getStorageViewSmartSummaryEntry: () => null,
       applyHeatmapToTile() {},
       bayName() {},
       getSmartSummaryEntry: () => null,
@@ -527,7 +531,7 @@ test("a saved chassis view prints its strips from its own bay labels, not the li
       currentLayoutSlotCount: () => viewSlots.length,
       activeLayoutRows: () => layoutRows,
     });
-    const names = [...FUNCTIONS, "storageViewStripSlotLabel", "renderStorageViewGrid"];
+    const names = [...FUNCTIONS, "storageViewStripSlotLabel", "applySmartFaultToTile", "renderStorageViewGrid"];
     vm.runInContext(`${names.map(functionSource).join("\n")}\nthis.__render = renderStorageViewGrid;`, sandbox);
     const target = withClassList("div");
     sandbox.__render(view, target);

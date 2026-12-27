@@ -404,7 +404,7 @@ function loadPage(T, fabric, snapshot) {
   const elements = new Map();
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "?mode=topology" }, SAS_FABRIC_BOOTSTRAP: { snapshot, fabric }, SasFabricTopology: T },
+    window: { location: { search: "?mode=topology" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: { snapshot, fabric }, SasFabricTopology: T },
     document: {
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", dataset: {}, className: "", hidden: true, closest: () => null });
@@ -775,6 +775,7 @@ function loadFullPage(T, sharedDocument, fabric, snapshot, customize = () => {},
       scrollY: 0,
       innerHeight: 900,
       SAS_FABRIC_BOOTSTRAP: { snapshot, fabric },
+      TnjUiShared: require("../../app/static/ui_shared_helpers"),
       SasFabricTopology: T,
     },
     document: sharedDocument,

@@ -1,8 +1,8 @@
 (function () {
   const bootstrap = window.SAS_FABRIC_BOOTSTRAP || {};
-  const uiShared = window.TnjUiShared || {};
+  const uiShared = window.TnjUiShared;
   // Shared deadline for one SMART summary read (#1161, #1950).
-  const SMART_SUMMARY_REQUEST_TIMEOUT_MS = uiShared.SMART_SUMMARY_REQUEST_TIMEOUT_MS || 15000;
+  const SMART_SUMMARY_REQUEST_TIMEOUT_MS = uiShared.SMART_SUMMARY_REQUEST_TIMEOUT_MS;
   const modeIds = new Set(["lanes", "impact", "trace", "disk", "topology"]);
   // The Topology mode is drawn by sas_fabric_topology.js (#937); same copy on every platform.
   const topologyModeCopy = {
@@ -141,11 +141,11 @@
   }
 
   function normalizeFabricWritePolicy(raw) {
-    return uiShared.normalizeWritePolicy ? uiShared.normalizeWritePolicy(raw) : { enabled: raw?.enabled !== false, mode: "", reason: "", publicOrigin: "" };
+    return uiShared.normalizeWritePolicy(raw);
   }
 
   function syncFabricWritePolicyFromSnapshot(snapshot) {
-    const policy = uiShared.resolveSnapshotWritePolicy?.(snapshot, state.writeAuthorization);
+    const policy = uiShared.resolveSnapshotWritePolicy(snapshot, state.writeAuthorization);
     if (!policy) return false;
     state.writePolicy = policy;
     document.body?.classList?.toggle("read-only-display", policy.mode === "read_only");
@@ -1593,7 +1593,7 @@
     if (!summary && loading) return `<div class="fabric-identity-card"><span>${escapeHtml(entry?.retryNote || "Loading selected-disk SMART...")}</span></div>`;
     if (!summary) return '<div class="fabric-identity-card"><span class="fabric-empty-note">SMART detail has not loaded yet.</span></div>';
     if (summary.available === false) return `<div class="fabric-identity-card"><span class="fabric-empty-note">${escapeHtml(summary.message || "SMART detail is unavailable for this disk.")}${retryBtn}</span></div>`;
-    const keptText = typeof uiShared !== "undefined" && uiShared?.smartKeptReadingNote ? uiShared.smartKeptReadingNote(entry, formatTimestamp) : null;
+    const keptText = uiShared.smartKeptReadingNote(entry, formatTimestamp);
     const keptNote = keptText ? `<p class="fabric-empty-note">${escapeHtml(keptText)}${retryBtn}</p>` : "";
     // Each fact: its reading, "not read" when it was refused, else left out.
     const notRead = (field, text = "not read") => (smartFieldNotRead(summary, field) ? text : null);
@@ -1642,34 +1642,32 @@
     if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) return;
     const key = smartCacheKey(slotNumber);
     const previous = key ? state.smartSummaries[key] : null;
-    const needsRead = uiShared.smartSummaryEntryNeedsRead
-      ? uiShared.smartSummaryEntryNeedsRead(previous, 300000)
-      : (!previous || Date.now() - (previous.requestedAt || 0) >= 300000);
+    const needsRead = uiShared.smartSummaryEntryNeedsRead(previous, 300000);
     if (!key || state.smartRequests[key] || !needsRead) return;
-    const owner = uiShared.startSmartSummaryRead ? uiShared.startSmartSummaryRead(previous) : { loading: true, refreshing: false, data: null, requestedAt: Date.now() };
+    const owner = uiShared.startSmartSummaryRead(previous);
     state.smartSummaries[key] = owner;
     state.smartRequests[key] = owner;
     const stillCurrent = () => state.smartRequests[key] === owner && state.smartSummaries[key] === owner && smartCacheKey(slotNumber) === key;
     const readSmart = () => fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) });
     const wait = (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs));
-    const request = uiShared.retryBusyRead
-      ? uiShared.retryBusyRead(readSmart, {
-        isCurrent: stillCurrent,
-        onRetry: (attempt, delayMs) => {
-          owner.retryNote = uiShared.busyReadRetryMessage(attempt, delayMs);
-          if (!state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) render();
-        },
-        wait,
-      })
-      : readSmart();
+    const request = uiShared.retryBusyRead(readSmart, {
+      isCurrent: stillCurrent,
+      onRetry: (attempt, delayMs) => {
+        owner.retryNote = uiShared.busyReadRetryMessage(attempt, delayMs);
+        if (!state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) render();
+      },
+      wait,
+    });
     request
       .then((summary) => {
         if (!stillCurrent()) return;
         state.smartSummaries[key] = uiShared.settleSmartSummaryEntry(owner, summary, null, { timeoutMs: SMART_SUMMARY_REQUEST_TIMEOUT_MS });
+        uiShared.syncSlotFromSmart(slotByNumber(slotNumber), state.smartSummaries[key], slotOccupancy(slotByNumber(slotNumber)));
       })
       .catch((error) => {
         if (!stillCurrent()) return;
         state.smartSummaries[key] = uiShared.settleSmartSummaryEntry(owner, null, error, { timeoutMs: SMART_SUMMARY_REQUEST_TIMEOUT_MS });
+        uiShared.syncSlotFromSmart(slotByNumber(slotNumber), state.smartSummaries[key], slotOccupancy(slotByNumber(slotNumber)));
       })
       .finally(() => {
         const accepted = state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
@@ -3108,6 +3106,7 @@
     const slot = slotByNumber(slotNumber);
     const smartSummary = smartSummaryForSlot(slotNumber);
     const smartEntry = smartSummaryEntryForSlot(slotNumber);
+    uiShared.syncSlotFromSmart(slot, smartEntry, slotOccupancy(slot));
     const hostNode = nodes.get("host") || {
       id: "host",
       kind: "host",
@@ -3379,7 +3378,7 @@
           ["Transport", [slot?.transport_protocol, slot?.scsi_hctl, slot?.sg_device].filter(Boolean).join(" / ")],
           ["Attached SAS", slot?.attached_sas_address],
         ],
-        status: smartSummary?.smart_health_status === "FAILED" ? "FAILED" : (slot?.health || slot?.state || stateName),
+        status: uiShared.slotHealthDisplay(slot, smartEntry, slotOccupancy(slot), slot?.health || slot?.state || stateName).tone,
         traceId: trace.id,
       }),
     ];
@@ -3600,16 +3599,17 @@
     const pathLabel = displayLabel(pathNode) || pathStates[0]?.ses_device || pathStates[0]?.path_id || pathStates[0]?.path_type;
     const smartSummary = smartSummaryForSlot(slotNumber);
     const smartEntry = smartSummaryEntryForSlot(slotNumber);
-    const bayHeroState = smartSummary?.smart_health_status === "FAILED" ? "FAILED" : stateName;
+    uiShared.syncSlotFromSmart(slot, smartEntry, slotOccupancy(slot));
+    const bayHero = uiShared.slotHealthDisplay(slot, smartEntry, slotOccupancy(slot), stateName, stateName);
     return `
       <div class="fabric-selected-bay">
-        <section class="fabric-selected-bay-hero status-${classToken(bayHeroState)}">
+        <section class="fabric-selected-bay-hero status-${classToken(bayHero.tone)}">
           <div>
             <span class="fabric-stage-title">Selected ${escapeHtml(location.kind)}</span>
             <strong>${escapeHtml(bayLabel)}</strong>
             <small>${escapeHtml(modelLine || compactDevice || "No disk metadata")}</small>
           </div>
-          <span class="fabric-selected-bay-state">${escapeHtml(bayHeroState)}</span>
+          <span class="fabric-selected-bay-state">${escapeHtml(bayHero.label)}</span>
         </section>
 
         <div class="fabric-inspector-fact-grid">
@@ -4656,7 +4656,7 @@
         fetchJson(scopedUrl("/api/inventory", target)),
         fetchJson(scopedUrl("/api/sas-fabric", target)),
       ]);
-      const [snapshot, fabric] = force || !uiShared?.retryBusyRead
+      const [snapshot, fabric] = force
         ? await readBoth()
         : await uiShared.retryBusyRead(readBoth, {
           isCurrent: () => requestToken === state.refreshRequestToken,

@@ -32,7 +32,7 @@ const PHONE = 390;
 function loadRenderers(fabric) {
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "" }, SAS_FABRIC_BOOTSTRAP: { snapshot: { slots: [] }, fabric } },
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: { snapshot: { slots: [] }, fabric } },
     document: {
       getElementById: () => ({ innerHTML: "", textContent: "" }),
       querySelectorAll: () => [],

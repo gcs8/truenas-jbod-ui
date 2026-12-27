@@ -879,6 +879,7 @@ function storageViewSmartHarness(fetchJson, { clock = { now: 1_000_000 } } = {})
     refreshGridTileAriaLabel() {},
     slotAccessibleName: () => "",
     buildStorageViewRuntimeTooltip: () => "",
+    syncSmartFaultTiles() {},
     refreshHeatmapTileOverlays() {},
   });
   return { ...loaded, state, rendered, clock };

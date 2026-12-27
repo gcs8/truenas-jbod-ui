@@ -83,9 +83,16 @@ function fakeElement(tagName) {
       add(name) {
         classes.add(name);
       },
+      toggle(name, force) {
+        if (force === undefined ? !classes.has(name) : force) classes.add(name);
+        else classes.delete(name);
+      },
       contains(name) {
         return classes.has(name) || String(element.className).split(/\s+/).includes(name);
       },
+    },
+    querySelector() {
+      return null;
     },
     setAttribute(name, value) {
       attributes.set(name, String(value));
@@ -142,8 +149,10 @@ test("an NVMe carrier saved view is drawn by the dedicated board branch only", (
     renderChassisRows() {
       throw new Error("the generic tile callback must not run for an NVMe carrier");
     },
+    isSmartEntryFailed: require("../../app/static/ui_shared_helpers").isSmartEntryFailed,
+    getStorageViewSmartSummaryEntry: () => null,
   });
-  vm.runInContext(`${functionSource("renderStorageViewGrid")}\nthis.__render = renderStorageViewGrid;`, sandbox);
+  vm.runInContext(`${functionSource("applySmartFaultToTile")}\n${functionSource("renderStorageViewGrid")}\nthis.__render = renderStorageViewGrid;`, sandbox);
   const target = fakeElement("div");
   sandbox.__render(view, target);
 

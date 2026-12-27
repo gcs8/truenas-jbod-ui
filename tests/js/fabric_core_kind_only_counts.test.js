@@ -33,7 +33,7 @@ function renderPage(fabric, mode, slots) {
   const elements = new Map();
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "" }, SAS_FABRIC_BOOTSTRAP: { snapshot: { slots }, fabric } },
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: { snapshot: { slots }, fabric } },
     document: {
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", dataset: {}, className: "", closest: () => null });

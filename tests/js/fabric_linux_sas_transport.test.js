@@ -160,7 +160,7 @@ function transportRenderers(fabric, transportApi = transport()) {
   const source = fs.readFileSync(path.join(root, "app/static/sas_fabric_view.js"), "utf8");
   const elements = new Map();
   const context = vm.createContext({ URLSearchParams,
-    window: { location: { search: "" }, SasFabricTopology: topology(), SasFabricTransport: transportApi, SAS_FABRIC_BOOTSTRAP: { snapshot: { slots: [] }, fabric } },
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SasFabricTopology: topology(), SasFabricTransport: transportApi, SAS_FABRIC_BOOTSTRAP: { snapshot: { slots: [] }, fabric } },
     document: { getElementById(id) { if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "" }); return elements.get(id); }, querySelectorAll: () => [] },
   });
   const end = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));

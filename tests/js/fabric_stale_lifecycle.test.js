@@ -29,6 +29,7 @@ function lifecycle({ ageSeconds = 180 } = {}) {
   }
   const window = {
     location: { search: "" },
+    TnjUiShared: require("../../app/static/ui_shared_helpers"),
     SAS_FABRIC_BOOTSTRAP: {
       snapshot: { last_updated: new Date(NOW - ageSeconds * 1000).toISOString(), refresh_interval_seconds: 30 },
       fabric: { available: true, traces: [], snapshot_cache_state: "stale-hit", source_cache_state: "stale-hit" },

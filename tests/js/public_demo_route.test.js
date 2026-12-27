@@ -422,6 +422,7 @@ test("public demo loaded at ?mode=topology defers Topology init until #demo-stor
     scrollY: 0,
     scrollTo() {},
     requestAnimationFrame(cb) { cb(); },
+    TnjUiShared: require("../../app/static/ui_shared_helpers"),
     APP_BOOTSTRAP: {
       snapshot,
       preloadedSasFabric: fabric,

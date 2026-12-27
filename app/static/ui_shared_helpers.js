@@ -248,10 +248,54 @@
     return base ? `${base} (older reading ${when})` : `older reading ${when}`;
   }
 
-  function formatSmartHealthFact(summary, slot) {
+  function isSmartEntryFailed(smartEntry) {
+    return String(smartEntry?.data?.smart_health_status || "").trim().toUpperCase() === "FAILED";
+  }
+
+  function isSlotHealthNotReported(slot, occupancy) {
+    return Boolean(slot && !slot.health && occupancy === "present" && (slot.non_identify_state || slot.state) === "unknown");
+  }
+
+  function syncSlotFromSmart(slot, smartEntry, occupancy, isViewSlot = false) {
+    if (!slot || occupancy !== "present") return false;
+    const prevBase = slot.non_identify_state || slot.state;
+    const smartOwned = slot.health === "SMART passed" || slot.health === "SMART failed";
+    if (!smartOwned && (prevBase !== "unknown" || slot.health)) return false;
+    const data = smartEntry?.data;
+    if (!data) return false;
+    const raw = slot.raw_status;
+    const sesBad = Boolean(raw && (raw.ses_disabled || raw.ses_fault_requested || raw.ses_fault_sensed || raw.ses_predicted_failure));
+    let nextHealth = null, nextBase = "unknown";
+    if (isSmartEntryFailed(smartEntry)) {
+      nextHealth = "SMART failed";
+      nextBase = "fault";
+    } else if (!sesBad && data.available !== false && !data.unavailable_since && !data.unavailable_reason && !smartEntry.keptAfter && !smartEntry.transient
+      && ["PASSED", "PASS", "OK", "HEALTHY"].includes(String(data.smart_health_status || "").trim().toUpperCase())) {
+      nextHealth = "SMART passed";
+      nextBase = "healthy";
+    }
+    const nextState = slot.identify_active ? "identify" : (isViewSlot && nextBase === "healthy" ? "matched" : nextBase);
+    if ((slot.health ?? null) === nextHealth && prevBase === nextBase && slot.state === nextState) return false;
+    slot.health = nextHealth;
+    slot.non_identify_state = nextBase;
+    slot.state = nextState;
+    return true;
+  }
+
+  function slotHealthDisplay(slot, smartEntry, occupancy, fallbackLabel, fallbackTone = fallbackLabel) {
+    if (isSlotHealthNotReported(slot, occupancy)) return { label: "Health not reported", tone: "unknown" };
+    const base = slot?.non_identify_state || slot?.state;
+    if (slot?.health === "SMART passed" && (base === "healthy" || base === "matched")) return { label: "SMART passed", tone: "healthy" };
+    if (slot?.health === "SMART failed" && base === "fault") return { label: "SMART failed", tone: "failed" };
+    if (isSmartEntryFailed(smartEntry)) return { label: "FAILED", tone: "failed" };
+    return { label: fallbackLabel, tone: fallbackTone };
+  }
+
+  function formatSmartHealthFact(summary, slot, occupancy) {
     const unread = Array.isArray(summary?.unread_fields) ? summary.unread_fields : [];
     const health = formatSmartHealthText(summary)
-      || (unread.includes("smart_health_status") ? "SMART health not read" : slot?.health || slot?.state);
+      || (unread.includes("smart_health_status") ? "SMART health not read"
+        : isSlotHealthNotReported(slot, occupancy) ? "Health not reported" : slot?.health || slot?.state);
     const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
       : unread.includes("temperature_c") ? "temperature not read"
         : slot?.temperature_c ? `${slot.temperature_c} C` : null;
@@ -265,6 +309,7 @@
     waitMs, retryBusyRead, isSmartSummaryTimeout, smartSummaryFailureMessage,
     formatSmartHealthText, formatSmartHealthFact, formatSmartSummaryLine, smartSummaryEntryNeedsRead,
     startSmartSummaryRead, settleSmartSummaryEntry, smartKeptReadingNote,
+    isSmartEntryFailed, isSlotHealthNotReported, syncSlotFromSmart, slotHealthDisplay,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.TnjUiShared = api;

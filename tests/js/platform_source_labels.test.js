@@ -247,11 +247,13 @@ test("the Bays banner and the slot details row use the platform-aware label", ()
 });
 
 test("a mount every bay shares is replaced on the tile by a per-disk line", () => {
+  const { isSlotHealthNotReported } = require("../../app/static/ui_shared_helpers");
   const { sharedMountPoolName, liveSlotSecondaryLabel } = loadFunctions([
+    "slotOccupancy",
     "sharedMountPoolName",
     "liveSlotSecondaryLabel",
     "stateLabel",
-  ]);
+  ], { isSlotHealthNotReported });
   const disk = (slot, extra = {}) => ({
     slot,
     state: "healthy",

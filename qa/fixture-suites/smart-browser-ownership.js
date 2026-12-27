@@ -980,11 +980,11 @@ test("Fabric keeps a known FAILED SMART reading across refused, partial, and tim
     { available: false, message: "SMART refused by host." },
     { available: true, smart_health_status: null, temperature_c: 40, unread_fields: ["smart_health_status"] },
   ]) {
+    const nextIndex = http.pending.length;
     await page.evaluate(() => {
       Object.values(smartTest.state.smartSummaries).forEach((entry) => { entry.requestedAt = 1; });
       smartTest.render();
     });
-    const nextIndex = http.pending.length;
     await expect.poll(() => http.pending.length).toBe(nextIndex + 1);
     await http.pending[nextIndex].fulfill({ contentType: "application/json", body: JSON.stringify(body) });
     await expect(page.locator("#fabric-inspector-body")).toContainText("FAILED (Pre-Fail)");
@@ -994,11 +994,11 @@ test("Fabric keeps a known FAILED SMART reading across refused, partial, and tim
   }
 
   // A fresh healthy reading clears FAILED and drops the older-reading note.
+  const clearIndex = http.pending.length;
   await page.evaluate(() => {
     Object.values(smartTest.state.smartSummaries).forEach((entry) => { entry.requestedAt = 1; });
     smartTest.render();
   });
-  const clearIndex = http.pending.length;
   await expect.poll(() => http.pending.length).toBe(clearIndex + 1);
   await http.pending[clearIndex].fulfill({
     contentType: "application/json",

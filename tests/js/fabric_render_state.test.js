@@ -173,8 +173,7 @@ function makeElement(id, focusLog) {
   return element;
 }
 
-function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLink = null, controlled = false, writePolicy = null } = {}) {
-  const fabric = buildFabric();
+function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLink = null, controlled = false, writePolicy = null, fabric = buildFabric() } = {}) {
   const elements = new Map();
   const handlers = new Map();
   const focusLog = [];
@@ -239,7 +238,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       scrollY: 0,
       SAS_FABRIC_BOOTSTRAP: {
         ...(controlled ? { writePolicy: writePolicy || { enabled: true, mode: "network" } } : {}),
-        snapshot: { slots: fabric.snapshot.slots, systems: [{ id: "demo", label: "nas.example.test" }], enclosures: [{ id: "enc-1", label: "Demo JBOD" }], selected_system_id: "demo", selected_enclosure_id: "enc-1" },
+        snapshot: { systems: [{ id: "demo", label: "nas.example.test" }], enclosures: [{ id: "enc-1", label: "Demo JBOD" }], selected_system_id: "demo", selected_enclosure_id: "enc-1", ...fabric.snapshot },
         fabric,
       },
     },
@@ -1182,4 +1181,202 @@ test("refreshFabric retries busy 503 with Retry-After on cached reads, never on 
   await forced;
   assert.equal(page.requests.filter((r) => r.url.includes("/api/inventory")).length, forcedCountBefore + 1);
   assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+});
+
+test("two-NVMe Linux example shows the same words and colours on main page and Storage Fabric across all SMART transitions (#1950, #1960)", async () => {
+  const uiShared = require("../../app/static/ui_shared_helpers");
+  const formatters = require("../../app/static/app_smart_formatters");
+  const appSource = fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8");
+  const styleSource = fs.readFileSync(path.join(ROOT, "app/static/style.css"), "utf8");
+  const extractApp = (name) => {
+    const start = appSource.indexOf(`function ${name}(`);
+    assert.notEqual(start, -1, `missing ${name}`);
+    const bodyStart = appSource.indexOf("{", appSource.indexOf(")", start));
+    let depth = 0;
+    for (let i = bodyStart; i < appSource.length; i += 1) {
+      if (appSource[i] === "{") depth += 1;
+      else if (appSource[i] === "}") { depth -= 1; if (depth === 0) return appSource.slice(start, i + 1); }
+    }
+    throw new Error(`unterminated ${name}`);
+  };
+  const makeNvmeSlots = () => [0, 1].map((slot) => ({
+    slot, slot_label: `0${slot}`, present: true, presence_known: true,
+    state: "unknown", non_identify_state: "unknown", health: null,
+    device_name: `nvme${slot}n1`, serial: `SANITIZED-NVME-00${slot}`,
+    model: "Synthetic NVMe", smart_device_names: [`/dev/nvme${slot}n1`],
+  }));
+
+  // 1) Real main-page functions + tile + detail pill.
+  const mainSlots = makeNvmeSlots();
+  const tileClasses = new Set(["slot-tile", "state-unknown"]);
+  const tileChildren = [];
+  const mainTile = {
+    classList: {
+      toggle(name, force) { if (force) tileClasses.add(name); else tileClasses.delete(name); },
+      contains: (name) => tileClasses.has(name),
+    },
+    querySelector: (sel) => tileChildren.find((c) => sel === `.${c.className}`) || null,
+    appendChild: (node) => { tileChildren.push(node); return node; },
+  };
+  const mainBox = vm.createContext({
+    document: { createElement: (tag) => ({ tag, className: "", textContent: "", remove() { const idx = tileChildren.indexOf(this); if (idx >= 0) tileChildren.splice(idx, 1); } }) },
+    ...uiShared, ...formatters,
+    SMART_SUMMARY_REQUEST_TIMEOUT_MS: uiShared.SMART_SUMMARY_REQUEST_TIMEOUT_MS,
+    formatTimestamp: (v) => String(v),
+    currentPlatform: () => "linux", persistentIdLabel: () => "LUN",
+    appendHeatmapTooltipLines: (lines) => lines, formatSesHostValue: () => "n/a", formatSesStateValue: () => "n/a",
+  });
+  vm.runInContext(
+    ["slotOccupancy", "stateLabel", "slotLocationLabel", "isPlaceholderHintLabel", "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "promoteSlotFromSmart", "applySmartFaultToTile"]
+      .map(extractApp).join("\n")
+      + "\nthis.api = { slotOccupancy, stateLabel, liveSlotSecondaryLabel, buildTooltipLines, promoteSlotFromSmart, applySmartFaultToTile };",
+    mainBox,
+  );
+  const mainSnapshot = (slot, entry) => {
+    mainBox.api.promoteSlotFromSmart(slot, entry, false);
+    tileClasses.clear();
+    tileClasses.add("slot-tile");
+    tileClasses.add(`state-${slot.state}`);
+    mainBox.api.applySmartFaultToTile(mainTile, entry);
+    const pill = uiShared.slotHealthDisplay(slot, null, mainBox.api.slotOccupancy(slot), mainBox.api.stateLabel(slot), slot.state);
+    return {
+      colour: slot.state === "unknown" ? "blue" : slot.state === "healthy" ? "green" : slot.state === "fault" ? "red" : slot.state,
+      label: pill.label,
+      tileSecondary: mainBox.api.liveSlotSecondaryLabel(slot, null),
+      smartText: formatters.formatSmartHealthStatusValue(entry),
+      keptNote: entry?.keptAfter ? uiShared.smartKeptReadingNote(entry, (v) => String(v)) : null,
+      timedOut: Boolean(entry?.timedOut),
+      faultBadge: tileClasses.has("smart-failed"),
+    };
+  };
+
+  // 2) Real Storage Fabric page (full sas_fabric_view.js + ui_shared_helpers.js).
+  const fabricSlots = makeNvmeSlots();
+  const linuxFabric = {
+    available: true, platform: "linux", system_id: "linux-nvme", system_label: "linux.example.test",
+    selected_enclosure_id: "enc-nvme",
+    nodes: [
+      { id: "host", kind: "host", label: "linux.example.test", status: "online", metrics: {}, related_slots: [0, 1], raw: {} },
+      ...fabricSlots.map((s) => ({ id: `bay:${s.slot}`, kind: "bay", label: `Bay ${s.slot_label}`, status: "unknown", related_slots: [s.slot], metrics: { device_name: s.device_name }, raw: {} })),
+    ],
+    traces: fabricSlots.map((s) => ({
+      id: `bay:${s.slot}`, kind: "bay", label: `Bay ${s.slot_label}`, status: "unknown", slots: [s.slot],
+      node_ids: ["host", `bay:${s.slot}`], link_ids: [],
+      metrics: { device_name: s.device_name, serial: s.serial, model: s.model, path_states: [{ controller: "nvme", state: "unknown", device_name: s.device_name }] },
+      evidence: [],
+    })),
+    links: [], controllers: [], paths: [], expanders: [], enclosures: [], warnings: [], sources: {}, raw: {},
+    snapshot: {
+      selected_system_id: "linux-nvme", selected_enclosure_id: "enc-nvme", platform: "linux",
+      systems: [{ id: "linux-nvme", label: "linux.example.test" }],
+      enclosures: [{ id: "enc-nvme", label: "NVMe Host" }],
+      layout_rows: [[0, 1]], slots: fabricSlots,
+    },
+  };
+  const page = loadFabricPage({ controlled: true, fabric: linuxFabric });
+  page.state.mode = "disk";
+  page.state.selectedTraceId = "bay:0";
+  page.state.selectedDiskTraceId = "bay:0";
+  page.render();
+  const fabricView = () => {
+    const [diskHtml, inspectorHtml] = diskPanels(page);
+    const heroMatch = inspectorHtml.match(/fabric-selected-bay-hero status-([a-z0-9-]+)/);
+    const stateMatch = inspectorHtml.match(/fabric-selected-bay-state">([^<]+)</);
+    const cardMatch = diskHtml.match(/disk-path-card status-([a-z0-9-]+)[^>]*>[\s\S]*?<span class="disk-path-kind">Disk<\/span>/);
+    const heroTone = heroMatch?.[1];
+    const colour = heroTone === "unknown" ? "blue" : heroTone === "healthy" ? "green" : (heroTone === "failed" || heroTone === "fault") ? "red" : heroTone;
+    return { colour, heroTone, cardTone: cardMatch?.[1], label: stateMatch?.[1], diskHtml, inspectorHtml };
+  };
+
+  // Verify CSS maps blue/green/red consistently on both pages.
+  assert.match(styleSource, /\.slot-tile\.state-unknown::after[\s\S]*var\(--unknown\)/);
+  assert.match(styleSource, /\.fabric-selected-bay-hero\.status-unknown\s*\{[\s\S]*var\(--unknown\)/);
+  assert.match(styleSource, /\.disk-path-card\.status-unknown\s*\{[\s\S]*var\(--unknown\)/);
+
+  // Step 1: Before SMART — both pages blue, "Health not reported".
+  let mainEntry = null;
+  let m = mainSnapshot(mainSlots[0], mainEntry);
+  let f = fabricView();
+  assert.equal(m.colour, "blue");
+  assert.equal(f.colour, "blue");
+  assert.equal(m.label, "Health not reported");
+  assert.equal(f.label, "Health not reported");
+  assert.equal(m.tileSecondary, "Not reported");
+  assert.match(f.diskHtml, /<em>Health<\/em>Health not reported/);
+
+  const settleBoth = async (replyOrError, nowMs) => {
+    const owner = uiShared.startSmartSummaryRead(mainEntry);
+    mainEntry = replyOrError instanceof Error
+      ? uiShared.settleSmartSummaryEntry(owner, null, replyOrError, { now: nowMs })
+      : uiShared.settleSmartSummaryEntry(owner, replyOrError, null, { now: nowMs });
+    const req = page.requests.filter((r) => r.url.includes("/slots/0/smart")).at(-1);
+    assert.ok(req, "expected SMART request on Storage Fabric");
+    if (replyOrError instanceof Error) req.reject(replyOrError);
+    else req.resolve(replyOrError);
+    await drainFabricTasks();
+    return [mainSnapshot(mainSlots[0], mainEntry), fabricView()];
+  };
+  const triggerFabricReread = () => {
+    const [key] = Object.keys(page.state.smartSummaries);
+    page.state.smartSummaries[key].requestedAt = 1;
+    page.render();
+  };
+
+  // Step 2: After PASSED — both pages green, "SMART passed", SMART says "PASSED".
+  [m, f] = await settleBoth({ available: true, smart_health_status: "PASSED", temperature_c: 35 }, Date.parse("2026-11-11T12:00:00Z"));
+  assert.equal(m.colour, "green");
+  assert.equal(f.colour, "green");
+  assert.equal(m.label, "SMART passed");
+  assert.equal(f.label, "SMART passed");
+  assert.equal(m.smartText, "PASSED");
+  assert.equal(m.faultBadge, false);
+  assert.match(f.inspectorHtml, /<em>Health<\/em>PASSED/);
+  assert.match(f.diskHtml, /<em>Health<\/em>PASSED \/ 35 C/);
+
+  // Step 3: After timed-out re-read following PASSED — both pages revert to blue "Health not reported", keeping older PASSED + Retry SMART.
+  triggerFabricReread();
+  [m, f] = await settleBoth(new DOMException("signal timed out", "TimeoutError"), Date.parse("2026-11-11T12:06:00Z"));
+  assert.equal(m.colour, "blue");
+  assert.equal(f.colour, "blue");
+  assert.equal(m.label, "Health not reported");
+  assert.equal(f.label, "Health not reported");
+  assert.equal(m.smartText, "PASSED");
+  assert.equal(m.timedOut, true);
+  assert.match(m.keptNote || "", /SMART did not answer within 15 s; showing the reading from/);
+  assert.match(f.inspectorHtml, /<em>Health<\/em>PASSED/);
+  assert.match(f.inspectorHtml, /SMART did not answer within 15 s; showing the reading from/);
+  assert.match(f.inspectorHtml, /id="fabric-smart-retry-button"/);
+
+  // Step 4: After FAILED — both pages red, "SMART failed", SMART says "FAILED!", main tile shows SMART FAIL badge.
+  triggerFabricReread();
+  [m, f] = await settleBoth({ available: true, smart_health_status: "FAILED", smart_health_words: "FAILED!", temperature_c: 62 }, Date.parse("2026-11-11T12:12:00Z"));
+  assert.equal(m.colour, "red");
+  assert.equal(f.colour, "red");
+  assert.equal(m.label, "SMART failed");
+  assert.equal(f.label, "SMART failed");
+  assert.equal(m.smartText, "FAILED!");
+  assert.equal(m.faultBadge, true);
+  assert.equal(m.keptNote, null);
+  assert.match(f.inspectorHtml, /<em>Health<\/em>FAILED!/);
+  assert.doesNotMatch(f.inspectorHtml, /showing the reading from/i);
+
+  // Step 5: After timed-out re-read following FAILED — both pages stay red "SMART failed", keeping older FAILED! + Retry SMART.
+  triggerFabricReread();
+  [m, f] = await settleBoth(new DOMException("signal timed out", "TimeoutError"), Date.parse("2026-11-11T12:18:00Z"));
+  assert.equal(m.colour, "red");
+  assert.equal(f.colour, "red");
+  assert.equal(m.label, "SMART failed");
+  assert.equal(f.label, "SMART failed");
+  assert.equal(m.smartText, "FAILED!");
+  assert.equal(m.faultBadge, true);
+  assert.equal(m.timedOut, true);
+  assert.match(m.keptNote || "", /SMART did not answer within 15 s; showing the reading from/);
+  assert.match(f.inspectorHtml, /<em>Health<\/em>FAILED!/);
+  assert.match(f.inspectorHtml, /SMART did not answer within 15 s; showing the reading from/);
+  assert.match(f.inspectorHtml, /id="fabric-smart-retry-button"/);
+
+  // Untouched sibling NVMe bay stays blue "Health not reported".
+  const sibling = mainSnapshot(mainSlots[1], null);
+  assert.equal(sibling.colour, "blue");
+  assert.equal(sibling.label, "Health not reported");
 });

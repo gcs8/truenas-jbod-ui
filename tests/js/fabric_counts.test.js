@@ -43,7 +43,7 @@ function page(fabric, slots = []) {
   };
   const sandbox = vm.createContext({
     URLSearchParams,
-    window: { location: { search: "" }, SAS_FABRIC_BOOTSTRAP: { snapshot: { slots }, fabric } },
+    window: { location: { search: "" }, TnjUiShared: require("../../app/static/ui_shared_helpers"), SAS_FABRIC_BOOTSTRAP: { snapshot: { slots }, fabric } },
     document: { getElementById: element, querySelectorAll: () => [] },
   });
   const end = VIEW.indexOf("  elements.modeButtons.forEach((button) => {", VIEW.indexOf("  function render()"));
