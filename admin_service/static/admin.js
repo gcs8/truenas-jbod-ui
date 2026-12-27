@@ -1357,6 +1357,10 @@
       state.runtime = payload.runtime || state.runtime;
       state.runtimeBehaviorBaseline = state.runtimeBehavior.fields;
       state.runtimeBehaviorSaving = false;
+      // A saved removal is no draft any more. Edits made during the save still are.
+      elements.runtimeBehaviorFields?.querySelectorAll?.("[data-remove-address]:checked").forEach((box) => {
+        if (box.dataset.removeAddress in values) box.checked = false;
+      });
       renderRuntimeBehaviorSettings();
       renderRuntimeCards();
       const detail = payload.detail || "Timing saved.";

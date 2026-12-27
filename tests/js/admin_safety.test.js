@@ -211,6 +211,30 @@ test("an ignored address offers its removal, and only a ticked box sends the bla
   assert.doesNotMatch(html, /data-remove-address/);
 });
 
+test("saving a removal clears its box and lets the form refresh again", async () => {
+  const keys = ["admin.service_url", "admin.public_url"];
+  const inputs = keys.map((key) => ({dataset: {runtimeBehaviorKey: key}, type: "url", defaultValue: "", value: ""}));
+  let boxes = keys.map((key, index) => ({dataset: {removeAddress: key}, checked: index === 0})), html = "";
+  const holder = {
+    querySelectorAll: (selector) => selector.includes("remove-address") ? boxes.filter((box) => box.checked) : inputs,
+    querySelector: (selector) => boxes.find((box) => box.checked && (selector.startsWith("[data-remove-address]") || selector.includes(`"${box.dataset.removeAddress}"`))) || null,
+    set innerHTML(value) {html = value; boxes = keys.filter((key) => value.includes(`data-remove-address="${key}"`)).map((key) => ({dataset: {removeAddress: key}, checked: false}));},
+  };
+  const fields = keys.map((key) => ({key, label: key, type: "url", value: "", writable: true}));
+  const state = {runtimeBehavior: {fields}, runtimeBehaviorBaseline: fields, configurationWarnings: keys.map((key) => ({code: "admin_address", key}))};
+  const posts = [];
+  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state,
+    elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}},
+    fetchJson: async (_url, {body}) => {posts.push(JSON.parse(body).values); return {runtime_behavior: {fields: fields.map((field) => ({...field}))}};},
+    escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderConfigurationWarnings() {}, renderRuntimeCards() {}, setBanner() {},
+  });
+  await api.saveRuntimeBehaviorSettings();
+  assert.deepEqual(boxes.map((box) => [box.dataset.removeAddress, box.checked]), [["admin.public_url", false]]);
+  assert.match(html, /admin\.public_url/);
+  await api.saveRuntimeBehaviorSettings();
+  assert.deepEqual(posts, [{"admin.service_url": ""}, {}], "the removal is sent once");
+});
+
 async function timingSaveProbe(response) {
   const original = {fields: timingFields()};
   const runtime = {containers: ["keep"]};
