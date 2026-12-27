@@ -93,7 +93,7 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
-from history_service.backup_health import BackupFinding, evaluate_backup_health, parse_utc as _parse_status_utc
+from history_service.backup_health import KEY_LABELS, BackupFinding, evaluate_backup_health, parse_utc as _parse_status_utc
 from history_service.lost_history import (
     GONE,
     GOOD,
@@ -212,9 +212,11 @@ class RunRecord:
     ok: bool
     detail: str | None = None
     artifact_id: str | None = None
+    unreadable: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {"at": self.at, "ok": self.ok, "detail": self.detail, "artifact_id": self.artifact_id}
+        return {"at": self.at, "ok": self.ok, "detail": self.detail, "artifact_id": self.artifact_id,
+                **({"unreadable": list(self.unreadable)} if self.unreadable else {})}
 
 
 @dataclass
@@ -662,6 +664,15 @@ class BackupScheduler:
             verified_full = self._validated_verified_full_receipt(payload.get("verified_full"))
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
+        runs = self._status["targets"]
+        previous = {key for key, run in runs.items() if isinstance(run, dict) and run.get("duplicate_of")}
+        for key in previous:
+            del runs[key]
+        for target in self.policy.targets:
+            if target.duplicate_of:
+                detail = f"Choose another folder for {target.target_id} or disable it. It shares a folder with {target.duplicate_of}."
+                run = RunRecord(_iso(self._clock()) or "", False, detail)
+                runs[target.target_id] = {**run.as_dict(), "duplicate_of": target.duplicate_of}
         if self.policy.full.enabled:
             persisted = payload.get("full_schedule") if isinstance(payload, dict) else None
             same = isinstance(persisted, dict) and persisted.get("enabled") is True and persisted.get("schedule") == self.policy.full.schedule
@@ -677,6 +688,7 @@ class BackupScheduler:
             return
         if (
             payload is None
+            or previous or any(t.duplicate_of for t in self.policy.targets)
             or ("verified_full" in payload and "verified_full" not in self._status)
             or payload.get("full_schedule") != self._full_schedule_payload()
             or payload.get("config_enabled") != self.policy.config.enabled
@@ -732,8 +744,8 @@ class BackupScheduler:
                         **(self._status["targets"].get(target.target_id) or {}),
                         "label": target.label,
                     }
-                    for target in self.policy.enabled_targets()
-                    if self._status["targets"].get(target.target_id)
+                    for target in self.policy.targets
+                    if target.enabled and self._status["targets"].get(target.target_id)
                 },
             }
             if self._status.get("grooming"):
@@ -1056,11 +1068,12 @@ class BackupScheduler:
             raise
         ship_failures = self._ship(record)
         detail = None if not ship_failures else f"{len(ship_failures)} remote copy failure(s)"
+        skipped = tuple(g for g in KEY_LABELS if g in (runner.last_manifest or {}).get("unreadable", []))
         if backup_class == "full":
             self._last_full_ok_at = started
         self._record_class(
             backup_class,
-            RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id),
+            RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id, unreadable=skipped),
         )
         self._clean_up_after_backup(record, can_replace_history)
         if backup_class == "full":
@@ -1423,6 +1436,8 @@ class BackupScheduler:
         # Recheck immediately before every operation. This catches a symlink or
         # bind-visible alias introduced after startup, before copy or retention
         # receives a second catalog identity for local bytes.
+        if target.duplicate_of:
+            raise ConnectionError(f"Choose a different folder from {target.duplicate_of}.")
         peers = (target,)
         if target.settings.provider == "filesystem":
             validate_filesystem_target_roots((target,), self.paths.local_dir)
@@ -1566,12 +1581,15 @@ class BackupScheduler:
 
     def retention_rules(self) -> list[RetentionRule]:
         rules: list[RetentionRule] = []
+        shared = {t.duplicate_of for t in self.policy.targets if t.duplicate_of and t.target_id in self.catalog.locations()}
         for backup_class in BACKUP_CLASSES:
             class_policy = self.policy.class_policy(backup_class)
             rules.append(RetentionRule(backup_class, LOCAL_LOCATION, keep_count=class_policy.local_keep))
             if class_policy.remote_keep is None and class_policy.remote_max_age_days is None:
                 continue
             for target in self.policy.enabled_targets():
+                if target.target_id in shared:  # The other catalogue may still protect these same files.
+                    continue
                 rules.append(
                     RetentionRule(
                         backup_class,
@@ -1872,6 +1890,7 @@ class BackupScheduler:
             "sha256": record.sha256,
             "verified": record.verified,
             "restorable": state == "ok",
+            "key_groups": None if record.contents is None else sorted(record.contents & KEY_LABELS.keys()),
             "state": state,
             "preserved": record.preserved,
             "preserve_reason": record.preserve_reason or None,
@@ -1976,7 +1995,7 @@ class BackupScheduler:
         full = self.policy.full
         lost = self._lost_history()
         findings = self.health_findings()
-        warnings = [f.message for f in findings if f.code == "class_late"]
+        warnings = [f.message for f in findings if f.code in {"class_late", "keys_unreadable"}]
         problems = [f.message for f in findings if f.code == "no_usable_history"]
         return {
             "available": True,
@@ -1999,6 +2018,7 @@ class BackupScheduler:
                 },
                 "full": {
                     "enabled": full.enabled,
+                    "include_keys": full.include_keys,
                     "schedule": full.schedule,
                     "next_run_at": _iso(self.next_full_at),
                     "local_keep": full.local_keep,

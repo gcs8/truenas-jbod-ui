@@ -112,8 +112,8 @@
           <p class="eyebrow">Backup</p>
           <h2>Backup and restore</h2>
           <p class="panel-copy">
-            Everything this app knows (settings, profiles, mappings, history) in one file.
-            Encrypted backups that include history are <code>.tar.zst.enc</code> by default; choose 7-Zip for a file older app versions and 7-Zip can open.
+            Settings, profiles, mappings and History. Keep the passphrase and .env separately, off this server.
+            Encrypted backups that include history are <code>.tar.zst.enc</code> by default; choose 7-Zip to open the file outside the app. Older app versions cannot restore newer backups.
           </p>
         </div>
       </div>
@@ -124,7 +124,7 @@
           <ul id="backup-path-list" class="path-list"></ul>
           <p id="backup-path-summary" class="subtle action-note"></p>
           <p class="subtle action-note">
-            Choose what to include. Items with a lock contain passwords or keys and require an encrypted backup.
+            Clear all locked groups to turn off encryption. Plain backups never include SSH keys, TLS trust or known hosts.
           </p>
 
           <div class="form-grid compact-grid">
@@ -204,7 +204,7 @@
                 <input id="debug-export-passphrase" type="password" placeholder="Required when debug export encryption is enabled">
               </label>
               <p class="subtle action-note field-span">
-                Secret scrubbing excludes locked secret paths. Review the archive for sensitive data before sharing, even with scrubbing enabled.
+                Debug bundles never include SSH keys, TLS trust or known hosts. Review the archive for sensitive data before sharing, even with scrubbing enabled.
               </p>
             </div>
 

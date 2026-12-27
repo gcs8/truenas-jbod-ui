@@ -25,6 +25,8 @@ services:
 
   enclosure-admin:
     user: "0:${APP_GID:-10001}"
+    environment:
+      BACKUP_UID: ${BACKUP_UID:-1000}
     read_only: true
     tmpfs:
       - /tmp

@@ -116,6 +116,9 @@ class ArchiveTargetSettings:
             stripped = self.port.strip()
             if stripped.isascii() and stripped.isdigit():
                 object.__setattr__(self, "port", int(stripped))
+        if self.provider == "filesystem" and isinstance(self.root, str):
+            root = str(PurePosixPath(self.root.strip()))
+            object.__setattr__(self, "root", root + "/" if root.endswith(" ") else root)
         validate_settings(self)
 
     def __repr__(self) -> str:  # never render host credentials or paths in bulk logs

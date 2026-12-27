@@ -18,6 +18,7 @@ import os
 import uuid
 from pathlib import Path
 
+from .documents import open_document
 from .policy import ArchiveTarget
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,8 @@ class TargetDisks:
             # Opening the target reports a folder that can't be read.
             logger.warning("The disk of backup target %s could not be checked (%s).", target.target_id, type(exc).__name__)
             return
-        known = seen.get(target.target_id) == root
+        previous = seen.get(target.target_id)
+        known = isinstance(previous, str) and Path(previous.strip()) == Path(root)
         if own_disk and not known:
             self._save({**seen, target.target_id: root})
         elif known and not own_disk:
@@ -65,7 +67,7 @@ class TargetDisks:
 
     def _load(self) -> dict[str, str]:
         try:
-            with self._path.open("rb") as source:
+            with open_document(self._path) as source:
                 seen = json.loads(source.read(MAX_RECORD_BYTES))
         except FileNotFoundError:
             return {}

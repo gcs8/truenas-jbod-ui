@@ -23,11 +23,15 @@ Full Backup exports are encrypted by default. Select the state groups needed for
 - slot mappings and slot-detail cache JSON
 - the history SQLite database
 
-These secret-material paths can contain credentials or trust data and remain locked until you choose an encrypted export:
+Admin also selects these groups by default. Clear all three to turn off encryption.
+Plain exports, Settings backups and debug bundles never include them, even with scrubbing off:
 
 - `config/ssh`
 - imported TLS trust bundles
-- shared `known_hosts`
+- shared `known_hosts` and configured pin files under the config or data folder
+
+Keep the passphrase off the server. Anyone with it and an encrypted copy can
+read the private keys. Save `.env` and external secrets separately.
 
 Selecting a locked path forces encrypted output: `.tar.zst.enc` when the backup includes the history database and the file format is `tar.zst` (the default), otherwise `.7z`. The Admin service rejects an unencrypted export of unsanitized state unless `ADMIN_ALLOW_PLAINTEXT_BACKUP_EXPORT=true` is set. That override creates a sensitive plaintext archive. It does not make the archive safe to share.
 
@@ -125,7 +129,16 @@ second one refuses and asks you to wait. This needs file locks. On a share
 without them the second restore is not refused, and a running restore is
 reported as interrupted until it ends.
 
-**A file or target folder mounted on its own,** such as only `config.yaml`,
+**Keys and trust:** Restore uses the destination folder's owner and mode `0600`
+for files, or `0640` for app-owned keys, trust and pins when the separate backup
+user needs to read them through `APP_GID`. Populated SSH and TLS folders and
+existing host pins stay in place, even on separate mounts. Restore skips and
+reports read-only targets. A `0400` or `0444` settings file in a writable folder
+can still be replaced and keeps its mode. Supply missing credentials for the
+systems listed. For custom pins, set the matching `ssh.known_hosts_path` locally
+before restoring. An archive cannot choose an arbitrary destination.
+
+**A target that needs replacing but is mounted on its own,** such as only `config.yaml`,
 `config/ssh`, `config/tls`, `history.db` or `history/segments`, can't be
 replaced. Restore refuses it before pausing services, changing files or writing
 the interrupted-restore note, names the path, and leaves the inspection receipt
@@ -414,8 +427,8 @@ Use one or the other.
 
 | Class | Contains | When it runs |
 | --- | --- | --- |
-| `config` | Every backup group except the history database: `config.yaml`, runtime overrides, profiles, slot mappings, SAS fabric aliases and the slot-detail cache | A short while after configuration changes |
-| `full` | `config` plus the history database | On a cron schedule |
+| `config` | `config.yaml`, runtime overrides, profiles, bay mappings, SAS fabric aliases and the bay detail cache. No History, SSH keys, TLS trust or known hosts | A short while after configuration changes |
+| `full` | `config` plus History and, with `include_keys`, local SSH keys, TLS trust and known hosts | On a cron schedule |
 
 Both classes are encrypted with the same passphrase file as scheduled backups
 and are checked (decrypted and preflighted) before they are catalogued.
@@ -435,6 +448,19 @@ written, the UI logs a warning and the save goes ahead.
 
 #### Full backups on a schedule
 
+New policies in Admin include local keys and trust in encrypted Full backups,
+including remote copies. An existing policy without `backups.full.include_keys`
+keeps leaving them out. Use **Backups → Edit settings** to opt in or out, then
+restart the scheduler. For a hand-written policy set `include_keys` explicitly.
+Without the passphrase the job stops. It never falls back to a plain backup.
+Before going back to v0.24.10, remove `backups.full.include_keys` or restore the pre-upgrade `config.yaml` so the scheduler can start.
+
+The list shows which groups each copy holds. An unreadable key leaves its group
+out and raises a warning. Manual exports stop instead: check file access or
+clear the group. With the non-root overlay, check that `APP_GID` can read the
+files and traverse their folders. Do not make keys public. Separate secret
+mounts and external stores stay outside the backup.
+
 `schedule` is a five-field cron expression (`minute hour day-of-month month
 day-of-week`) or one of `@hourly`, `@daily`, `@midnight`, `@weekly` and
 `@monthly`. Ranges (`1-5`), lists (`1,15`) and steps (`*/15`) work, and Sunday
@@ -452,7 +478,7 @@ encrypted with the passphrase file and checked before they are catalogued.
 | `archive_format` | Packing | Restores on |
 | --- | --- | --- |
 | `tar.zst` (default) | tar + Zstandard level 3 (two threads), sealed in 1 MiB AES-256-GCM chunks (`.tar.zst.enc`) | This app version and later only |
-| `7z` | 7z, LZMA2, one thread, AES-256 | Every app version, and any 7-Zip |
+| `7z` | 7z, LZMA2, one thread, AES-256 | Same or newer app version, and any 7-Zip |
 
 > **Upgrade note.** New FULL backups use `tar.zst` by default. An older app
 > version cannot restore them, and plain 7-Zip cannot open them. Existing `.7z`
@@ -513,8 +539,9 @@ backups:
     remote_max_age_days: null
   full:
     enabled: true
+    include_keys: true
     schedule: "0 3 * * *"
-    archive_format: tar.zst  # default; 7z for older app versions, see "Full backup archive format"
+    archive_format: tar.zst  # default; see "Full backup archive format"
     local_keep: 14
     remote_keep: null
     remote_max_age_days: 90
@@ -906,7 +933,7 @@ Use `Debug Bundle` to capture selected local state for support inspection. It cr
 
 Choose the scrubbing controls before capture:
 
-- `Remove passwords and keys` removes recognized secret values and keeps locked secret paths disabled. Hosts, users and paths get aliases, including those of BMCs and backup targets. Each saved SSH command becomes a placeholder that names only the program, for example `REDACTED-COMMAND (zpool)`. Bundles made by v0.24.9 and earlier can still contain passwords typed into saved SSH commands.
+- `Remove passwords and keys` removes recognized secret values. Keys and trust files are always excluded. Hosts, users and paths get aliases, including those of BMCs and backup targets. Each saved SSH command becomes a placeholder that names only the program, for example `REDACTED-COMMAND (zpool)`. Bundles made by v0.24.9 and earlier can still contain passwords typed into saved SSH commands.
 - `Remove disk serial numbers` replaces serial numbers, WWN, LUN and GPT IDs, SAS addresses and multipath names with the same alias in every file, also inside notes; bundles made by v0.24.8 or earlier can still hold these values, and `debug/README.txt` lists what a search can't find, so look through every bundle before you share it.
 
 Scrubbing is bounded. Inspect the archive before sharing it. Do not include private keys, trust material, or unreviewed logs unless the recipient needs them and you intend to disclose them.

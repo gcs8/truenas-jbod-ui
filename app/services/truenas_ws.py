@@ -1105,6 +1105,7 @@ SMART_BATCH_PHASE_DEADLINE_MULTIPLIER = 2
 # `smart.test.results` alone can take several times one call's timeout on a
 # large shelf. LED and single-disk SMART calls keep the plain timeout.
 INVENTORY_DEADLINE_MULTIPLIER = 4
+CORE_NVD = re.compile(r"nvd[0-9]{1,10}")
 
 
 class TrueNASWebsocketClient:
@@ -1270,6 +1271,12 @@ class TrueNASWebsocketClient:
             raise TrueNASAPIError("TrueNAS returned unreadable disk sync queue context.")
         return [row for row in result[:32] if isinstance(row, dict)]
 
+    def _smartctl_params(self, disk: str, args: list[str]) -> list[Any]:
+        if self.config.platform == "core" and CORE_NVD.fullmatch(disk):
+            # CORE 13: resolve the namespace now, not with cached controller arguments.
+            return [disk, args, {"cache": False}]
+        return [disk, args]
+
     async def fetch_disk_smartctl(self, disk_name: str, args: list[str] | None = None) -> str:
         return await self._run_operation(self._fetch_disk_smartctl(disk_name, args))
 
@@ -1277,7 +1284,7 @@ class TrueNASWebsocketClient:
         command_args = args or ["-a", "-j"]
         async with self._session() as ws:
             try:
-                result = await self._call(ws, "disk.smartctl", [disk_name, command_args])
+                result = await self._call(ws, "disk.smartctl", self._smartctl_params(disk_name, command_args))
             except TrueNASAPIError as exc:
                 if self.config.platform == "scale" and is_method_unavailable(exc):
                     raise LocalServiceError(
@@ -1387,7 +1394,7 @@ class TrueNASWebsocketClient:
                     # timed-out calls keep their slots until they answer.
                     async with asyncio.timeout(remaining):
                         result = await dispatcher.call(
-                            "disk.smartctl", [disk, args],
+                            "disk.smartctl", self._smartctl_params(disk, args),
                             timeout=lambda: min(self.config.timeout_seconds, max(phase_deadline - loop.time(), 0.001)),
                         )
                 except TrueNASAPIError as exc:

@@ -92,7 +92,7 @@ class StagedHotRetirementTests(unittest.TestCase):
         target = _deployment(Path(self._directory.name) / "target", "prior")
         target.runtime.write_bytes(PRIOR_RUNTIME)
         target.tls.mkdir()
-        (target.tls / PRIOR_TLS[0]).write_bytes(b"synthetic prior trust\n")
+        (target.tls / PRIOR_TLS[0]).touch()
         return target
 
     def _staged_hot(self, target: _Deployment) -> list[Path]:

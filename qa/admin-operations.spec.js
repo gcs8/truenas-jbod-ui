@@ -51,7 +51,7 @@ test.describe("admin sidecar smoke", () => {
     await gotoAdmin(page);
 
     await expect(page.locator("#backup-path-summary")).toHaveText(/\d+ of \d+ selected\./);
-    await expect(page.locator("#debug-path-summary")).toContainText("disabled while secrets scrub is on");
+    await expect(page.locator("#debug-path-summary")).toHaveText(/\d+ of \d+ selected\./);
     await expect(page.locator("#debug-scrub-secrets-toggle")).toBeVisible();
     await expect(page.locator("#debug-scrub-identifiers-toggle")).toBeVisible();
     await expect(page.locator("#setup-create-demo-button")).toBeVisible();
@@ -67,6 +67,9 @@ test.describe("admin sidecar smoke", () => {
     expect(await lockedPills.count()).toBeGreaterThan(0);
 
     const lockedPill = lockedPills.first();
+    await expect(page.locator("#backup-path-list .path-pill.is-locked.is-selected")).toHaveCount(3);
+    await lockedPill.click();
+    await expect(lockedPill).not.toHaveClass(/is-selected/);
     const selectedBefore = await page.locator("#backup-path-list .path-pill.is-selected").count();
 
     await lockedPill.click();
@@ -96,30 +99,18 @@ test.describe("admin sidecar smoke", () => {
     await expect(page.locator("#backup-packaging")).toBeDisabled();
   });
 
-  test("split debug scrub controls gate locked debug paths", async ({ page }) => {
+  test("debug exports never offer keys, even without scrubbing", async ({ page }) => {
     await gotoAdmin(page);
 
     const secretsToggle = page.locator("#debug-scrub-secrets-toggle");
     const identifiersToggle = page.locator("#debug-scrub-identifiers-toggle");
-    const lockedPill = page.locator("#debug-path-list .path-pill.is-locked").first();
-
+    const locked = page.locator("#debug-path-list .path-pill.is-locked");
     await expect(secretsToggle).toBeChecked();
     await expect(identifiersToggle).toBeChecked();
-    await expect(lockedPill).toBeDisabled();
-    await expect(page.locator("#debug-path-summary")).toContainText("disabled while secrets scrub is on");
-
+    await expect(locked).toHaveCount(0);
     await secretsToggle.uncheck();
-
-    await expect(lockedPill).toBeEnabled();
-    await expect(page.locator("#debug-path-summary")).not.toContainText(
-      "disabled while secrets scrub is on"
-    );
-
-    await lockedPill.click();
-
-    await expect(lockedPill).toHaveClass(/is-selected/);
-    await expect(page.locator("#debug-encrypt-toggle")).toBeChecked();
-    await expect(page.locator("#debug-encrypt-toggle")).toBeDisabled();
+    await page.locator("#debug-encrypt-toggle").check();
+    await expect(locked).toHaveCount(0);
     await expect(page.locator("#debug-packaging")).toHaveValue("7z");
   });
 
@@ -498,7 +489,7 @@ test.describe("admin backups library", () => {
     const dialog = page.getByRole("dialog", { name: "Restore from this backup" });
     await expect(dialog.locator("#backup-restore-passphrase")).toBeFocused();
     await dialog.getByRole("button", { name: "Check backup" }).click();
-    await expect(dialog).toContainText("Restoring replaces all current settings, mappings and history with this backup. Continue?");
+    await expect(dialog).toContainText("Populated SSH and TLS folders are kept whole, not merged.");
     await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
     expect(await dialog.locator(".backup-dialog-actions button").allTextContents()).toEqual(["Restore", "Cancel"]);
     expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);

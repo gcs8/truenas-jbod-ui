@@ -212,10 +212,10 @@ RUNTIME = [("enclosure-ui", "Main UI", "The main page you normally use.", "truen
 # The backup and debug path pills with their real labels (the debug ones carry
 # a long description); paths shown as the container's /app layout.
 from history_service.config import HistorySettings
-from history_service.system_backup import default_backup_included_paths, default_debug_included_paths, describe_bundle_groups
+from history_service.system_backup import SENSITIVE_GROUP_KEYS, default_backup_included_paths, default_debug_included_paths, describe_bundle_groups
 path_groups = [{**group, "path": str(group["path"]).replace(str(builder.ROOT), "/app")} for group in describe_bundle_groups(Settings(), HistorySettings())]
 admin_state = {**crawl_fixture.ADMIN_BOOTSTRAP, "profiles": serialize_profiles(Settings()), "backup_defaults": {
-    "packaging": "tar.zst", "debug_packaging": "tar.zst", "included_paths": default_backup_included_paths(),
+    "packaging": "tar.zst", "debug_packaging": "tar.zst", "included_paths": [*default_backup_included_paths(), *sorted(SENSITIVE_GROUP_KEYS)],
     "debug_included_paths": default_debug_included_paths(), "debug_scrub_secrets": True, "debug_scrub_disk_identifiers": True,
     "path_groups": path_groups}, "runtime": {
     "available": True, "version_detail": "Running containers agree on 0.0.0-synthetic.", "containers": [
@@ -956,7 +956,7 @@ for (const viewport of [NARROW, ...DESKTOP]) {
   test(`admin Setup + Maintenance and the layout builder keep controls apart without page-wide sideways scroll at ${viewport.width} px (#1146)`, async ({ page }) => {
     const errors = await openAdmin(page, viewport);
     // The debug bundle's long path descriptions are what widened the page.
-    await expect(page.locator("#debug-path-list .path-pill")).toHaveCount(12);
+    await expect(page.locator("#debug-path-list .path-pill")).toHaveCount(9);
     await capture(page, `admin-operations-${viewport.width}`);
     expectCleanLayout(await layoutReport(page, "body"), "admin Setup + Maintenance");
     expect(await crawlerLayoutFindings(page), "admin Setup + Maintenance, crawler checks").toEqual([]);
