@@ -978,6 +978,38 @@ with _ImportActivationTransaction({'history': incoming}) as tx:
         )
         self.assertEqual(child.returncode, 43 if before else 44)
 
+    def damage_delete_mode_database(self) -> None:
+        with closing(sqlite3.connect(self.live)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='slot_state_current'").fetchone()
+            other, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='history_maintenance_state'").fetchone()
+            size, = db.execute("PRAGMA page_size").fetchone()
+        with self.live.open("r+b") as stream:
+            stream.seek((page - 1) * size)
+            stream.write(b"\x0d\x00\x00\x00\x05\x00\x0a" + b"\xff" * 120)
+            # Some SQLite scans skip the malformed cells. Make the other
+            # timestamp table unreadable too, so snapshotting always finds damage.
+            stream.seek((other - 1) * size)
+            stream.write(b"\xff")
+
+    def test_ordinary_snapshot_can_enable_wal_before_finding_damage(self) -> None:
+        self.damage_delete_mode_database()
+        with patch.object(shutil, "copyfile", side_effect=OSError(errno.ENOSPC, "copy full")):
+            kept, = self._restore()
+        self.assertEqual(Path(kept).read_bytes()[18:20], b"\x02\x02")
+
+    def test_ordinary_restore_allows_history_to_enable_wal_before_publication(self) -> None:
+        self.damage_delete_mode_database()
+        install = self.store.restore_validated_member
+
+        def enable_wal(*args, **kwargs):
+            HistoryStore(str(self.live), initialize=False)._connect().close()
+            return install(*args, **kwargs)
+
+        with patch.object(self.store, "restore_validated_member", enable_wal):
+            kept, = self._restore()
+        self.assertEqual(Path(kept).read_bytes()[18:20], b"\x02\x02")
+
     def test_healthy_swap_cannot_replay_old_wal(self) -> None:
         subprocess.run(
             [sys.executable, "-c", """

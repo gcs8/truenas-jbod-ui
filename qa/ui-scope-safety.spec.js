@@ -361,8 +361,11 @@ for (const phase of ["read", "preview"]) {
   await input.setInputFiles(file);
   await expect.poll(()=>Boolean(preview)).toBe(true);
   expect(await page.evaluate(()=>window.__importChanges)).toBe(2);
-  page.once("dialog",dialog=>dialog.dismiss());
   await preview.fulfill({contentType:"application/json",body:JSON.stringify({revision:"r",import_digest:"synthetic"})});
+  await expect(page.locator("#confirm-action-dialog")).toBeVisible();
+  await expect(page.locator("#confirm-action-cancel")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#confirm-action-dialog")).toBeHidden();
   await expect(input).toHaveValue("");
   await expect(page.locator('#mapping-form [name="notes"]')).toHaveValue("Synthetic newer draft");
   expect(requests).toHaveLength(phase==="read"?1:2);
@@ -966,8 +969,12 @@ async function refreshMappingFixture(page, snapshot, dirty = false) {
   await page.route("**/api/inventory?**", route => route.fulfill({
     contentType: "application/json", body: JSON.stringify(snapshot),
   }));
-  if (dirty) page.once("dialog", dialog => dialog.accept());
   await page.locator("#refresh-button").click();
+  if (dirty) {
+    await expect(page.locator("#confirm-action-dialog")).toBeVisible();
+    await expect(page.locator("#confirm-action-cancel")).toBeFocused();
+    await page.locator("#confirm-action-confirm").click();
+  }
   await expect(page.locator("#status-text")).toHaveText("Up to date.");
 }
 
@@ -1073,8 +1080,10 @@ test("mapping generation navigation fences pending refresh and discards old draf
   await h.field("notes").fill("Old shelf draft");
   const pending = [];
   await page.route("**/api/inventory?**", route => { pending.push(route); });
-  page.once("dialog", dialog => dialog.accept());
   await page.locator("#refresh-button").click();
+  await expect(page.locator("#confirm-action-dialog")).toBeVisible();
+  await expect(page.locator("#confirm-action-cancel")).toBeFocused();
+  await page.locator("#confirm-action-confirm").click();
   await expect.poll(() => pending.length).toBe(1);
   page.once("dialog", dialog => dialog.accept());
   await page.locator("#enclosure-select").selectOption("enclosure:enc-b");

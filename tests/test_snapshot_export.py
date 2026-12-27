@@ -3306,6 +3306,19 @@ class HistoryResponseContractTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(rendered.history_cache[cache_key], item)
                 self.assertEqual(sent.await_count, 4)
 
+    async def test_large_single_shelf_export_splits_history_and_keeps_every_bay(self) -> None:
+        snapshot = build_snapshot()
+        snapshot.slots = [snapshot.slots[0].model_copy(update={"slot": i}) for i in range(400)]
+        exporter = SnapshotExportService(Settings(), self.client, templates)
+        with (
+            patch.object(self.client, "get_status", return_value={"available": True}),
+            patch.object(self.client, "_send_json", side_effect=HistoryBackendUnavailableError("offline")) as sent,
+        ):
+            histories = await exporter._collect_slot_histories(snapshot, history_window_hours=24)
+        self.assertEqual(sent.await_count, 2)
+        self.assertEqual(len(histories), 400)
+        self.assertTrue(all(not history["available"] for history in histories.values()))
+
     async def test_transport_outage_survives_single_scope_adapter_without_fanout(self) -> None:
         with (
             patch.object(self.client, "_send_json", side_effect=HistoryBackendUnavailableError("synthetic secret")) as sent,

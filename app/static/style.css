@@ -703,7 +703,7 @@ textarea {
   transition: background 0.15s ease, transform 0.15s ease;
 }
 
-.button:hover {
+.button:hover:not(:disabled) {
   background: var(--button-hover);
   transform: translateY(-1px);
 }
@@ -6454,11 +6454,25 @@ button.fabric-trace-crumb:hover {
 }
 
 .button:disabled,
-.button.secondary:disabled,
-.button.danger:disabled {
+.button.secondary:disabled {
   opacity: 0.48;
   cursor: not-allowed;
   box-shadow: none;
+}
+
+.button.danger:disabled {
+  opacity: 1;
+  background: #1a212b;
+  border-color: var(--panel-border);
+  color: var(--muted);
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+#confirm-action-message {
+  white-space: pre-line;
+  margin: 0;
 }
 
 .detail-content {

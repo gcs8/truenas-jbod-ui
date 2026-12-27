@@ -1640,6 +1640,16 @@ class SnapshotExportService:
             )
         try:
             scope_history = await self.history_backend.get_scope_history(**scope_arguments)
+        except HistoryBudgetExceeded:
+            # A single large shelf needs the same batching as a system export.
+            if hasattr(self.history_backend, "get_scopes_history"):
+                try:
+                    return await self._collect_live_enclosure_histories(
+                        {enclosure_id or "": snapshot}, history_window_hours=history_window_hours,
+                    )
+                except HistoryBudgetExceeded:
+                    pass  # Even one bay did not fit.
+            return unavailable(HISTORY_BACKEND_FAILURE_DETAIL)
         except HistoryBackendError as exc:
             self._log_history_read_failure(exc)
             return unavailable(HISTORY_BACKEND_FAILURE_DETAIL)

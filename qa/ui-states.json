@@ -218,8 +218,9 @@
       "revert": [
         {"reload": true},
         {"selectBay": "same"}, {"waitFor": "#mapping-form:not(.hidden)"},
-        {"acceptNextDialog": true},
         {"click": "#clear-mapping-button"},
+        {"waitFor": "#confirm-action-dialog[open]"},
+        {"click": "#confirm-action-confirm"},
         {"waitResponse": {"method": "DELETE", "path": "/api/slots/*/mapping"}}
       ],
       "verify": [{"reload": true}, {"selectBay": "same"}, {"waitFor": "#mapping-form:not(.hidden)"}, {"expectValue": "[name=notes]", "equals": ""}],
@@ -281,7 +282,7 @@
       "requires": "#disk-inventory-sync-multipath-button",
       "reason": "Runs a disk sync on the appliance.",
       "steps": [{"click": "#disk-inventory-sync-multipath-button"}],
-      "covers": ["#disk-inventory-sync-multipath-button", "#disk-inventory-sync-full-button"]
+      "covers": ["#disk-inventory-sync-multipath-button", "#disk-inventory-sync-full-button", "#confirm-action-dialog", "#confirm-action-confirm", "#confirm-action-cancel"]
     },
     {
       "id": "main.mapping.restore", "page": "main", "safety": "forbidden",
@@ -616,6 +617,9 @@
     {"key": "#backup-unpaused-restore-dialog", "reason": "Only shown during restore confirmation when Admin has no Docker control; restore is forbidden during the crawl."},
     {"key": "#backup-unpaused-restore-confirm", "reason": "Only shown during restore confirmation when Admin has no Docker control; restore is forbidden during the crawl."},
     {"key": "#backup-unpaused-restore-cancel", "reason": "Only shown during restore confirmation when Admin has no Docker control; restore is forbidden during the crawl."},
+    {"key": "#confirm-action-dialog", "reason": "Only shown while confirming a risky main-UI action (remove name, remove/import assignment, disk sync, refresh discard)."},
+    {"key": "#confirm-action-confirm", "reason": "Only shown inside #confirm-action-dialog during a risky main-UI confirmation."},
+    {"key": "#confirm-action-cancel", "reason": "Only shown inside #confirm-action-dialog during a risky main-UI confirmation."},
     {"key": "#mapping-import-file", "reason": "Hidden file input; its visible button #import-mappings-button is rendered and audited."},
     {"key": "#setup-esxi-host-prep-file", "reason": "Hidden file input; its visible pick button #setup-esxi-host-prep-pick-button is rendered (admin.system-form.esxi)."},
     {"key": "#setup-tls-ca-file", "reason": "Hidden file input; its visible pick button #setup-tls-ca-pick-button is rendered and audited."},

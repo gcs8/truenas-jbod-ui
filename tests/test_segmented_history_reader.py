@@ -3289,6 +3289,22 @@ class HotSummaryCountCacheTests(unittest.TestCase):
                     self._full_summaries(path, normalized),
                 )
 
+    def test_restored_fractional_ids_use_full_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            counts = self._create(path)._hot_summary_counts
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("DROP TABLE slot_events")
+                db.execute("CREATE TABLE slot_events(id REAL PRIMARY KEY, system_id TEXT, system_label TEXT)")
+                for action in ("insert", "delete"):
+                    db.execute(f"CREATE TRIGGER count_slot_events_{action} AFTER {action} ON slot_events "
+                               "BEGIN SELECT 1; END")
+                db.execute("INSERT INTO slot_events VALUES (0.5, 'system-a', 'Shelf')")
+                db.execute("UPDATE history_table_counts SET row_count=1 WHERE table_name='slot_events'")
+                db.set_progress_handler(lambda: 1, 10000)  # Bound a repeated seek, too.
+                result = counts.table_counts(db, path, opened_identity=counts.file_identity(path))
+                self.assertEqual(result["slot_events"], {"system-a": (1, "Shelf")})
+
     def test_cached_counts_equal_full_counts_through_every_kind_of_change(self) -> None:
         from history_service.hot_summary_counts import HotSystemSummaryCounts
 

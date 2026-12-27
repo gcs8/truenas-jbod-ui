@@ -242,6 +242,74 @@ class TrustFileChoiceTests(unittest.TestCase):
                 self.assertEqual("nas.example.test: Save this system first" in str(answer.get("failures")), bool(dialled))
 
 
+@unittest.skipIf(fcntl is None, "Admin needs fcntl")
+class SavedPasswordDiscoveryTests(unittest.TestCase):
+    """Node discovery uses the saved SSH password only for the hosts of the saved system."""
+
+    SAVED = ("node-a.example.test", "node_b.example.test:2222", "ssh://node-c.example.test:22", "2001:db8::5")
+
+    def contacted(self, *nodes: str, ssh_host: str | None = SAVED[0], secret: str = "ssh_password",
+                  saved: tuple[str, ...] = SAVED, **changes: object) -> list[tuple[str, str]] | str:
+        """The hosts contacted with their password, or the refusal."""
+        from admin_service import routes
+        from admin_service.main import app as admin_app
+        from admin_service.route_support import PRESERVE_SECRET_SENTINEL
+
+        endpoint = next(r.endpoint for r in admin_app.routes if getattr(r, "name", "") == "discover_quantastor_nodes")
+        settings = Settings(systems=[SystemConfig(
+            id="qs", truenas=TrueNASConfig(host="https://api.example.test", platform="quantastor", api_user="u", api_password="API"),
+            ssh=SSHConfig(enabled=True, host=saved[0], extra_hosts=list(saved[1:2]), user="svc", password="SAVED",
+                          ha_nodes=[{"system_id": str(n), "host": host} for n, host in enumerate(saved[2:])]))])
+        client = MagicMock(fetch_all=AsyncMock(return_value=SimpleNamespace()), fetch_network_ports=AsyncMock(return_value=[]))
+        dialled: list[tuple[str, str]] = []
+
+        def probe(config: SSHConfig) -> None:
+            dialled.append((config.host, config.password))
+            raise OSError
+
+        request = {"system_id": "qs", "truenas_host": "https://api.example.test", "api_user": "u", "api_password": "typed",
+                   "ssh_enabled": True, "ssh_host": ssh_host, "ssh_user": "svc", "ssh_password": "typed",
+                   "ha_nodes": [{"system_id": str(n), "host": host} for n, host in enumerate(nodes)], **changes}
+        request[secret] = PRESERVE_SECRET_SENTINEL
+        with (patch.object(routes, "reload_app_settings", return_value=settings),
+              patch.object(routes, "QuantastorRESTClient", return_value=client),
+              patch.object(routes, "serialize_quantastor_nodes", return_value=[{"system_id": "n", "host": None}]),
+              patch.object(routes, "setup_trust_file", return_value="/srv/known_hosts"),
+              patch("admin_service.route_support.SSHProbe", side_effect=probe)):
+            try:
+                asyncio.run(endpoint(QuantastorNodeDiscoveryRequest(**request)))
+            except HTTPException as refused:
+                self.assertEqual((refused.status_code, dialled), (400, []))
+                return str(refused.detail)
+        return dialled
+
+    def test_each_spelling_of_a_saved_host_is_used_and_of_another_host_refused(self) -> None:
+        from admin_service.route_support import SECRET_REUSE_MISMATCH_DETAIL
+
+        for spelling in ("{}", "{}:22", "ssh://{}:22", "http://user@{}", "{}/path"):
+            for host in ("node-a.example.test", "node_b.example.test", "NODE-C.example.test"):
+                with self.subTest(saved=spelling.format(host)):
+                    self.assertEqual(self.contacted(spelling.format(host), ssh_host=None), [(host.lower(), "SAVED")])
+            for host in ("other.example.test", "other_node.example.test", "198.51.100.9"):
+                for secret in ("ssh_password", "api_password"):
+                    with self.subTest(other=spelling.format(host), secret=secret):
+                        self.assertEqual(self.contacted(spelling.format(host), secret=secret), SECRET_REUSE_MISMATCH_DETAIL)
+                        self.assertEqual(self.contacted(ssh_host=spelling.format(host), secret=secret), SECRET_REUSE_MISMATCH_DETAIL)
+        for unreadable in ("[2001:db8::9", ":22", "http://"):
+            with self.subTest(unreadable=unreadable):
+                self.assertEqual(self.contacted(unreadable), SECRET_REUSE_MISMATCH_DETAIL)
+
+    def test_saved_systems_keep_working(self) -> None:
+        hosts = ["node_b.example.test", "node-c.example.test", "2001:db8::5", "node-a.example.test"]
+        self.assertEqual(self.contacted(*self.SAVED[1:]), [(host, "SAVED") for host in hosts])  # As the form sends them.
+        self.assertEqual(self.contacted("", "2001:0db8:0::5"), [("2001:db8::5", "SAVED"), (hosts[-1], "SAVED")])
+        self.assertEqual(self.contacted(ssh_host=None), [])  # Nothing to contact, so nothing is sent.
+        self.assertEqual(self.contacted(ssh_host="https://api.example.test"), [])  # The shared API address isn't a node.
+        for changed in ({"ssh_port": 2222}, {"ssh_user": "root"}, {"ssh_strict_host_key_checking": False}):
+            with self.subTest(changed=changed):
+                self.assertIsInstance(self.contacted(**changed), str)
+
+
 class SmartReadFailureTests(unittest.IsolatedAsyncioTestCase):
     """#1954: the four SMART read routes give one answer for one fault."""
 
