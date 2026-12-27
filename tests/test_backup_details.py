@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import unittest
 from datetime import timedelta
 from unittest import mock
@@ -95,6 +97,21 @@ class BackupDetailsTests(fixtures.SchedulerTestBase):
         self.assertTrue(all(record.contents for record in scheduler.catalog.list()))
         scheduler.close()
         self.night(self.start())  # later runs still save
+
+    def test_leftovers_on_a_target_are_looked_for_after_the_local_backup_is_recorded(self) -> None:
+        # A network folder can hang. The local backup must be done by then.
+        with tempfile.TemporaryDirectory() as directory:
+            target = {**fixtures.TARGET, "root": directory}
+            scheduler = fixtures.SchedulerPreservationTests.real_scheduler(self, [target]).service
+            seen = []
+
+            def look(folder, **_options):
+                seen.append((str(folder).startswith(os.path.realpath(directory)), bool(scheduler._status["classes"].get("full"))))
+                return 0, 0
+
+            with mock.patch.object(service.work_folders, "remove_abandoned_backups", look):
+                self.night(scheduler)
+        self.assertEqual(seen, [(False, False)] * 2 + [(True, True)] * 2)
 
 
 if __name__ == "__main__":

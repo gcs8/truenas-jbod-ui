@@ -612,13 +612,15 @@ class BackupScheduler:
                 if isinstance(p := m.get("publication"), dict) and isinstance(n := p.get("temporary_name"), str)}
         for cls in BACKUP_CLASSES:
             work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep)
+
+    def _clean_abandoned_copies(self) -> None:
         for target in (t for t in self.policy.enabled_targets() if t.settings.provider == "filesystem"):
             try:
                 self._target_disks().require(target)
                 validate_filesystem_target_roots((target,), self.paths.local_dir)
                 for cls in BACKUP_CLASSES:
                     work_folders.remove_abandoned_backups(Path(os.path.realpath(target.settings.root)) / cls)
-            except Exception as exc:  # noqa: BLE001 - an unavailable target must not stop startup or a backup
+            except Exception as exc:  # noqa: BLE001 - an unavailable target must not fail a finished backup
                 logger.warning("Could not check unfinished backup files on %s (%s).", target.target_id, type(exc).__name__)
 
     def _load_status(self) -> None:
@@ -1007,6 +1009,9 @@ class BackupScheduler:
             RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id),
         )
         self._clean_up_after_backup(record, can_replace_history)
+        if backup_class == "full":
+            # Last: a network folder that hangs must not hold up the local backup.
+            self._clean_abandoned_copies()
         return record
 
     # -- a lost History (#2059) ---------------------------------------------------------
