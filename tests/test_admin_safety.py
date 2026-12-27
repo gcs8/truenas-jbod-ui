@@ -469,6 +469,11 @@ class AdminOriginNoticeTests(unittest.TestCase):
             raw = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
             return status, raw.decode("utf-8", errors="replace")
 
+        # This app's own History settings must not reach later tests.
+        from admin_service.route_support import get_history_settings, get_history_store
+        for cache in (get_history_settings, get_history_store):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = root / "config.yaml"
