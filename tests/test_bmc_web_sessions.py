@@ -45,7 +45,8 @@ class BMCWebSessionTests(unittest.TestCase):
         self.service.set_drive_identify(0, first.physical_index, True, bay=bay)
         self.assertEqual(self.bmc.lights, [("(0,0)", "1"), ("(0,1)", "1")])
         # Without a usable list nothing is lit, but a light still goes off.
-        for name, fail, drives in (("no reply", {DRIVES: 500}, [1, 0]), ("no list", {DRIVES: "<IPMI/>"}, [1, 0]), ("drive pulled", {}, [1])):
+        for name, fail, drives in (("no reply", {DRIVES: 500}, [1, 0]), ("no list", {DRIVES: "<IPMI/>"}, [1, 0]), ("drive pulled", {}, [1]),
+                                   ("two drives for one bay", {}, [0, 0])):
             with self.subTest(name):
                 self.bmc.fail, self.bmc.controllers[0] = fail, drives
                 self.bmc.lights.clear()

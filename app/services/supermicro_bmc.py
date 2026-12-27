@@ -456,8 +456,6 @@ class SupermicroBMCService:
         drives = (self._parse_web_drive_node(controller_id, index, node)
                   for index, node in enumerate(hdd_info.findall("HDD")[:BMC_MAX_DRIVES_PER_CONTROLLER]))
         found = [drive.physical_index for drive in drives if drive and (drive.slot_number, drive.enclosure_id) == bay]
-        if physical_index in found:
-            return physical_index
         if len(found) != 1:
             raise LocalServiceError(
                 "The BMC no longer lists exactly one drive in this bay. Refresh and try again.", category="response_invalid")
