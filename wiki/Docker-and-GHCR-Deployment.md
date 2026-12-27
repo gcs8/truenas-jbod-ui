@@ -292,7 +292,7 @@ Useful tag shapes:
 | --- | --- |
 | `latest` | you want the newest stable published image |
 | `v0.24.10` | you want the image currently labeled with that GitHub release |
-| `0.24.9` | you want the same stable release without the `v` prefix |
+| `0.24.10` | you want the same stable release without the `v` prefix |
 | `dev` | you want the newest prerelease, such as `v0.24.0-beta.1`, and accept churn |
 
 Every registry tag is a mutable pointer, including `latest`, version tags, and
