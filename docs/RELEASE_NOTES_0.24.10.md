@@ -10,9 +10,11 @@ Files saved earlier do not change. Treat them as containing those values, change
 
 v0.24.10 fixes both (#2149): redacted snapshots mask those identifiers without changing the shelf drawing, and debug bundles show only the program name of a saved SSH command (such as `REDACTED-COMMAND (zpool)`) and alias saved hosts, users, and paths. Still inspect any file before sharing.
 
-## Not tested on real hardware yet
+## Not tried by hand on real hardware
 
-Nothing in v0.24.10 was tried by hand on real hardware yet (locate lights, BMC, pulling a disk, account setup on a real server, ESXi with StorCLI, or Proxmox). Always compare the serial number on the disk with the page before pulling a drive.
+Nobody has pressed a locate light, pulled a disk or set up an account on a real server with this version. It has only read from real systems: TrueNAS CORE, TrueNAS SCALE, a Linux server, UniFi UNVR and UNVR Pro, QuantaStor, and an ESXi host without StorCLI. It has not read from an ESXi host with StorCLI, a server's BMC or Proxmox.
+
+Always compare the serial number on the disk with the page before you pull a drive.
 
 ## Before you update
 
@@ -45,6 +47,7 @@ Nothing in v0.24.10 was tried by hand on real hardware yet (locate lights, BMC, 
 
 - In rare cases a bay can look healthier than its SMART result, so open the disk's SMART details. [#1960](https://github.com/gcs8/truenas-jbod-ui/issues/1960)
 - Storage Fabric still misses rename lockout, SMART timeout handling, and busy retry ([#1950](https://github.com/gcs8/truenas-jbod-ui/issues/1950)); Connections omits shelves reached by two HBAs on SCALE ([#1951](https://github.com/gcs8/truenas-jbod-ui/issues/1951)).
+- In a very narrow window, Admin can be slightly wider than the window while it says that saving is blocked at this address. On the main page, red buttons turn blue while you point at them; they do the same as before. Both are fixed in the next version ([#2159](https://github.com/gcs8/truenas-jbod-ui/pull/2159)).
 - Other open issues: rare debug-bundle scrubbing edge cases ([#2121](https://github.com/gcs8/truenas-jbod-ui/issues/2121)), interrupted segmented restores still need a server command ([#2106](https://github.com/gcs8/truenas-jbod-ui/issues/2106)), single-file mounts like `config.yaml` cannot be replaced by restore ([#2107](https://github.com/gcs8/truenas-jbod-ui/issues/2107)), no manual button to clear a remembered failed disk ([#2104](https://github.com/gcs8/truenas-jbod-ui/issues/2104), [#2071](https://github.com/gcs8/truenas-jbod-ui/issues/2071)), copying a deleted layout changes bay order ([#2093](https://github.com/gcs8/truenas-jbod-ui/issues/2093)), no Supermicro BMC notice when TrueNAS and shelf disagree ([#2078](https://github.com/gcs8/truenas-jbod-ui/issues/2078)), scheduled full backups omit SSH keys and certificates ([#1966](https://github.com/gcs8/truenas-jbod-ui/issues/1966)), and disk history stops following a disk across pool or platform changes ([#2052](https://github.com/gcs8/truenas-jbod-ui/issues/2052)).
 
 See the [changelog](../CHANGELOG.md), [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading), and the [v0.24.9 notes](RELEASE_NOTES_0.24.9.md) if you skipped that release.

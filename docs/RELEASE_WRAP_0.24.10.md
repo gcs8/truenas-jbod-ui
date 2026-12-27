@@ -1,17 +1,19 @@
 # Release wrap: v0.24.10
 
-Prepared: December 27, 2026 (draft)
+Prepared: December 27, 2026
 
 Release mode: full
 Previous release tag: `v0.24.9`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-Status: **Draft release preparation only.** Prepared on branch `release/v0.24.10-prep` from `main` at `683a241b888f31e5d5581ee24395f97e4467205a`. The version bump and changelog collection are part of this freeze. Public demo rebuild, screenshots, QA host runs, tag, GHCR publication, and production deployment have not run yet.
+Status: **ready for the tag, not published.** The owner decides about the tag, the image and the update of the production installation.
+
+Source freeze: `3170a427b671b0de614dc8f088cfb8c2f99de22a` on `main`. [#2158](https://github.com/gcs8/truenas-jbod-ui/pull/2158) set the version and collected the changelog. Its tree equals the reviewed head `6df6a4777586c12cbf339f9b4eee2e6ef42dc019`. All gates below ran on that commit. The artifact PR after it changes only docs, wiki, pictures and the demo, all outside the Docker build context. The image IDs below belong to local QA builds and are not registry digests.
 
 Changelog coverage: pass (6 PRs)
 
-On `main` at `683a241b888f31e5d5581ee24395f97e4467205a`, 7 PRs have merged since tag `v0.24.9` (`b1a1846a5c372bee4165935cf442a031712be3a5`): 6 code PRs with changelog fragments and 1 v0.24.9 publication closeout PR labelled `no-changelog` (#2138). `check_release_changelog_coverage.py` passed against the `## v0.24.10 - 2026-12-27` section.
+8 PRs have merged since tag `v0.24.9`: 6 with changelog entries and two labelled `no-changelog` (#2138, which recorded the publication of v0.24.9, and #2158, the freeze).
 
 ## Scope (6 merged code PRs, carrying 10 bundled PRs)
 
@@ -35,7 +37,14 @@ All 6 non-closeout PRs on `main` since `v0.24.9` (plus #2138, `no-changelog`, wh
 
 ## Open points
 
-- **Nothing was tried by hand on real hardware yet.** Locate lights, BMC, pulling a disk, account setup on a real server, ESXi with StorCLI, and Proxmox have not been exercised on real hardware in v0.24.10.
+- **Nothing was tried by hand on real hardware.** Nobody pressed a locate light, pulled a disk or set up an account on a real server. The restored stack only read: TrueNAS CORE, TrueNAS SCALE, one Linux server, UniFi UNVR and UNVR Pro, QuantaStor, and one ESXi host without StorCLI. It did not read ESXi with StorCLI, any BMC or Proxmox.
+- **The changed locate lights (#2147) ran only against simulated BMCs.**
+- **Updates, restores over a damaged History, late backups, limits and shared copies** were tried in real containers with made-up data: 240,000 readings, update from v0.24.9 and back, ten kills during a restore. No reading was lost.
+- **The restored stack left four places out of History,** as v0.24.9 did: both bay groups of the ESXi host (no StorCLI), UNVR and UNVR Pro (no SSH login in the QA stack). For the two recorders, six occupied bays are therefore still marked absent in that restored History.
+- **Admin in a narrow window:** while the new notice says that saving is blocked, a long address makes the page 38 pixels wider than a window of 390 pixels. Narrow windows are best effort; the fix is [#2159](https://github.com/gcs8/truenas-jbod-ui/pull/2159).
+- **Red buttons on the main page turn blue on hover,** two of them, since #2155. Only the colour changes. Also fixed in #2159.
+- **Host names in a bay note** stay readable in a scrubbed debug bundle, as in v0.24.9 (#2121). The redacted snapshot masks them.
+- **A stopped backup scheduler whose report is missing** doesn't change the main page's health with the shipped Compose file, as in v0.24.9. Admin's Backups page says it.
 - **First two-digit patch version (`0.24.10` vs `0.24.9`):** checked across update status (v0.24.9 and v0.24.10), backup version guards (v0.24.9 and v0.24.10), release wrap validator, public docs install-pin check, changelog tooling, GHCR workflow, and published image scan. All use integer-tuple comparisons or multi-digit patterns.
 - **User-facing open issues on GitHub** (checked December 27, 2026):
   - Health colours on bays: in rare cases a bay can look healthier than its SMART result, so open the disk's SMART details ([#1960](https://github.com/gcs8/truenas-jbod-ui/issues/1960)).
@@ -53,23 +62,49 @@ All 6 non-closeout PRs on `main` since `v0.24.9` (plus #2138, `no-changelog`, wh
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | Draft freeze on `release/v0.24.10-prep` from `main` at `683a241b888f31e5d5581ee24395f97e4467205a` with version bumped to 0.24.10 and fragments collected; pending final CI, peer review, and merge into `main`. | Blocked | |
-| Python unit and syntax gates | yes | Pending full CI preflight (3.12 and 3.14), CodeQL, and Windows portable run on the merged freeze commit. | Blocked | |
-| JavaScript syntax gates | yes | Pending full CI JS syntax, npm lock, Node unit tests, and topology mutation checks on the merged freeze commit. | Blocked | |
-| Docker build and health gates | yes | Pending Linux QA build from the freeze commit, OCI revision check, package minimum checks, `/livez`/`/healthz`, and CI upgrade smokes. | Blocked | |
-| Optional-sidecar runtime matrix | yes | Pending Linux QA eight-variant Compose runtime matrix and hosted disposable fixture run on the freeze commit. | Blocked | |
-| Full Playwright/browser gates | yes | Pending CI fixture/Admin browser specs, restored offline/live-read-only browser specs, and synthetic UI coverage crawl with pixel diff against v0.24.9. | Blocked | |
-| Feature-specific live API/UI gates | yes | Pending live-read-only restored stack checks on the freeze commit, including v0.24.10 backup health, shelf recovery, hand-assigned bay warnings, and QuantaStor SSH reads. | Blocked | |
-| Local release perf harnesses | yes | Pending local QA app and History perf harness runs (three iterations each) on the freeze image. | Blocked | |
-| Linux QA restore gate | yes | Pending separate default `tar.zst` and explicit `7z` encrypted FULL restore receipts on the Linux QA host without outside network, plus live-read-only restore check. | Blocked | |
-| Restored Linux QA perf harnesses | yes | Pending restored Linux QA app and History perf harness runs after live History collection settles. | Blocked | |
-| Snapshot/export/offline artifact gate | yes | Pending Auto and forced ZIP snapshot export estimate, download, and offline Chromium smoke on the restored Linux QA stack. | Blocked | |
-| Docs/wiki/public-demo gate | yes | Draft notes, wrap, wiki, and changelog collected; pending public demo rebuild from the merged freeze commit, pinned screenshot capture, pixel review, and strict `--public-demo-only` pass. | Blocked | |
+| Scope and branch | yes | [Freeze #2158](https://github.com/gcs8/truenas-jbod-ui/pull/2158) set the application and three npm version fields to 0.24.10 and collected all changelog fragments. Only `changelog.d/README.md` is left. Coverage as above. See [release notes](RELEASE_NOTES_0.24.10.md). | Pass | |
+| Python unit and syntax gates | yes | On the freeze commit, [CI Preflight](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52068145195) ran 8,384 tests on Python 3.12 and again on 3.14, OK with two skips each, with compileall, Ruff and diff hygiene. [CodeQL](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52068145138) passed. Windows QA ran all 72 portable modules: 1,567 tests, OK, 37 skipped. `dev_check.py --full` was not run as one command; its source gates ran as these CI jobs. | Pass | |
+| JavaScript syntax gates | yes | The same CI run passed syntax and npm lock. Node ran 2,807 tests: 2,799 passed, 0 failed, 8 skipped. All five topology mutation jobs passed. | Pass | |
+| Docker build and health gates | yes | Linux QA built `sha256:4c82431e48920f6d7a85f99224167e0937bff081f09f22ca10f5846543d10aec` from the freeze commit with that full OCI revision. It runs as 10001:10001, answered `/livez` (0.24.10) and `/healthz` with HTTP 200 and `ok` without a network, and met all eight package minimums. The exact-image Compose smoke passed, and so did both CI upgrade smokes and the container smoke. | Pass | |
+| Optional-sidecar runtime matrix | yes | On that image and in the [hosted fixture run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52066516770) on the identical tree: eight variants, five alias and five mapping cycles, one Admin setup, one disabled scheduler check, one backup cycle and two journal reads. Removal was verified. | Pass | |
+| Full Playwright/browser gates | yes | CI passed 711 fixture specs and 20 Admin specs. The offline browser specs passed in every restore, the live read-only specs in the live one. A crawl of the synthetic fixtures captured 552 pictures (138 states of 15 targets, 390 to 3840 pixels wide), compared pixel by pixel with those of v0.24.9. It reported one new fault, the narrow Admin page. A second review by another model found the hover colour. Both are under Open points. Every other kind of difference has a named cause. | Pass | |
+| Feature-specific live API/UI gates | yes | The restored live-read-only stack answered HTTP 200 for inventory, enclosures, storage views and Storage Fabric of eight systems, one of them a demo layout without a connection, and for the History and Admin health and status reads. All summary values equal those of v0.24.9. The whole stack logged no refused SSH channel (v0.24.9: four). Admin sent both frame headers. No light notice appeared without pressing a light, and no saved assignment exists there to try #2143. The redacted export of the real shelf contained none of 404 known serial numbers and disk IDs of all systems. The unredacted control contained 142 known values. See [Restores and deviations](#restores-and-deviations). | Pass | |
+| Local release perf harnesses | yes | On a second build of the same commit (`sha256:678b6bfca1b4a1191bfe3e1556bfdad9a2b71e2deee97b79dedece3122d11ad3`) with an invented source: nine app and four History workflows, three iterations each. None was more than 25 % and more than 50 ms slower than with v0.24.9. The hosted fixture run passed both as well. | Pass | |
+| Linux QA restore gate | yes | Two separate restores without outside network, each from a fresh encrypted FULL exported by the candidate: default `tar.zst` and explicit `7z`, both from version 0.24.10 with all ten groups, eight systems, 141,461 events and 5,169,755 readings, equal to the source. Both passed inspection, import, count reconciliation, restart, edit cleanup, health and browser checks. A live-read-only restore of an older `7z` from 0.22.2 passed the same and a full History pass. See [Restores and deviations](#restores-and-deviations). | Pass | |
+| Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v0249). | Pass | |
+| Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
+| Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.9 to the wiki, the changelog and the release notes. Demo rebuilt from the freeze commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.10 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Pending tag `v0.24.10`, GitHub release creation, and `Publish GHCR Image` digest convergence for `v0.24.10`, `0.24.10`, and `latest`. | Blocked | |
-| Deployment refresh/sniff tests | yes | Pending GHCR publication, QA deployment update, fresh encrypted FULL rollback backup, and authorized production rollout. | Blocked | |
-| Post-release reopen | yes | Pending post-publish closeout PR updating first-install pins to `v0.24.10` and completing final wrap validation. | Blocked | |
+| GHCR publish verification | yes | Follows the tag: digest, source revision, package versions, and the version tags and `latest` on the same digest. | Blocked | |
+| Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
+| Post-release reopen | yes | Follows the deployments. | Blocked | |
 
 ## Version
 
 v0.24.10 is a patch release. No change carries `breaking`, the History database schema is unchanged, and there are no down-migrations. The design documents reserve 0.25 for the MCP server and the SSH key library.
+
+## Timing against v0.24.9
+
+Average of three, on the same restored data with real systems. These systems also served the production installation at the same time.
+
+| Measurement | v0.24.9 | v0.24.10 |
+| --- | ---: | ---: |
+| Full History pass over all systems (one pass) | 207 s | 249 s |
+| Forced refresh of a TrueNAS CORE system | 25.6 s | 26.2 s |
+| Inventory from the cache | 10 ms | 11 ms |
+| Storage views from the cache | 126 ms | 118 ms |
+| Main health | 17 ms | 16 ms |
+| Export estimate, whole workflow | 298 ms | 270 ms |
+| History health | 11 ms | 10 ms |
+| History page | 21 ms | 19 ms |
+
+The time of a full History pass swings between single passes: 207 s and 295 s in two runs of v0.24.9, 270 s in v0.24.8, with a limit of 300 s. One pass shows neither a gain nor a loss. Compare it after the update.
+
+## Restores and deviations
+
+- The checklist asks for exports from a running Windows installation. There is none. The candidate restored the complete retained FULL (0.24.0-rc.5) without a network and exported it twice through its own Admin. The two required restores used these files. Ryoko (maintainer agent) accepted this, as for v0.24.9.
+- **The new check of the redacted export first reported one match,** and the restore gate ended with exit code 1. It was not run again; Ryoko (maintainer agent) accepted it with this explanation: the matched value was the single character `0`, which two systems report as a disk's SAS address and which every web page contains. Ryoko compared the kept export with all 405 values again: the 404 with five or more characters are not in it, with or without separators. The check now leaves out shorter values and lists their field and length.
+- The first QA round stopped before the restores, because its instructions didn't cover the retired test installation on the QA host. Its image and folder were removed and the Linux gates ran again from the start. The Windows result of that round is used.
+- The older archive has no runtime overrides or SAS Fabric aliases. Existing host keys were used and no new one was learned.
+- No migration rehearsal with a database larger than production ran. The schema is unchanged.
+- All temporary containers, networks, volumes, images and exports are gone. The three retired containers have their names back and are stopped, and the lists of the QA host match those from before the round.
