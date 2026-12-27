@@ -2006,6 +2006,8 @@ class HistoryCollector:
             for _previous, record in degraded_pairs:
                 self._pending_topology_changes.pop(self._slot_state_key(record), None)
 
+        cutover_fn = getattr(self.store, "health_truth_upgrade_cutover", None)
+        upgrade_cutover = cutover_fn(observed_at) if slot_records and callable(cutover_fn) else None
         updates: list[SlotStateUpdate] = []
         for previous, record in zip(previous_records, slot_records, strict=True):
             if slot_occupancy(record) == "unknown":
@@ -2019,6 +2021,7 @@ class HistoryCollector:
             if self._should_backfill_extended_state(previous, record):
                 updates.append(SlotStateUpdate(record=record, observed_at=observed_at))
                 continue
+            raw_topology_changed = previous is not None and self._topology_changed(previous, record)
             record, topology_degraded, topology_pending = self._prepare_slot_record_for_history(
                 previous,
                 record,
@@ -2028,7 +2031,12 @@ class HistoryCollector:
                 suppressed_topology_degradations += 1
             if topology_pending:
                 pending_topology_changes += 1
-            events = build_slot_events(previous, record, observed_at)
+            events = build_slot_events(
+                previous,
+                record,
+                observed_at,
+                upgrade_cutover=None if raw_topology_changed else upgrade_cutover,
+            )
             updates.append(SlotStateUpdate(record=record, observed_at=observed_at, events=list(events)))
         self.store.record_slot_updates(updates)
         if suppressed_topology_degradations:

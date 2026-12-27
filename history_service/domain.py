@@ -249,6 +249,7 @@ class SlotStateRecord:
     # bay (#1218). The collector then keeps the bay's last recorded row.
     presence_known: bool = field(default=True, compare=False)
     metric_observations_json: str = field(default="{}", compare=False)
+    last_seen_at: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.disk_identity_key is None:
@@ -460,10 +461,32 @@ def summarize_record(record: SlotStateRecord | None, event_type: str) -> str | N
     return record.serial or record.device_name or record.slot_label
 
 
+_LEGACY_SYNTHETIC_HEALTH = frozenset({
+    ("healthy", None), ("healthy", "ONLINE"), ("matched", None), ("matched", "ONLINE"),
+})
+_POST_UPGRADE_UNREPORTED_HEALTH = frozenset({
+    ("unknown", None), ("healthy", None), ("healthy", "SMART passed"), ("matched", None), ("matched", "SMART passed"),
+})
+
+
+def _is_health_truth_upgrade_transition(previous: SlotStateRecord, current: SlotStateRecord, upgrade_cutover: str | None) -> bool:
+    prev_seen, cutover = history_utc_instant(previous.last_seen_at), history_utc_instant(upgrade_cutover)
+    return (
+        prev_seen is not None and cutover is not None and prev_seen < cutover
+        and slot_occupancy(previous) == "present" and slot_occupancy(current) == "present"
+        and previous.identify_active == current.identify_active and _stable_disk_identity(previous, current)
+        and (previous.pool_name, previous.vdev_name, previous.topology_label) == (current.pool_name, current.vdev_name, current.topology_label)
+        and (previous.state, previous.health) in _LEGACY_SYNTHETIC_HEALTH
+        and (current.state, current.health) in _POST_UPGRADE_UNREPORTED_HEALTH
+    )
+
+
 def build_slot_events(
     previous: SlotStateRecord | None,
     current: SlotStateRecord,
     observed_at: str,
+    *,
+    upgrade_cutover: str | None = None,
 ) -> list[SlotEvent]:
     if previous is None:
         return []
@@ -471,6 +494,10 @@ def build_slot_events(
     events: list[SlotEvent] = []
     for event_type, field_names in EVENT_GROUPS.items():
         if event_type != "slot_state_changed" and previous.present != current.present:
+            continue
+        if event_type == "slot_state_changed" and _is_health_truth_upgrade_transition(
+            previous, current, upgrade_cutover
+        ):
             continue
         changes: dict[str, dict[str, Any]] = {}
         for field_name in field_names:

@@ -7,6 +7,7 @@ Storage Fabric payload grades each disk by it, so the two cannot disagree.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from app.models.domain import SlotState, SlotView
 from app.models.smart_health import is_scsi_test_sense, smart_health_result
@@ -14,7 +15,7 @@ from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_
 
 # Words of a failed disk, found anywhere in the text, and StorCLI's
 # abbreviations (offline, unconfigured bad), found as whole words.
-_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|\b(?:offln|ubad|ubunsp)\b")
+_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
 # A disk can take this word from its pool, so it is a warning for the disk.
 _DEGRADED = re.compile(r"degrad|\bdgrd\b")
 # "No fault" and "0 faults" report none. SES "Noncritical" is a condition code
@@ -72,39 +73,85 @@ def _words(text: str) -> str:
     return SES_STATUS_BYTES_REGEX.sub("", text).strip().lower()
 
 
-def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
-    """The disk's grade and the source's words for it.
+def _positive(value: object) -> bool:
+    if isinstance(value, str):
+        text = value.strip().replace(",", "")
+        return text.isdecimal() and bool(text.strip("0"))
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
 
-    ``good`` needs a word known to be good and nothing against it. ``unknown``
-    is a word nobody here knows; ``not_read`` is no word at all. The bay's own
-    state is no health reading: it says healthy of any bay that holds a disk.
-    """
-    raw = slot.raw_status if isinstance(slot.raw_status, dict) else {}
+
+def assess_disk(
+    health: str | None, raw: dict[str, Any], member: str | None = None, *,
+    state: str | None = None, smart_only: bool = False,
+) -> tuple[SlotState, str, str]:
+    """Occupied bay state, Fabric grade and words. A mapping alone is not a reading."""
+    # A Proxmox disk reports only SMART. Never grade its word as a controller state.
+    if smart_only:
+        raw = {}
+    # A live bay wraps the card record; a saved view candidate is the record itself.
     drive = raw.get("storcli_physical_drive")
-    drive = drive if isinstance(drive, dict) else {}
-    # An ESXi drive without a StorCLI state, and every plain Linux disk, gets
-    # "ONLINE" from the inventory without a reading.
-    own = normalize_text(drive.get("state") if drive else slot.health)
-    if platform == "linux" and own == "ONLINE":
-        own = None
+    if isinstance(drive, dict) and isinstance(drive.get("storcli_physical_drive"), dict):
+        drive = drive["storcli_physical_drive"]
+    disk = raw.get("disk_raw")
+    disk = disk if isinstance(disk, dict) else raw
+    source = drive.get("state") if isinstance(drive, dict) else health
+    own = normalize_text(source) if not smart_only and isinstance(source, str) else None
     found = [(_grade_words(own), _words(own))] if own else []
-    for value in (raw.get("status"), raw.get("value")):
-        text = normalize_text(value) if isinstance(value, str) else None
-        if text and (grade := _grade_words(text)) in ("critical", "warning"):
-            found.append((grade, _words(text)))
-    decoded = SESMapSlot(slot_number=-1)
-    for text in (own, raw.get("status")):
-        _apply_ses_status_bytes(decoded, text if isinstance(text, str) else None, None)
-    found += [(grade, words) for key, grade, words in _SES_FLAGS
-              if raw.get(key) is True or getattr(decoded, key.removeprefix("ses_"))]
-    if (normalize_text(drive.get("smart_alert")) or "").lower() == "yes" or (drive.get("predictive_errors") or 0) > 0:
-        found.append(("warning", "predicted failure"))
+    status = raw.get("status")
+    bmc = raw.get("bmc_health") if raw.get("bmc_match_source") == "serial" else None
+    for value in (member, status, raw.get("value"), bmc):
+        if isinstance(value, str) and value and value != own:
+            grade = _grade_words(value)
+            if grade in ("critical", "warning") or grade == "good" and value in (member, status):
+                found.append((grade, _words(value)))
+    smart = health if smart_only else disk.get("smartHealthTest")
+    if not smart_only and isinstance(smart, str) and smart.startswith("[") and smart.endswith("]"):
+        smart = smart[1:-1]  # QuantaStor CLI
+    result = smart_health_result(smart) if isinstance(smart, str) else None
+    if result:
+        found.append(("critical", "smart failed") if result == "failed" else ("good", "smart passed"))
+    decoded = None
+    for text in (own, status):
+        if isinstance(text, str) and "(" in text:
+            decoded = decoded or SESMapSlot(slot_number=-1)
+            _apply_ses_status_bytes(decoded, text, None)
+    # Some enclosures latch this pair on every populated bay. Do not mask any other flag.
+    ses_word = status if isinstance(status, str) else own or ""
+    sensed = raw.get("ses_fault_sensed") is True or (decoded and decoded.fault_sensed)
+    latched = sensed and re.fullmatch(r"non[-\s]?critical", _words(ses_word))
+    advisory = []
+    for key, grade, words in _SES_FLAGS:
+        if key == "ses_fault_sensed" and latched:
+            continue
+        if raw.get(key) is True or (decoded and getattr(decoded, key.removeprefix("ses_"))):
+            if key in ("ses_disabled", "ses_fault_requested"):
+                advisory.append(words)
+            else:
+                found.append((grade, words))
+    for source in (drive, disk):
+        if not isinstance(source, dict):
+            continue
+        if str(source.get("smart_alert")).strip().lower() in {"yes", "1", "true", "on", "enabled"} or any(
+            _positive(source.get(k)) for k in ("predictive_errors", "predictiveErrors", "errCountPredictive")
+        ):
+            found.append(("warning", "predicted failure"))
     for grade in ("critical", "warning"):
         words = list(dict.fromkeys(text for item, text in found if item == grade))
         if words:
-            return {"health_grade": grade, "health_text": ", ".join(words)}
-    if (slot.non_identify_state or slot.state) == SlotState.fault:
-        return {"health_grade": "warning", "health_text": "fault in the bay view"}
-    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive):
-        return {"health_grade": "not_read", "health_text": ""}
-    return dict(zip(("health_grade", "health_text"), found[0]))
+            return SlotState.fault, grade, ", ".join(words)
+    if state == SlotState.fault:
+        return SlotState.fault, "warning", "fault in the bay view"
+    good = next((words for grade, words in found if grade == "good"), None) if state != SlotState.unknown else None
+    if advisory:  # A light request is not a disk failure.
+        return SlotState.healthy if good else SlotState.unknown, "warning", ", ".join(advisory)
+    if good:
+        return SlotState.healthy, "good", good
+    if found and found[0][0] == "unknown" and not latched:
+        return SlotState.unknown, *found[0]
+    return SlotState.unknown, "not_read", ""
+
+
+def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
+    _, grade, words = assess_disk(slot.health, slot.raw_status or {}, state=slot.non_identify_state or slot.state,
+                                  smart_only=platform == "proxmox")
+    return {"health_grade": grade, "health_text": words}

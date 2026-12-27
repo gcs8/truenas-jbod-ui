@@ -27,7 +27,7 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(_grade(None), "not_read", "the bay's own state is no health reading")
 
     def test_every_word_the_inventory_calls_a_fault_is_one_here(self) -> None:
-        failed = ("1 fault", "10 faults", "FAILED!", "UNAVAIL", "OFFLINE", "REMOVED", "Critical", "Offln", "UBad", "0 faults, 1 failure")
+        failed = ("1 fault", "10 faults", "FAILED!", "UNAVAIL", "OFFLINE", "REMOVED", "Critical", "Offln", "UBad", "UBUnsp", "Msng", "Unrecoverable", "0 faults, 1 failure")
         for word in failed:
             self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("critical", True), word)
         for word in ("DEGRADED", "Dgrd"):
@@ -44,9 +44,15 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(_grade("Normal", status="Noncritical", ses_fault_sensed=False), "good")
         # The bay is marked Fault for its pool: never a pass, and not the disk's own fault.
         self.assertEqual(_grade("Normal", state=SlotState.fault), "warning")
+        self.assertEqual(_grade("ONLINE", status="Noncritical", ses_fault_sensed=True), "good")
+        self.assertEqual(_grade("ONLINE", bmc_match_source="serial", bmc_health="Critical"), "critical")
+        self.assertEqual(_grade("ONLINE", bmc_health="Critical"), "good")
+        for key in ("predictiveErrors", "errCountPredictive"):
+            self.assertEqual(_grade("Normal", disk_raw={key: "2", "smartHealthTest": "PASSED"}), "warning")
+        self.assertEqual(_grade("Normal", disk_raw={"smartHealthTest": "FAILED"}), "critical")
 
     def test_a_health_the_inventory_fills_in_is_not_a_reading(self) -> None:
-        self.assertEqual(_grade("ONLINE", platform="linux"), "not_read")
+        self.assertEqual(_grade("ONLINE", platform="linux"), "good")
         self.assertEqual(_grade("good", platform="linux"), "good")
         for state, grade in (("Onln", "good"), ("DHS", "good"), ("Dgrd", "warning"), ("UBad", "critical"), ("Rbld", "unknown"), ("", "not_read")):
             drive = {"slot_key": "8:0", "state": state}

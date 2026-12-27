@@ -3406,7 +3406,7 @@
           ["Transport", [slot?.transport_protocol, slot?.scsi_hctl, slot?.sg_device].filter(Boolean).join(" / ")],
           ["Attached SAS", slot?.attached_sas_address],
         ],
-        status: slot?.health || slot?.state || stateName,
+        status: slot?.non_identify_state || slot?.state || stateName,
         traceId: trace.id,
       }),
     ];
@@ -3610,7 +3610,9 @@
     const backplaneNode = firstTraceNode(trace, fabric, (node) => node?.kind === "backplane");
     const deviceName = trace.metrics?.device_name || slot?.device_name || "";
     const compactDevice = compactDeviceLabel(deviceName, 56);
-    const stateName = slot?.health || slot?.state || pathStates[0]?.state || trace.status || "unknown";
+    const bayState = slot?.non_identify_state || slot?.state;
+    const stateName = ["fault", "unknown"].includes(bayState) ? bayState
+      : slot?.health || bayState || pathStates[0]?.state || trace.status || "unknown";
     const location = diskLocation(slotNumber, trace);
     const bayLabel = location.label;
     const bayModel = slot?.model || trace.metrics?.model;
