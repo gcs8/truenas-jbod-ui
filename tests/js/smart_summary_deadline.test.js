@@ -321,12 +321,33 @@ test("Locate light press never waits behind 24 saved-view slots with Heat Map on
   await ctx.fetchJson("/api/slots/0/led", { method: "POST" });
   assert.equal(ledWaitMs, 0, "Locate light press must not queue behind HTTP/1.1 SMART connections");
   assert.ok(peakPickups <= 2, `background pickups capped at 2 (got ${peakPickups})`);
-  assert.equal(smartOpen, 5, "three reads and two pickups leave the sixth connection free");
+  assert.equal(smartOpen, 3, "three connections stay free for a refresh, a selected bay and Locate");
   await runPromise;
   for (let i = 0; i < 40; i++) {
     while (releasePickups.length) releasePickups.shift()();
     await new Promise(setImmediate);
   }
+});
+
+test("every retry of a busy saved-view read gets its own deadline", async () => {
+  const signals = [];
+  const view = { id: "v", slots: [] };
+  const ctx = load(["ensureStorageViewSmartSummary"], {
+    URLSearchParams, encodeURIComponent, buildSelectionParams: () => new URLSearchParams(),
+    getStorageViewSmartCacheKey: () => "v|0", getStorageViewSmartSummaryEntry: () => null, getSelectedStorageViewRuntime: () => view,
+    getLiveBackedStorageViewSlot: () => null, refreshGridTileAriaLabel: () => {}, buildStorageViewRuntimeTooltip: () => "",
+    busyReadRetryMessage: () => "",
+    fetchJson: async (_url, { signal }) => {
+      signals.push(signal);
+      if (signals.length === 1) throw Object.assign(new Error("still refreshing"), { status: 503, retryAfterSeconds: 10 });
+      return { available: true };
+    },
+  });
+  ctx.state.selectedStorageViewRuntimeId = "v";
+  await ctx.ensureStorageViewSmartSummary(view, { slot_index: 0 });
+  assert.equal(signals.length, 2);
+  assert.ok(signals[0] instanceof AbortSignal);
+  assert.notEqual(signals[0], signals[1]);
 });
 
 test("smartSummaryRequestSignal cancels without AbortSignal.any; pickup refreshes tooltip, search count, and clears idle healthTimer", async () => {

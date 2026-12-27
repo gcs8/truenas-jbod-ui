@@ -6449,21 +6449,23 @@
 
   async function readStorageViewSmart(view, slots, isLastAttempt = false) {
     if (state.smartViewRun?.view === view && !state.smartViewRun.done) return;
-    const run = state.smartViewRun = { view, done: false };
+    let readsDone;
+    const run = state.smartViewRun = { view, done: false, reads: new Promise((resolve) => { readsDone = resolve; }) };
     const isCurrent = () => state.smartViewRun === run && state.heatmap.enabled && getSelectedStorageViewRuntime() === view;
     const entryOf = (slot) => state.smartSummaries[getStorageViewSmartCacheKey(view, slot)];
     const waiting = slots.filter((slot) => getStorageViewSmartCacheKey(view, slot) && smartEntryNeedsRead(entryOf(slot)));
     const readNext = async () => {
       const slot = waiting.shift();
-      await ensureStorageViewSmartSummary(view, slot, { background: true, wave: run });
+      await ensureStorageViewSmartSummary(view, slot, { background: true, wave: run, after: run.reads });
       if (entryOf(slot)?.transient) waiting.length = 0;
     };
     // One slot goes first: a server that is still refreshing gives all of them the same answer.
     if (waiting.length) await readNext();
-    // With two follow-ups running, a browser's sixth connection stays free for Locate.
+    // Reads first, then their follow-ups: a browser has six connections, and an
+    // inventory refresh, a selected bay and Locate need theirs meanwhile.
     await Promise.all(Array.from({ length: STORAGE_VIEW_SMART_READS }, async () => {
       while (waiting.length && isCurrent()) await readNext();
-    }));
+    })).finally(readsDone);
     run.done = true;
     if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true));
   }
@@ -12222,7 +12224,7 @@
     payload?.pickup?.then((next) => { if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint(); });
   }
 
-  async function ensureStorageViewSmartSummary(view, slot, { background = false, wave = null } = {}) {
+  async function ensureStorageViewSmartSummary(view, slot, { background = false, wave = null, after = null } = {}) {
     if (state.snapshotMode || !view || !slot || state.storageViewsOutdated) {
       return;
     }
@@ -12248,8 +12250,8 @@
       // view exists, so with none cached the read answers the retryable 503
       // "still refreshing". Retry it like the page's other reads, showing
       // the wait, while this request still owns the slot (#1144).
-      const reqOpts = { signal: smartSummaryRequestSignal(), ...(background ? { smartPickup: { background: true, kind: "view", wave } } : {}) };
-      payload = await retryBusyRead(() => fetchJson(scopedUrl, reqOpts), {
+      const smartPickup = background ? { background, kind: "view", wave, after } : null;
+      payload = await retryBusyRead(() => fetchJson(scopedUrl, { signal: smartSummaryRequestSignal(), smartPickup }), {
         isCurrent: () => state.smartSummaries[cacheKey] === owner && state.selectedStorageViewRuntimeId === view.id
           && buildSelectionParams().toString() === requestScope,
         onRetry: (attempt, delayMs) => {

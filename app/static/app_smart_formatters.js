@@ -683,8 +683,12 @@
     if (!rows.some(d => d?.refresh_pending === true) || globalThis.document?.hidden || cancelledSignal(signal)) return payload;
     const lane = background ? pickupLanes.bg : pickupLanes.fg;
     const fresh = new Promise((resolve) => {
-      lane.queue.push({ kind, wave, signal, timeoutMs: isBatch ? 30000 : 15000, request, resolve });
-      drainPickups(lane);
+      const enqueue = () => {
+        lane.queue.push({ kind, wave, signal, timeoutMs: isBatch ? 30000 : 15000, request, resolve });
+        drainPickups(lane);
+      };
+      if (options?.after) options.after.then(enqueue);
+      else enqueue();
     });
     if (!isBatch) { payload.pickup = fresh; return payload; }
     const answers = fresh.then(batch => new Map((batch?.summaries || []).map(item => [item.slot, item.summary])));
