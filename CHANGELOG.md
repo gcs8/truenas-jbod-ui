@@ -31,6 +31,81 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.10 - 2026-12-27
+
+### Highlights
+
+- Redacted snapshot exports now mask serial numbers and disk IDs in more spellings and locations, and debug bundles hide saved SSH command arguments while using aliases for saved hosts, users and paths; files saved by v0.24.9 and earlier can still contain those values. Refs #2149.
+- Missed nightly full backups, failed one-shot backups, missing backup reports and lost usable History copies are reported clearly in health, Admin and the Backups page, and unfinished files left by killed full backups are cleaned up after a day. Refs #2153.
+- Admin refuses to load inside another page, risky confirmation dialogs start on **Cancel**, BMC locate lights check the bay position before lighting, and requests and bay-assignment imports far above any real size are refused. Refs #2155, #2157.
+- Hand-assigned bays that disagree with the shelf now show a warning, shelf pages return on their own after a host outage, QuantaStor SSH reads wait for closing channels, and segmented History restores work directly over a damaged database while keeping the damaged files. Refs #2139, #2143, #2153, #2155.
+
+### Upgrade notes
+
+- **If you shared files from v0.24.9 or earlier:** redacted snapshot exports (**Redact sensitive IDs**) made by v0.24.9 and earlier can still contain real serial numbers and disk IDs, and debug bundles made with **Remove passwords and keys** can contain passwords that were typed into saved SSH commands. Files saved earlier do not change: treat them as containing those values, change any such password, and make a new copy after updating. Refs #2149.
+- **Admin cannot be shown inside another page any more:** Admin now refuses framing, so link to it in its own tab instead of a dashboard tile (#2155). The main page can still be embedded; inside a frame, risky actions use the browser's own confirmation question again as in v0.24.9, so open the app in its own tab if your browser blocks frame prompts (#2157).
+- **Limits on requests and imports:** requests and bay-assignment imports far above any real size are now refused, and the error names the limit (#2155).
+- **Linux and QuantaStor account setup:** setup now installs the SSH key as the service account. If the service account's home folder is missing or root-owned below a group-writable folder (for example `/usr/local` on Debian), setup refuses instead of changing it; create the home folder for the account first or move it under a root-owned folder such as `/home`. Existing accounts keep working. Refs #2149.
+- **Missed nightly full backups:** when the backup scheduler's nightly full backup misses two scheduled runs (plus a short schedule margin), health on the main page, Admin and the Backups page turns yellow and reports **Full backup is late**; one missed night stays quiet. Refs #2153.
+- **Going back to v0.24.9:** start the v0.24.9 image and restore the encrypted FULL backup taken before the update (v0.24.9 refuses backups written by v0.24.10). Everything recorded or changed since that backup is lost. If you switch back without restoring, History and backup catalog formats are unchanged and v0.24.9 ignores the extra fields in the backup archive status file, but finish any interrupted segmented History restore first (v0.24.9's segmented recovery command does not clear a `*.damaged-before-restore-*.pending` lock on its own), and you lose the v0.24.10 fixes listed above. Refs #2149, #2153, #2155.
+
+### Fixed
+
+- Reduced gaps in QuantaStor disk details by waiting for SSH channels to close
+  before starting more reads (#2139).
+- If a disk that you assigned to a bay by hand has moved, the app no longer keeps quiet
+  about it. A warning names the assigned disk and the one that the bay reports. If
+  the assigned disk is shown in another bay as well, the bay shows the disk that is
+  really in it. In every other case the picture stays as it is, with the warning (#2143).
+- Redacted snapshots also mask serial numbers and disk IDs in other spellings, in
+  ESXi and StorCLI details and of replaced disks, and QuantaStor node names. The
+  drawing of the shelf no longer changes. Debug bundles show only the program of a
+  saved SSH command and use aliases for the users, hosts and paths in the settings.
+  Files saved earlier don't change (#2149).
+- Changed Linux and QuantaStor setup to install the SSH key as the service
+  account. Admin can create a missing home folder and reuse root-owned SSH
+  files. It shows where it saved the original if it made a copy (#2149).
+- Backups that stop no longer look fine. When the nightly full backup has been
+  missing for about two days, the main page's health, the Backups page and Admin
+  say **Full backup is late** and since when. A failed one-shot backup counts as
+  well, until a later one works. A missing backup report is named, with what to do.
+  The app also says when no usable backup with History is left. After the clock was
+  wrong for a while, backups run at their normal time again (#2153).
+- If Admin can't save at the address you opened, it says so right away and names the
+  setting that helps, instead of refusing after you filled in the form. A system that
+  comes from `.env` can't be deleted in Admin, and Admin says where it is. Deleting
+  the last system no longer brings an old one back (#2153).
+- After a power cut or restart, the page of a shelf comes back by itself once the
+  storage host answers again, also from a bookmark. Until now it could stay at
+  "enclosure is not available" until you opened the app without that shelf (#2153).
+- When a full backup is killed, its unfinished file no longer stays forever. The app
+  removes its own unfinished backup files once nobody has written to them for a
+  day. Finished backups are never touched (#2153).
+- Risky questions in Admin and on the main page now start on **Cancel**, so a stray
+  Enter no longer restores or deletes anything. Stopping or restarting a container
+  asks first and says what stops working. Backup messages name what the file really
+  contains instead of always saying "Full backup". Disabled red buttons now look
+  disabled (#2155).
+- Admin can no longer be shown inside another page, for example in a dashboard
+  tile; link to it instead. The main UI can still be embedded. "Load nodes" for
+  QuantaStor now compares the hosts it contacts with the saved ones in one
+  spelling, so saved nodes written with a port or as a URL keep their saved SSH
+  password (#2155).
+- In rare cases a locate light could go on at the wrong bay: after a BMC controller
+  had renumbered its drives, or when a shelf could be read only in part. The app now asks
+  the BMC where the bay is before it turns the light on. If that isn't certain, the
+  light stays off and the app says why. Turning a light off always works (#2155).
+- The app now refuses requests and import files that are far larger than any real one,
+  and names the limit. A single shelf with several hundred bays can be exported with
+  its History. History pages also load after restoring a database with unusual row
+  numbers (#2155).
+- Fixed a problem that made Admin stop a segmented History restore or delete
+  the damaged database. Admin now keeps the damaged file and its logs and
+  shows where to find them (#2155).
+- If the app's main page is embedded in another page, risky actions use the browser's own
+  question again, as in v0.24.9. If your browser doesn't show it there, open the app in
+  its own tab (#2157).
+
 ## v0.24.9 - 2026-12-26
 
 ### Highlights
