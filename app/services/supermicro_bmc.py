@@ -373,6 +373,7 @@ class _BMCHTTPSHandler(HTTPSHandler):
 
 class SupermicroBMCService:
     def __init__(self, config: BMCConfig) -> None:
+        self._lit: dict[tuple[int, tuple[int, str | None]], int] = {}  # Drive number that each bay was lit with.
         self.config = config
         self.base_url = _normalize_bmc_host(config.host)
         self._basic_auth_header = {
@@ -451,7 +452,7 @@ class SupermicroBMCService:
         )
         hdd_info = root.find("HDDInfo")
         if hdd_info is None:
-            return physical_index  # This controller offers no list to compare with.
+            raise LocalServiceError("The BMC didn't return its drive list. Try again.", category="response_invalid")
         drives = (self._parse_web_drive_node(controller_id, index, node)
                   for index, node in enumerate(hdd_info.findall("HDD")[:BMC_MAX_DRIVES_PER_CONTROLLER]))
         found = [drive.physical_index for drive in drives if drive and (drive.slot_number, drive.enclosure_id) == bay]
@@ -469,10 +470,12 @@ class SupermicroBMCService:
             if bay is not None:
                 try:
                     physical_index = self._current_drive_index(opener, csrf, controller_id, physical_index, bay)
-                except TrueNASAPIError:
+                except TrueNASAPIError as exc:
                     if active:
+                        exc.not_dispatched = True
                         raise
                     # A light must always go off again: use the number it was turned on with.
+                    physical_index = self._lit.get((controller_id, bay), physical_index)
             root = self._post_web_xml(
                 opener,
                 csrf,
@@ -486,6 +489,8 @@ class SupermicroBMCService:
             result = root.find("RESULT")
             if result is None or normalize_text(result.get("STATUS")) != "SUCCESS":
                 raise LocalServiceError("Supermicro BMC drive identify request did not return success.", category="response_invalid")
+            if bay is not None and active:
+                self._lit[controller_id, bay] = physical_index
 
     def _populate_redfish_inventory(self, inventory: BMCInventory) -> None:
         system_path = "/redfish/v1/Systems/1"

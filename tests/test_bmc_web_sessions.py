@@ -45,14 +45,17 @@ class BMCWebSessionTests(unittest.TestCase):
         self.service.set_drive_identify(0, first.physical_index, True, bay=bay)
         self.assertEqual(self.bmc.lights, [("(0,0)", "1"), ("(0,1)", "1")])
         # Without a usable list nothing is lit, but a light still goes off.
-        for name, fail, drives in (("no reply", {DRIVES: 500}, [1, 0]), ("drive pulled", {}, [1])):
+        for name, fail, drives in (("no reply", {DRIVES: 500}, [1, 0]), ("no list", {DRIVES: "<IPMI/>"}, [1, 0]), ("drive pulled", {}, [1])):
             with self.subTest(name):
                 self.bmc.fail, self.bmc.controllers[0] = fail, drives
                 self.bmc.lights.clear()
-                self.assertRaises(TrueNASAPIError, lambda: self.service.set_drive_identify(0, 0, True, bay=bay))
+                with self.assertRaises(TrueNASAPIError) as refused:
+                    self.service.set_drive_identify(0, 0, True, bay=bay)
+                self.assertTrue(refused.exception.not_dispatched)  # Other callers can use the bay again.
                 self.assertEqual(self.bmc.lights, [])
+                # It was lit as drive 1, so that is the light that goes off.
                 self.service.set_drive_identify(0, 0, False, bay=bay)
-                self.assertEqual(self.bmc.lights, [("(0,0)", "0")])
+                self.assertEqual(self.bmc.lights, [("(0,1)", "0")])
         self.assertEqual(self.bmc.sessions, set())
 
     def test_the_session_is_closed_after_partial_replies_and_errors(self) -> None:
