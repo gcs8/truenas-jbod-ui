@@ -358,6 +358,19 @@ class SharedCopyTests(unittest.TestCase):
                     self.assertIn(serial[-4:].lower(), drawn["search_text"])
                     self.assertIn("SYN8000", drawn["smart_device_names"][0])
 
+    def test_a_short_serial_breaks_no_other_id_and_other_letters_hide_nothing(self) -> None:
+        snapshot = build_snapshot()
+        slot = snapshot.slots[0]
+        wwn = f"{'5000c500'}00001234"
+        slot.serial, slot.logical_unit_id = "00001", f"0x{wwn}"
+        slot.device_name = f"/dev/disk/by-id/scsi-3{wwn}"
+        other = slot.model_copy(update={"slot": 1, "serial": "84920173", "logical_unit_id": None, "device_name": None,
+                                        "notes": "Drive 42\u00b0C \u2014 diskid/DISK-84920173p2"})
+        snapshot.slots = [slot, other]
+        drawn = json.JSONDecoder().raw_decode(self.finish(snapshot, "html").split("    snapshot: ", 1)[1])[0]["slots"]
+        self.assertEqual(drawn[0]["device_name"], "/dev/disk/by-id/scsi-5000...1234")
+        self.assertEqual(drawn[1]["notes"], "Drive 42\u00b0C \u2014 diskid/DISK-...0173p2")
+
     def test_health_state_model_and_sentences_stay(self) -> None:
         for serial in ("DEGRADED", "CRITICAL", "HEALTHY", "ONLINE", "SUPERMICRO", "FIRMWARE", "12345", "1234567", "SYN16000NM001G-2KK103"):
             with self.subTest(serial):

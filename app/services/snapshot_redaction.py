@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from app.models.domain import InventorySnapshot
 import app.services.profile_registry as profile_registry
-from app.services.identifier_search import _PLACEHOLDERS, IdentifierSearch
+from app.services.identifier_search import _PLACEHOLDERS, IdentifierSearch, _lower
 
 
 # Locate whole address candidates; ip_address validates them before masking.
@@ -205,7 +205,7 @@ class SnapshotRedactor(IdentifierSearch):
                     self._serials_by_start.setdefault(plain[:SHORTEST_SERIAL], {}).setdefault(len(plain), set()).add(plain)
 
         def sweep(match: re.Match[str]) -> str:
-            name, lowered, parts, end, position = match[0], match[0].lower(), [], 0, 0
+            name, lowered, parts, end, position = match[0], _lower(match[0]), [], 0, 0
             while position <= len(name) - SHORTEST_SERIAL:
                 by_length = self._serials_by_start.get(lowered[position:position + SHORTEST_SERIAL], {})
                 found = [lowered[position:position + length] for length, serials in by_length.items()
@@ -218,8 +218,6 @@ class SnapshotRedactor(IdentifierSearch):
                     position += 1
             return "".join((*parts, name[end:]))
 
-        if not text.isascii():
-            return text
         return re.sub(r"(?s).+", sweep, text) if field in DEVICE_NAME_FIELDS else DEVICE_NAME.sub(sweep, text)
 
     def _how_to_find(self, plain: str) -> bool | None:
@@ -685,7 +683,8 @@ class SnapshotRedactor(IdentifierSearch):
             parts = zip(normalized.split("|"), ("serial", "", "gptid"), strict=True)
             return "|".join(self._redact_string(part, (kind,)) for part, kind in parts).lower()
 
-        redacted = self.sweep_text(self._sweep_device_names(value, path[-1] if path else None))
+        # Whole IDs first: a short serial number must not break one of them apart.
+        redacted = self._sweep_device_names(self.sweep_text(value), path[-1] if path else None)
         prefilter, token_rules, has_configured = self._get_compiled_token_plan()
         if prefilter is None or prefilter.search(redacted) is not None:
             redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
