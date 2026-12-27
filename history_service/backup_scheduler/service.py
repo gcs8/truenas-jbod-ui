@@ -104,6 +104,7 @@ from history_service.lost_history import (
     live_history,
     newest_own_copy,
 )
+from history_service import work_folders
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
@@ -296,6 +297,7 @@ class BackupScheduler:
         except BaseException:
             self.catalog.close()
             raise
+        self._clean_abandoned_backups()
         self._load_status()
         self.journal: ChangeJournal | None = None
         self.coalescer: ConfigBackupCoalescer | None = None
@@ -631,6 +633,22 @@ class BackupScheduler:
         if not with_history or any(r.verified and contents[r.artifact_id] is None for r in live):
             return False
         return all(not r.verified and r.artifact_id in failed for r in with_history)
+
+    def _clean_abandoned_backups(self) -> None:
+        keep = {n for m in self._metadata_snapshot().values()
+                if isinstance(p := m.get("publication"), dict) and isinstance(n := p.get("temporary_name"), str)}
+        for cls in BACKUP_CLASSES:
+            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep)
+
+    def _clean_abandoned_copies(self) -> None:
+        for target in (t for t in self.policy.enabled_targets() if t.settings.provider == "filesystem"):
+            try:
+                self._target_disks().require(target)
+                validate_filesystem_target_roots((target,), self.paths.local_dir)
+                for cls in BACKUP_CLASSES:
+                    work_folders.remove_abandoned_backups(Path(os.path.realpath(target.settings.root)) / cls)
+            except Exception as exc:  # noqa: BLE001 - an unavailable target must not fail a finished backup
+                logger.warning("Could not check unfinished backup files on %s (%s).", target.target_id, type(exc).__name__)
 
     def _load_status(self) -> None:
         payload = read_archive_status(self.paths.status_file) if self.paths.status_file is not None else None
@@ -975,6 +993,8 @@ class BackupScheduler:
         self, backup_class: str, change_ids: tuple[str, ...],
         snapshot: Mapping[str, Any] | None = None,
     ) -> ArtifactRecord:
+        if backup_class == "full":
+            self._clean_abandoned_backups()
         started = self._clock()
         artifact_id = new_artifact_id()
         try:
@@ -1043,6 +1063,9 @@ class BackupScheduler:
             RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id),
         )
         self._clean_up_after_backup(record, can_replace_history)
+        if backup_class == "full":
+            # Last: a network folder that hangs must not hold up the local backup.
+            self._clean_abandoned_copies()
         return record
 
     # -- a lost History (#2059) ---------------------------------------------------------
