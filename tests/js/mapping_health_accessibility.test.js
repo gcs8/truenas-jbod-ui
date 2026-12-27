@@ -94,6 +94,12 @@ test("mapping health reports all matched and names the bay sources in plain word
     { slot: 2, state: "empty", present: false, mapping_source: "empty" },
   ];
   assert.equal(summarizeMappingHealth(slots, 3).headline, "All 2 disks are in known bays.");
+  const duplicate = summarizeMappingHealth(slots, 3, {
+    rendered_unique_disk_count: 1, duplicate_disk_view_count: 1, unplaced_disk_count: 1,
+  });
+  assert.equal(duplicate.populated, 1);
+  assert.equal(duplicate.tone, "warning");
+  assert.match(duplicate.headline, /Repeated disk views: 1.*Disks not shown here: 1/);
   assert.equal(mappingHealthSourceNote(slots), "Bay positions come from: TrueNAS API, saved assignment.");
   assert.equal(mappingHealthSourceNote([{ slot: 0, state: "unknown", mapping_source: "unknown" }]), "Bay positions: source unknown.");
   assert.doesNotMatch(mappingHealthSourceNote(slots), /evidence|snapshot:/i);

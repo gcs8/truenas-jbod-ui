@@ -91,6 +91,10 @@ Good next steps:
 - confirm the SSH user can run the exact inventory commands shown in the admin
   setup page
 
+### A saved assignment disagrees with the bay
+
+If a disk appears twice, a bay that clearly reports a different disk shown nowhere else can show that disk instead. Otherwise the picture stays the same. The summary counts repeated appearances and disks not shown here. The warning names the saved disk. **Identify** still lights the bay. Check the serial at the chassis before pulling a disk. **Remove assignment** clears the saved choice. Editing the note does not confirm it.
+
 ### BMC bays are unknown
 
 On `ipmi` systems, and on ESXi layouts that use the BMC's bay numbers, a bay
