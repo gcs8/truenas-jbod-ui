@@ -3042,8 +3042,7 @@ class InventoryService(
     ) -> None:
         # An incomplete read can come back with another shelf than the requested
         # one. Its lights belong to that shelf only.
-        shelf = snapshot.selected_enclosure_id
-        scope_keys = {shelf} if shelf and cache_key != SNAPSHOT_NO_ENCLOSURE_KEY else {cache_key, *([shelf] if shelf else [])}
+        scope_keys = {snapshot.selected_enclosure_id or cache_key}
         for scope_key in scope_keys:
             if request_sequence is not None:
                 if (
@@ -6235,22 +6234,25 @@ class InventoryService(
         invalidate_snapshot: bool = True,
     ) -> dict[str, Any]:
         slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
-        if (slot_view is None and selected_enclosure_id is None) or (
+        if (slot_view is None and selected_enclosure_id is None and self.peek_cached_snapshot(exact=True) is None) or (
             slot_view is not None and self._led_target_needs_snapshot_reread(slot_view)
         ):
             # A remembered target is used without a snapshot read only when the
             # press itself can confirm it reaches this bay. Otherwise read the
             # current snapshot first, as before #926.
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
+            shelf = selected_enclosure_id or self._canonical_default_enclosure_id
+            if shelf and snapshot.selected_enclosure_id not in (None, shelf):
+                raise self._led_pre_dispatch_error("This shelf couldn't be read just now. Refresh and try again.")
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
-            if slot_view and slot_view.led_backend == "supermicro_bmc" and action != LedAction.clear:
-                kept = self._read_failure(snapshot) if self._snapshot_has_trusted_topology(snapshot) else None
-                bmc = kept.sources.get("bmc") if kept else None
-                if bmc is not None and bmc.enabled and not bmc.ok:
-                    raise self._led_pre_dispatch_error(
-                        "The BMC's disk list couldn't be read just now, and an older one could light another bay. "
-                        "Refresh and try again."
-                    )
+            if (
+                slot_view and slot_view.led_backend == "supermicro_bmc" and action != LedAction.clear
+                and self._snapshot_has_trusted_topology(snapshot) and self._read_failure(snapshot)
+            ):
+                # The BMC names no bay for this drive, so only a new list can say where it is.
+                raise self._led_pre_dispatch_error(
+                    "The disk list couldn't be read just now, and an older one could light another bay. Refresh and try again."
+                )
         if not slot_view:
             raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
@@ -6328,11 +6330,13 @@ class InventoryService(
                 raise self._led_pre_dispatch_error(
                     "The Supermicro BMC can only turn the locate light on or off."
                 )
+            bmc_slot = slot_view.raw_status.get("bmc_slot_number")
             started = time.perf_counter()
             await self._run_bmc_drive_identify(
                 controller_id,
                 physical_index,
                 requested_active,
+                *([(bmc_slot, slot_view.raw_status.get("bmc_enclosure_id"))] if isinstance(bmc_slot, int) else []),
             )
             self._log_led_action(
                 slot_view, device="supermicro-bmc", element=physical_index,
@@ -6359,7 +6363,7 @@ class InventoryService(
         }
 
     def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
-        request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        request_scope = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         remembered = self._led_slot_targets.get((request_scope, slot))
         if remembered is not None:
             return remembered
@@ -6373,6 +6377,7 @@ class InventoryService(
             or snapshot.selected_enclosure_id == selected_enclosure_id
         ):
             self._remember_led_snapshot(request_scope, snapshot)
+            request_scope = snapshot.selected_enclosure_id or request_scope
         return self._led_slot_targets.get((request_scope, slot))
 
     @staticmethod
@@ -16772,13 +16777,13 @@ class InventoryService(
         their device reported, so they need a recorded shelf ID. The TrueNAS
         API addresses the bay by enclosure ID and slot, and a UniFi NVR's bays
         are fixed in its one chassis; neither can reach another drive. A
-        Supermicro BMC controller/physical index can be reassigned by a
-        controller rescan or replacement and cannot be checked in the press,
-        so it always rereads (#926).
+        controller rescan can renumber a Supermicro BMC's drives, so the press
+        looks the bay up in the BMC's current list. Only a drive without a bay
+        number there needs a reread (#926).
         """
         backend = slot_view.led_backend
         if backend == "supermicro_bmc":
-            return True
+            return not isinstance(slot_view.raw_status.get("bmc_slot_number"), int)
         if backend == "unifi_fault":
             return False
         if backend == "api":
@@ -16802,7 +16807,7 @@ class InventoryService(
         return exc
 
     def _forget_led_target(self, slot: int, selected_enclosure_id: str | None) -> None:
-        request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        request_scope = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         self._led_slot_targets.pop((request_scope, slot), None)
 
     def _led_ssh_semaphore_for_host(self, host: str | None) -> asyncio.Semaphore:

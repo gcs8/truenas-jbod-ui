@@ -37,6 +37,24 @@ class BMCWebSessionTests(unittest.TestCase):
         self.service.set_drive_identify(0, 1, True)
         self.assert_closed(4)
 
+    def test_a_light_follows_its_bay_when_the_controller_renumbered_its_drives(self) -> None:
+        first = self.service.fetch_inventory().drives[0]
+        bay = (first.slot_number, first.enclosure_id)
+        self.service.set_drive_identify(0, first.physical_index, True, bay=bay)
+        self.bmc.controllers[0].reverse()
+        self.service.set_drive_identify(0, first.physical_index, True, bay=bay)
+        self.assertEqual(self.bmc.lights, [("(0,0)", "1"), ("(0,1)", "1")])
+        # Without a usable list nothing is lit, but a light still goes off.
+        for name, fail, drives in (("no reply", {DRIVES: 500}, [1, 0]), ("drive pulled", {}, [1])):
+            with self.subTest(name):
+                self.bmc.fail, self.bmc.controllers[0] = fail, drives
+                self.bmc.lights.clear()
+                self.assertRaises(TrueNASAPIError, lambda: self.service.set_drive_identify(0, 0, True, bay=bay))
+                self.assertEqual(self.bmc.lights, [])
+                self.service.set_drive_identify(0, 0, False, bay=bay)
+                self.assertEqual(self.bmc.lights, [("(0,0)", "0")])
+        self.assertEqual(self.bmc.sessions, set())
+
     def test_the_session_is_closed_after_partial_replies_and_errors(self) -> None:
         cases = (
             ("one controller fails", {f"{DRIVES} (1,0)": 500}, self.service.fetch_inventory, None),

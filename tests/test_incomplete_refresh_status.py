@@ -249,6 +249,23 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(service._resolve_led_slot(0, "shelf-a"))
             self.assertEqual(service._resolve_led_slot(0, "shelf-b").enclosure_id, "shelf-b")
 
+            # The same read during a press: this shelf's light needs a new read first, and the other shelf comes back.
+            unchecked = shelf(service, "shelf-a")
+            unchecked.slots[0].led_backend = "quantastor_sg_ses"
+            service._remember_led_snapshot("shelf-a", unchecked)
+            service._set_slot_led_over_ssh = AsyncMock()
+            service.truenas_client = AsyncMock()
+            for asked in ("shelf-a", None):
+                service._canonical_default_enclosure_id = "shelf-a"
+                with self.subTest(asked=asked), self.assertRaisesRegex(TrueNASAPIError, "couldn't be read"):
+                    await service.set_slot_led(0, LedAction.identify, asked, invalidate_snapshot=False)
+            service._set_slot_led_over_ssh.assert_not_awaited()
+            service.truenas_client.set_slot_status.assert_not_awaited()
+
+            # The default moves to the other shelf. A request without a shelf goes there.
+            service._canonical_default_enclosure_id = "shelf-b"
+            self.assertEqual(service._resolve_led_slot(0, None).enclosure_id, "shelf-b")
+
     async def test_an_old_bmc_disk_list_lights_no_bay_but_still_clears_one(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             service = build_service(temp_dir, "ipmi")

@@ -127,7 +127,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             return results
 
         service._run_led_ssh_sequence = session
-        service.bmc_service.set_drive_identify.side_effect = lambda *args: sent.append(args)
+        service.bmc_service.set_drive_identify.side_effect = lambda *args, bay=None: sent.append(args)
         service.truenas_client.set_slot_status.side_effect = lambda shelf, number, action: sent.append((shelf, number, action))
         if api_fails:
             service.truenas_client.set_slot_status.side_effect = TrueNASAPIError("synthetic API failure")

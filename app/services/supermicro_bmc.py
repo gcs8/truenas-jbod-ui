@@ -442,8 +442,37 @@ class SupermicroBMCService:
                 raise LocalServiceError("Supermicro BMC UID control did not confirm success.", category="response_invalid")
             return self._read_uid_status(opener, csrf)
 
-    def set_drive_identify(self, controller_id: int, physical_index: int, active: bool) -> None:
+    def _current_drive_index(
+        self, opener: Any, csrf: str | None, controller_id: int, physical_index: int, bay: tuple[int, str | None],
+    ) -> int:
+        """Where this controller lists the drive of ``bay`` now. A rescan can renumber the list; the bay stays."""
+        root = self._post_web_xml(
+            opener, csrf, "/cgi/ipmi.cgi", {"op": "Get_BrcmStorCtrlPhyDrvInfo.XML", "r": f"({int(controller_id)},0)"},
+        )
+        hdd_info = root.find("HDDInfo")
+        if hdd_info is None:
+            return physical_index  # This controller offers no list to compare with.
+        drives = (self._parse_web_drive_node(controller_id, index, node)
+                  for index, node in enumerate(hdd_info.findall("HDD")[:BMC_MAX_DRIVES_PER_CONTROLLER]))
+        found = [drive.physical_index for drive in drives if drive and (drive.slot_number, drive.enclosure_id) == bay]
+        if physical_index in found:
+            return physical_index
+        if len(found) != 1:
+            raise LocalServiceError(
+                "The BMC no longer lists exactly one drive in this bay. Refresh and try again.", category="response_invalid")
+        return found[0]
+
+    def set_drive_identify(
+        self, controller_id: int, physical_index: int, active: bool, *, bay: tuple[int, str | None] | None = None,
+    ) -> None:
         with self._web_session() as (opener, csrf):
+            if bay is not None:
+                try:
+                    physical_index = self._current_drive_index(opener, csrf, controller_id, physical_index, bay)
+                except TrueNASAPIError:
+                    if active:
+                        raise
+                    # A light must always go off again: use the number it was turned on with.
             root = self._post_web_xml(
                 opener,
                 csrf,
