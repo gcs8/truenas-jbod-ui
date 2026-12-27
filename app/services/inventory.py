@@ -293,7 +293,7 @@ from app.services.inventory_refresh_waits import (
 from app.services.inventory_shared_refresh import SharedRefreshMixin, appliance_command
 from app.services.inventory_snapshot_reads import (
     SNAPSHOT_NO_ENCLOSURE_KEY, FailedDiscovery, InventoryDiscoveryUnavailable, InventoryReadOutcome,
-    InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+    InventorySnapshotReadMixin, discovery_failure_reason, enclosure_discovery_incomplete_reason, ssh_disk_list_read,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
@@ -579,6 +579,7 @@ PARSED_SSH_BUNDLE_CACHE_MAX_ENTRIES = 64
 # the page with the read and omitted counts (#1307).
 QUANTASTOR_ENCLOSURE_OPTIONS_MAX_ENTRIES = 4096
 SNAPSHOT_STATE_MAX_ENTRIES = 64
+UNKNOWN_ENCLOSURE_REDISCOVERY_MIN_COOLDOWN_SECONDS = 5
 # Locate presses each open their own short SSH login, separate from the
 # inventory session (#926). Bound them per host so a burst of presses cannot
 # exceed sshd MaxStartups or trip IPS "SSH scan" rules and lock out inventory
@@ -2017,6 +2018,8 @@ class InventoryService(
         self._view_order_recompute_lock = asyncio.Lock()
         self._view_order_waiters = 0
         self._canonical_enclosure_options: dict[str, EnclosureOption] | None = None
+        self._canonical_options_incomplete: tuple[InventorySnapshot, str] | None = None
+        self._enclosure_rediscovery_until: datetime | None = None
         self._canonical_default_enclosure_id: str | None = None
         self._view_order_source_bundle: InventorySourceBundle | None = None
         self._view_order_topology_generation = -1
@@ -2175,6 +2178,8 @@ class InventoryService(
             self._touch_snapshot_key(cache_key)
         if previous._canonical_enclosure_options is not None:
             self._canonical_enclosure_options = dict(previous._canonical_enclosure_options)
+            self._canonical_options_incomplete = previous._canonical_options_incomplete
+            self._enclosure_rediscovery_until = previous._enclosure_rediscovery_until
             self._canonical_default_enclosure_id = previous._canonical_default_enclosure_id
             self._canonical_options_source_publication = previous._canonical_options_source_publication
 
@@ -2680,10 +2685,16 @@ class InventoryService(
                     snapshot=snapshot,
                     duration_seconds=time.perf_counter() - build_started,
                 )
-                if not self._snapshot_has_trusted_topology(snapshot):
+                trusted = self._snapshot_has_trusted_topology(snapshot)
+                incomplete = (
+                    enclosure_discovery_incomplete_reason(snapshot)
+                    if trusted and selected_enclosure_id is not None and snapshot.selected_enclosure_id != selected_enclosure_id else None
+                )
+                if not trusted or incomplete:
                     add_perf_metadata(snapshot_topology="untrusted", snapshot_cache_key=cache_key)
                     failure = self._record_inventory_read(
-                        snapshot, self._built_source_publication(source_publications).sequence, retained=cached,
+                        snapshot, self._built_source_publication(source_publications).sequence,
+                        retained=cached, failure=incomplete,
                     )
                     if cached and self._snapshot_has_trusted_topology(cached):
                         self._observe_inventory_snapshot_request("trusted-fallback")
@@ -2694,6 +2705,9 @@ class InventoryService(
                         if self._cache.get(cache_key) is cached:
                             self._retained_reads[cache_key] = failure
                         return CacheResult(cached, "trusted-fallback")
+                    if incomplete:
+                        self._record_enclosure_discovery_window(snapshot)
+                        raise InventoryDiscoveryUnavailable(snapshot, retry_after_seconds=self._rediscovery_wait() or 0, reason=incomplete)
                     self._observe_inventory_snapshot_request(refresh_trigger)
                     self._remember_led_snapshot(
                         cache_key,
@@ -3034,33 +3048,6 @@ class InventoryService(
         self._touch_snapshot_key(cache_key)
         return snapshot, True
 
-    def _remember_led_snapshot(
-        self,
-        cache_key: str,
-        snapshot: InventorySnapshot,
-        *,
-        request_sequence: int | None = None,
-    ) -> None:
-        scope_keys = {cache_key}
-        if snapshot.selected_enclosure_id:
-            scope_keys.add(snapshot.selected_enclosure_id)
-        for scope_key in scope_keys:
-            if request_sequence is not None:
-                if (
-                    request_sequence < self._led_targets_retired_at_sequence
-                    and scope_key not in (self._canonical_enclosure_options or {})
-                ):
-                    continue
-                previous_sequence = self._led_slot_target_sequences.get(scope_key, -1)
-                if previous_sequence > request_sequence:
-                    continue
-                self._led_slot_target_sequences[scope_key] = request_sequence
-            for target_key in tuple(self._led_slot_targets):
-                if target_key[0] == scope_key:
-                    self._led_slot_targets.pop(target_key, None)
-            for slot_view in snapshot.slots:
-                self._led_slot_targets[(scope_key, slot_view.slot)] = slot_view.model_copy(deep=True)
-
     def _remove_snapshot_state_key(self, cache_key: str, *, cancel_task: bool = False) -> bool:
         # Callers that cancel a refresh are invalidations and fence in-flight
         # builds; the others are cleanup of a change already recorded (#1113).
@@ -3138,14 +3125,18 @@ class InventoryService(
         self._learn_canonical_options_from_cache()
         options = self._canonical_enclosure_options
         discovered_snapshot: InventorySnapshot | None = None
-        if options is None:
-            observed_failure = self._failed_discovery
+        if options is None or self._should_rediscover_enclosure(selected_enclosure_id, options):
+            observed_failure, observed_until = self._failed_discovery, self._enclosure_rediscovery_until
             async with self._wait_for_snapshot_state(self._snapshot_discovery_lock):
                 options = self._canonical_enclosure_options
-                while options is None:
+                while options is None or (
+                    self._enclosure_rediscovery_until == observed_until
+                    and self._should_rediscover_enclosure(selected_enclosure_id, options)
+                ):
+                    known = options
                     failure = self._failed_discovery
                     # A force bypasses an old failure, but can join a newer forced attempt.
-                    reuse_failure = failure is not None and (
+                    reuse_failure = options is None and failure is not None and (
                         (not force_source_refresh and utcnow() < failure.expires_at)
                         or (failure is not observed_failure and (not force_source_refresh or failure.forced))
                     )
@@ -3169,7 +3160,7 @@ class InventoryService(
                             )
                         else:
                             candidate = await self._build_snapshot(
-                                selected_enclosure_id=None, force_source_refresh=force_source_refresh,
+                                selected_enclosure_id=None, force_source_refresh=force_source_refresh or options is not None,
                             )
                     finally:
                         _snapshot_detail_commits.reset(detail_token)
@@ -3177,6 +3168,7 @@ class InventoryService(
                         # Learn nothing from a refresh past its deadline (#1125).
                         raise SnapshotStateBusyError(reason="abandoned")
                     if generation != self._snapshot_topology_generation:
+                        options = self._canonical_enclosure_options
                         continue
                     if reuse_failure:
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
@@ -3192,21 +3184,16 @@ class InventoryService(
                                 self._source_bundle, self._source_bundle_until, force_source_refresh,
                             )
                             self._source_bundle = None
+                        self._record_enclosure_discovery_window(candidate)
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
-                    if not options and not trusted_topology:
+                    if not options and not trusted_topology and not known:
                         # Optional enrichment can be incomplete despite a successful discovery.
                         return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
-                    self._canonical_enclosure_options = options
-                    self._canonical_default_enclosure_id = (
-                        discovered_snapshot.selected_enclosure_id
-                        if discovered_snapshot.selected_enclosure_id in options
-                        else next(iter(options), None)
+                    self._replace_canonical_options_from_trusted_snapshot(
+                        discovered_snapshot, request_sequence=request_sequence,
+                        default_selection=True, source_publications=source_publications,
                     )
-                    self._canonical_options_request_sequence = request_sequence
-                    self._canonical_options_source_publication = (
-                        source_publications[-1] if source_publications else None
-                    )
-                    self._canonical_options_background_refresh = _snapshot_background_refresh.get()
+                    options = self._canonical_enclosure_options if self._canonical_enclosure_options is not None else options
                     if not trusted_topology:
                         discovered_snapshot = None
         if selected_enclosure_id is None:
@@ -3219,6 +3206,28 @@ class InventoryService(
             else None
         )
 
+    def _record_enclosure_discovery_window(self, snapshot: InventorySnapshot) -> None:
+        reason = enclosure_discovery_incomplete_reason(snapshot)
+        self._canonical_options_incomplete = (snapshot, reason) if reason else None
+        self._enclosure_rediscovery_until = max(
+            self._source_bundle_until, utcnow() + timedelta(seconds=UNKNOWN_ENCLOSURE_REDISCOVERY_MIN_COOLDOWN_SECONDS),
+        )
+
+    def _rediscovery_wait(self) -> int | None:
+        until = self._enclosure_rediscovery_until
+        return max(0, math.ceil((until - utcnow()).total_seconds())) if until is not None else None
+
+    def _should_rediscover_enclosure(
+        self, selected_enclosure_id: str | None, options: dict[str, EnclosureOption] | None,
+    ) -> bool:
+        if options is None or selected_enclosure_id is None or self._rediscovery_wait() != 0:
+            return False
+        parts = selected_enclosure_id.split("+")
+        return selected_enclosure_id not in options and not (
+            self.system.truenas.platform == "core" and len(parts) > 1 and len(set(parts)) == len(parts)
+            and all(part in options and ":" not in part and options[part].slot_count for part in parts)
+        )
+
     def _raise_discovery_failure(self, layout: InventorySnapshot, selected_enclosure_id: str | None) -> NoReturn:
         if selected_enclosure_id is None:
             self._export_recoveries.remember(
@@ -3227,8 +3236,10 @@ class InventoryService(
             )
         # Do not cache an exception: its traceback retains the caller and failed build.
         failure = self._failed_discovery
-        remaining = (failure.expires_at - utcnow()).total_seconds() if failure is not None else 0
-        raise InventoryDiscoveryUnavailable(layout, retry_after_seconds=max(0, math.ceil(remaining)))
+        remaining = max(0, math.ceil((failure.expires_at - utcnow()).total_seconds())) if failure is not None else 0
+        if selected_enclosure_id is not None:
+            remaining = max(remaining, self._rediscovery_wait() or 0)
+        raise InventoryDiscoveryUnavailable(layout, retry_after_seconds=remaining)
 
     def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
@@ -3252,6 +3263,9 @@ class InventoryService(
                     and all(member in options for member in members)
                 ):
                     raise SplitEnclosureError(selected_enclosure_id, members)
+                if self._canonical_options_incomplete is not None:
+                    snapshot, reason = self._canonical_options_incomplete
+                    raise InventoryDiscoveryUnavailable(snapshot, retry_after_seconds=self._rediscovery_wait() or 0, reason=reason)
                 raise UnknownEnclosureError()
 
     def _learn_canonical_options_from_cache(self) -> None:
@@ -3290,6 +3304,10 @@ class InventoryService(
         if request_sequence < self._canonical_options_request_sequence:
             return False
         options = {option.id: option for option in snapshot.enclosures}
+        incomplete = bool(self._canonical_enclosure_options and enclosure_discovery_incomplete_reason(snapshot))
+        if incomplete:
+            # Half a read can add a shelf, but never takes away one that others still use.
+            options = {**(self._canonical_enclosure_options or {}), **options}
         if not options and snapshot.selected_enclosure_id is not None:
             return False
         removed_keys = set(self._canonical_enclosure_options or {}) - set(options)
@@ -3298,34 +3316,18 @@ class InventoryService(
         # An explicit refresh keeps the current default unless the refresh
         # retired it, so viewing one enclosure never moves everyone else's
         # default page to it (#915).
-        if default_selection and snapshot.selected_enclosure_id in options:
+        if default_selection and not incomplete and snapshot.selected_enclosure_id in options:
             self._canonical_default_enclosure_id = snapshot.selected_enclosure_id
-        elif default_selection or self._canonical_default_enclosure_id not in options:
+        elif (default_selection and not incomplete) or self._canonical_default_enclosure_id not in options:
             self._canonical_default_enclosure_id = next(iter(options), None)
         self._canonical_options_request_sequence = request_sequence
         self._canonical_options_source_publication = source_publications[-1] if source_publications else None
         self._canonical_options_background_refresh = _snapshot_background_refresh.get()
+        self._record_enclosure_discovery_window(snapshot)
         for key in removed_keys:
             self._remove_snapshot_state_key(key, cancel_task=True)
         self._forget_led_targets(removed_keys, request_sequence=request_sequence)
         return True
-
-    def _forget_led_targets(self, enclosure_ids: set[str], *, request_sequence: int) -> None:
-        """Drop remembered locate targets on retired enclosures.
-
-        A retired shelf's old /dev/sesN can be reassigned to another shelf, so
-        a stale tab must not keep sending locate commands through it. Raising
-        the retirement watermark blocks an older in-flight build from
-        remembering those targets again, without keeping a record per id.
-        """
-        if not enclosure_ids:
-            return
-        for target_key, target in tuple(self._led_slot_targets.items()):
-            if target_key[0] in enclosure_ids or target.enclosure_id in enclosure_ids:
-                self._led_slot_targets.pop(target_key, None)
-        for enclosure_id in enclosure_ids:
-            self._led_slot_target_sequences.pop(enclosure_id, None)
-        self._led_targets_retired_at_sequence = max(self._led_targets_retired_at_sequence, request_sequence)
 
     def _invalidate_sas_fabric_cache(self) -> None:
         self._sas_fabric_cache_generation += 1
@@ -5058,6 +5060,8 @@ class InventoryService(
         if cache_keys is None:
             snapshot_keys_to_remove = self._snapshot_state_keys()
             self._canonical_enclosure_options = None
+            self._canonical_options_incomplete = None
+            self._enclosure_rediscovery_until = None
             self._canonical_default_enclosure_id = None
             self._canonical_options_source_publication = None
             self._snapshot_topology_generation += 1
@@ -5167,9 +5171,15 @@ class InventoryService(
         if self._snapshot_key_is_active(key):
             return
         options = self._canonical_enclosure_options
+        rediscover = self._should_rediscover_enclosure(enclosure_id, options)
         # Before discovery, one worker must learn the real options. Do not queue a task per supplied ID.
-        if options is None and (self._snapshot_discovery_lock.locked()
-                                or any(not task.done() for task in self._snapshot_refresh_tasks.values())):
+        if (options is None or rediscover) and (self._snapshot_discovery_lock.locked()
+                                                or any(not task.done() for task in self._snapshot_refresh_tasks.values())):
+            return
+        if rediscover:
+            self._schedule_background_snapshot_refresh(
+                self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY, default_selection=True,
+            )
             return
         if options is not None and enclosure_id is not None:
             self._validate_enclosure_selection(enclosure_id, options)
@@ -6235,12 +6245,25 @@ class InventoryService(
         invalidate_snapshot: bool = True,
     ) -> dict[str, Any]:
         slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
-        if slot_view is not None and self._led_target_needs_snapshot_reread(slot_view):
+        if (slot_view is None and selected_enclosure_id is None and self.peek_cached_snapshot(exact=True) is None) or (
+            slot_view is not None and self._led_target_needs_snapshot_reread(slot_view)
+        ):
             # A remembered target is used without a snapshot read only when the
             # press itself can confirm it reaches this bay. Otherwise read the
             # current snapshot first, as before #926.
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
+            shelf = selected_enclosure_id or self._canonical_default_enclosure_id
+            if shelf and snapshot.selected_enclosure_id not in (None, shelf):
+                raise self._led_pre_dispatch_error("This shelf couldn't be read just now. Refresh and try again.")
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
+            if (
+                slot_view and slot_view.led_backend == "supermicro_bmc" and action != LedAction.clear
+                and self._snapshot_has_trusted_topology(snapshot) and self._read_failure(snapshot)
+            ):
+                # The BMC names no bay for this drive, so only a new list can say where it is.
+                raise self._led_pre_dispatch_error(
+                    "The disk list couldn't be read just now, and an older one could light another bay. Refresh and try again."
+                )
         if not slot_view:
             raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
@@ -6318,11 +6341,13 @@ class InventoryService(
                 raise self._led_pre_dispatch_error(
                     "The Supermicro BMC can only turn the locate light on or off."
                 )
+            bmc_slot = slot_view.raw_status.get("bmc_slot_number")
             started = time.perf_counter()
             await self._run_bmc_drive_identify(
                 controller_id,
                 physical_index,
                 requested_active,
+                *([(bmc_slot, slot_view.raw_status.get("bmc_enclosure_id"))] if isinstance(bmc_slot, int) else []),
             )
             self._log_led_action(
                 slot_view, device="supermicro-bmc", element=physical_index,
@@ -6347,23 +6372,6 @@ class InventoryService(
             **confirmation,
             **({"warning": notice} if notice else {}),
         }
-
-    def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
-        request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-        remembered = self._led_slot_targets.get((request_scope, slot))
-        if remembered is not None:
-            return remembered
-        snapshot = (
-            self._cache.get(selected_enclosure_id)
-            if selected_enclosure_id is not None
-            else self.peek_cached_snapshot()
-        )
-        if snapshot is not None and (
-            selected_enclosure_id is None
-            or snapshot.selected_enclosure_id == selected_enclosure_id
-        ):
-            self._remember_led_snapshot(request_scope, snapshot)
-        return self._led_slot_targets.get((request_scope, slot))
 
     @staticmethod
     def _locate_action_state(action: LedAction) -> bool | None:
@@ -16797,34 +16805,6 @@ class InventoryService(
             admission.release()
 
     @staticmethod
-    def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
-        """Whether a remembered locate target must be refreshed before a press.
-
-        SES targets are checked inside the locate session against the shelf
-        their device reported, so they need a recorded shelf ID. The TrueNAS
-        API addresses the bay by enclosure ID and slot, and a UniFi NVR's bays
-        are fixed in its one chassis; neither can reach another drive. A
-        Supermicro BMC controller/physical index can be reassigned by a
-        controller rescan or replacement and cannot be checked in the press,
-        so it always rereads (#926).
-        """
-        backend = slot_view.led_backend
-        if backend == "supermicro_bmc":
-            return True
-        if backend == "unifi_fault":
-            return False
-        if backend == "api":
-            # Its SSH fallback runs the SES path, so that target must be checkable.
-            if not (slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None):
-                return False
-        elif backend not in {"ssh", "scale_sg_ses", "quantastor_sg_ses"}:
-            return False
-        targets = [target for target in (slot_view.ssh_ses_targets or []) if isinstance(target, dict)]
-        if not targets:
-            return True
-        return any(not normalize_text(target.get("enclosure_id")) for target in targets)
-
-    @staticmethod
     def _led_target_moved(slot_view: SlotView, *, not_dispatched: bool = False) -> LedTargetMovedError:
         exc = LedTargetMovedError(
             f"The enclosure device for bay {slot_view.slot_label} no longer reports the shelf it was "
@@ -16832,10 +16812,6 @@ class InventoryService(
         )
         exc.not_dispatched = not_dispatched
         return exc
-
-    def _forget_led_target(self, slot: int, selected_enclosure_id: str | None) -> None:
-        request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-        self._led_slot_targets.pop((request_scope, slot), None)
 
     def _led_ssh_semaphore_for_host(self, host: str | None) -> asyncio.Semaphore:
         key = self._ssh_host_key(host)

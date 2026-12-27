@@ -136,6 +136,7 @@
 
   const elements = {
     banner: document.getElementById("admin-status-banner"),
+    originNotice: document.getElementById("admin-origin-notice"),
     sessionBanner: document.getElementById("admin-session-banner"),
     configurationWarnings: document.getElementById("admin-configuration-warnings"),
     configurationWarningList: document.getElementById("admin-configuration-warning-list"),
@@ -180,6 +181,7 @@
     backupImportNote: document.getElementById("backup-import-note"),
     backupLibraryRestoreNote: document.getElementById("backup-library-restore-note"),
     backupUnpausedRestoreDialog: document.getElementById("backup-unpaused-restore-dialog"),
+    backupUnpausedRestoreTitle: document.getElementById("backup-unpaused-restore-title"),
     backupUnpausedRestoreRisk: document.getElementById("backup-unpaused-restore-risk"),
     backupUnpausedRestoreConfirm: document.getElementById("backup-unpaused-restore-confirm"),
     backupUnpausedRestoreCancel: document.getElementById("backup-unpaused-restore-cancel"),
@@ -885,15 +887,16 @@
         elements.releaseNote.textContent = summary;
       }
     }
+    const configured = String(state.admin?.public_origin || "").trim();
+    let configuredOrigin = "";
+    try {
+      configuredOrigin = configured ? new URL(configured).origin : "";
+    } catch (error) {
+      configuredOrigin = "";
+    }
+    const pageOrigin = typeof window !== "undefined" ? String(window.location?.origin || "") : "";
+    const showLink = Boolean(configuredOrigin) && configuredOrigin !== pageOrigin;
     if (elements.adminOriginLink) {
-      const configured = String(state.admin.public_origin || "").trim();
-      let configuredOrigin = "";
-      try {
-        configuredOrigin = configured ? new URL(configured).origin : "";
-      } catch (error) {
-        configuredOrigin = "";
-      }
-      const showLink = Boolean(configuredOrigin) && configuredOrigin !== String(window.location.origin || "");
       if (showLink) {
         const originUrl = new URL(window.location.pathname || "/", configuredOrigin);
         if (state.currentAdminView !== "operations") {
@@ -903,6 +906,14 @@
         elements.adminOriginLink.textContent = `Open at ${configuredOrigin}`;
       }
       elements.adminOriginLink.classList.toggle("hidden", !showLink);
+    }
+    if (elements.originNotice) {
+      const originWarning = String(state.admin?.write_origin_notice || "").trim()
+        || (showLink && pageOrigin && pageOrigin !== "null"
+          ? `Saving is blocked at ${pageOrigin}. Open Admin at ${configuredOrigin}, or set ADMIN_PUBLIC_ORIGIN=${pageOrigin} and recreate Admin. You can still read this page.`
+          : "");
+      elements.originNotice.textContent = originWarning;
+      elements.originNotice.classList.toggle("hidden", !originWarning);
     }
   }
 
@@ -1052,7 +1063,7 @@
     if (lifecycleState === "normal" || lifecycleState === "up") {
       return "is-normal";
     }
-    if (lifecycleState === "needs_restart") {
+    if (lifecycleState === "needs_restart" || lifecycleState === "degraded") {
       return "is-needs-restart";
     }
     if (lifecycleState === "down") {
@@ -1988,13 +1999,11 @@
     return Boolean(state.setupDirty);
   }
 
-  function confirmDiscardSetupChanges() {
-    if (!hasUnsavedSetupChanges()) {
-      return true;
-    }
+  async function confirmDiscardSetupChanges(trigger = null) {
+    if (!hasUnsavedSetupChanges()) return true;
     const loadedSystem = getSystemById(state.loadedSystemId);
     const target = loadedSystem ? loadedSystem.label || loadedSystem.id : "the new system";
-    return window.confirm(`Discard unsaved changes to ${target}?`);
+    return confirmActionDialog("Discard unsaved changes?", `Discard unsaved changes to ${target}?`, "Discard changes", trigger);
   }
 
   function renderExistingSystems() {
@@ -2015,12 +2024,13 @@
     }
 
     const selectedSystem = getSystemById(state.selectedExistingSystemId);
+    const deleteBlocked = String(selectedSystem?.delete_blocked_reason || "").trim();
     if (elements.existingSystemDeleteButton) {
-      elements.existingSystemDeleteButton.disabled = !selectedSystem;
+      elements.existingSystemDeleteButton.disabled = !selectedSystem || Boolean(deleteBlocked);
     }
     if (elements.existingSystemDeleteHistoryToggle) {
-      elements.existingSystemDeleteHistoryToggle.disabled = !selectedSystem;
-      if (!selectedSystem) {
+      elements.existingSystemDeleteHistoryToggle.disabled = !selectedSystem || Boolean(deleteBlocked);
+      if (!selectedSystem || deleteBlocked) {
         elements.existingSystemDeleteHistoryToggle.checked = false;
       }
     }
@@ -2033,6 +2043,8 @@
     if (elements.existingSystemHelp) {
       if (!selectedSystem) {
         elements.existingSystemHelp.textContent = "No systems yet. Fill in the form to add the first one.";
+      } else if (deleteBlocked) {
+        elements.existingSystemHelp.textContent = `${isEditingLoadedSystem() ? `Editing ${selectedSystem.label || selectedSystem.id}. ` : ""}${deleteBlocked}`;
       } else if (isEditingLoadedSystem()) {
         elements.existingSystemHelp.textContent = `Editing ${selectedSystem.label || selectedSystem.id}.`;
       } else {
@@ -6276,7 +6288,7 @@
     button.disabled = Boolean(state.sessionStopped);
     button.addEventListener("click", () => {
       button.disabled = true;
-      void runRuntimeAction(containerKey, action).finally(() => {
+      void confirmRuntimeAction(containerKey, action, button).finally(() => {
         button.disabled = Boolean(state.sessionStopped);
       });
     });
@@ -7560,6 +7572,48 @@
     state.runtimeActionControllers.forEach((controller) => controller.abort());
   }
 
+  async function confirmRuntimeAction(containerKey, action, trigger = null) {
+    const key = String(containerKey || "");
+    if (state.sessionStopped || state.runtimeActionPromises.has(key)) return false;
+    if (action === "stop" || action === "restart") {
+      const label = (Array.isArray(state.runtime?.containers) ? state.runtime.containers : []).find((c) => c?.key === key)?.label || key;
+      const stopping = action === "stop";
+      const verb = stopping ? "Stop" : "Restart";
+      const impact = ({
+        ui: `The main UI and Storage Fabric pages will be unavailable ${stopping ? "until you start Main UI again." : "briefly while Main UI restarts."}`,
+        history: `Disk history recording and charts will ${stopping ? "pause until you start History again." : "be unavailable briefly while History restarts."}`,
+        admin: `This Admin page will disconnect ${stopping ? "until you start Admin again from Docker." : "briefly while Admin restarts. Reload once it is back."}`,
+      })[key] || `${label} will ${stopping ? "stop responding until you start it again." : "be unavailable briefly while it restarts."}`;
+      if (!(await confirmActionDialog(`${verb} ${label}?`, impact, `${verb} ${label}`, trigger))) return false;
+    }
+    return runRuntimeAction(key, action);
+  }
+
+  function describeBackupContents(groupKeys) {
+    const keys = new Set(Array.isArray(groupKeys) ? groupKeys.filter((k) => typeof k === "string" && k) : []);
+    const items = [];
+    if (keys.has("config_file") || keys.has("runtime_overrides_file")) items.push("settings");
+    else {
+      if (keys.has("profile_file")) items.push("layouts");
+      if (keys.has("mapping_file")) items.push("bay assignments");
+      if (keys.has("sas_fabric_alias_file")) items.push("Storage Fabric names");
+      if (keys.has("slot_detail_file")) items.push("bay cache");
+    }
+    if (keys.has("history_db")) items.push("History");
+    if (keys.has("ssh_keys")) items.push("SSH keys");
+    if (keys.has("tls_trust")) items.push("TLS certificates");
+    if (keys.has("known_hosts")) items.push("known hosts");
+    return items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+  }
+
+  function importedBackupGroupKeys(payload) {
+    const absent = new Set(Array.isArray(payload?.preserved_absent_groups) ? payload.preserved_absent_groups : []);
+    const keys = (Array.isArray(payload?.included_groups) ? payload.included_groups : [])
+      .filter((k) => typeof k === "string" && k && !absent.has(k) && (k !== "history_db" || payload?.restored_history_database !== false));
+    if (payload?.restored_history_database === true && !keys.includes("history_db")) keys.push("history_db");
+    return keys;
+  }
+
   function runBackupOperation(key, operation) {
     state.operationPromises ||= {};
     if (state.operationPromises[key]) return state.operationPromises[key];
@@ -7632,18 +7686,21 @@
         restarted: response.headers.get("X-Admin-Restarted-Containers"),
         failures: response.headers.get("X-Admin-Restart-Failures"),
       });
-      renderMaintenanceResult(elements.backupExportResult, `Backup saved as ${actualPackaging}`, outcome);
+      const exportedGroups = String(response.headers.get("X-Backup-Included-Groups") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const contents = describeBackupContents(exportedGroups);
+      const what = contents ? ` (${contents})` : "";
+      renderMaintenanceResult(elements.backupExportResult, `Backup saved as ${actualPackaging}${what}`, outcome);
       if (outcome.ok) {
-        setBanner(`Full backup exported as ${actualPackaging}.`, "success");
+        setBanner(`Backup exported as ${actualPackaging}${what}.`, "success");
       } else {
-        setBanner(`Full backup exported as ${actualPackaging}, but ${outcome.sentence} Use the Start button in the export result.`, "error");
+        setBanner(`Backup exported as ${actualPackaging}${what}, but ${outcome.sentence} Use the Start button in the export result.`, "error");
       }
       await refreshState({ quiet: true });
     } catch (error) {
       if (elements.backupExportResult) {
         elements.backupExportResult.textContent = `Export failed: ${error.message || error}`;
       }
-      setBanner(`Full backup export failed: ${error.message || error}`, "error");
+      setBanner(`Backup export failed: ${error.message || error}`, "error");
     } finally {
       syncBackupControls();
     }
@@ -7767,17 +7824,15 @@
       "Restoring replaces all current settings, mappings and history with this backup. Continue?";
   }
 
-  function confirmUnpausedRestore() {
+  function confirmActionDialog(title, message, confirmLabel = "Continue", fallbackFocus = null) {
     const dialog = elements.backupUnpausedRestoreDialog;
     const confirmBtn = elements.backupUnpausedRestoreConfirm;
     const cancelBtn = elements.backupUnpausedRestoreCancel;
-    if (!dialog || !confirmBtn || !cancelBtn) {
-      return Promise.resolve(false);
-    }
-    if (elements.backupUnpausedRestoreRisk) {
-      elements.backupUnpausedRestoreRisk.textContent = UNPAUSED_RESTORE_RISK;
-    }
-    const returnFocus = document.activeElement || elements.backupImportButton || null;
+    if (!dialog || !confirmBtn || !cancelBtn || dialog.open) return Promise.resolve(false);
+    if (elements.backupUnpausedRestoreTitle && title) elements.backupUnpausedRestoreTitle.textContent = title;
+    if (elements.backupUnpausedRestoreRisk) elements.backupUnpausedRestoreRisk.textContent = message;
+    confirmBtn.textContent = confirmLabel;
+    const returnFocus = document.activeElement || fallbackFocus || null;
     return new Promise((resolve) => {
       let settled = false;
       const finish = (accepted) => {
@@ -7786,29 +7841,26 @@
         confirmBtn.removeEventListener("click", onConfirm);
         cancelBtn.removeEventListener("click", onCancel);
         dialog.removeEventListener("cancel", onDialogCancel);
-        if (typeof dialog.close === "function" && dialog.open) {
-          dialog.close();
-        } else {
-          dialog.removeAttribute("open");
-        }
-        returnFocus?.focus?.();
+        if (typeof dialog.close === "function" && dialog.open) dialog.close();
+        else dialog.removeAttribute("open");
+        if (returnFocus && returnFocus.isConnected !== false) returnFocus.focus?.();
+        else fallbackFocus?.focus?.();
         resolve(accepted);
       };
       const onConfirm = () => finish(true);
       const onCancel = () => finish(false);
-      const onDialogCancel = (event) => {
-        event.preventDefault?.();
-        finish(false);
-      };
+      const onDialogCancel = (event) => { event.preventDefault?.(); finish(false); };
       confirmBtn.addEventListener("click", onConfirm);
       cancelBtn.addEventListener("click", onCancel);
       dialog.addEventListener("cancel", onDialogCancel);
-      if (!dialog.open) {
-        if (typeof dialog.showModal === "function") dialog.showModal();
-        else dialog.setAttribute("open", "");
-      }
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
       cancelBtn.focus?.();
     });
+  }
+
+  function confirmUnpausedRestore() {
+    return confirmActionDialog("Restore without pausing services", UNPAUSED_RESTORE_RISK, "Restore anyway", elements.backupImportButton);
   }
 
   function importBackup() {
@@ -7856,7 +7908,7 @@
       ) {
         throw new Error("The backup check did not finish. Try the restore again.");
       }
-      const confirmed = window.confirm(describeBackupRestoreConfirmation(inspection));
+      const confirmed = await confirmActionDialog("Restore from this backup?", describeBackupRestoreConfirmation(inspection), "Restore", elements.backupImportButton);
       if (!confirmed) {
         return;
       }
@@ -7904,21 +7956,23 @@
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
       const extraDetail = preservedAbsentDetail + payload.restoreDetail;
-      renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
+      const contents = describeBackupContents(importedBackupGroupKeys(payload));
+      const what = contents ? ` (${contents})` : "";
+      renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}${what}`, outcome);
       if (elements.backupImportResult && extraDetail) {
         elements.backupImportResult.append(extraDetail);
       }
       if (!outcome.ok) {
-        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
+        setBanner(`Backup imported from ${file.name}${what}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
       } else if (extraDetail) {
-        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, payload.history_follow_up ? "warning" : "info");
+        setBanner(`Backup imported from ${file.name}${what}.${extraDetail}`, payload.history_follow_up ? "warning" : "info");
       } else {
-        setBanner(`Full backup imported from ${file.name}.`, "success");
+        setBanner(`Backup imported from ${file.name}${what}.`, "success");
       }
       try {
         await refreshState({ quiet: true });
       } catch (_) {
-        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
+        setBanner(`Backup imported from ${file.name}${what}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
       }
     } catch (error) {
       const message = describeBackupRestoreFailure(error, file.name);
@@ -8020,7 +8074,7 @@
       }
       const description = candidates.map((item) => `${item.system_id}: ${item.total_rows} rows`).join("\n");
       elements.historyPurgeOrphanedResult.textContent = description;
-      if (!window.confirm(`Permanently delete this removed-system history? This is irreversible.\n\n${description}\n\nUse adoption instead to preserve history after a rename. Continue?`)) return;
+      if (!(await confirmActionDialog("Permanently delete removed-system history?", `This is irreversible.\n\n${description}\n\nUse adoption instead to preserve history after a rename.`, "Delete history", elements.historyPurgeOrphanedButton))) return;
       const payload = await fetchJson("/api/admin/history/purge-orphaned", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -8156,8 +8210,11 @@
       return;
     }
 
-    const confirmation = window.confirm(
-      `Adopt saved history from ${sourceSystem.system_label || sourceSystem.system_id} into ${targetSystem.label || targetSystem.id}?\n\nThis rewrites the saved history ownership from the removed system id into the selected saved system id.`
+    const confirmation = await confirmActionDialog(
+      "Adopt removed-system history?",
+      `Adopt saved history from ${sourceSystem.system_label || sourceSystem.system_id} into ${targetSystem.label || targetSystem.id}?\n\nThis rewrites the saved history ownership from the removed system id into the selected saved system id.`,
+      "Adopt history",
+      elements.historyAdoptButton
     );
     if (!confirmation) {
       return;
@@ -8331,7 +8388,8 @@
       if (!owner.owns() || state.sessionStopped) return;
       const prompt = previous ? `Replace the saved host key ${previous} for ${host}:${port}?`
         : `Trust this host key for ${host}:${port}?`;
-      if (!window.confirm(`${prompt}\n\n${fingerprint}\n\nContinue only if you independently verified this fingerprint.`)) return;
+      if (!(await confirmActionDialog(previous ? "Replace saved SSH host key?" : "Trust SSH host key?", `${prompt}\n\n${fingerprint}\n\nContinue only if you independently verified this fingerprint.`, previous ? "Replace host key" : "Trust host key", button))) return;
+      if (!owner.owns() || state.sessionStopped) return;
       button.classList.add("hidden");
       button.onclick = null;
       elements.setupPreflightButton.disabled = true;
@@ -8505,12 +8563,6 @@
       setBanner("Choose or create an SSH key first.", "error");
       return;
     }
-    const leftBehind = syncApiSecretReentry();
-    if (leftBehind && !window.confirm(
-      `Save ${payload.system_id || payload.label} without its ${leftBehind}?\n\nSaved keys and passwords stay with ${state.loadedSystemId} and are lost if you delete it. Press Cancel to enter them for the new system first.`
-    )) {
-      return;
-    }
     // Acknowledgement belongs to this visit and revision, not whichever form is
     // visible when the request finishes. Keep the saved-list refresh independent.
     const editorGeneration = state.setupEditorGeneration;
@@ -8521,6 +8573,20 @@
       && state.loadedSystemId === loadedSystemId;
     const ownsDraft = () => ownsEditor() && state.setupDraftRevision === draftRevision
       && (elements.setupSystemId?.value?.trim() || null) === (payload.system_id || null);
+    const leftBehind = syncApiSecretReentry();
+    if (leftBehind && !(await confirmActionDialog(
+      "Save without saved secrets?",
+      `Save ${payload.system_id || payload.label} without its ${leftBehind}?\n\nSaved keys and passwords stay with ${state.loadedSystemId} and are lost if you delete it. Press Cancel to enter them for the new system first.`,
+      "Save anyway",
+      elements.setupCreateButton
+    ))) {
+      return;
+    }
+    // Work that ran on behind the dialog may have changed the draft; the payload doesn't have that.
+    if (!ownsDraft()) {
+      setBanner("The form changed while the question was open. Check it and save again.", "warning");
+      return;
+    }
     if (elements.setupCreateButton) {
       elements.setupCreateButton.disabled = true;
     }
@@ -8584,6 +8650,10 @@
       setBanner("Choose a saved system first.", "error");
       return;
     }
+    if (selectedSystem.delete_blocked_reason) {
+      setBanner(selectedSystem.delete_blocked_reason, "error");
+      return;
+    }
 
     const deletingLoadedSystem = selectedSystem.id === state.loadedSystemId;
     const deletingDefaultSystem = selectedSystem.id === state.defaultSystemId;
@@ -8605,9 +8675,7 @@
           : `Its history (${historyRows.toLocaleString()} row${historyRows === 1 ? "" : "s"}) will be deleted too.`)
         : "Its history is kept.",
     ].filter(Boolean);
-    const confirmation = window.confirm(
-      `Delete ${selectedSystem.label || selectedSystem.id}?\n\n${warningBits.join(" ")}`
-    );
+    const confirmation = await confirmActionDialog(`Delete ${selectedSystem.label || selectedSystem.id}?`, warningBits.join(" "), "Delete system", elements.existingSystemDeleteButton);
     if (!confirmation) {
       return;
     }
@@ -8833,14 +8901,12 @@
       return;
     }
 
-    const confirmation = window.confirm(
-      `Delete custom profile ${profile.label || profile.id}?\n\nThis removes it from profiles.yaml.`
-    );
-    if (!confirmation) {
+    const owner = captureAdminEditorOperation("profile-delete", { builder: true });
+    const confirmation = await confirmActionDialog(`Delete custom profile ${profile.label || profile.id}?`, "This removes it from profiles.yaml.", "Delete layout", elements.profileBuilderDeleteButton);
+    if (!confirmation || !owner.owns()) {
       return;
     }
 
-    const owner = captureAdminEditorOperation("profile-delete", { builder: true });
     const submittedCatalog = state.profiles;
     if (elements.profileBuilderDeleteButton) {
       elements.profileBuilderDeleteButton.disabled = true;
@@ -8978,7 +9044,7 @@
       if (!button) {
         return;
       }
-      void runRuntimeAction(button.dataset.containerKey, button.dataset.runtimeAction);
+      void confirmRuntimeAction(button.dataset.containerKey, button.dataset.runtimeAction, button);
     });
     elements.runtimeBehaviorSaveButton?.addEventListener("click", () => {
       void saveRuntimeBehaviorSettings();
@@ -9361,8 +9427,8 @@
     elements.existingSystemDeleteButton?.addEventListener("click", () => {
       void deleteSelectedSystem();
     });
-    elements.existingSystemResetButton?.addEventListener("click", () => {
-      if (confirmDiscardSetupChanges()) {
+    elements.existingSystemResetButton?.addEventListener("click", async () => {
+      if (await confirmDiscardSetupChanges(elements.existingSystemResetButton)) {
         resetSetupForm();
       }
     });
@@ -9376,7 +9442,7 @@
     };
     elements.setupPanel?.addEventListener("input", markSetupDraftChanged);
     elements.setupPanel?.addEventListener("change", markSetupDraftChanged);
-    elements.currentSystemsList?.addEventListener("click", (event) => {
+    elements.currentSystemsList?.addEventListener("click", async (event) => {
       const button = event.target.closest("[data-existing-system-id]");
       if (!button) {
         return;
@@ -9385,7 +9451,7 @@
       if (!system) {
         return;
       }
-      if (system.id !== state.loadedSystemId && !confirmDiscardSetupChanges()) {
+      if (system.id !== state.loadedSystemId && !(await confirmDiscardSetupChanges(button))) {
         return;
       }
       state.selectedExistingSystemId = system.id;
@@ -9640,7 +9706,8 @@
     formatBytes,
     formatLocalTimestamp,
     setBanner,
-    confirm: (message) => window.confirm(message),
+    confirm: (message, options = {}) => confirmActionDialog(options.title || "Confirm action", message, options.confirmLabel || "Continue", options.fallbackFocus || null),
+    describeBackupContents: (payload) => describeBackupContents(importedBackupGroupKeys(payload)),
     encodeUtf8Base64,
     describeBackupRestoreConfirmation,
     describeMaintenanceOutcome,

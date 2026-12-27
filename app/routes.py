@@ -48,6 +48,7 @@ from app.models.domain import (
     InventoryReadResponse,
     LedAction,
     LedRequest,
+    ImportedMappingBundle,
     MappingBundle,
     MappingImportConfirmation,
     MappingRequest,
@@ -1519,7 +1520,7 @@ def build_router() -> APIRouter:
 
     @router.post("/api/mappings/import/preview")
     async def preview_mapping_import(
-        payload: MappingBundle,
+        payload: ImportedMappingBundle,
         system_id: str | None = None,
         enclosure_id: str | None = None,
     ) -> JSONResponse:

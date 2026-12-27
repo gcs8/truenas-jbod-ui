@@ -5,9 +5,12 @@ import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
+from starlette.routing import get_route_path
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
 from app.compose_profiles import profile_selected
@@ -37,7 +40,8 @@ from app.route_support import (
     warm_admin_probe,
 )
 from app.router_inclusion import include_router_preserving_route_objects
-from app.routes import build_router
+from app.routes import build_router, read_limited_request_body
+from app.services.json_state_budget import MAX_JSON_STATE_FILE_BYTES
 from app.settings_reload import install_config_reload
 from app.services.backup_health import backup_status_available
 from app.services.mapping_store import (
@@ -65,6 +69,51 @@ def warn_if_history_checks_releases(settings: Settings) -> None:
             "app.release_check_enabled in config.yaml turns off the update check of the main UI and Admin only. "
             "History can still ask GitHub. Set RELEASE_CHECK_ENABLED=false in .env to turn it off everywhere."
         )
+
+
+_IMPORT_PATHS = {"/api/mappings/import", "/api/mappings/import/preview"}
+
+
+def _body_limit(path: str) -> int:
+    if path in _IMPORT_PATHS:
+        # Even a whole mapping store fits, with room for the confirmation.
+        return MAX_JSON_STATE_FILE_BYTES + 1024 * 1024
+    if path in {"/api/export/enclosure-snapshot", "/api/export/enclosure-snapshot/estimate"}:
+        return 1024 * 1024  # Two lists of 128 identifiers, up to 256 characters each.
+    return 64 * 1024  # The largest of the rest is a SMART request for 4,096 bay numbers.
+
+
+class RequestBodyLimit:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = get_route_path(scope)
+        # History already uses the same reader after checking the media type.
+        if scope["method"] == "POST" and path == "/api/history/scopes/bundle":
+            return await self.app(scope, receive, send)
+        limit = _body_limit(path)
+        body: bytes | None
+        try:
+            body = await read_limited_request_body(
+                Request(scope, receive), limit=limit, detail=f"The request body cannot exceed {limit} bytes.",
+            )
+        except ClientDisconnect:
+            return
+        except HTTPException as exc:
+            return await error_reply(exc.detail, exc.status_code)(scope, receive, send)
+
+        # Replay once for FastAPI, then let streaming responses watch for disconnects.
+        async def replay() -> Message:
+            nonlocal body
+            if body is None:
+                return await receive()
+            data, body = body, None
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        await self.app(scope, replay, send)
 
 
 def create_app() -> FastAPI:
@@ -147,6 +196,7 @@ def create_app() -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
     app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
+    app.add_middleware(RequestBodyLimit)
     install_metrics(
         app, service_name="enclosure-ui", version=__version__, backup_availability=backup_status_available,
     )

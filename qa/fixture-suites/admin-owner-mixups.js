@@ -126,8 +126,9 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await expect(page.locator("#setup-storage-view-candidates-add-all-button")).toBeDisabled();
     await expect(page.locator("#setup-storage-view-serials")).toHaveValue("");
     // A system that is loaded is asked for as before.
-    page.once("dialog", (dialog) => dialog.accept());
     await page.locator('[data-existing-system-id="b"]').click();
+    await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+    await page.locator("#backup-unpaused-restore-confirm").click();
     expect((await p.request(p.candidates, before[1])).system).toBe("b");
     expect(p.errors).toEqual([]);
   });
@@ -235,9 +236,7 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     const p = await open(page, testInfo);
     const boxes = { key: page.locator("#setup-api-key"), ssh: page.locator("#setup-ssh-password"), bmc: page.locator("#setup-bmc-password") };
     const each = async (check) => { for (const box of Object.values(boxes)) await check(box); };
-    const dialogs = [];
-    let accept = false;
-    page.on("dialog", async (dialog) => { dialogs.push(dialog.message()); await (accept ? dialog.accept() : dialog.dismiss()); });
+    const confirmDialog = page.locator("#backup-unpaused-restore-dialog");
     await each((box) => expect(box).toHaveAttribute("placeholder", "Saved value retained unless replaced"));
     await page.locator("#setup-system-id").fill("a2");
     await each((box) => expect(box).toHaveAttribute("placeholder", /^Enter the .+ again/));
@@ -246,25 +245,31 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await page.locator("#setup-system-id").fill("a");
     await each((box) => expect(box).toHaveAttribute("placeholder", "Saved value retained unless replaced"));
     await p.save();
-    expect(dialogs).toEqual([]);
+    await expect(confirmDialog).toBeHidden();
     expect(p.posts.pop()).toMatchObject({ replace_existing: true, api_key: keep, ssh_password: keep, bmc_password: keep });
 
     await page.locator("#setup-system-id").fill("a2");
     await boxes.bmc.fill("synthetic-new-bmc");
     await page.locator("#setup-create-button").click();
-    await expect.poll(() => dialogs.length).toBe(1);
-    expect(dialogs[0]).toContain("API key and SSH password");
-    expect(dialogs[0]).not.toContain("BMC password");
+    await expect(confirmDialog).toBeVisible();
+    await expect(page.locator("#backup-unpaused-restore-cancel")).toBeFocused();
+    await expect(page.locator("#backup-unpaused-restore-risk")).toContainText("API key and SSH password");
+    await expect(page.locator("#backup-unpaused-restore-risk")).not.toContainText("BMC password");
+    await page.locator("#backup-unpaused-restore-cancel").click();
+    await expect(confirmDialog).toBeHidden();
     expect(p.posts).toEqual([]);
-    accept = true;
-    await p.save();
+    await page.locator("#setup-create-button").click();
+    await expect(confirmDialog).toBeVisible();
+    await page.locator("#backup-unpaused-restore-confirm").click();
+    await expect.poll(() => p.posts.length).toBe(1);
+    await expect(page.locator("#setup-create-button")).toBeEnabled();
     expect(p.posts[0]).toMatchObject({ system_id: "a2", replace_existing: false, api_key: null, ssh_password: null, bmc_password: "synthetic-new-bmc" });
     expect(p.config.stored).toMatchObject({ a: secrets, a2: ["", "", "synthetic-new-bmc"] });
     await expect(page.locator("#setup-system-id")).toHaveValue("a2");
     await expect(boxes.key).toHaveAttribute("placeholder", "Not visible to Admin");
     // The copy is a saved system now, with nothing more to leave behind.
     await p.save();
-    expect(dialogs.length).toBe(2);
+    await expect(confirmDialog).toBeHidden();
 
     await page.locator('[data-existing-system-id="a"]').click();
     await page.locator("#setup-system-id").fill("a3");
@@ -272,7 +277,7 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await boxes.ssh.fill("synthetic-new-login");
     await boxes.bmc.fill("synthetic-new-bmc");
     await p.save();
-    expect(dialogs.length).toBe(2);
+    await expect(confirmDialog).toBeHidden();
     expect(p.config.stored.a3).toEqual(["synthetic-new-key", "synthetic-new-login", "synthetic-new-bmc"]);
     expect(p.errors).toEqual([]);
   });
@@ -368,13 +373,20 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await drives(await p.request(p.candidates, asked[1]));
     await shown(true);
     await expect(serials).toHaveValue("SANITIZED-SAVED\nSANITIZED-TYPED");
-    page.on("dialog", (dialog) => dialog.accept());
     await page.locator("#setup-bmc-enabled").uncheck();
     await id.fill("a2");
     await shown(false);
     await order.locator('[data-view-order-key="view:a-one"][data-view-order-action="down"]').click();
     for (let round = 0; round < 2; round += 1) {
-      await p.save();
+      if (round === 0) {
+        await page.locator("#setup-create-button").click();
+        await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+        await page.locator("#backup-unpaused-restore-confirm").click();
+        await expect.poll(() => p.posts.length).toBeGreaterThan(0);
+        await expect(page.locator("#setup-create-button")).toBeEnabled();
+      } else {
+        await p.save();
+      }
       expect(p.config.error).toBe(null);
       const copy = p.config.systems.find((item) => item.id === "a2");
       expect(copy.view_order).toEqual(["view:a-two", "view:a-one"]);
@@ -388,8 +400,7 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     const p = await open(page, testInfo);
     const ids = ["api-key", "api-password", "ssh-password", "ssh-sudo-password", "bmc-password"];
     const boxes = ids.map((name) => page.locator(`#setup-${name}`));
-    const dialogs = [];
-    page.on("dialog", (dialog) => { dialogs.push(dialog.message()); return dialog.dismiss(); });
+    const confirmDialog = page.locator("#backup-unpaused-restore-dialog");
     const type = async (word) => { for (const [index, box] of boxes.entries()) await box.fill(`synthetic-${word}-${ids[index]}`); };
     const values = () => Promise.all(boxes.map((box) => box.inputValue()));
     const stored = () => [p.config.stored.a[0], p.config.more.a[0], p.config.stored.a[1], p.config.more.a[1], p.config.stored.a[2]];
@@ -426,8 +437,10 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await page.locator("#setup-system-id").fill("a2");
     const posts = p.posts.length;
     await page.locator("#setup-create-button").click();
-    await expect.poll(() => dialogs.length).toBe(1);
-    expect(dialogs[0]).toContain("API key, SSH password, sudo password and BMC password");
+    await expect(confirmDialog).toBeVisible();
+    await expect(page.locator("#backup-unpaused-restore-risk")).toContainText("API key, SSH password, sudo password and BMC password");
+    await page.keyboard.press("Escape");
+    await expect(confirmDialog).toBeHidden();
     expect(p.posts.length).toBe(posts);
     expect(p.errors).toEqual([]);
   });
@@ -452,7 +465,6 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
 
   test("owner mixups: another system starts without the last one's setup leftovers (#2002)", async ({ page }, testInfo) => {
     const p = await open(page, testInfo);
-    page.on("dialog", (dialog) => dialog.accept());
     await page.locator("#setup-ssh-key-mode").selectOption("generate");
     await expect(page.locator("#setup-generate-key-name")).toHaveValue("id_a");
     await page.locator("#setup-system-id").fill("a2");
@@ -460,6 +472,8 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await page.locator("#setup-bootstrap-user").evaluate((field) => { field.value = "admin-of-a"; });
     await page.locator("#setup-tls-inspection-result").evaluate((line) => { line.textContent = "Inspected a.example.test."; });
     await page.locator('[data-existing-system-id="b"]').click();
+    await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+    await page.locator("#backup-unpaused-restore-confirm").click();
     await page.locator("#setup-ssh-key-mode").selectOption("generate");
     await expect(page.locator("#setup-generate-key-name")).toHaveValue("id_b");
     await expect(page.locator("#setup-bootstrap-user")).toHaveValue("root");

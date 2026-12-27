@@ -80,6 +80,7 @@ const RUNTIME_FUNCTIONS = [
   "executeRuntimeAction",
   "runRuntimeAction",
   "cancelAllRuntimeActionPolling",
+  "confirmRuntimeAction",
 ];
 
 function loadRuntimeFunctions(bindings = {}) {
@@ -504,4 +505,53 @@ test("a hung status observation is aborted by the per-poll timeout", async () =>
     )
   );
   assert.equal(uiButton.disabled, false);
+});
+
+test("stopping or restarting a container asks first and states what stops working meanwhile (#2016)", async () => {
+  const prompts = [];
+  const started = [];
+  let accept = false;
+  const state = {
+    sessionStopped: false,
+    runtime: {
+      available: true,
+      containers: [
+        { key: "ui", label: "Main UI" },
+        { key: "history", label: "History" },
+        { key: "admin", label: "Admin" },
+      ],
+    },
+    runtimeActionPromises: new Map(),
+    runtimeActionControllers: new Map(),
+  };
+  const context = vm.createContext({
+    state,
+    confirmActionDialog: async (title, message, confirmLabel, fallbackFocus) => {
+      prompts.push({ title, message, confirmLabel, fallbackFocus });
+      return accept;
+    },
+    runRuntimeAction: async (key, action) => {
+      started.push([key, action]);
+      return true;
+    },
+  });
+  vm.runInContext(`${functionSource("confirmRuntimeAction")}\nglobalThis.confirmRuntimeAction = confirmRuntimeAction;`, context);
+  const trigger = { id: "btn" };
+  assert.equal(await context.confirmRuntimeAction("ui", "stop", trigger), false);
+  assert.equal(await context.confirmRuntimeAction("history", "restart", trigger), false);
+  assert.equal(await context.confirmRuntimeAction("admin", "stop", trigger), false);
+  assert.deepEqual(started, [], "declined stop/restart sends nothing");
+  assert.match(prompts[0].message, /main UI and Storage Fabric.*unavailable/i);
+  assert.match(prompts[1].message, /Disk history recording and charts/i);
+  assert.match(prompts[2].message, /Admin page will disconnect/i);
+
+  // Starting a container does not ask.
+  assert.equal(await context.confirmRuntimeAction("history", "start", trigger), true);
+  assert.equal(prompts.length, 3);
+  assert.deepEqual(started, [["history", "start"]]);
+
+  // Confirming a stop proceeds.
+  accept = true;
+  assert.equal(await context.confirmRuntimeAction("ui", "stop", trigger), true);
+  assert.deepEqual(started, [["history", "start"], ["ui", "stop"]]);
 });

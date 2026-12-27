@@ -2696,7 +2696,7 @@ class HistoryStore:
                         final_path,
                         temp_descriptor=publish_descriptor,
                     )
-                    self._prune_backup_snapshots(backup_root, retention_count)
+                    self._prune_backup_snapshots(backup_root, retention_count, keep=final_path)
                     try:
                         self._promote_long_term_backups(
                             final_path,
@@ -2783,15 +2783,16 @@ class HistoryStore:
             return None
         return max(0, free_pages * page_size)
 
-    def latest_backup_snapshot_at(self, backup_dir: str | Path) -> datetime | None:
+    def latest_backup_snapshot_at(self, backup_dir: str | Path, *, now: datetime | None = None) -> datetime | None:
         backup_root = Path(backup_dir)
         if not backup_root.exists():
             return None
-        snapshots = list(backup_root.glob(f"{self.file_path.stem}-*.sqlite3"))
-        if not snapshots:
-            return None
-        latest = max(snapshots, key=lambda candidate: candidate.stat().st_mtime)
-        return datetime.fromtimestamp(latest.stat().st_mtime, tz=timezone.utc)
+        cutoff = (now or datetime.now(timezone.utc)).astimezone(timezone.utc) + timedelta(minutes=5)
+        mtimes = [
+            datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
+            for p in backup_root.glob(f"{self.file_path.stem}-*.sqlite3")
+        ]
+        return max((t for t in mtimes if t <= cutoff), default=None)
 
     @staticmethod
     def _snapshot_identity(path: Path) -> tuple[int, int, int, int] | None:
@@ -3135,16 +3136,14 @@ class HistoryStore:
                 pass
         return datetime.now(timezone.utc)
 
-    def _prune_backup_snapshots(self, backup_root: Path, retention_count: int) -> None:
+    def _prune_backup_snapshots(self, backup_root: Path, retention_count: int, *, keep: Path | None = None) -> None:
         if retention_count < 1:
             return
-        snapshots = sorted(
-            lost_history.removable_copies(self, backup_root.glob(f"{self.file_path.stem}-*.sqlite3"), retention_count),
-            key=lambda candidate: candidate.name,
-            reverse=True,
-        )
+        candidates = [p for p in backup_root.glob(f"{self.file_path.stem}-*.sqlite3") if keep is None or p.name <= keep.name]
+        snapshots = sorted(lost_history.removable_copies(self, candidates, retention_count), key=lambda p: p.name, reverse=True)
         for stale_path in snapshots[retention_count:]:
-            stale_path.unlink(missing_ok=True)
+            if stale_path != keep:
+                stale_path.unlink(missing_ok=True)
 
     def _promote_long_term_backups(
         self,

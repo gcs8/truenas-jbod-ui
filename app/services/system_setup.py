@@ -12,7 +12,10 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from app.compose_profiles import kubernetes_runtime
 from app.config import (
+    ENV_OVERRIDES,
+    FILE_SECRET_ENV_OVERRIDES,
     HANodeConfig,
     PIN_NEEDS_HTTPS,
     Settings,
@@ -382,6 +385,61 @@ def legacy_system_configured(config: dict[str, Any]) -> bool:
     )
 
 
+def env_legacy_system_vars() -> list[str]:
+    """Environment variable names that configure an implicit `default` system (#1972)."""
+    applied: set[tuple[str, ...]] = set()
+    effective = _legacy_sections({}, with_environment=True, applied=applied)
+    if not applied or not legacy_system_configured({}):
+        return []
+    defining = {
+        ("truenas", "host"), ("truenas", "api_key"), ("truenas", "api_user"), ("truenas", "api_password"),
+        ("ssh", "host"), ("ssh", "password"), ("ssh", "sudo_password"),
+    }
+    if effective and effective["ssh"].get("enabled"):
+        defining.add(("ssh", "enabled"))
+    targets = applied & defining if effective and _validated_legacy_sections(effective) is not None else applied
+    return sorted({
+        f"{name}_FILE" if name in FILE_SECRET_ENV_OVERRIDES and os.getenv(f"{name}_FILE") is not None else name
+        for name, target in ENV_OVERRIDES.items()
+        if target in targets
+    })
+
+
+def legacy_delete_blocked_reason(raw_config: dict[str, Any], system_id: str) -> str | None:
+    """Why Admin cannot delete `system_id` when `.env` supplies or would restore `default` (#1972)."""
+    env_vars = env_legacy_system_vars()
+    if not env_vars:
+        return None
+    normalized_id = _normalize_system_id(system_id, 1)
+    raw_systems = list(raw_config.get("systems") or [])
+    where, restart = (
+        ("the container environment", "roll out the change")
+        if kubernetes_runtime()
+        else (".env", "recreate the container")
+    )
+    names = ", ".join(env_vars)
+    if not raw_systems and normalized_id == LEGACY_SYSTEM_ID:
+        return f"This system comes from {where} ({names}) and can't be deleted in Admin. Remove those settings in {where} and {restart}."
+    if len(raw_systems) == 1 and isinstance(raw_systems[0], dict) and _normalize_system_id(raw_systems[0].get("id"), 1) == normalized_id:
+        return f"Deleting the last system in config.yaml would bring back the system from {where} ({names}). Remove those settings in {where} and {restart} first."
+    return None
+
+
+def system_is_unconfigured_placeholder(settings: Settings, raw_config: dict[str, Any]) -> bool:
+    """True when `settings.systems` only holds the untouched synthetic `default` entry."""
+    if raw_config.get("systems") or legacy_system_configured(raw_config) or len(settings.systems) != 1:
+        return False
+    only = settings.systems[0]
+    return (
+        only.id == LEGACY_SYSTEM_ID
+        and only.truenas.host == TrueNASConfig().host
+        and not (only.truenas.api_key or only.truenas.api_user or only.truenas.api_password)
+        and not (only.ssh.enabled or only.ssh.host or only.ssh.password or only.ssh.sudo_password)
+        and not only.bmc.enabled
+        and not only.storage_views
+    )
+
+
 @dataclass(frozen=True)
 class _LegacySystem:
     """The implicit system as the loader builds it, for an edit of `default`."""
@@ -514,6 +572,8 @@ class SystemSetupService:
         normalized_system_id = _normalize_system_id(system_id, 1)
         with _CONFIG_WRITE_LOCK:
             config = self._load_config()
+            if blocked := legacy_delete_blocked_reason(config, normalized_system_id):
+                raise ValueError(blocked)
             raw_systems = list(config.get("systems") or [])
             existing_index = next(
                 (
@@ -525,6 +585,13 @@ class SystemSetupService:
                 None,
             )
             if existing_index is None:
+                if not raw_systems and normalized_system_id == LEGACY_SYSTEM_ID and legacy_system_configured(config):
+                    config["systems"] = []
+                    for key in ("default_system_id", "truenas", "ssh"):
+                        config.pop(key, None)
+                    self._write_config(config)
+                    record_config_change("system.delete", normalized_system_id)
+                    return "Primary", None
                 raise ValueError(f"System id '{normalized_system_id}' does not exist in the current config.")
 
             removed_system = SystemConfig.model_validate(raw_systems.pop(existing_index))
@@ -544,6 +611,10 @@ class SystemSetupService:
                 else:
                     config.pop("default_system_id", None)
                     next_default_id = None
+            if not raw_systems:
+                for key in ("default_system_id", "truenas", "ssh"):
+                    config.pop(key, None)
+                next_default_id = None
 
             self._write_config(config)
             record_config_change("system.delete", normalized_system_id)

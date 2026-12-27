@@ -11,6 +11,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Callable
 
+import yaml
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
@@ -41,6 +42,8 @@ from app.http_auth import (
     browser_write_origin_decision,
     configured_origin_identity,
     origin_identity,
+    parse_host_header,
+    request_host_allows_writes,
     unlisted_host_rejection_detail,
 )
 from app.metrics import observe_backup_operation
@@ -63,8 +66,10 @@ from app.services.system_setup import (
     PRESERVE_SECRET_SENTINEL,
     SECRET_REUSE_MISMATCH_DETAIL,
     default_ssh_commands_for_platform,
+    legacy_delete_blocked_reason,
     resolve_preserved_secret,
     setup_requirements_for_platform,
+    system_is_unconfigured_placeholder,
 )
 from app.services.parsers import normalize_text
 from history_service import backup_capacity, restore_marker, work_folders
@@ -276,6 +281,19 @@ def _unlisted_host(request: Request, settings: AdminSettings) -> bool:
 
 def _request_origin_allowed(request: Request, settings: AdminSettings) -> bool:
     return _origin_decision(request, settings) == "allow"
+
+
+def write_origin_notice(request: Request, settings: AdminSettings) -> str | None:
+    """Notice shown on load when this address will be refused on save (#1972)."""
+    if settings.public_origin or request_host_allows_writes(request, settings.allowed_host_names):
+        return None
+    hosts = request.headers.getlist("host")
+    name = parse_host_header(hosts[0]) if len(hosts) == 1 else None
+    where = "the Admin workload environment and roll out the change" if kubernetes_runtime() else ".env and recreate the admin container"
+    if name is None:
+        return f"Saving is blocked because this request's Host header could not be read. Open Admin by IP address, or set ADMIN_PUBLIC_ORIGIN in {where}. You can still read this page."
+    allowed = ",".join(sorted({*settings.allowed_host_names, name}))
+    return f"Saving is blocked at {name}. Open Admin by IP address or localhost, or set ADMIN_ALLOWED_HOSTS={allowed} in {where}. You can still read this page."
 
 
 def _describe_request_origin(request: Request) -> str:
@@ -697,6 +715,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         asyncio.to_thread(build_combined_shelf_history_warnings, history_settings),
         asyncio.to_thread(get_esxi_host_prep_service().list_staged_packages),
     )
+    serialized_systems = serialize_systems(settings)
     return {
         "ok": True,
         "app_version": __version__,
@@ -708,14 +727,15 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,
             "public_origin": resolve_public_origin(admin_settings, request),
+            "write_origin_notice": write_origin_notice(request, admin_settings),
             "offline_recovery": build_offline_recovery_state(
                 kubernetes=runtime_payload.get("mode") == "kubernetes",
                 expires_at=expires_at,
                 now=datetime.now(timezone.utc),
             ),
         },
-        "systems": serialize_systems(settings),
-        "default_system_id": settings.default_system_id,
+        "systems": serialized_systems,
+        "default_system_id": settings.default_system_id if serialized_systems else None,
         "profiles": serialize_profiles(settings),
         "layout_slot_number_base": settings.layout.slot_number_base,
         "configuration_warnings": [
@@ -903,8 +923,23 @@ def annotate_runtime_versions(
     return payload
 
 
+def _load_raw_config_dict(config_file: str) -> dict[str, Any]:
+    path = Path(config_file)
+    if not path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
+    raw_config = _load_raw_config_dict(settings.config_file)
+    if system_is_unconfigured_placeholder(settings, raw_config):
+        return []
     profile_registry = ProfileRegistry(settings)
+    has_saved = bool(raw_config.get("systems"))
     return [
         {
             "id": system.id,
@@ -912,6 +947,8 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "platform": system.truenas.platform,
             "default_profile_id": system.default_profile_id,
             "is_default": system.id == settings.default_system_id,
+            **({"from_env": not has_saved, "delete_blocked_reason": blocked}
+               if (blocked := legacy_delete_blocked_reason(raw_config, system.id)) else {}),
             "truenas_host": system.truenas.host,
             "api_key": "",
             "api_key_configured": bool(system.truenas.api_key),
@@ -1224,6 +1261,31 @@ def quantastor_node_discovery_seed_hosts(payload: QuantastorNodeDiscoveryRequest
     if ssh_host and not InventoryService._quantastor_hosts_match(ssh_host, api_host) and ssh_host not in hosts:
         hosts.append(ssh_host)
     return hosts
+
+
+def quantastor_discovery_hosts_are_readable(payload: QuantastorNodeDiscoveryRequest) -> bool:
+    return all(
+        InventoryService._normalize_host_identity(host)
+        for host in (payload.ssh_host, *(node.host for node in payload.ha_nodes))
+        if normalize_text(host)
+    )
+
+
+def quantastor_discovery_uses_saved_ssh(payload: QuantastorNodeDiscoveryRequest, system: Any) -> bool:
+    """Whether every host that discovery will contact is one of the system's own, with the same SSH sign-in."""
+    ssh = system.ssh
+    saved_hosts = {
+        InventoryService._normalize_host_identity(host)
+        for host in (ssh.host, *ssh.extra_hosts, *(node.host for node in ssh.ha_nodes))
+    }
+    return (
+        ssh.enabled
+        and system.truenas.platform == "quantastor"
+        and payload.ssh_port == ssh.port
+        and normalize_text(payload.ssh_user) == normalize_text(ssh.user)
+        and payload.ssh_strict_host_key_checking == ssh.strict_host_key_checking
+        and saved_hosts.issuperset(quantastor_node_discovery_seed_hosts(payload))
+    )
 
 
 def quantastor_request_node_host_map(payload: QuantastorNodeDiscoveryRequest) -> dict[str, list[str]]:

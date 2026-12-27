@@ -392,7 +392,8 @@ test("successful mapping clear invalidates history before render", async () => {
   const { fn: clearMapping } = loadFunction(APP_SOURCE, "clearMapping", {
     state,
     URLSearchParams,
-    window: { confirm: () => true },
+    clearMappingButton: null,
+    confirmActionDialog: async () => true,
     getSlotById() {
       return { slot: 7, slot_label: "07", mapping_clear_revision: "a".repeat(64) };
     },
@@ -417,7 +418,8 @@ test("mapping clear sends the selected slot scope revision", async () => {
   const { fn: clearMapping } = loadFunction(APP_SOURCE, "clearMapping", {
     state,
     URLSearchParams,
-    window: { confirm: () => true },
+    clearMappingButton: null,
+    confirmActionDialog: async () => true,
     getSlotById() {
       return {
         slot: 7,
@@ -466,8 +468,9 @@ test("mapping clear final fetch URL carries separate revision and selection para
       currentLiveEnclosureId: () => state.selectedEnclosureId,
       window: {
         location: { origin: "https://synthetic.example" },
-        confirm: () => true,
       },
+      clearMappingButton: null,
+      confirmActionDialog: async () => true,
       getSlotById() {
         return {
           slot: 7,
@@ -538,7 +541,9 @@ function mappingConflictHarness(conflict) {
       mappingForm: {},
       currentLiveEnclosureId: () => state.selectedEnclosureId,
       mappingFormScopeKey: () => "system|enc||7",
-      window: { location: { origin: "https://synthetic.example" }, confirm: () => true },
+      window: { location: { origin: "https://synthetic.example" } },
+      clearMappingButton: null,
+      confirmActionDialog: async () => true,
       getSlotById() {
         return {
           slot: 7, slot_label: "07", mapping_revision: "a".repeat(64), mapping_clear_revision: "b".repeat(64),
@@ -617,7 +622,8 @@ test("mapping mutations without a scope revision fail closed before any request"
     state,
     FormData: FakeFormData,
     mappingForm: {},
-    window: { confirm() { confirmCount += 1; return true; } },
+    clearMappingButton: null,
+    confirmActionDialog: async () => { confirmCount += 1; return true; },
     mappingFormScopeKey,
     getSlotById() { return { slot: 7, slot_label: "07" }; },
     setStatus(message) { statuses.push(message); },
@@ -698,7 +704,8 @@ test("virtual slot mapping save and clear handlers fail closed before any reques
     FormData: FakeFormData,
     mappingForm: {},
     writeBlockedByPolicy: () => false,
-    window: { confirm() { confirmCount += 1; return true; } },
+    clearMappingButton: null,
+    confirmActionDialog: async () => { confirmCount += 1; return true; },
     getSlotById() {
       return {
         slot: 0,
@@ -852,11 +859,10 @@ test("mapping import previews and confirms the exact diff before rendering impor
   const { fn: importMappingsFromFile } = loadFunction(APP_SOURCE, "importMappingsFromFile", {
     state,
     mappingImportFile,
-    window: {
-      confirm(message) {
-        confirmationText = message;
-        return true;
-      },
+    importMappingsButton: null,
+    confirmActionDialog: async (_title, message) => {
+      confirmationText = message;
+      return true;
     },
     setStatus() {},
     writeBlockedByPolicy: () => false,
@@ -920,7 +926,8 @@ test("a restore refused because a bay's disk changed since the preview reloads t
   const { fn: importMappingsFromFile } = loadFunction(APP_SOURCE, "importMappingsFromFile", {
     state,
     mappingImportFile,
-    window: { confirm: () => true },
+    importMappingsButton: null,
+    confirmActionDialog: async () => true,
     mappingImportUnavailableReason: () => null,
     mappingImportPreviewMessage: () => "preview",
     setStatus(message, tone) { statuses.push([message, tone]); },
@@ -955,7 +962,8 @@ test("canceling a mapping import preview performs no write and clears the file i
   const { fn: importMappingsFromFile } = loadFunction(APP_SOURCE, "importMappingsFromFile", {
     state,
     mappingImportFile,
-    window: { confirm: () => false },
+    importMappingsButton: null,
+    confirmActionDialog: async () => false,
     mappingImportUnavailableReason: () => null,
     mappingImportPreviewMessage: () => "preview",
     setStatus(message) { statuses.push(message); },

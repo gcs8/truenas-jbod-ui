@@ -251,7 +251,7 @@ test("history deletion label carries the row count when it is known", () => {
 test("clicking a system pill loads it after a discard check", () => {
   const source = SOURCE.slice(SOURCE.indexOf("elements.currentSystemsList?.addEventListener(\"click\""));
   const handler = source.slice(0, source.indexOf("\n    });\n") + 8);
-  assert.match(handler, /confirmDiscardSetupChanges\(\)/);
+  assert.match(handler, /confirmDiscardSetupChanges\(/);
   assert.match(handler, /loadSystemIntoForm\(system\)/);
   assert.doesNotMatch(TEMPLATE, /existing-system-load-button/);
 });

@@ -170,7 +170,7 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
         body = await routes.read_limited_request_body(
             request,
             limit=routes.MAX_HISTORY_SCOPES_REQUEST_BYTES,
-            detail="History request is too large.",
+            detail=f"The request body cannot exceed {routes.MAX_HISTORY_SCOPES_REQUEST_BYTES} bytes.",
         )
         try:
             document = json.loads(body)

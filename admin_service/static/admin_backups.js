@@ -247,6 +247,9 @@
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
           if (els.status) {
+            for (const warning of Array.isArray(payload.warnings) ? payload.warnings : []) {
+              els.status.append(" ", el("span", { className: "backup-run-status is-warning", text: scrubText(warning) }));
+            }
             for (const problem of Array.isArray(payload.problems) ? payload.problems : []) {
               els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(problem) }));
             }
@@ -449,24 +452,37 @@
 
     // ---------------------------------------------------------- dialogs --
 
+    function focusDialogDefault(container, preferInput = false) {
+      if (!container) return;
+      const danger = Boolean(container.querySelector(".danger"));
+      const target = (preferInput && !danger && container.querySelector("input, textarea"))
+        || container.querySelector("[data-dialog-initial-focus]")
+        || (danger && container.querySelector('[data-backup-action="dialog-cancel"]'))
+        || container.querySelector("[data-dialog-primary]")
+        || container.querySelector('[data-backup-action="dialog-cancel"]')
+        || container.querySelector("button");
+      target?.focus?.();
+    }
+
     function openDialog(title, bodyNodes, footerNodes, trigger) {
       const dialog = els.dialog;
       if (!dialog) return null;
       state.dialogGeneration = (state.dialogGeneration || 0) + 1;
       state.dialogReturnFocus = trigger || doc.activeElement || null;
       const titleId = "backup-dialog-title";
+      const bodyId = "backup-dialog-body";
       dialog.setAttribute("aria-labelledby", titleId);
+      dialog.setAttribute("aria-describedby", bodyId);
       dialog.replaceChildren(
         el("h2", { id: titleId, text: title }),
-        el("div", { className: "backup-dialog-body" }, bodyNodes),
+        el("div", { id: bodyId, className: "backup-dialog-body" }, bodyNodes),
         el("p", { className: "subtle action-note backup-dialog-result", role: "status", "aria-live": "polite" }),
         el("div", { className: "button-row backup-dialog-actions" }, footerNodes));
       if (!dialog.open) {
         if (typeof dialog.showModal === "function") dialog.showModal();
         else dialog.setAttribute("open", "");
       }
-      const focusTarget = dialog.querySelector("input, textarea, [data-dialog-primary]") || dialog.querySelector("button");
-      focusTarget?.focus?.();
+      focusDialogDefault(dialog, true);
       return dialog;
     }
 
@@ -483,7 +499,7 @@
     function setDialogActions(...nodes) {
       const row = els.dialog?.querySelector(".backup-dialog-actions");
       row?.replaceChildren(...nodes);
-      (row?.querySelector("[data-dialog-initial-focus]") || row?.querySelector("[data-dialog-primary]") || row?.querySelector("button"))?.focus?.();
+      focusDialogDefault(row);
     }
 
     // A slow response must only touch the dialog that asked for it. Each open
@@ -516,8 +532,12 @@
       dialog.replaceChildren();
       const target = state.dialogReturnFocus;
       state.dialogReturnFocus = null;
-      if (target && target.isConnected !== false && typeof target.focus === "function") {
-        target.focus();
+      const replacement = target && target.isConnected === false && target.dataset?.backupAction && validId(target.dataset?.backupId)
+        ? els.root?.querySelector(`[data-backup-action="${target.dataset.backupAction}"][data-backup-id="${target.dataset.backupId}"]`)
+        : null;
+      const returnNode = (target && target.isConnected !== false ? target : replacement);
+      if (returnNode && typeof returnNode.focus === "function") {
+        returnNode.focus();
       } else {
         els.heading?.focus?.();
       }
@@ -531,7 +551,7 @@
 
     function primary(label, action, cls = "") {
       const node = button(label, { action, cls: cls || "" });
-      node.dataset.dialogPrimary = "true";
+      if (!/\bdanger\b/.test(cls)) node.dataset.dialogPrimary = "true";
       return node;
     }
 
@@ -710,7 +730,7 @@
       const body = scope.body();
       if (!body) return;
       body.replaceChildren(...renderEditor(view).filter(Boolean));
-      scope.actions(cancelButton(), primary("Save", "policy-save"));
+      scope.actions(primary("Save", "policy-save"), cancelButton());
     }
 
     // The editor's model belongs to the dialog generation that loaded it, the
@@ -934,12 +954,14 @@
       });
     }
 
-    function unpreserve(id) {
+    async function unpreserve(id, trigger) {
       const artifact = findArtifact(id);
-      if (!artifact) return Promise.resolve();
-      if (!confirmFn(`Stop keeping this backup? Clean up may delete it later.\n\n${describeArtifactLine(artifact)}`)) {
-        return Promise.resolve();
-      }
+      if (!artifact) return;
+      const confirmed = await confirmFn(
+        `Stop keeping this backup? Clean up may delete it later.\n\n${describeArtifactLine(artifact)}`,
+        { title: "Stop keeping this backup?", confirmLabel: "Stop keeping", fallbackFocus: trigger }
+      );
+      if (!confirmed) return;
       return once(`preserve:${id}`, async () => {
         try {
           await deps.fetchJson(artifactUrl(id, "/preserve"), { method: "DELETE" });
@@ -1120,12 +1142,14 @@
                 : "",
             });
             const detail = payload.restoreDetail;
+            const restoredContents = deps.describeBackupContents ? deps.describeBackupContents(payload) : "";
+            const restoredWhat = restoredContents ? ` (${restoredContents})` : "";
             const node = scope.result("");
             if (node) {
-              deps.renderMaintenanceResult(node, "Restored", outcome);
+              deps.renderMaintenanceResult(node, `Restored${restoredWhat}`, outcome);
               if (detail) node.append(detail);
             }
-            setBanner(outcome.ok ? `Backup restored.${detail}` : `Backup restored, but ${outcome.sentence}${detail}`,
+            setBanner(outcome.ok ? `Backup restored${restoredWhat}.${detail}` : `Backup restored${restoredWhat}, but ${outcome.sentence}${detail}`,
               !outcome.ok ? "error" : payload.history_follow_up ? "warning" : detail ? "info" : "success");
             const passphrase = els.dialog?.querySelector("#backup-restore-passphrase");
             if (passphrase) passphrase.value = "";
@@ -1321,7 +1345,7 @@
           openPreserve(id, target);
           break;
         case "unpreserve":
-          void unpreserve(id);
+          void unpreserve(id, target);
           break;
         case "restore":
           openRestore(id, target);

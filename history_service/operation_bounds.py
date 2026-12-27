@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -255,6 +256,18 @@ def build_history_read_plan(
     )
     if projected_rows > MAX_RETURNED_ROWS:
         raise HistoryBudgetExceeded("projected_rows", projected_rows, MAX_RETURNED_ROWS)
+
+    # The UI repeats both identifiers on each bay, even without a History
+    # service. Count their JSON bytes once per scope, before building any bays.
+    identity_bytes = sum(
+        (1 + len(scope.slots)) * sum(
+            len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+            for value in (scope.system_id, scope.enclosure_id)
+        )
+        for scope in normalized_scopes
+    )
+    if identity_bytes > MAX_RESPONSE_BYTES:
+        raise HistoryBudgetExceeded("response_bytes", identity_bytes, MAX_RESPONSE_BYTES)
 
     return HistoryReadPlan(
         scopes=tuple(normalized_scopes),

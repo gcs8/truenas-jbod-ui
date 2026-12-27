@@ -704,6 +704,33 @@ test("a background auto-refresh is not retried; its timer tries again", async ()
   assert.equal(requests, 1);
 });
 
+test("a background auto-refresh clears an earlier refresh failure once the host answers again", async () => {
+  const state = refreshState();
+  const statusText = { textContent: "", dataset: {} };
+  let failedOnce = false;
+  const ctx = refreshContext(state, async () => {
+    if (!failedOnce) {
+      failedOnce = true;
+      throw busy(5);
+    }
+    return { selected_system_id: "system-a", selected_enclosure_id: "enclosure-a", slots: [] };
+  }, []);
+  ctx.statusText = statusText;
+  ctx.setTextIfChanged = (el, text) => { el.textContent = text; };
+  delete ctx.setStatus;
+  const { refreshSnapshot, setStatus } = load(["setStatus", "refreshSnapshot"], ctx);
+
+  await refreshSnapshot(false, "auto-refresh");
+  assert.match(statusText.textContent, /^Refresh failed:/);
+  await refreshSnapshot(false, "auto-refresh");
+  assert.equal(statusText.textContent, "Up to date.");
+
+  // A non-refresh error (for example a locate failure) still stays visible across background refreshes.
+  setStatus("Locate light failed.", "error");
+  await refreshSnapshot(false, "auto-refresh");
+  assert.equal(statusText.textContent, "Locate light failed.");
+});
+
 function storageViewContext(state, fetchJson, statuses) {
   return {
     state,

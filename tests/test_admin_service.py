@@ -1439,7 +1439,15 @@ class MainAppBoundaryTests(unittest.TestCase):
                 filename="backup.zip",
                 path=archive_path,
                 media_type="application/zip",
-                manifest={"packaging": "zip", "schema_version": 1},
+                manifest={
+                    "packaging": "zip",
+                    "schema_version": 1,
+                    "groups": [
+                        {"key": "config_file", "selected": True, "present": True},
+                        {"key": "history_db", "selected": True, "present": False},
+                        {"key": "ssh_keys", "selected": False, "present": True},
+                    ],
+                },
                 cleanup_root=workspace,
             )
             maintenance = SimpleNamespace(
@@ -1466,6 +1474,7 @@ class MainAppBoundaryTests(unittest.TestCase):
 
             self.assertIsInstance(response, FileResponse)
             self.assertEqual(response.headers["content-disposition"], 'attachment; filename="backup.zip"')
+            self.assertEqual(response.headers["x-backup-included-groups"], "config_file")
             self.assertTrue(archive_path.exists())
 
             async def exercise_response() -> None:

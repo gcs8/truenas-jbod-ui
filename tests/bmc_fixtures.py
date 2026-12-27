@@ -33,6 +33,7 @@ class FakeBMC:
         self.sessions: set[str] = set()
         self.opened = self.most_open = 0
         self.operations: list[str] = []
+        self.lights: list[tuple[str, str]] = []  # (controller,index) and on or off, as sent
         self.release = threading.Event()
         fake = self
 
@@ -111,6 +112,7 @@ class FakeBMC:
         if operation == "GET_UID_STATUS.XML":
             return f'<IPMI><UID_INFO uid_status="{int(self.uid)}"/></IPMI>'
         if operation == "Set_BrcmStorCtrlPhyDrvLocate.XML":
+            self.lights.append((form["r"], form["active"]))
             return '<IPMI><RESULT STATUS="SUCCESS"/></IPMI>'
         if operation == DRIVES:
             slots = self.controllers[int(form["r"].strip("()").split(",")[0])]

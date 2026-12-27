@@ -117,7 +117,7 @@ test("fetchWithTimeout keeps the timer running while readBody reads a stalled bo
 test("upload restore uses the shared decided-result and uncertainty contract", () => {
   const code = fs.readFileSync(path.join(ROOT, FILES[0]), "utf8");
   const source = extractFunction(code, "runImportBackup");
-  assert.ok(source.indexOf("fetchBackupRestore(") > source.indexOf("window.confirm"));
+  assert.ok(source.indexOf("fetchBackupRestore(") > source.indexOf("confirmActionDialog("));
   assert.match(source, /describeBackupRestoreFailure\(error, file.name\)/);
   assert.match(extractFunction(code, "fetchBackupRestore"), /requireMutationResult\(validBackupRestoreResult\(payload\)/);
   assert.match(extractFunction(code, "describeBackupRestoreFailure"), /before restoring again/);

@@ -2270,6 +2270,22 @@ test("a lost History is shown until someone decides, and starting over asks firs
   }
 });
 
+test("late backup warnings render in the warning tone beside red problems (#1968)", async () => {
+  const api = fakeApi({
+    "GET /api/admin/backups": () => ({
+      ...syntheticLibrary(),
+      warnings: ["Full backup is late: last successful full backup was 2026-12-10 03:00 UTC."],
+      problems: ["No usable backup with History: the last full backup known to contain History failed its last check."],
+    }),
+  });
+  const { elements, library } = mount({ api });
+  await library.load();
+  const warn = Array.from(elements.status.children).find((el) => /Full backup is late/.test(el.textContent));
+  const bad = Array.from(elements.status.children).find((el) => /No usable backup with History/.test(el.textContent));
+  assert.match(warn.className, /is-warning/);
+  assert.match(bad.className, /is-bad/);
+});
+
 test("the model script keeps the library's source rules", () => {
   const source = fs.readFileSync(MODEL_PATH, "utf8");
   const strings = (source.match(/text: "[^"]*"|`[A-Z][^`]*`/g) || []).join("\n").replace(/\$\{[^}]*\}/g, "");
@@ -2284,4 +2300,48 @@ test("the model script keeps the library's source rules", () => {
   assert.doesNotMatch(source, /When the running one finishes, its result shows in the Last clean-up line/);
   // Request paths stay in the library, where the read-reach generator resolves them.
   assert.doesNotMatch(source, /\/api\//);
+});
+
+test("risky backup library dialogs focus Cancel, share [Action, Cancel] order, cancel on Escape, and return focus (#2016)", async () => {
+  const api = fakeApi({ "GET /api/admin/backups/policy": () => syntheticPolicyView() });
+  const { doc, elements, library } = mount({ api });
+  await library.load();
+
+  // Restore step 2 focuses Cancel (never red Restore) and returns focus on Escape.
+  const restoreBtn = action(rowFor(elements, "full-new"), "restore");
+  restoreBtn.focus();
+  restoreBtn.click();
+  await library.actions.restoreInspect();
+  assert.equal(elements.dialog.getAttribute("aria-labelledby"), "backup-dialog-title");
+  assert.equal(elements.dialog.getAttribute("aria-describedby"), "backup-dialog-body");
+  assert.equal(doc.activeElement.dataset.backupAction, "dialog-cancel");
+  assert.deepEqual(
+    elements.dialog.querySelector(".backup-dialog-actions").children.map((b) => b.textContent),
+    ["Restore", "Cancel"]
+  );
+  elements.dialog.dispatch("cancel");
+  assert.equal(elements.dialog.open, false);
+  assert.ok(doc.activeElement === action(rowFor(elements, "full-new"), "restore"), "Escape returns focus to the Restore button that opened the dialog");
+
+  // Clean up focuses Cancel (never red Delete) and returns focus on Escape.
+  elements.cleanupButton.focus();
+  await library.actions.openCleanup(elements.cleanupButton);
+  assert.equal(doc.activeElement.dataset.backupAction, "dialog-cancel");
+  assert.deepEqual(
+    elements.dialog.querySelector(".backup-dialog-actions").children.map((b) => b.textContent),
+    ["Delete 2", "Cancel"]
+  );
+  elements.dialog.dispatch("cancel");
+  assert.equal(elements.dialog.open, false);
+  assert.ok(doc.activeElement === elements.cleanupButton, "Escape returns focus to Clean up button");
+  assert.equal(api.calls.some((call) => call.url.endsWith("/lifecycle/apply")), false);
+
+  // Policy editor also uses [Save, Cancel] order.
+  await library.actions.openPolicyEditor(elements.editButton);
+  assert.deepEqual(
+    elements.dialog.querySelector(".backup-dialog-actions").children.map((b) => b.textContent),
+    ["Save", "Cancel"]
+  );
+  elements.dialog.dispatch("cancel");
+  assert.ok(doc.activeElement === elements.editButton, "Escape returns focus to Edit settings button");
 });

@@ -8,7 +8,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from admin_service.config import get_admin_settings
 from admin_service.managed_config import install_managed_config
@@ -42,6 +44,39 @@ async def validation_error_handler(_: Request, exc: RequestValidationError) -> J
         for error in exc.errors()
     ]
     return admin_error_response(detail, 422)
+
+
+def refuse_framing(headers: MutableHeaders) -> None:
+    """Admin is a page of its own; another page can't show it in a frame."""
+    # Browsers apply every policy in the list, so one that is already there stays in force.
+    headers["Content-Security-Policy"] = ", ".join(
+        (*headers.getlist("Content-Security-Policy"), "frame-ancestors 'none'")
+    )
+    headers["X-Frame-Options"] = "DENY"
+
+
+async def unhandled_error_handler(_: Request, exc: Exception) -> JSONResponse:
+    response = admin_error_response(
+        "Unhandled admin service error; see admin logs.",
+        500,
+        log_level=logging.ERROR,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    refuse_framing(response.headers)  # Starlette sends this answer outside all middleware.
+    return response
+
+
+class FrameHeadersMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                refuse_framing(MutableHeaders(scope=message))
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers if scope["type"] == "http" else send)
 
 
 def create_app() -> FastAPI:
@@ -138,6 +173,8 @@ def create_app() -> FastAPI:
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
     app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
     install_metrics(app, service_name="enclosure-admin", version=__version__)
+    # Added last, so that it also covers what the other middleware answers.
+    app.add_middleware(FrameHeadersMiddleware)
 
     include_router_preserving_route_objects(app, build_router(admin_settings))
     app.add_exception_handler(SystemNotConfiguredError, system_not_configured_exception_handler)
@@ -153,15 +190,7 @@ def create_app() -> FastAPI:
             exc.status_code,
             headers=dict(exc.headers) if exc.headers else None,
         )
-
-    @app.exception_handler(Exception)
-    async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
-        return admin_error_response(
-            "Unhandled admin service error; see admin logs.",
-            500,
-            log_level=logging.ERROR,
-            exc_info=(type(exc), exc, exc.__traceback__),
-        )
+    app.add_exception_handler(Exception, unhandled_error_handler)
 
     return app
 

@@ -54,6 +54,8 @@ from admin_service.route_support import (
     logger,
     observe_backup_route,
     project_runtime_observation,
+    quantastor_discovery_hosts_are_readable,
+    quantastor_discovery_uses_saved_ssh,
     quantastor_node_discovery_seed_hosts,
     quantastor_request_node_host_map,
     reload_app_settings,
@@ -399,6 +401,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 "admin_bootstrap_json": json.dumps(bootstrap),
                 "config_managed": admin_settings.config_managed,
                 "unwritable_settings_folder": unwritable_settings_folder(bootstrap["paths"]["config_file"]),
+                "write_origin_notice": bootstrap["admin"].get("write_origin_notice"),
             },
         )
 
@@ -495,6 +498,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             "X-Backup-Encrypted": "true" if payload.encrypt else "false",
             "X-Backup-Packaging": str(artifact.manifest.get("packaging") or payload.packaging),
             "X-Backup-Schema-Version": str(artifact.manifest.get("schema_version") or 1),
+            "X-Backup-Included-Groups": ",".join(
+                str(entry["key"])
+                for entry in (artifact.manifest.get("groups") or [])
+                if isinstance(entry, dict) and entry.get("selected") and entry.get("present") and entry.get("key")
+            ),
             "X-Admin-Stopped-Containers": ",".join(maintenance.stopped_containers),
             "X-Admin-Restarted-Containers": ",".join(maintenance.restarted_containers),
             "X-Admin-Restart-Failures": ",".join(maintenance.restart_failures),
@@ -742,11 +750,12 @@ def build_router(admin_settings: Any) -> APIRouter:
                     runtime_service.mark_restart_required,
                     tuple(key for key in impacted if key not in restarted),
                 )
+                serialized_systems = serialize_systems(settings)
                 return JSONResponse(
                     {
                         **result,
-                        "systems": serialize_systems(settings),
-                        "default_system_id": settings.default_system_id,
+                        "systems": serialized_systems,
+                        "default_system_id": settings.default_system_id if serialized_systems else None,
                         "stopped_containers": maintenance.stopped_containers,
                         "restarted_containers": maintenance.restarted_containers,
                         "restart_failures": dict(maintenance.restart_failures),
@@ -919,26 +928,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 or not ssh_sink_hosts
             ):
                 return True
-            return system.ssh.enabled and credential_authorities_are_approved(
-                ssh_credential_authorities(
-                    platform="quantastor",
-                    hosts=ssh_sink_hosts,
-                    port=payload.ssh_port,
-                    username=payload.ssh_user,
-                    strict_host_key_checking=payload.ssh_strict_host_key_checking,
-                ),
-                ssh_credential_authorities(
-                    platform=system.truenas.platform,
-                    hosts=[
-                        system.ssh.host,
-                        *system.ssh.extra_hosts,
-                        *(node.host for node in system.ssh.ha_nodes),
-                    ],
-                    port=system.ssh.port,
-                    username=system.ssh.user,
-                    strict_host_key_checking=system.ssh.strict_host_key_checking,
-                ),
-            )
+            return quantastor_discovery_uses_saved_ssh(payload, system)
 
         try:
             payload = payload.model_copy(
@@ -955,30 +945,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                         payload.system_id,
                         payload.ssh_password,
                         lambda system: system.ssh.password,
-                        lambda system: system.ssh.enabled
-                        and credential_authorities_are_approved(
-                            ssh_credential_authorities(
-                                platform="quantastor",
-                                hosts=[
-                                    payload.ssh_host,
-                                    *(node.host for node in payload.ha_nodes),
-                                ],
-                                port=payload.ssh_port,
-                                username=payload.ssh_user,
-                                strict_host_key_checking=payload.ssh_strict_host_key_checking,
-                            ),
-                            ssh_credential_authorities(
-                                platform=system.truenas.platform,
-                                hosts=[
-                                    system.ssh.host,
-                                    *system.ssh.extra_hosts,
-                                    *(node.host for node in system.ssh.ha_nodes),
-                                ],
-                                port=system.ssh.port,
-                                username=system.ssh.user,
-                                strict_host_key_checking=system.ssh.strict_host_key_checking,
-                            ),
-                        ),
+                        lambda system: quantastor_discovery_hosts_are_readable(payload)
+                        and quantastor_discovery_uses_saved_ssh(payload, system),
                     ),
                 }
             )
@@ -1627,17 +1595,25 @@ def build_router(admin_settings: Any) -> APIRouter:
             payload = response.payload
             if response.status >= 400 or not isinstance(payload, dict):
                 payload = {**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."}
-        # The scheduler knows its backups. Without it, the status files and the database still show a lost History (#2059).
+        # The scheduler knows its backups. Without it, the status files and the database still show backup health (#2059, #1968).
         payload = dict(payload)
         scheduler_loss = payload.pop("lost_history", None)
-        if await asyncio.to_thread(restore_marker_present):
-            loss = None
-        else:
-            loss = scheduler_loss or await asyncio.to_thread(
-                known_loss, get_history_store(), get_history_settings()
-            )
-        problems = [*(payload.get("problems") or []), *([describe(loss)] if loss is not None else [])]
-        return JSONResponse({**payload, "problems": problems, "can_start_over": can_start_over(loss)})
+        restore_paused = await asyncio.to_thread(restore_marker_present)
+        settings = get_history_settings()
+        loss = None if restore_paused else (scheduler_loss or await asyncio.to_thread(known_loss, get_history_store(), settings))
+        from history_service.backup_health import status_file_summary
+
+        file_warnings, file_problems, age_note = await asyncio.to_thread(
+            status_file_summary,
+            archive_path=None if payload.get("available") else settings.backup_archive_status_file,
+            scheduled_path=settings.scheduled_backup_status_file,
+            scheduler_full=payload.get("classes", {}).get("full"),
+            restore_paused=restore_paused,
+        )
+        warnings = list(dict.fromkeys([*(payload.get("warnings") or []), *file_warnings]))
+        problems = list(dict.fromkeys([*(payload.get("problems") or []), *file_problems, *([describe(loss)] if loss else [])]))
+        notices = [*(payload.get("notices") or []), *([age_note] if age_note else [])]
+        return JSONResponse({**payload, "warnings": warnings, "problems": problems, "notices": notices, "can_start_over": can_start_over(loss)})
 
     @router.post("/api/admin/backups/run")
     async def run_backup(payload: dict[str, Any]) -> JSONResponse:
