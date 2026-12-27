@@ -185,7 +185,6 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
-from app.models.smart_health import smart_health_result
 from app.services.disk_health import health_is_bad, health_is_good, without_denied_faults
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
@@ -7225,89 +7224,6 @@ class InventoryService(
             self._smart_cache_enclosure_generations.get(cache_key[2], 0),
             self._smart_disk_identities.get(cache_key[:4], (cache_key[5], 0))[1],
         )
-
-    def _remove_smart_cache_keys(self, cache_keys: Iterable[SmartCacheKey]) -> bool:
-        removed = False
-        for cache_key in cache_keys:
-            removed = cache_key in self._smart_cache or cache_key in self._smart_cache_until or removed
-            self._smart_cache.pop(cache_key, None)
-            self._smart_cache_until.pop(cache_key, None)
-            bay = (cache_key[2], cache_key[3])
-            if (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
-                self._smart_cache_live.pop(bay, None)
-        if removed:
-            self._smart_health_applied = None
-        return removed
-
-    def _evict_expired_smart_cache_entries(self) -> None:
-        # Evict only entries that have been expired for longer than the stale
-        # retention window.  Merely-expired entries must survive lookups for
-        # *other* slots: stale-serving is only reachable once an entry has
-        # expired, so evicting at the TTL boundary would let the first slot in
-        # a batch destroy every other slot's stale-serve entry and force
-        # foreground refetches across the grid.  Evicting past the horizon also
-        # bounds how old a stale-served summary can get.
-        #
-        # The full scan runs only when an entry has actually passed the
-        # horizon. Checking that is one C-level min() over the expiry values;
-        # the scan itself used to run on every lookup and store in a warm grid.
-        # No cached bound is kept, so an expiry changed in place is
-        # still seen on the next call.
-        now = utcnow()
-        eviction_horizon = now - self._smart_cache_stale_retention()
-        smart_until = self._smart_cache_until
-        if (smart_until and min(smart_until.values()) <= eviction_horizon) or not (
-            self._smart_cache.keys() <= smart_until.keys()
-        ):
-            expired_keys = {
-                cache_key
-                for cache_key in set(self._smart_cache) | set(smart_until)
-                if smart_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
-                <= eviction_horizon
-            }
-            if self._remove_smart_cache_keys(expired_keys):
-                self._observe_inventory_cache_metrics()
-        negative = self._smart_negative_cache
-        if negative and min(expires_at for _summary, expires_at in negative.values()) <= now:
-            for cache_key, (_summary, expires_at) in tuple(negative.items()):
-                if expires_at <= now:
-                    negative.pop(cache_key, None)
-            self._smart_health_applied = None
-
-    def _store_smart_summary_cache(
-        self,
-        slot_view: SlotView,
-        summary: SmartSummaryView,
-        *,
-        expires_at: datetime | None = None,
-        expected_generation: SmartCacheGenerationToken | None = None,
-        cache_key: SmartCacheKey | None = None,
-    ) -> bool:
-        # Callers that already hold the lookup's key pass it in, so one SMART
-        # lookup derives its candidate devices once, not per store.
-        if cache_key is None:
-            cache_key = self._smart_cache_key(slot_view)
-        if summary.available is False or not self._smart_disk_is_current(cache_key):
-            return False
-        if (
-            expected_generation is not None
-            and self._smart_cache_generation_token(cache_key) != expected_generation
-        ):
-            return False
-        self._evict_expired_smart_cache_entries()
-        self._smart_cache[cache_key] = summary
-        self._smart_cache_until[cache_key] = expires_at or (
-            utcnow() + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
-        )
-        bay = (cache_key[2], cache_key[3])
-        result = smart_health_result(summary.smart_health_status) if expires_at is None and summary.available and not summary.unavailable_since and not summary.unavailable_reason else None
-        if result in {"healthy", "failed"}:
-            self._smart_cache_live[bay] = (cache_key, result, summary)
-        elif (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
-            self._smart_cache_live.pop(bay, None)
-        self._smart_negative_cache.pop(cache_key, None)
-        self._smart_health_applied = None
-        return True
 
     def _admit_smart_summary_to_saved_row(
         self,

@@ -176,6 +176,7 @@ test("refreshFabric retries a 503 with Retry-After and stops retrying on 404", a
   const window = {
     location: { search: "", pathname: "/sas-fabric", href: "http://localhost/sas-fabric" },
     history: { replaceState() {} },
+    TnjUiShared: require("../../app/static/ui_shared_helpers"),
     SAS_FABRIC_BOOTSTRAP: {
       systemId: "demo-nas", enclosureId: "shelf-1",
       snapshot: { last_updated: new Date(NOW).toISOString(), refresh_interval_seconds: 30, selected_system_id: "demo-nas", selected_enclosure_id: "shelf-1", enclosures: [] },
@@ -214,7 +215,17 @@ test("refreshFabric retries a 503 with Retry-After and stops retrying on 404", a
     return { system_id: "demo-nas", enclosure_id: "shelf-1", available: true, traces: [] };
   };
 
-  await window.fabricRetry.refreshFabric(false);
+  const refreshPromise = window.fabricRetry.refreshFabric(false);
+  // Bounded busy retries (3 attempts at 4 s) run first, then catch schedules the stale-refetch timer.
+  for (let i = 0; i < 3; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timers.size, 1);
+    const [retryId, retryTimer] = [...timers.entries()][0];
+    assert.equal(retryTimer.at - now, 4000);
+    timers.delete(retryId);
+    retryTimer.callback();
+  }
+  await refreshPromise;
   assert.equal(window.fabricRetry.state.loadError, "HTTP 503");
   assert.equal(timers.size, 1);
   const scheduled = [...timers.values()][0];

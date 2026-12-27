@@ -1,11 +1,13 @@
 """Choose between a live enclosure list and the offline layout a detail reader can use."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from app.models.domain import InventorySnapshot, SlotState, SlotView, SourceStatus, slot_occupancy, utcnow
+from app.models.domain import InventorySnapshot, SlotState, SlotView, SmartSummaryView, SourceStatus, slot_occupancy, utcnow
+from app.models.smart_health import smart_health_result
 from app.services.disk_health import disk_health
 from app.services.parsers import ParsedSSHData, canonicalize_ssh_command, normalize_text
 
@@ -261,6 +263,74 @@ class InventorySnapshotReadMixin:
             # A failed live listing does not erase persisted bay mappings from a download.
             return exc.snapshot, None
         return result.value, self._inventory_note(result.value, waited=result.cache_state == "stale-hit")
+
+    def _remove_smart_cache_keys(self, cache_keys: Iterable[Any]) -> bool:
+        removed = False
+        for cache_key in cache_keys:
+            removed = cache_key in self._smart_cache or cache_key in self._smart_cache_until or removed
+            self._smart_cache.pop(cache_key, None)
+            self._smart_cache_until.pop(cache_key, None)
+            bay = (cache_key[2], cache_key[3])
+            if (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
+                self._smart_cache_live.pop(bay, None)
+        if removed:
+            self._smart_health_applied = None
+        return removed
+
+    def _evict_expired_smart_cache_entries(self) -> None:
+        now = utcnow()
+        eviction_horizon = now - self._smart_cache_stale_retention()
+        smart_until = self._smart_cache_until
+        if (smart_until and min(smart_until.values()) <= eviction_horizon) or not (
+            self._smart_cache.keys() <= smart_until.keys()
+        ):
+            expired_keys = {
+                cache_key
+                for cache_key in set(self._smart_cache) | set(smart_until)
+                if smart_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
+                <= eviction_horizon
+            }
+            if self._remove_smart_cache_keys(expired_keys):
+                self._observe_inventory_cache_metrics()
+        negative = self._smart_negative_cache
+        if negative and min(expires_at for _summary, expires_at in negative.values()) <= now:
+            for cache_key, (_summary, expires_at) in tuple(negative.items()):
+                if expires_at <= now:
+                    negative.pop(cache_key, None)
+            self._smart_health_applied = None
+
+    def _store_smart_summary_cache(
+        self,
+        slot_view: SlotView,
+        summary: SmartSummaryView,
+        *,
+        expires_at: datetime | None = None,
+        expected_generation: Any = None,
+        cache_key: Any = None,
+    ) -> bool:
+        if cache_key is None:
+            cache_key = self._smart_cache_key(slot_view)
+        if summary.available is False or not self._smart_disk_is_current(cache_key):
+            return False
+        if (
+            expected_generation is not None
+            and self._smart_cache_generation_token(cache_key) != expected_generation
+        ):
+            return False
+        self._evict_expired_smart_cache_entries()
+        self._smart_cache[cache_key] = summary
+        self._smart_cache_until[cache_key] = expires_at or (
+            utcnow() + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
+        )
+        bay = (cache_key[2], cache_key[3])
+        result = smart_health_result(summary.smart_health_status) if expires_at is None and summary.available and not summary.unavailable_since and not summary.unavailable_reason else None
+        if result in {"healthy", "failed"}:
+            self._smart_cache_live[bay] = (cache_key, result, summary)
+        elif (live := self._smart_cache_live.get(bay)) is not None and live[0] == cache_key:
+            self._smart_cache_live.pop(bay, None)
+        self._smart_negative_cache.pop(cache_key, None)
+        self._smart_health_applied = None
+        return True
 
     def _slot_with_cached_smart_health(self, slot: SlotView) -> SlotView:
         """Use a current live SMART reading of this disk when no other source reported health (#1960)."""
