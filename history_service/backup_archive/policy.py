@@ -14,6 +14,7 @@ supplies the policy; environment variables override single values (and
         remote_max_age_days: null
       full:                      # config + history database on a cron schedule
         enabled: false
+        include_keys: true
         schedule: "0 3 * * *"
         archive_format: tar.zst  # or 7z: portable (older app versions, plain 7-Zip) but slow
         local_keep: 14
@@ -124,6 +125,7 @@ class FullClassPolicy(_ClassPolicyBase):
     # owner-approved 14-copy window when scheduler FULLs supersede the history
     # sidecar's duplicate daily/weekly/monthly copies (#455).
     local_keep: int = Field(default=14, ge=1, le=10_000)
+    include_keys: bool = Field(default=True, strict=True)
     schedule: str = "0 3 * * *"
     # tar.zst (TJBENC02) is the default (#397): much faster for multi-GiB
     # history. Older app versions and plain 7-Zip cannot read it; 7z keeps
@@ -325,6 +327,10 @@ def policy_from_section(
         if value is not None and isinstance(document.get(class_name), dict):
             document[class_name][field_name] = value
             env_sources[(class_name, field_name)] = env_name
+    # A saved policy or environment-enabled schedule predating this
+    # option must not start sending private keys offsite after an update.
+    if isinstance(document["full"], dict) and (section or ("full", "enabled") in env_sources or env.get(TARGETS_ENV)):
+        document["full"].setdefault("include_keys", False)
     targets_source = f"backups.targets in {path}"
     raw_targets = env.get(TARGETS_ENV)
     if raw_targets is not None and raw_targets.strip():

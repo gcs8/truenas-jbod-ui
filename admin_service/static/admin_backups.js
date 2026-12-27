@@ -27,8 +27,8 @@
   const CLASS_LABELS = { config: "Settings backups", full: "Full backups" };
   const CLASS_SHORT = { config: "Settings", full: "Full" };
   const CLASS_HELP = {
-    config: "Everything except the history database. Taken after settings change.",
-    full: "Settings plus the history database. Taken on a schedule.",
+    config: "After settings change. No History, SSH keys, TLS trust or known hosts.",
+    full: "Settings and History. New schedules in Admin include private keys in local and offsite copies. Existing schedules need opt-in under Edit settings. Keep the passphrase off this server. Without it, no scheduled backup runs.",
   };
   const LONG_TIMEOUT_MS = 15 * 60 * 1000;
   // #1188: the one thing the page says when no usable answer to a clean-up
@@ -415,6 +415,10 @@
 
     function renderArtifactRow(artifact) {
       const restorable = isRestorable(artifact);
+      const labels = { ssh_keys: "SSH keys", tls_trust: "TLS trust", known_hosts: "Known hosts" };
+      const keys = Array.isArray(artifact.key_groups)
+        ? Object.keys(labels).filter((key) => artifact.key_groups.includes(key)).map((key) => labels[key]).join(", ") || "No keys or trust files"
+        : "Keys and trust: not recorded";
       const id = validId(artifact.id) ? artifact.id : "";
       const busy = (key) => isPending(`${key}:${id}`);
       const kept = artifact.preserved
@@ -441,7 +445,8 @@
           title: restorable ? undefined : "This copy can't be restored",
         }));
       return el("tr", { dataset: { artifactId: id, restorable: restorable ? "true" : "false" }, className: restorable ? "" : "is-not-restorable" },
-        el("td", { text: fmtTime(artifact.created_at) }),
+        el("td", {}, fmtTime(artifact.created_at),
+          artifact.backup_class === "full" ? el("div", { className: "subtle", text: keys }) : null),
         el("td", { text: fmtBytes(artifact.size) }),
         el("td", { text: locationLabel(artifact.location, targets()) }),
         el("td", { text: verifiedDetailText(artifact) }),
