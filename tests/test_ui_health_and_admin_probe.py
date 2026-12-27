@@ -1550,6 +1550,11 @@ class BackupHealthTruthTests(unittest.TestCase):
         self.assertFalse(late_full_backup(weekly, t0 + timedelta(days=14, hours=5, minutes=59))[0])
         self.assertTrue(late_full_backup(weekly, t0 + timedelta(days=14, hours=6, minutes=1))[0])
 
+        # Uneven plan: the 1st and 2nd of each month. Both next runs count, not twice the gap between them.
+        uneven = {**daily, "schedule": "0 3 1,2 * *", "last_ok_at": datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc).isoformat()}
+        for day, late in ((datetime(2026, 12, 31, tzinfo=timezone.utc), False), (datetime(2027, 1, 2, tzinfo=timezone.utc), True)):
+            self.assertEqual(late_full_backup(uneven, day)[0], late)
+
         # Never an alarm on: new install before first run, switched-off class, restore pause, asleep-then-caught-up.
         new_install = {"enabled": True, "schedule": "0 3 * * *", "tz": "UTC", "started_at": t0.isoformat(), "last_ok_at": None}
         self.assertFalse(late_full_backup(new_install, t0 + timedelta(hours=30))[0])

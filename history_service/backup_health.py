@@ -73,7 +73,7 @@ def late_full_backup(schedule_info: Any, now: datetime) -> tuple[bool, datetime 
         return False, None, False
     interval = run2 - run1
     margin = min(timedelta(hours=6), max(timedelta(minutes=5), interval / 6))
-    return now > max(run2, since + 2 * interval) + margin, since, had_success
+    return now > run2 + margin, since, had_success
 
 
 def one_shot_age_notice(scheduled: Mapping[str, Any] | None, archive: Mapping[str, Any] | None = None, *, now: datetime | None = None) -> str | None:
