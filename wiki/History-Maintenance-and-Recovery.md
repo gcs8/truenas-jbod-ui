@@ -248,9 +248,11 @@ To recover, restore a full backup that includes History on the admin
 **Backups** page. As its last step Admin checks the restored database, and if
 it is good, ends the pause and any notice about the replaced database. History
 records again within one collection interval, without a command or a restart.
-This works with and without Docker control. With **segmented** History the
-restore can fail while the damaged database is still in place. Then restart
-History, which sets the damaged file aside as `*.broken-*`, and restore again.
+This works with and without Docker control. With **segmented** History, Admin
+also checks a private copy and keeps and lists a damaged hot database and its
+journal, WAL and SHM files as `*.damaged-before-restore-*`. The same clean-up
+rule applies. If the check cannot run, the restore stops. After an interruption,
+run the recovery command first if Admin shows it, then follow its instructions.
 A restore that fails, is undone or contains no History leaves the
 pause as it was. If something is left to do, Admin says so after the restore:
 

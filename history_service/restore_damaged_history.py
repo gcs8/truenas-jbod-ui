@@ -1,4 +1,4 @@
-"""Let a FULL restore replace a v1 history database that cannot be snapshotted.
+"""Let a FULL restore replace a history database that cannot be snapshotted.
 
 A healthy database, or one SQLite can recover, never gets here. Anything else is
 renamed, never copied or deleted, and the incoming database takes its place.
@@ -39,6 +39,10 @@ _NOT_DAMAGE = frozenset({
 def _is_record(main: Path, name: str) -> bool:
     stamp = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z"
     return re.fullmatch(re.escape(main.name + _PREFIX) + stamp + r"\.pending", name) is not None
+
+
+def pending_restore(main: Path) -> bool:
+    return main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
 
 
 def check_restore_intent(main: Path, name: str) -> None:
@@ -107,7 +111,7 @@ def _has_open_log(main: Path) -> bool:
     return False
 
 
-def _is_damaged(main: Path, scratch: Path) -> bool:
+def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
     """Check a private copy, where SQLite can replay a log or journal.
 
     History itself is only read, and no file appears next to it. The copy is
@@ -128,22 +132,39 @@ def _is_damaged(main: Path, scratch: Path) -> bool:
                     shutil.copyfile(path, Path(folder, path.name))
                 with closing(sqlite3.connect(Path(folder, main.name))) as connection:
                     damaged = _reports_damage(connection)
-            if not damaged:
+            if not damaged and not strict:
                 return False
             if state() == before:
-                return True
+                return damaged
         except FileNotFoundError:
             continue  # A running writer finished with its journal.
         except (OSError, sqlite3.Error):
+            if strict:
+                raise  # Segmented restore has no rollback snapshot to check instead.
             return _has_open_log(main)
+    if strict:
+        raise ValueError("History changed during the check. Stop History and retry the restore.")
     return False
+
+
+def segmented_damage(store: HistoryStore, scratch: Path) -> DamagedHistory | None:
+    """Under the writer lock, before a checkpoint can change the evidence."""
+    main = store.file_path
+    present = _present(main)
+    for path in present:
+        if _is_special(path) or path.lstat().st_nlink != 1:
+            raise ValueError(f"History needs a single-link regular file: {path.name}.")
+    checked = main.lstat() if main in present else None
+    if pending_restore(main) or (checked is not None and _is_damaged(main, scratch, strict=True)):
+        return DamagedHistory(store, checked)
+    return None
 
 
 def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, DamagedHistory | None]:
     main = store.file_path
     present = _present(main)
     checked = main.lstat() if main in present else None
-    interrupted = main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
+    interrupted = pending_restore(main)
     # SQLite refuses a sidecar that is a link. Leave that to it, and never move one.
     linked = any(_is_special(path) for path in present if path != main)
     if interrupted or (present and not linked and (checked is None or _is_damaged(main, directory.parent))):
@@ -215,7 +236,7 @@ class DamagedHistory:
         seeds: tuple[tuple[str, int], ...] | None,
     ) -> None:
         """Called with both store locks held, after all incoming member checks."""
-        from history_service.store import HistoryStore, RENAME_NOREPLACE, VALIDATED_MEMBER_CHANGED_MESSAGE
+        from history_service.store import HistoryStore, VALIDATED_MEMBER_CHANGED_MESSAGE
 
         store = self.store
         store._refuse_private_copy_side_files(path)
@@ -231,7 +252,16 @@ class DamagedHistory:
         if self.checked is not None:
             os.fchmod(descriptor, stat.S_IMODE(owner.st_mode))
         prepared = store._hash_private_publication_descriptor(descriptor)
-        self.candidate = os.fstat(descriptor)
+        self.set_aside(os.fstat(descriptor))
+        store._publish_replacement(
+            path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
+        )
+
+    def set_aside(self, candidate: os.stat_result) -> None:
+        from history_service.store import RENAME_NOREPLACE
+
+        store = self.store
+        self.candidate = candidate
         store._require_no_pending_quarantine_intent(restoring=True)
         store._require_no_pending_lifecycle_markers()
         if not _same(self.main, self.checked):
@@ -252,9 +282,6 @@ class DamagedHistory:
             self.cleared = True
             store._fsync_directory(self.main.parent)
             self._require_only()
-            store._publish_replacement(
-                path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
-            )
         except OSError as error:
             if error.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
                 raise ValueError("History needs a filesystem that supports rename without overwriting.") from error
