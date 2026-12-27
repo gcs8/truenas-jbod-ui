@@ -1,8 +1,8 @@
 (function () {
   const bootstrap = window.SAS_FABRIC_BOOTSTRAP || {};
-  // Deadline for one SMART summary read; the main page uses the same value
-  // (app.js, #1161).
-  const SMART_SUMMARY_REQUEST_TIMEOUT_MS = 15000;
+  const uiShared = window.TnjUiShared || {};
+  // Shared deadline for one SMART summary read (#1161, #1950).
+  const SMART_SUMMARY_REQUEST_TIMEOUT_MS = uiShared.SMART_SUMMARY_REQUEST_TIMEOUT_MS || 15000;
   const modeIds = new Set(["lanes", "impact", "trace", "disk", "topology"]);
   // The Topology mode is drawn by sas_fabric_topology.js (#937); same copy on every platform.
   const topologyModeCopy = {
@@ -79,7 +79,6 @@
     diagnosticPayloads: {},
     openEvidencePanels: new Set(),
     smartSummaries: {},
-    smartSummaryTimes: {},
     smartRequests: {},
     aliasEditObjectId: null,
     aliasDraft: null,
@@ -93,6 +92,7 @@
     loading: false,
     error: null,
     loadError: null,
+    retryMessage: null,
     refreshRequestToken: 0,
     staleRefetchTimer: null,
     staleAgeTimer: null,
@@ -141,14 +141,15 @@
   }
 
   function normalizeFabricWritePolicy(raw) {
-    if (!raw || typeof raw !== "object") {
-      return { enabled: true, mode: "", reason: "" };
-    }
-    return {
-      enabled: raw.enabled !== false,
-      mode: typeof raw.mode === "string" ? raw.mode : "",
-      reason: typeof raw.reason === "string" ? raw.reason : "",
-    };
+    return uiShared.normalizeWritePolicy ? uiShared.normalizeWritePolicy(raw) : { enabled: raw?.enabled !== false, mode: "", reason: "", publicOrigin: "" };
+  }
+
+  function syncFabricWritePolicyFromSnapshot(snapshot) {
+    const policy = uiShared.resolveSnapshotWritePolicy?.(snapshot, state.writeAuthorization);
+    if (!policy) return false;
+    state.writePolicy = policy;
+    document.body?.classList?.toggle("read-only-display", policy.mode === "read_only");
+    return true;
   }
 
   function fabricWritePolicyAllowsWrites() {
@@ -160,30 +161,11 @@
   }
 
   function encodeFabricBasicAuthorization(username, password) {
-    const bytes = new TextEncoder().encode(`${username}:${password}`);
-    let binary = "";
-    bytes.forEach((byte) => {
-      binary += String.fromCharCode(byte);
-    });
-    return `Basic ${btoa(binary)}`;
+    return uiShared.encodeBasicAuthorization(username, password);
   }
 
   function readUiAuthenticatedHeaders(url, headers = {}) {
-    if (state.writePolicy?.mode === "network") {
-      return headers;
-    }
-    if (!state.writeAuthorization) {
-      const failure = new Error("Sign in to enable this write.");
-      failure.status = 401;
-      throw failure;
-    }
-    const target = new URL(url, window.location.href);
-    if (target.origin !== window.location.origin) {
-      const failure = new Error("Write credentials can only be sent to a same-origin endpoint.");
-      failure.status = 403;
-      throw failure;
-    }
-    return { ...headers, Authorization: state.writeAuthorization };
+    return uiShared.buildAuthenticatedHeaders(url, headers, state.writePolicy, state.writeAuthorization, "Sign in to enable this write.", window.location);
   }
 
   function clearFabricAuthorization() {
@@ -249,7 +231,7 @@
       if (requestToken !== state.writeAuthRequestToken) {
         return;
       }
-      state.writePolicy = { enabled: true, mode: "basic", reason: "" };
+      state.writePolicy = { enabled: true, mode: "basic", publicOrigin: state.writePolicy?.publicOrigin || "", reason: "" };
       state.error = null;
     } catch (error) {
       if (requestToken !== state.writeAuthRequestToken) {
@@ -257,7 +239,7 @@
       }
       clearFabricAuthorization();
       const reason = error?.message || "Write sign-in failed.";
-      state.writePolicy = { enabled: false, mode: "basic", reason };
+      state.writePolicy = { enabled: false, mode: "basic", publicOrigin: state.writePolicy?.publicOrigin || "", reason };
       state.error = reason;
     } finally {
       if (requestToken === state.writeAuthRequestToken) {
@@ -272,6 +254,7 @@
     state.writePolicy = {
       enabled: false,
       mode: "basic",
+      publicOrigin: state.writePolicy?.publicOrigin || "",
       reason: "Sign in to enable mapping, LED, and alias changes.",
     };
     state.error = null;
@@ -313,19 +296,10 @@
   }
 
   function handleFabricWriteRejection(error) {
-    if (!error || ![401, 403].includes(Number(error.status))) {
-      return false;
-    }
-    if (Number(error.status) === 401) {
-      clearFabricAuthorization();
-    }
-    const reason = error.detail || error.message || "Write access was rejected.";
-    state.writePolicy = {
-      enabled: false,
-      mode: state.writePolicy?.mode || "",
-      reason,
-    };
-    state.error = reason;
+    const outcome = uiShared.applyWriteRejection(error, state.writePolicy, clearFabricAuthorization);
+    if (!outcome.handled) return false;
+    if (outcome.policy) state.writePolicy = outcome.policy;
+    state.error = outcome.message;
     return true;
   }
 
@@ -1512,19 +1486,24 @@
     for (const key of new Set([...Object.keys(state.smartSummaries), ...Object.keys(state.smartRequests)])) {
       if (!keys.has(key)) {
         delete state.smartSummaries[key];
-        delete state.smartSummaryTimes[key];
         delete state.smartRequests[key];
       }
     }
   }
 
-  function smartSummaryForSlot(slotNumber) {
-    if (!Number.isInteger(Number(slotNumber))) {
-      return null;
+  function smartSummaryEntryForSlot(slotNumber) {
+    if (!Number.isInteger(Number(slotNumber))) return null;
+    if (state.offline) {
+      const data = bootstrap.smartSummaries?.[slotNumber] || null;
+      return data ? { loading: false, refreshing: false, data } : null;
     }
-    if (state.offline) return bootstrap.smartSummaries?.[slotNumber] || null;
     const key = smartCacheKey(slotNumber);
     return key ? state.smartSummaries[key] || null : null;
+  }
+
+  function smartSummaryForSlot(slotNumber) {
+    const entry = smartSummaryEntryForSlot(slotNumber);
+    return entry && "data" in entry ? entry.data : entry;
   }
 
   function selectedSmartSlotNumber() {
@@ -1594,42 +1573,28 @@
 
   // The disk Health fact: SMART health and temperature, else the inventory's.
   function smartHealthFact(summary, slot) {
-    const health = summary?.smart_health_status
-      || (smartFieldNotRead(summary, "smart_health_status") ? "SMART health not read" : slot?.health || slot?.state);
-    const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
-      : smartFieldNotRead(summary, "temperature_c") ? "temperature not read"
-        : slot?.temperature_c ? `${slot.temperature_c} C` : null;
-    return [health, temperature].filter(Boolean).join(" / ");
+    return uiShared.formatSmartHealthFact?.(summary, slot) ?? "";
   }
 
-  function smartSummaryLine(summary) {
-    if (!summary) {
-      return "";
-    }
-    if (summary.available === false) {
-      return summary.message || "SMART unavailable";
-    }
-    return [
-      summary.smart_health_status || (smartFieldNotRead(summary, "smart_health_status") ? "health not read" : null),
-      summary.temperature_c != null ? `${summary.temperature_c} C`
-        : smartFieldNotRead(summary, "temperature_c") ? "temperature not read" : null,
-      formatSmartPowerOn(summary) || (smartPowerOnNotRead(summary) ? "power on not read" : null),
-    ].filter(Boolean).join(" / ");
+  function smartSummaryLine(summary, entry = null) {
+    return uiShared.formatSmartSummaryLine?.(summary, entry, {
+      formatPowerOn: formatSmartPowerOn, powerOnNotRead: smartPowerOnNotRead, formatTime: formatTimestamp,
+    }) ?? "";
   }
 
   function renderSmartSummaryCard(slotNumber, slot) {
     const summary = smartSummaryForSlot(slotNumber);
     const key = smartCacheKey(slotNumber);
-    const loading = Boolean(key && state.smartRequests[key]);
-    if (!summary && loading) {
-      return '<div class="fabric-identity-card"><span>Loading selected-disk SMART...</span></div>';
-    }
-    if (!summary) {
-      return '<div class="fabric-identity-card"><span class="fabric-empty-note">SMART detail has not loaded yet.</span></div>';
-    }
-    if (summary.available === false) {
-      return `<div class="fabric-identity-card"><span class="fabric-empty-note">${escapeHtml(summary.message || "SMART detail is unavailable for this disk.")}</span></div>`;
-    }
+    const entry = key ? state.smartSummaries?.[key] || null : null;
+    const loading = Boolean(entry?.loading || (key && state.smartRequests[key]));
+    const canRetry = Boolean(entry?.timedOut && !entry.loading && !entry.refreshing && !state.offline);
+    const retryBtn = canRetry ? ' <button type="button" class="button secondary small" id="fabric-smart-retry-button">Retry SMART</button>' : "";
+    const retryNote = (entry?.loading || entry?.refreshing) && entry.retryNote ? `<p class="fabric-empty-note">${escapeHtml(entry.retryNote)}</p>` : "";
+    if (!summary && loading) return `<div class="fabric-identity-card"><span>${escapeHtml(entry?.retryNote || "Loading selected-disk SMART...")}</span></div>`;
+    if (!summary) return '<div class="fabric-identity-card"><span class="fabric-empty-note">SMART detail has not loaded yet.</span></div>';
+    if (summary.available === false) return `<div class="fabric-identity-card"><span class="fabric-empty-note">${escapeHtml(summary.message || "SMART detail is unavailable for this disk.")}${retryBtn}</span></div>`;
+    const keptText = typeof uiShared !== "undefined" && uiShared?.smartKeptReadingNote ? uiShared.smartKeptReadingNote(entry, formatTimestamp) : null;
+    const keptNote = keptText ? `<p class="fabric-empty-note">${escapeHtml(keptText)}${retryBtn}</p>` : "";
     // Each fact: its reading, "not read" when it was refused, else left out.
     const notRead = (field, text = "not read") => (smartFieldNotRead(summary, field) ? text : null);
     const lastTest = notRead("last_test_type") || notRead("last_test_status")
@@ -1649,11 +1614,12 @@
       summary.negotiated_link_rate || notRead("negotiated_link_rate", "link rate not read"),
       summary.sas_address || notRead("sas_address", "SAS address not read") || slot?.sas_address,
     ].filter(Boolean).join(" / ");
-    const health = summary.smart_health_status || notRead("smart_health_status");
+    const health = (typeof uiShared !== "undefined" && uiShared?.formatSmartHealthText ? uiShared.formatSmartHealthText(summary) : summary.smart_health_status) || notRead("smart_health_status");
     const temperature = summary.temperature_c != null ? `${summary.temperature_c} C` : notRead("temperature_c");
     const firmware = summary.firmware_version || notRead("firmware_version");
     return `
       <div class="fabric-identity-card fabric-smart-card">
+        ${retryNote || keptNote}
         <div>
           ${health ? `<span><em>Health</em>${escapeHtml(health)}</span>` : ""}
           ${temperature ? `<span><em>Temp</em>${escapeHtml(temperature)}</span>` : ""}
@@ -1671,38 +1637,44 @@
   function ensureSelectedSmartSummary() {
     if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
-    if (!Number.isInteger(slotNumber) || state.fabric.available === false) {
-      return;
-    }
+    if (!Number.isInteger(slotNumber) || state.fabric.available === false) return;
     const slot = slotByNumber(slotNumber);
-    if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) {
-      return;
-    }
+    if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) return;
     const key = smartCacheKey(slotNumber);
-    if (!key || state.smartRequests[key]
-      || (state.smartSummaries[key] && Date.now() - state.smartSummaryTimes[key] < 300000)) {
-      return;
-    }
-    const owner = {};
+    const previous = key ? state.smartSummaries[key] : null;
+    const needsRead = uiShared.smartSummaryEntryNeedsRead
+      ? uiShared.smartSummaryEntryNeedsRead(previous, 300000)
+      : (!previous || Date.now() - (previous.requestedAt || 0) >= 300000);
+    if (!key || state.smartRequests[key] || !needsRead) return;
+    const owner = uiShared.startSmartSummaryRead ? uiShared.startSmartSummaryRead(previous) : { loading: true, refreshing: false, data: null, requestedAt: Date.now() };
+    state.smartSummaries[key] = owner;
     state.smartRequests[key] = owner;
-    const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
-    fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
+    const stillCurrent = () => state.smartRequests[key] === owner && state.smartSummaries[key] === owner && smartCacheKey(slotNumber) === key;
+    const readSmart = () => fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) });
+    const wait = (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs));
+    const request = uiShared.retryBusyRead
+      ? uiShared.retryBusyRead(readSmart, {
+        isCurrent: stillCurrent,
+        onRetry: (attempt, delayMs) => {
+          owner.retryNote = uiShared.busyReadRetryMessage(attempt, delayMs);
+          if (!state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) render();
+        },
+        wait,
+      })
+      : readSmart();
+    request
       .then((summary) => {
         if (!stillCurrent()) return;
-        state.smartSummaryTimes[key] = Date.now();
-        state.smartSummaries[key] = summary || { available: false, message: "SMART detail returned an empty payload." };
+        state.smartSummaries[key] = uiShared.settleSmartSummaryEntry(owner, summary, null, { timeoutMs: SMART_SUMMARY_REQUEST_TIMEOUT_MS });
       })
       .catch((error) => {
         if (!stillCurrent()) return;
-        state.smartSummaryTimes[key] = Date.now();
-        state.smartSummaries[key] = { available: false, message: error.message || String(error) };
+        state.smartSummaries[key] = uiShared.settleSmartSummaryEntry(owner, null, error, { timeoutMs: SMART_SUMMARY_REQUEST_TIMEOUT_MS });
       })
       .finally(() => {
-        const accepted = stillCurrent();
+        const accepted = state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
         if (state.smartRequests[key] === owner) delete state.smartRequests[key];
-        if (accepted && !state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) {
-          render();
-        }
+        if (accepted && !state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) render();
       });
   }
 
@@ -3135,6 +3107,7 @@
     const nodes = nodeMap(fabric);
     const slot = slotByNumber(slotNumber);
     const smartSummary = smartSummaryForSlot(slotNumber);
+    const smartEntry = smartSummaryEntryForSlot(slotNumber);
     const hostNode = nodes.get("host") || {
       id: "host",
       kind: "host",
@@ -3385,7 +3358,7 @@
           ["Pool / vdev", [slot?.pool_name, slot?.vdev_name].filter(Boolean).join(" / ")],
           ["Health", smartHealthFact(smartSummary, slot)],
           ["SAS / LUN", mprDevice?.sas_address || diskSasAddress || diskLun],
-          ["SMART", smartSummaryLine(smartSummary)],
+          ["SMART", smartSummaryLine(smartSummary, smartEntry)],
           ["Member", mprDevice?.member_device_name || seed.device_name],
           ["Events", linkEventText(mprDevice, controllerDiagnostics)],
         ],
@@ -3400,13 +3373,13 @@
           ["Recent kernel events", diagnosticRecentSummary(linkDiagnostics)],
           ["GPTID", slot?.gptid],
           ["Multipath state", slot?.multipath?.state || slot?.multipath?.provider_state],
-          ["SMART", smartSummaryLine(smartSummary)],
+          ["SMART", smartSummaryLine(smartSummary, smartEntry)],
           ["Power on", formatSmartPowerOnFact(smartSummary)],
           ["Last SMART test", [slot?.last_smart_test_type, slot?.last_smart_test_status].filter(Boolean).join(" / ")],
           ["Transport", [slot?.transport_protocol, slot?.scsi_hctl, slot?.sg_device].filter(Boolean).join(" / ")],
           ["Attached SAS", slot?.attached_sas_address],
         ],
-        status: slot?.health || slot?.state || stateName,
+        status: smartSummary?.smart_health_status === "FAILED" ? "FAILED" : (slot?.health || slot?.state || stateName),
         traceId: trace.id,
       }),
     ];
@@ -3626,15 +3599,17 @@
     const sourceLabel = displayLabel(sourceNode) || pathStates[0]?.controller_label || pathStates[0]?.controller || fabric.system_label || "source";
     const pathLabel = displayLabel(pathNode) || pathStates[0]?.ses_device || pathStates[0]?.path_id || pathStates[0]?.path_type;
     const smartSummary = smartSummaryForSlot(slotNumber);
+    const smartEntry = smartSummaryEntryForSlot(slotNumber);
+    const bayHeroState = smartSummary?.smart_health_status === "FAILED" ? "FAILED" : stateName;
     return `
       <div class="fabric-selected-bay">
-        <section class="fabric-selected-bay-hero status-${classToken(stateName)}">
+        <section class="fabric-selected-bay-hero status-${classToken(bayHeroState)}">
           <div>
             <span class="fabric-stage-title">Selected ${escapeHtml(location.kind)}</span>
             <strong>${escapeHtml(bayLabel)}</strong>
             <small>${escapeHtml(modelLine || compactDevice || "No disk metadata")}</small>
           </div>
-          <span class="fabric-selected-bay-state">${escapeHtml(stateName)}</span>
+          <span class="fabric-selected-bay-state">${escapeHtml(bayHeroState)}</span>
         </section>
 
         <div class="fabric-inspector-fact-grid">
@@ -3662,7 +3637,7 @@
               ${bayLun ? `<span><em>LUN</em>${escapeHtml(bayLun)}</span>` : ""}
               ${bayBlockSizes ? `<span><em>Block size</em>${escapeHtml(bayBlockSizes)}</span>` : ""}
               ${baySmartDevices ? `<span><em>SMART device</em>${escapeHtml(baySmartDevices)}</span>` : ""}
-              ${smartSummaryLine(smartSummary) ? `<span><em>SMART</em>${escapeHtml(smartSummaryLine(smartSummary))}</span>` : ""}
+              ${smartSummaryLine(smartSummary, smartEntry) ? `<span><em>SMART</em>${escapeHtml(smartSummaryLine(smartSummary, smartEntry))}</span>` : ""}
               ${slot?.transport_protocol ? `<span><em>Transport</em>${escapeHtml([slot.transport_protocol, slot.scsi_hctl].filter(Boolean).join(" / "))}</span>` : ""}
               ${slot?.sg_device ? `<span><em>SG device</em>${escapeHtml(slot.sg_device)}</span>` : ""}
               ${slot?.attached_sas_address ? `<span><em>Attached SAS</em>${escapeHtml(slot.attached_sas_address)}</span>` : ""}
@@ -4192,7 +4167,7 @@
     } else if (state.loading) {
       className += " partial";
       text = `${copy.statusBase} LOADING`;
-      elements.statusText.textContent = `Loading ${copy.statusBase.toLowerCase()} data.`;
+      elements.statusText.textContent = state.retryMessage || `Loading ${copy.statusBase.toLowerCase()} data.`;
       elements.statusText.dataset.tone = "info";
     } else if (fabric?.available === false) {
       className += " partial";
@@ -4600,6 +4575,7 @@
     state.snapshot = snapshot;
     state.selectedSystemId = snapshot.selected_system_id;
     state.selectedEnclosureId = snapshot.selected_enclosure_id;
+    syncFabricWritePolicyFromSnapshot(snapshot);
     pruneSmartCache();
   }
 
@@ -4664,7 +4640,7 @@
     const target = { systemId, enclosureId, force };
     state.fabricScopeReady = false;
     state.loading = true;
-    state.loadError = state.error = null;
+    state.loadError = state.error = state.retryMessage = null;
     if (systemId !== state.selectedSystemId || enclosureId !== state.selectedEnclosureId) {
       closeAliasEditor();
       renderSelectors();
@@ -4676,20 +4652,32 @@
       render();
     }
     try {
-      const [snapshot, fabric] = await Promise.all([
+      const readBoth = () => Promise.all([
         fetchJson(scopedUrl("/api/inventory", target)),
         fetchJson(scopedUrl("/api/sas-fabric", target)),
       ]);
+      const [snapshot, fabric] = force || !uiShared?.retryBusyRead
+        ? await readBoth()
+        : await uiShared.retryBusyRead(readBoth, {
+          isCurrent: () => requestToken === state.refreshRequestToken,
+          onRetry: (attempt, delayMs) => {
+            state.retryMessage = uiShared.busyReadRetryMessage(attempt, delayMs);
+            renderStatus();
+          },
+          wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
+        });
       if (requestToken !== state.refreshRequestToken) {
         return;
       }
+      state.retryMessage = null;
       if (!applyFabric(fabric, snapshot, target)) return;
-      // A completed inventory refresh is an explicit retry opportunity. Avoid a
-      // render/failure loop while still bounding warm results on later renders.
+      // A completed inventory refresh retries earlier SMART failures without
+      // discarding a kept prior reading while the new read is in flight.
       Object.keys(state.smartSummaries).forEach((key) => {
-        if (state.smartSummaries[key]?.available === false) {
-          delete state.smartSummaries[key];
-          delete state.smartSummaryTimes[key];
+        const entry = state.smartSummaries[key];
+        if (entry?.data?.available === false || entry?.keptAfter || entry?.transient) {
+          entry.requestedAt = 0;
+          delete entry.retryNotBefore;
         }
       });
       if (!revalidation && fabricHasStaleHit(fabric)) {
@@ -4697,11 +4685,13 @@
       }
     } catch (error) {
       if (requestToken === state.refreshRequestToken) {
+        state.retryMessage = null;
         state.loadError = state.error = error.message || String(error);
       }
     } finally {
       if (requestToken === state.refreshRequestToken) {
         state.loading = false;
+        state.retryMessage = null;
         render();
       }
     }
@@ -4778,6 +4768,16 @@
           input.select();
         }
       });
+      return;
+    }
+    if (target.closest("#fabric-smart-retry-button")) {
+      const slotNumber = selectedSmartSlotNumber();
+      const entry = smartSummaryEntryForSlot(slotNumber);
+      if (entry?.timedOut && !entry.loading && !entry.refreshing) {
+        entry.requestedAt = 0;
+        ensureSelectedSmartSummary();
+        render();
+      }
       return;
     }
     const aliasCancelButton = target.closest("[data-fabric-alias-cancel]");

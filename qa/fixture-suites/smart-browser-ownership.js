@@ -964,4 +964,48 @@ for (const [name, change, headline, tone, disks] of [
     expect(http.errors).toEqual([]);
   });
 }
+
+test("Fabric keeps a known FAILED SMART reading across refused, partial, and timed-out re-reads until a healthy reading clears it (#1950)", async ({ page }) => {
+  const http = await open(page, { fabric: true });
+  await expect.poll(() => http.pending.length).toBe(1);
+  await http.pending[0].fulfill({
+    contentType: "application/json",
+    body: JSON.stringify({ available: true, smart_health_status: "FAILED", smart_health_words: "Pre-Fail", temperature_c: 61 }),
+  });
+  await expect(page.locator("#fabric-inspector-body")).toContainText("FAILED (Pre-Fail)");
+  await expect(page.locator("#fabric-map-panel")).toContainText("FAILED (Pre-Fail)");
+
+  // Refused (available: false) and partial (unread smart_health_status) re-reads keep FAILED with its timestamp.
+  for (const body of [
+    { available: false, message: "SMART refused by host." },
+    { available: true, smart_health_status: null, temperature_c: 40, unread_fields: ["smart_health_status"] },
+  ]) {
+    await page.evaluate(() => {
+      Object.values(smartTest.state.smartSummaries).forEach((entry) => { entry.requestedAt = 1; });
+      smartTest.render();
+    });
+    const nextIndex = http.pending.length;
+    await expect.poll(() => http.pending.length).toBe(nextIndex + 1);
+    await http.pending[nextIndex].fulfill({ contentType: "application/json", body: JSON.stringify(body) });
+    await expect(page.locator("#fabric-inspector-body")).toContainText("FAILED (Pre-Fail)");
+    await expect(page.locator("#fabric-inspector-body")).toContainText("Showing the reading from");
+    await expect(page.locator("#fabric-map-panel")).toContainText("FAILED (Pre-Fail)");
+    await expect(page.locator(".fabric-selected-bay-state")).toHaveText("FAILED");
+  }
+
+  // A fresh healthy reading clears FAILED and drops the older-reading note.
+  await page.evaluate(() => {
+    Object.values(smartTest.state.smartSummaries).forEach((entry) => { entry.requestedAt = 1; });
+    smartTest.render();
+  });
+  const clearIndex = http.pending.length;
+  await expect.poll(() => http.pending.length).toBe(clearIndex + 1);
+  await http.pending[clearIndex].fulfill({
+    contentType: "application/json",
+    body: JSON.stringify({ available: true, smart_health_status: "PASSED", temperature_c: 34 }),
+  });
+  await expect(page.locator("#fabric-inspector-body")).toContainText("PASSED");
+  await expect(page.locator("#fabric-inspector-body")).not.toContainText("Showing the reading from");
+  expect(http.errors).toEqual([]);
+});
 };

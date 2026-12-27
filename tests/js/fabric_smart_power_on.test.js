@@ -48,7 +48,10 @@ function functionSource(name) {
   assert.fail(`function ${name} must have a complete body`);
 }
 
+const uiShared = require("../../app/static/ui_shared_helpers");
 const { formatInteger, formatSmartPowerOn, formatSmartPowerOnFact, smartSummaryLine } = new Function(
+  "uiShared",
+  "formatTimestamp",
   [
     functionSource("formatInteger"),
     functionSource("formatSmartPowerOn"),
@@ -58,7 +61,7 @@ const { formatInteger, formatSmartPowerOn, formatSmartPowerOnFact, smartSummaryL
     functionSource("smartSummaryLine"),
     "return { formatInteger, formatSmartPowerOn, formatSmartPowerOnFact, smartSummaryLine };",
   ].join("\n"),
-)();
+)(uiShared, (v) => String(v));
 
 function summary(fields) {
   return {
@@ -148,6 +151,8 @@ function load(summary) {
     state: { smartRequests: {} },
     smartSummaryForSlot: () => summary,
     smartCacheKey: () => "synthetic-key",
+    uiShared,
+    formatTimestamp: (v) => String(v),
   });
   vm.runInContext(NAMES.map(functionSource).join("\n"), context, { filename: "sas_fabric_view.js" });
   return context;

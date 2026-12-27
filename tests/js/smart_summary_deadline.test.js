@@ -13,7 +13,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const ROOT = path.resolve(__dirname, "../..");
-const APP_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8");
+const APP_SOURCE = require("./helpers/main_page_source").mainPageSource();
+const SHARED_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/ui_shared_helpers.js"), "utf8");
 const FABRIC_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view.js"), "utf8");
 
 function functionSource(name) {
@@ -43,18 +44,19 @@ function load(names, bindings = {}) {
     renderDetail: () => {},
     refreshHeatmapTileOverlays: () => {},
     getSmartCacheKey: (slot) => `system|enc|${slot.slot}`,
-    getSelectedLiveSlot: () => null, waitMs: async () => {}, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
+    getSelectedLiveSlot: () => null, formatTimestamp: (v) => String(v), waitMs: async () => {}, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
     ...bindings,
   });
   const helpers = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartSummaryAgeMs", "isSmartEntryCurrent", "isSmartEntryInFlight",
-    "smartEntryNeedsRead", "startSmartRead", "settleSmartRead", "busyReadRetryDelayMs", "retryBusyRead"];
+    "smartEntryNeedsRead", "startSmartSummaryRead", "startSmartRead", "settleSmartSummaryEntry", "settleSmartRead", "smartKeptReadingNote", "busyReadRetryDelayMs", "retryBusyRead"];
   vm.runInContext([...new Set([...helpers, ...names])].map(functionSource).join("\n"), context, { filename: "app.js" });
   return context;
 }
 
 test("main page and Storage Fabric share one SMART summary deadline", () => {
-  assert.equal(deadline(APP_SOURCE), deadline(FABRIC_SOURCE));
-  assert.ok(deadline(APP_SOURCE) > 0);
+  assert.ok(deadline(SHARED_SOURCE) > 0);
+  assert.match(APP_SOURCE, /SMART_SUMMARY_REQUEST_TIMEOUT_MS\b[\s\S]*window\.TnjUiShared/);
+  assert.match(FABRIC_SOURCE, /const SMART_SUMMARY_REQUEST_TIMEOUT_MS = uiShared\.SMART_SUMMARY_REQUEST_TIMEOUT_MS \|\| 15000;/);
   assert.match(FABRIC_SOURCE, /signal: AbortSignal\.timeout\(SMART_SUMMARY_REQUEST_TIMEOUT_MS\)/);
   assert.doesNotMatch(FABRIC_SOURCE, /AbortSignal\.timeout\(\d/);
 });
