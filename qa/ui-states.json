@@ -609,6 +609,8 @@
   ],
   "runtime_controls": [],
   "render_gaps": [
+    {"key": "#setup-first-bmc-bay", "reason": "Only shown for a BMC-only system on a layout without fixed BMC bay numbers, which the synthetic fixture does not have. tests/js/admin_bmc_bays.test.js covers it."},
+    {"key": "#setup-check-bmc-bays", "reason": "Only shown for a BMC-only system on a layout without fixed BMC bay numbers, which the synthetic fixture does not have. tests/js/admin_bmc_bays.test.js covers it."},
     {"key": "#setup-add-pinned-tls-button", "reason": "Only shown for a pinned system after Show certificate inspects the host, which is an appliance-load read not run during the crawl."},
     {"key": "#setup-trust-host-key", "reason": "Only shown after an unknown SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#setup-replace-host-key", "reason": "Only shown after a changed SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},

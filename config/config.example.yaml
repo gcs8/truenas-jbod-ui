@@ -362,6 +362,10 @@ admin:
 #       host: https://bmc-only-host.example.test
 #       platform: ipmi
 #       verify_ssl: false
+#     # Set this only for a NEW system. It is the number the BMC gives its first
+#     # bay, for layouts without fixed BMC bay numbers. Adding it to an existing
+#     # system moves its bays away from their notes and History. Use a new id.
+#     first_bmc_bay_number: 0
 #     bmc:
 #       enabled: true
 #       host: bmc-only-host.example.test
