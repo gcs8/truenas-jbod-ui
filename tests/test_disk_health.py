@@ -6,7 +6,7 @@ import unittest
 
 from app.models.domain import SlotState, SlotView
 from app.models.smart_health import smart_health_result
-from app.services.disk_health import disk_health
+from app.services.disk_health import assess_disk, disk_health
 from app.services.inventory import InventoryService
 
 
@@ -34,6 +34,12 @@ class DiskHealthTests(unittest.TestCase):
             self.assertEqual((_grade(word), InventoryService._health_is_bad(word)), ("warning", True), word)
         for word in ("ONLINE", "0 faults", "no fault", "Noncritical", "non-critical", None):
             self.assertFalse(InventoryService._health_is_bad(word), word)
+
+    def test_fault_words_and_latched_flags_do_not_hide_other_evidence(self) -> None:
+        self.assertEqual(assess_disk("default", {"value": "default"})[0], SlotState.unknown)
+        self.assertEqual(assess_disk("Noncritical", {"status": "  ", "ses_fault_sensed": True})[0], SlotState.unknown)
+        self.assertEqual(assess_disk("Rbld", {"status": "Noncritical", "ses_fault_sensed": True}),
+                         (SlotState.unknown, "unknown", "rbld"))
 
     def test_enclosure_flags_and_status_bytes_outrank_a_good_word(self) -> None:
         self.assertEqual(_grade("OK (0x51 0x00 0x00 0x40)"), "critical")

@@ -15,7 +15,7 @@ from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_
 
 # Words of a failed disk, found anywhere in the text, and StorCLI's
 # abbreviations (offline, unconfigured bad), found as whole words.
-_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
+_FAILED = re.compile(r"(?<![a-z0-9])fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
 # A disk can take this word from its pool, so it is a warning for the disk.
 _DEGRADED = re.compile(r"degrad|\bdgrd\b")
 # "No fault" and "0 faults" report none. SES "Noncritical" is a condition code
@@ -86,7 +86,7 @@ def assess_disk(
 ) -> tuple[SlotState, str, str]:
     """Occupied bay state, Fabric grade and words. A mapping alone is not a reading."""
     # A Proxmox disk reports only SMART. Never grade its word as a controller state.
-    if smart_only:
+    if smart_only or not isinstance(raw, dict):
         raw = {}
     # A live bay wraps the card record; a saved view candidate is the record itself.
     drive = raw.get("storcli_physical_drive")
@@ -116,7 +116,7 @@ def assess_disk(
             decoded = decoded or SESMapSlot(slot_number=-1)
             _apply_ses_status_bytes(decoded, text, None)
     # Some enclosures latch this pair on every populated bay. Do not mask any other flag.
-    ses_word = status if isinstance(status, str) else own or ""
+    ses_word = status if isinstance(status, str) and status.strip() else own or ""
     sensed = raw.get("ses_fault_sensed") is True or (decoded and decoded.fault_sensed)
     latched = sensed and re.fullmatch(r"non[-\s]?critical", _words(ses_word))
     advisory = []
@@ -146,7 +146,7 @@ def assess_disk(
         return SlotState.healthy if good else SlotState.unknown, "warning", ", ".join(advisory)
     if good:
         return SlotState.healthy, "good", good
-    if found and found[0][0] == "unknown" and not latched:
+    if found and found[0][0] == "unknown" and not (latched and found[0][1] == _words(ses_word)):
         return SlotState.unknown, *found[0]
     return SlotState.unknown, "not_read", ""
 

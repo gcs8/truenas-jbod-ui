@@ -2007,7 +2007,7 @@ class HistoryCollector:
                 self._pending_topology_changes.pop(self._slot_state_key(record), None)
 
         cutover_fn = getattr(self.store, "health_truth_upgrade_cutover", None)
-        upgrade_cutover = cutover_fn(observed_at) if slot_records and callable(cutover_fn) else None
+        upgrade_cutover = cutover_fn(observed_at) if any(previous_records) and callable(cutover_fn) else None
         updates: list[SlotStateUpdate] = []
         for previous, record in zip(previous_records, slot_records, strict=True):
             if slot_occupancy(record) == "unknown":

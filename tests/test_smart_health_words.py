@@ -301,6 +301,16 @@ class HistoryPassTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = str(Path(temp.name) / "history.db")
 
+    def test_a_replaced_history_database_has_its_own_cutover(self) -> None:
+        store = HistoryStore(self.path)
+        store.health_truth_upgrade_cutover("2026-01-01T00:00:00+00:00")
+        replacement = Path(self.path).with_name("replacement.db")
+        HistoryStore(str(replacement))
+        replacement.replace(self.path)
+        later = "2026-01-02T00:00:00+00:00"
+        self.assertEqual(store.health_truth_upgrade_cutover(later), later)
+        self.assertEqual(HistoryStore(self.path).health_truth_upgrade_cutover("2026-01-03T00:00:00+00:00"), later)
+
     def test_upgrade_settles_a_silent_disk_only_once_even_over_restart(self) -> None:
         from dataclasses import replace
         from history_service.domain import SlotStateRecord

@@ -1151,7 +1151,7 @@ class _ManualOnlyStorageViewSlots:
         return StorageViewRuntimeSlot(
             **common,
             occupied=True,
-            state=live.non_identify_state or live.state.value,
+            state=live.non_identify_state or (assess_disk(live.health, live.raw_status)[0] if live.state == SlotState.identify else live.state).value,
             source="manual_mapping",
             match_reasons=["saved bay assignment"],
             placement_key="saved bay assignment",
