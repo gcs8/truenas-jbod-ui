@@ -162,6 +162,9 @@ def _probe_scheduler(deadline: float) -> dict[str, Any]:
     result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
     if response.status == 200 and isinstance(response.payload, dict) and response.payload.get("status") == "ok":
         result.update(status="up", status_text="Health check passed.")
+    elif response.status == 200 and isinstance(response.payload, dict) and response.payload.get("status") == "degraded":
+        detail = str(response.payload.get("detail") or "").strip()
+        result.update(status="degraded", label="Degraded", status_text=detail or "Backup scheduler reports a problem.")
     elif 500 <= response.status < 600:
         result.update(status="down", status_text=f"Health check failed (HTTP {response.status}).")
     else:

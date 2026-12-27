@@ -93,6 +93,7 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
+from history_service.backup_health import BackupFinding, evaluate_backup_health, parse_utc as _parse_status_utc
 from history_service.lost_history import (
     GONE,
     GOOD,
@@ -282,6 +283,9 @@ class BackupScheduler:
         self._status: dict[str, Any] = {"classes": {}, "targets": {}}
         self._published_loss: dict[str, Any] | None = None
         self._loss_checked = 0.0
+        self._full_started_at: datetime | None = None
+        self._last_full_ok_at: datetime | None = None
+        self._last_clock: datetime = self._clock()
         paths.local_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         paths.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.catalog = ArtifactCatalog(paths.state_dir / "catalog.sqlite3")
@@ -605,10 +609,31 @@ class BackupScheduler:
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
 
+    def _full_schedule_payload(self) -> dict[str, Any]:
+        return {
+            "enabled": self.policy.full.enabled,
+            "schedule": self.policy.full.schedule if self.policy.full.enabled else None,
+            "tz": getattr(self._local_tz, "key", None) or "UTC",
+            "started_at": _iso(self._full_started_at),
+            "last_ok_at": _iso(self._last_full_ok_at),
+        }
+
+    def _no_usable_history_backup(self) -> bool:
+        with self._state_lock:
+            claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
+            failed = self.catalog.failed_checks()
+            records = [r for r in self.catalog.list(backup_class="full") if r.artifact_id not in claimed]
+            meta = self._metadata_snapshot()
+        enabled = {LOCAL_LOCATION, *(t.target_id for t in self.policy.enabled_targets())}
+        live = [r for r in records if r.location in enabled]
+        contents = {r.artifact_id: known_contents(r, meta.get(r.artifact_id, {})) for r in live}
+        with_history = [r for r in live if HISTORY_GROUP in (contents[r.artifact_id] or ())]
+        if not with_history or any(r.verified and contents[r.artifact_id] is None for r in live):
+            return False
+        return all(not r.verified and r.artifact_id in failed for r in with_history)
+
     def _load_status(self) -> None:
-        if self.paths.status_file is None:
-            return
-        payload = read_archive_status(self.paths.status_file)
+        payload = read_archive_status(self.paths.status_file) if self.paths.status_file is not None else None
         if payload:
             self._status["classes"] = dict(payload.get("classes") or {})
             self._status["targets"] = dict(payload.get("targets") or {})
@@ -616,15 +641,30 @@ class BackupScheduler:
                 self._status["grooming"] = payload["grooming"]
             if isinstance(payload.get("lost_history"), dict):
                 self._published_loss = payload["lost_history"]
-            persisted_receipt = payload.get("verified_full")
-            verified_full = self._validated_verified_full_receipt(persisted_receipt)
+            verified_full = self._validated_verified_full_receipt(payload.get("verified_full"))
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
-            if "verified_full" in payload and verified_full is None:
-                # The shared receipt is consumed independently by history. Keep
-                # its on-disk view synchronized with the catalog during startup
-                # instead of merely rejecting stale evidence in memory.
-                self._write_status()
+        if self.policy.full.enabled:
+            persisted = payload.get("full_schedule") if isinstance(payload, dict) else None
+            same = isinstance(persisted, dict) and persisted.get("enabled") is True and persisted.get("schedule") == self.policy.full.schedule
+            self._full_started_at = (_parse_status_utc(persisted.get("started_at")) if same else None) or self._clock()
+            full_run = self._status["classes"].get("full")
+            ok_at = _parse_status_utc(full_run.get("at")) if isinstance(full_run, dict) and full_run.get("ok") is True else None
+            if ok_at is None and isinstance(persisted, dict):
+                ok_at = _parse_status_utc(persisted.get("last_ok_at"))
+            if ok_at is None and (local_fulls := self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
+                ok_at = local_fulls[-1].created_at
+            self._last_full_ok_at = ok_at
+        if self.paths.status_file is None:
+            return
+        if (
+            payload is None
+            or ("verified_full" in payload and "verified_full" not in self._status)
+            or payload.get("full_schedule") != self._full_schedule_payload()
+            or payload.get("config_enabled") != self.policy.config.enabled
+            or payload.get("no_usable_history") != self._no_usable_history_backup()
+        ):
+            self._write_status()
 
     def _validated_verified_full_receipt(self, value: Any) -> dict[str, Any] | None:
         if not isinstance(value, dict):
@@ -660,14 +700,14 @@ class BackupScheduler:
             "included_groups": list(groups),
         }
 
-    def _write_status(self) -> None:
-        path = self.paths.status_file
-        if path is None:
-            return
+    def _status_payload(self, lost: dict[str, Any] | None) -> dict[str, Any]:
         with self._state_lock:
-            payload = {
+            payload: dict[str, Any] = {
                 "schema_version": STATUS_SCHEMA_VERSION,
                 "updated_at": _iso(self._clock()),
+                "config_enabled": self.policy.config.enabled,
+                "full_schedule": self._full_schedule_payload(),
+                "no_usable_history": self._no_usable_history_backup(),
                 "classes": self._status["classes"],
                 "targets": {
                     target.target_id: {
@@ -696,12 +736,30 @@ class BackupScheduler:
                     "at": _iso(newest.made), "began": newest.began, "verified": newest.state == GOOD,
                     "database": str(store.file_path.absolute()),
                 }
-            payload["lost_history"] = self._published_loss = self._lost_history()
+            payload["lost_history"] = lost
+        return payload
+
+    def _write_status(self) -> None:
+        path = self.paths.status_file
+        if path is None:
+            return
+        with self._state_lock:
+            self._published_loss = self._lost_history()
             self._loss_checked = self._monotonic()
+            payload = self._status_payload(self._published_loss)
         try:
             write_shared_status(path, payload, app_gid=self.app_gid)
         except Exception as exc:  # noqa: BLE001 - status is advisory; never fail a backup on it
             logger.warning("Backup archive status could not be written (%s).", type(exc).__name__)
+
+    def health_findings(self) -> list[BackupFinding]:
+        """Only looks: what is published is for ``_write_status`` to change, or tick() misses a loss."""
+        from history_service import restore_marker
+
+        return evaluate_backup_health(
+            archive=self._status_payload(self._lost_history()), scheduled=None, archive_expected=False, scheduled_expected=False,
+            now=self._clock(), restore_paused=restore_marker.has_marker(restore_marker.config_folder()),
+        )
 
     def _record_class(self, backup_class: str, record: RunRecord) -> None:
         with self._state_lock:
@@ -715,22 +773,7 @@ class BackupScheduler:
     # -- scheduling --------------------------------------------------------------------
 
     def _compute_next_full(self, now: datetime) -> datetime | None:
-        if self._cron is None:
-            return None
-        local_now = now.astimezone(self._local_tz) if self._local_tz is not None else now.astimezone()
-        following = self._cron.next_after(local_now)
-        while True:
-            following_utc = following.astimezone(timezone.utc)
-            round_trip = following_utc.astimezone(following.tzinfo)
-            # Reject a wall-clock time that the zone skips during spring-forward.
-            # Inside a repeated fall-back hour, also skip the first occurrence
-            # once it is already past so a repeated time runs only once.
-            if (
-                round_trip.replace(tzinfo=None) == following.replace(tzinfo=None)
-                and following_utc > now
-            ):
-                return following_utc
-            following = self._cron.next_after(following)
+        return None if self._cron is None else self._cron.next_after_utc(now, self._local_tz)
 
     def tick(self) -> None:
         """One scheduler step: config coalescer, then a due full backup."""
@@ -779,6 +822,15 @@ class BackupScheduler:
                 self._write_status()  # It was lost, or someone restored it or started over.
             self._loss_checked = self._monotonic()
         now = self._clock()
+        if self._full_started_at is not None and self._full_started_at > now + timedelta(minutes=5):
+            # The clock was ahead at the start. Without this, a missed backup would never count as late.
+            self._full_started_at = now
+            self._write_status()
+        if self.next_full_at is not None and now < self._last_clock:
+            expected = self._compute_next_full(now)
+            if expected is not None and expected < self.next_full_at:
+                self.next_full_at = expected
+        self._last_clock = now
         if self.next_full_at is not None and now >= self.next_full_at:
             self.next_full_at = self._compute_next_full(now)
             try:
@@ -984,6 +1036,8 @@ class BackupScheduler:
             raise
         ship_failures = self._ship(record)
         detail = None if not ship_failures else f"{len(ship_failures)} remote copy failure(s)"
+        if backup_class == "full":
+            self._last_full_ok_at = started
         self._record_class(
             backup_class,
             RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id),
@@ -1898,6 +1952,9 @@ class BackupScheduler:
         config = self.policy.config
         full = self.policy.full
         lost = self._lost_history()
+        findings = self.health_findings()
+        warnings = [f.message for f in findings if f.code == "class_late"]
+        problems = [f.message for f in findings if f.code == "no_usable_history"]
         return {
             "available": True,
             "detail": (
@@ -1943,6 +2000,8 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
+            "warnings": warnings,
+            "problems": problems,
             "notices": self._notices(lost is not None),
             "lost_history": lost,
             "grooming": grooming,

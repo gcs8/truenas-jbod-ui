@@ -247,6 +247,9 @@
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
           if (els.status) {
+            for (const warning of Array.isArray(payload.warnings) ? payload.warnings : []) {
+              els.status.append(" ", el("span", { className: "backup-run-status is-warning", text: scrubText(warning) }));
+            }
             for (const problem of Array.isArray(payload.problems) ? payload.problems : []) {
               els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(problem) }));
             }

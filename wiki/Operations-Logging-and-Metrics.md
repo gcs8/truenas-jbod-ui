@@ -261,7 +261,7 @@ Allowed `operation` values: `inspect`, `import`, or `unknown`. Allowed `outcome`
 
 The 7z create deadline is 600 seconds or the staged input divided by 512 KiB/s, whichever is longer, with no fixed upper limit. The only `operation` value is `create`. A process that does not serve `/metrics`, such as the scheduled backup job, logs the same values in its `Portable 7z create deadline` line instead.
 
-On the main UI, when backup status files are expected (`SCHEDULED_BACKUP_STATUS_FILE`, a nondefault `BACKUP_ARCHIVE_STATUS_FILE`, or `BACKUP_SCHEDULER_SOCKET`), `truenas_jbod_ui_backup_status_available` reports `1` while all expected status files are readable and `0` when one is missing, unreadable, or invalid. It is omitted when neither file is expected.
+On the main UI, when backup status files are expected (`SCHEDULED_BACKUP_STATUS_FILE`, a nondefault `BACKUP_ARCHIVE_STATUS_FILE`, or `BACKUP_SCHEDULER_SOCKET`), `truenas_jbod_ui_backup_status_available` reports `1` while all expected status files are readable and valid (requiring boolean `ok` on archive class, target, and grooming records) and `0` when one is missing, unreadable, or invalid. It is omitted when neither file is expected. `/healthz` names which report is missing or unreadable (without exposing file paths) and notes that the first backup may still be due on a new setup.
 
 Request IDs never become metric labels. Metric labels also omit paths, archive names, system identifiers, credentials, request content, and exception messages.
 

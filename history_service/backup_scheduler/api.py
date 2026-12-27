@@ -84,7 +84,10 @@ def build_app(scheduler: BackupScheduler) -> FastAPI:
 
     @app.get("/internal/healthz")
     async def healthz() -> dict[str, Any]:
-        return {"status": "ok"}
+        findings = await asyncio.to_thread(scheduler.health_findings)
+        if not findings:
+            return {"status": "ok"}
+        return {"status": "degraded", "detail": findings[0].message, "tone": findings[0].tone, "problems": [f.message for f in findings]}
 
     @app.get("/internal/backups")
     async def library() -> dict[str, Any]:
