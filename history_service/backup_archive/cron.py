@@ -14,7 +14,8 @@ passes container local time, which is UTC unless ``TZ`` is set).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 _SHORTCUTS = {
     "@hourly": "0 * * * *",
@@ -120,3 +121,16 @@ class CronSchedule:
                         return candidate.replace(hour=hour, minute=minute)
             candidate = (candidate + timedelta(days=1)).replace(hour=0, minute=0)
         raise CronError("the schedule never matches a real date")
+
+    def next_after_utc(self, moment: datetime, tz: Any = None) -> datetime:
+        """First real matching occurrence strictly after ``moment``, returned in UTC."""
+
+        local_now = moment.astimezone(tz) if tz is not None else moment.astimezone()
+        following = self.next_after(local_now)
+        while True:
+            following_utc = following.astimezone(timezone.utc)
+            round_trip = following_utc.astimezone(following.tzinfo)
+            # Skip spring-forward gaps and already-passed fall-back repeats.
+            if round_trip.replace(tzinfo=None) == following.replace(tzinfo=None) and following_utc > moment:
+                return following_utc
+            following = self.next_after(following)

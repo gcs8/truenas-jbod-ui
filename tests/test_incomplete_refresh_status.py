@@ -21,8 +21,8 @@ from unittest.mock import AsyncMock, patch
 from app.config import Settings, StorageViewConfig, SystemConfig, TrueNASConfig
 from app.models.domain import EnclosureOption, InventorySnapshot, SlotView, SourceStatus
 from app.route_support import build_health_payload
-from app.services.inventory import InventoryService
-from app.services.inventory_snapshot_reads import health_snapshot, inventory_reply
+from app.services.inventory import InventoryService, UnknownEnclosureError
+from app.services.inventory_snapshot_reads import InventoryDiscoveryUnavailable, health_snapshot, inventory_reply
 from app.services.inventory_sources import InventorySourceBundle, ParsedSSHData, TrueNASRawData
 from app.services.mapping_store import MappingStore
 from app.services.profile_registry import ProfileRegistry
@@ -219,6 +219,48 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(build_health_payload(health_snapshot(service))["status"], "ok")
             self.assertIsNotNone(inventory_reply(service, service._cache[other]).stale_notice)
             self.assertIsNone(inventory_reply(service, first).stale_notice)
+
+    async def test_half_a_read_for_an_unknown_shelf_keeps_the_known_ones(self) -> None:
+        for platform in ("core", "quantastor"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp_dir:
+                service = build_service(temp_dir, platform)
+                shelves, complete = ["shelf-a", "shelf-b"], True
+
+                async def build(*, selected_enclosure_id=None, **_options):
+                    snapshot = trusted_snapshot(service)
+                    snapshot.enclosures = [EnclosureOption(id=name, label=name, slot_count=1) for name in shelves]
+                    snapshot.selected_enclosure_id = selected_enclosure_id if selected_enclosure_id in shelves else shelves[0]
+                    snapshot.sources["ssh"] = SourceStatus(enabled=True, ok=complete, message="Synthetic SSH read.")
+                    if platform == "quantastor":
+                        snapshot.platform_context = {"topology_complete": complete}
+                    return snapshot
+
+                service._build_snapshot = build
+                for name in ("shelf-a", "shelf-b"):
+                    await service.get_snapshot(selected_enclosure_id=name)
+
+                def cooled_down() -> None:
+                    service._enclosure_rediscovery_until = READ_AT
+
+                shelves, complete = ["shelf-a"], False
+                cooled_down()
+                with self.assertRaises(InventoryDiscoveryUnavailable):
+                    await service.get_snapshot(selected_enclosure_id="shelf-c")
+                known = await service.get_snapshot(selected_enclosure_id="shelf-b")
+                self.assertEqual(known.selected_enclosure_id, "shelf-b")
+                # A shelf that such a read does find is there at once.
+                shelves = ["shelf-a", "shelf-c"]
+                cooled_down()
+                found = await service.get_snapshot(selected_enclosure_id="shelf-c")
+                self.assertEqual(found.selected_enclosure_id, "shelf-c")
+                self.assertEqual(list(service._canonical_enclosure_options), ["shelf-a", "shelf-b", "shelf-c"])
+                self.assertEqual((await service.get_snapshot(selected_enclosure_id="shelf-b")).selected_enclosure_id, "shelf-b")
+                # A complete read may remove shelves.
+                shelves, complete = ["shelf-a"], True
+                cooled_down()
+                with self.assertRaises(UnknownEnclosureError):
+                    await service.get_snapshot(selected_enclosure_id="shelf-d")
+                self.assertEqual(list(service._canonical_enclosure_options), ["shelf-a"])
 
     async def test_unexpected_background_failure_is_not_a_healthy_read(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

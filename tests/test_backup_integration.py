@@ -2465,7 +2465,7 @@ class SchedulerTests(SchedulerTestBase):
 
         from app.services.backup_health import backup_archive_problems
 
-        problems = backup_archive_problems(self._paths.status_file)
+        problems = backup_archive_problems(self._paths.status_file, now=self.now)
         self.assertEqual(len(problems), 1)
         self.assertTrue(problems[0].startswith("Backup target Office NAS degraded:"))
 
@@ -2591,7 +2591,7 @@ class SchedulerTests(SchedulerTestBase):
 
         from app.services.backup_health import backup_archive_problems
 
-        problems = backup_archive_problems(self._paths.status_file)
+        problems = backup_archive_problems(self._paths.status_file, now=self.now)
         self.assertTrue(any(p.startswith("Backup grooming stopped: ConnectionRefusedError") for p in problems))
 
     def test_grooming_keeps_the_older_full_when_the_newest_local_copy_is_missing(self) -> None:
@@ -2871,7 +2871,7 @@ class SchedulerTests(SchedulerTestBase):
         from app.services.backup_health import backup_archive_problems
 
         # #737: the runner's message is not this module's wording, so only its class is shared.
-        self.assertEqual(backup_archive_problems(self._paths.status_file), ["Full backup failed: RuntimeError"])
+        self.assertEqual(backup_archive_problems(self._paths.status_file, now=self.now), ["Full backup failed: RuntimeError"])
         FakeRunner.fail = False
         with scheduler._job("full"), self.assertRaises(SchedulerBusyError):
             scheduler.run_now("full")

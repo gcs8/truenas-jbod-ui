@@ -157,7 +157,7 @@ class HistorySourceError(RuntimeError):
         )
 
     def read_unavailable_registry(self, body: str) -> None:
-        if self.status_code != 503 or self.kind != "source_rejected":
+        if self.status_code != 503 or self.kind not in {"source_rejected", "source_busy"}:
             return
         try:
             payload = json.loads(body)

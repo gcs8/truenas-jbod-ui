@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 RESTORE_PREFIX = "truenas-jbod-ui-import-"
 CHECK_PREFIX = "truenas-jbod-ui-check-"
 _SUFFIX = ".job"
+_ARCHIVE = r"jbod-scheduled-backup-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.(?:7z|tar\.zst\.enc)"
+_UNFINISHED_BACKUP = re.compile(rf"(?:\.{_ARCHIVE}\.[0-9a-f]{{32}}\.tmp|{_ARCHIVE}\.partial)")
 _NAME = re.compile(
     r"truenas-jbod-ui-(?:import|export|debug-export|file-import|7z-import|json-keys|check"
     r"|admitted-import|admin-import|admin-catalog)-[A-Za-z0-9_]+(?:\.job)?"
@@ -145,3 +147,28 @@ def remove_abandoned(keep: Collection[Path] | None) -> int:
     if removed:
         logger.info("Removed %d work folders that killed backups or restores left in %s.", removed, root)
     return removed
+
+
+def remove_abandoned_backups(folder: Path, *, keep: Collection[str] = ()) -> tuple[int, int]:
+    """Remove TNJ unfinished backup files in ``folder`` older than a day."""
+    try:
+        dir_fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return 0, 0
+    removed = removed_bytes = 0
+    now, uid = time.time(), os.geteuid()
+    try:
+        with suppress(OSError), os.scandir(dir_fd) as entries:
+            for entry in entries:
+                if entry.name in keep or _UNFINISHED_BACKUP.fullmatch(entry.name) is None:
+                    continue
+                with suppress(OSError):
+                    meta = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
+                    if stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and now - meta.st_mtime > UNLOCKED_KEEP_SECONDS:
+                        os.unlink(entry.name, dir_fd=dir_fd)
+                        removed, removed_bytes = removed + 1, removed_bytes + meta.st_size
+    finally:
+        os.close(dir_fd)
+    if removed:
+        logger.info("Removed %d unfinished backup %s (%d bytes) from %s.", removed, "file" if removed == 1 else "files", removed_bytes, folder)
+    return removed, removed_bytes
