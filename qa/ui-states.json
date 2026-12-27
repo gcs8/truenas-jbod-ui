@@ -218,8 +218,9 @@
       "revert": [
         {"reload": true},
         {"selectBay": "same"}, {"waitFor": "#mapping-form:not(.hidden)"},
-        {"acceptNextDialog": true},
         {"click": "#clear-mapping-button"},
+        {"waitFor": "#confirm-action-dialog[open]"},
+        {"click": "#confirm-action-confirm"},
         {"waitResponse": {"method": "DELETE", "path": "/api/slots/*/mapping"}}
       ],
       "verify": [{"reload": true}, {"selectBay": "same"}, {"waitFor": "#mapping-form:not(.hidden)"}, {"expectValue": "[name=notes]", "equals": ""}],
