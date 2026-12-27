@@ -3040,9 +3040,10 @@ class InventoryService(
         *,
         request_sequence: int | None = None,
     ) -> None:
-        scope_keys = {cache_key}
-        if snapshot.selected_enclosure_id:
-            scope_keys.add(snapshot.selected_enclosure_id)
+        # An incomplete read can come back with another shelf than the requested
+        # one. Its lights belong to that shelf only.
+        shelf = snapshot.selected_enclosure_id
+        scope_keys = {shelf} if shelf and cache_key != SNAPSHOT_NO_ENCLOSURE_KEY else {cache_key, *([shelf] if shelf else [])}
         for scope_key in scope_keys:
             if request_sequence is not None:
                 if (
@@ -6234,12 +6235,22 @@ class InventoryService(
         invalidate_snapshot: bool = True,
     ) -> dict[str, Any]:
         slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
-        if slot_view is not None and self._led_target_needs_snapshot_reread(slot_view):
+        if (slot_view is None and selected_enclosure_id is None) or (
+            slot_view is not None and self._led_target_needs_snapshot_reread(slot_view)
+        ):
             # A remembered target is used without a snapshot read only when the
             # press itself can confirm it reaches this bay. Otherwise read the
             # current snapshot first, as before #926.
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
+            if slot_view and slot_view.led_backend == "supermicro_bmc" and action != LedAction.clear:
+                kept = self._read_failure(snapshot) if self._snapshot_has_trusted_topology(snapshot) else None
+                bmc = kept.sources.get("bmc") if kept else None
+                if bmc is not None and bmc.enabled and not bmc.ok:
+                    raise self._led_pre_dispatch_error(
+                        "The BMC's disk list couldn't be read just now, and an older one could light another bay. "
+                        "Refresh and try again."
+                    )
         if not slot_view:
             raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
@@ -6355,7 +6366,7 @@ class InventoryService(
         snapshot = (
             self._cache.get(selected_enclosure_id)
             if selected_enclosure_id is not None
-            else self.peek_cached_snapshot()
+            else self.peek_cached_snapshot(exact=True)
         )
         if snapshot is not None and (
             selected_enclosure_id is None
