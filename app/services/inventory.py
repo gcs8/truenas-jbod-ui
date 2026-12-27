@@ -5723,8 +5723,8 @@ class InventoryService(
         def _cleanup(completed: asyncio.Task[None], *, key: SmartCacheKey = cache_key) -> None:
             if self._smart_refresh_tasks.get(key) is completed:
                 self._smart_refresh_tasks.pop(key, None)
-                if cached is not None and self._smart_cache.get(key) is cached:
-                    cached.refresh_pending = False
+                if (current := self._smart_cache.get(key)) is not None:
+                    current.refresh_pending = False
             self._log_failed_smart_bays()
             if completed.cancelled():
                 return
@@ -6939,8 +6939,11 @@ class InventoryService(
         pending = {task for key in keys.values() if (task := self._smart_refresh_tasks.get(key))}
         if pending:
             await asyncio.wait(pending, timeout=28)
+        self._evict_expired_smart_cache_entries()
         return [SmartBatchItem(slot=n, summary=answer) for n, key in keys.items()
-                if self._smart_request_is_current(key, generations[key]) and (answer := self._smart_cache.get(key))]
+                if self._smart_request_is_current(key, generations[key])
+                and (answer := self._smart_cache.get(key)
+                     or (self._smart_negative_cache[key][0] if key in self._smart_negative_cache else None))]
 
     def get_cached_slot_smart_summary_without_layout(
         self,
