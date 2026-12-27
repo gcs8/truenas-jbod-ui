@@ -1662,7 +1662,7 @@ class SSHCommandLifetimeTests(unittest.TestCase):
                 self.assertEqual(len(streams), 3)
                 self.assertEqual([ref() for ref in streams], [None, None, None])
 
-    def test_planned_reads_wait_for_peer_close_and_retire_a_stuck_connection(self):
+    def test_planned_reads_wait_for_peer_close_but_a_slow_one_costs_no_read(self):
         from paramiko.common import MSG_CHANNEL_CLOSE
 
         opened = []
@@ -1687,14 +1687,15 @@ class SSHCommandLifetimeTests(unittest.TestCase):
 
         def delayed_close(channel, message):
             # Keep servicing opens while CLOSE is outstanding. The second reply
-            # is only a rescue for a regression that would wait forever.
+            # comes long after the bounded wait, as from a slow server.
             def release():
                 released.set()
                 channel._handle_close(message)
 
             timer = threading.Timer(0.05 if channel.get_id() == 0 else 5, release)
-            timers.append(timer)
+            timer.daemon = True
             timer.start()
+            timers.append(timer)
 
         left, right = socket.socketpair()
         with left, right, paramiko.Transport(left) as server, ssh_probe._ProbeTransport(right) as transport:
@@ -1714,10 +1715,8 @@ class SSHCommandLifetimeTests(unittest.TestCase):
                 for timer in timers:
                     timer.cancel()
                     timer.join(1)
-            self.assertEqual(opened, [(0, False), (1, True)])
-            self.assertEqual([row.ok for row in results], [False, True, False])
-            self.assertEqual(results[2].local_failure.reason, "protocol_error")
-            self.assertIsNone(probe._idle)
+            self.assertEqual(opened, [(0, False), (1, True), (2, True)])
+            self.assertEqual([row.ok for row in results], [False, True, True])
 
     def test_group_gate_does_not_release_a_channel_whose_close_failed(self):
         def respond(channel, command):

@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
+from threading import local as ThreadLocal
 from typing import Any, Literal
 from weakref import WeakValueDictionary
 
@@ -149,6 +150,7 @@ class _ChannelGate:
         self.limit = max(1, limit)
         self.active = 0
         self._stopped = False
+        self.awaits_close = True
         self._condition = threading.Condition()
 
     def acquire(self, cancellation: _WorkerCancellation) -> None:
@@ -584,7 +586,7 @@ class _ProbeTransport(Transport):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._worker = threading.local()
+        self._worker = ThreadLocal()
         # Don't let Nagle hold CLOSE replies until the next batch of OPENs.
         if getattr(self.sock, "family", None) in (socket.AF_INET, socket.AF_INET6):
             try:
@@ -2116,10 +2118,10 @@ class SSHProbe:
                 if channel is not None:
                     channel.close()
                     confirmed = getattr(channel, "close_confirmed", None)
-                    if gate is not None and confirmed is not None and not _cancel.cancelled.is_set():
-                        if not confirmed.wait(CHANNEL_CLOSE_WAIT_SECONDS):
-                            # Keep completed results but never reuse an unconfirmed slot.
-                            gate.stop()
+                    if gate is not None and gate.awaits_close and confirmed is not None and not _cancel.cancelled.is_set():
+                        # A server that closes slowly must not cost reads: go on without
+                        # waiting. A refused open still shrinks the gate and is retried.
+                        gate.awaits_close = confirmed.wait(CHANNEL_CLOSE_WAIT_SECONDS)
             finally:
                 for stream in streams:
                     try:
