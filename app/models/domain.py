@@ -261,6 +261,11 @@ class SataPhyEventView(BaseModel):
 
 class SmartSummaryView(BaseModel):
     available: bool = False
+    # Bound to the admitted read, not the later HTTP reply. Times are Unix milliseconds.
+    health_read_at: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    health_valid_until: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    serial: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    gptid: str | None = Field(default=None, exclude_if=lambda value: value is None)
     layout_bounds: Literal["verified", "unavailable"] | None = None
     unavailable_since: str | None = Field(default=None, exclude_if=lambda value: value is None)
     unavailable_reason: Literal["absent", "refused", "unavailable"] | None = Field(

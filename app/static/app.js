@@ -2,6 +2,7 @@
   // The pure SMART value formatters are defined in app_smart_formatters.js,
   // which the page loads before this script.
   const {
+    smartDiskId, mergeSmartReading, diskHealthView, readingForDisk,
     ANNUALIZED_MIN_POWER_ON_HOURS, smartFieldNotRead, smartNotReadOr, formatTemperatureValue,
     formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
     formatSectorSizeValue, formatRotationValue, formatFormFactorValue, formatBooleanFlagValue, formatCacheFlagValue,
@@ -796,6 +797,7 @@
       slot?.pool_name,
       slot?.transport_address,
       slot?.placement_key,
+      diskHealthView(slot, getStorageViewSmartSummaryEntry(getSelectedStorageViewRuntime(), slot)?.data, currentHistoryReferenceTimestampMs()).label,
       slot?.model,
       slot?.description,
     ].filter(Boolean).join(" ").toLowerCase();
@@ -3157,7 +3159,7 @@
       const stale = smartSummaryAgeMs(entry) > SMART_SUMMARY_CACHE_TTL_MS && !isSmartEntryInFlight(entry);
       const invalidForCurrentScope = (key.startsWith(currentScopePrefix) && !validKeys.has(key))
         || (key.startsWith(savedPrefix) && !savedKeys.has(key));
-      if (stale || invalidForCurrentScope) {
+      if ((stale && !entry.data?.health_read_at) || invalidForCurrentScope) {
         delete state.smartSummaries[key];
       }
     });
@@ -4136,7 +4138,7 @@
     if (!slot || slot.identity_state === "unknown" || slot.present === false || slot.occupied === false) return null;
     // Device aliases and bay SAS addresses can be reused by another disk.
     const identity = [slot.serial, slot.logical_unit_id, slot.gptid].map((value) => String(value || "").trim());
-    return identity.some(Boolean) ? JSON.stringify(identity) : null;
+    return globalThis.AppSmartFormatters?.smartDiskId ? smartDiskId(slot) : identity.some(Boolean) ? JSON.stringify(identity) : null;
   }
 
   function invalidateSmartRequests() {
@@ -4152,7 +4154,8 @@
     state.smartPrefetchScopeKey = null;
     Object.keys(state.smartSummaries).forEach((key) => {
       const entry = state.smartSummaries[key];
-      if (entry.loading || entry.refreshing || entry.queued) delete state.smartSummaries[key];
+      if (entry.refreshing && entry.data?.health_read_at) state.smartSummaries[key] = { ...entry, refreshing: false, requestedAt: 0 };
+      else if (entry.loading || entry.refreshing || entry.queued) delete state.smartSummaries[key];
     });
   }
 
@@ -4167,7 +4170,7 @@
     const systemPart = state.snapshot.selected_system_id || state.selectedSystemId || "system";
     const enclosurePart = state.snapshot.selected_enclosure_id || state.selectedEnclosureId || "all-enclosures";
     const identity = smartDiskIdentity(slot);
-    return identity ? `${systemPart}|${enclosurePart}|${slot.enclosure_id || enclosurePart}|${slot.slot}|${slot.device_name || ""}|${identity}` : null;
+    return identity ? `${systemPart}|${enclosurePart}|${slot.enclosure_id || enclosurePart}|${slot.slot}|${identity}` : null;
   }
 
   function getHistoryCacheKey(slot, options = {}) {
@@ -4348,9 +4351,8 @@
     // field, stripped and lowercased. Saved candidates can omit secondaries
     // that the live snapshot independently backfills. Keep this compatibility
     // check separate from the exact cache keys and request-generation fences.
-    const fields = ["serial", "logical_unit_id", "gptid"];
-    const saved = fields.map((field) => String(slot[field] || "").trim().toLowerCase());
-    const live = fields.map((field) => String(liveSlot[field] || "").trim().toLowerCase());
+    const saved = JSON.parse(smartDiskIdentity(slot));
+    const live = JSON.parse(smartDiskIdentity(liveSlot));
     const primary = saved.findIndex(Boolean);
     if (primary < 0 || primary !== live.findIndex(Boolean) || saved[primary] !== live[primary]) return false;
     // An equal primary must not conceal contradictory populated strong fields.
@@ -4369,7 +4371,7 @@
     }
     const systemPart = state.snapshot.selected_system_id || state.selectedSystemId || "system";
     const identity = smartDiskIdentity(slot);
-    return identity ? `${systemPart}|storage-view|${view.id}|${view.backing_enclosure_id || ""}|${slot.slot_index}|${slot.device_name || ""}|${identity}` : null;
+    return identity ? `${systemPart}|storage-view|${view.id}|${view.backing_enclosure_id || ""}|${slot.slot_index}|${identity}` : null;
   }
 
   function buildStorageViewHistoryContextSlot(view, slot) {
@@ -4443,10 +4445,11 @@
   }
 
   function getSmartSummaryEntry(slot) {
-    if (!slot || !getSmartCacheKey(slot)) return null;
+    if (!slot || !getSmartCacheKey(slot) || slotOccupancy(slot) !== "present") return null;
     const liveEntry = state.smartSummaries[getSmartCacheKey(slot)] || null;
     if (liveEntry) {
-      return liveEntry;
+      const data = liveEntry.data?.health_read_at ? readingForDisk(slot, liveEntry.data) : liveEntry.data;
+      return data === liveEntry.data ? liveEntry : { ...liveEntry, data };
     }
     const preloadedBySlot = getPreloadedSmartSummariesForEnclosureId(slot.enclosure_id || currentLiveEnclosureId());
     const preloadedSummary =
@@ -4459,17 +4462,18 @@
     return {
       loading: false,
       refreshing: false,
-      data: preloadedSummary,
+      data: readingForDisk(slot, preloadedSummary),
       requestedAt: 0,
       generation: state.smartSummaryGeneration,
     };
   }
 
   function getStorageViewSmartSummaryEntry(view, slot) {
-    if (!view || !slot || !getStorageViewSmartCacheKey(view, slot)) return null;
+    if (!view || !slot || !getStorageViewSmartCacheKey(view, slot) || slotOccupancy(slot) !== "present") return null;
     const liveEntry = state.smartSummaries[getStorageViewSmartCacheKey(view, slot)] || null;
     if (liveEntry) {
-      return liveEntry;
+      const data = liveEntry.data?.health_read_at ? readingForDisk(slot, liveEntry.data) : liveEntry.data;
+      return data === liveEntry.data ? liveEntry : { ...liveEntry, data };
     }
     const preloadedSummary =
       state.preloadedStorageViewSmartSummaries?.[view.id]?.[String(slot.slot_index)] ||
@@ -4481,7 +4485,7 @@
     return {
       loading: false,
       refreshing: false,
-      data: preloadedSummary,
+      data: readingForDisk(slot, preloadedSummary),
       requestedAt: 0,
       generation: state.smartSummaryGeneration,
     };
@@ -4521,6 +4525,7 @@
       refreshing: Boolean(data),
       data,
       readAt: data ? entry.readAt : undefined,
+      keptAfter: entry?.keptAfter,
       requestedAt: Date.now(),
       generation: state.smartSummaryGeneration,
     };
@@ -4534,11 +4539,16 @@
     if (state.smartSummaries[cacheKey] !== owner) return false;
     const now = Date.now();
     const failure = error ? smartSummaryFailureMessage(error, timeoutMs) : data ? null : "SMART prefetch returned no data for this slot.";
+    const reading = globalThis.AppSmartFormatters?.mergeSmartReading?.(owner.data, data, now) || data || owner.data;
+    if (reading?.health_read_at && !state.paintPending) {
+      state.paintPending = true;
+      window.requestAnimationFrame(() => { state.paintPending = false; paintSmartBays(); renderSummary(); });
+    }
     state.smartSummaries[cacheKey] = {
       loading: false,
       refreshing: false,
-      data: data || owner.data || { available: false, message: failure },
-      readAt: data ? now : owner.readAt,
+      data: reading || { available: false, message: failure },
+      readAt: reading?.health_read_at || (data ? now : owner.readAt),
       requestedAt: now,
       generation: owner.generation,
       ...(failure && owner.data ? { keptAfter: failure } : {}),
@@ -5485,6 +5495,7 @@
   }
 
   function heatmapSlotState(entry) {
+    if (entry?.smartEntry?.data?.health_read_at) return diskHealthView(entry.slot || entry.storageViewSlot, entry.smartEntry.data, currentHistoryReferenceTimestampMs()).state;
     return String(entry?.slot?.state || entry?.storageViewSlot?.state || "unknown").toLowerCase();
   }
 
@@ -6595,7 +6606,8 @@
 
   function passesFilter(slot) {
     if (!state.search) return true;
-    return String(slot.search_text || "").toLowerCase().includes(state.search);
+    return String(slot.search_text || "").toLowerCase().includes(state.search)
+      || diskHealthView(slot, getSmartSummaryEntry(slot)?.data, currentHistoryReferenceTimestampMs()).label.toLowerCase().includes(state.search);
   }
 
   function gridTileMatchesFilter(tile) {
@@ -7397,11 +7409,52 @@
     }
   }
 
+  function showBayHealth(slot, health) {
+    const tone = slot.state === "identify" ? "identify" : health.state;
+    detailStatePill.textContent = tone === "identify" ? stateLabel(slot) : health.badge || stateLabel(slot);
+    detailStatePill.className = `state-pill state-${tone === "matched" ? "healthy" : tone}`;
+  }
+
+  // Repaint only health, never initiate a read or write back to the inventory.
+  function paintSmartBays() {
+    const view = getSelectedStorageViewRuntime();
+    const now = currentHistoryReferenceTimestampMs();
+    let expiry = Infinity;
+    state.reportedHealth = new Set();
+    grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
+      const index = Number(tile.dataset.slot);
+      const saved = view && storageViewRuntimeSlotByIndex(view, index);
+      const live = view ? saved && getLiveBackedStorageViewSlot(view, saved) : getSlotById(index);
+      const slot = live || saved;
+      if (!slot || (!live && state.storageViewsOutdated) || slotOccupancy(slot) !== "present") return;
+      const entry = (saved && getStorageViewSmartSummaryEntry(view, saved)) || (live && getSmartSummaryEntry(live));
+      const health = diskHealthView(slot, entry?.data, now);
+      if (health.badge) state.reportedHealth.add(index);
+      if (health.expires) expiry = Math.min(expiry, health.expires);
+      if (slot.state !== "identify") {
+        for (const key of ["fault", "healthy", "unknown"]) {
+          tile.classList.toggle(`state-${key}`, key === health.state || (key === "healthy" && health.state === "matched"));
+        }
+      }
+      if (health.badge) tile.dataset.smart = health.badge;
+      else delete tile.dataset.smart;
+      if (health.at) {
+        const note = `${health.label} · ${formatTimestamp(health.at)}`;
+        bayName(tile, note);
+        if (state.selectedSlot === index) showBayHealth(slot, health);
+      }
+      if (state.search) tile.classList.toggle("filtered-out", !gridTileMatchesFilter(tile));
+    });
+    window.clearTimeout(state.healthTimer);
+    if (!state.snapshotMode && Number.isFinite(expiry)) state.healthTimer = window.setTimeout(() => { paintSmartBays(); renderSummary(); }, expiry - now + 1);
+  }
+
   function renderGrid() {
     const focusedSlotKeyBeforeRender = focusedGridSlotKey();
     const staging = document.createElement("div");
     const finishGridRender = () => {
       const outcome = commitGridRender(staging);
+      paintSmartBays();
       refreshGridSelectionState();
       renderSearchSummary();
       restoreGridFocus(focusedSlotKeyBeforeRender);
@@ -8957,7 +9010,9 @@
         ? `SMART did not answer within ${Math.round((smartEntry.timeoutMs ?? SMART_SUMMARY_REQUEST_TIMEOUT_MS) / 1000)} s; showing ${lastReading}.`
         : `SMART was not read again: ${smartEntry.keptAfter.replace(/[.\s]*$/, "")}. Showing ${lastReading}.`)
       : null;
-    return [retryNote, keptNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
+    const reading = smartEntry?.data?.health_read_at && diskHealthView(slotLike, smartEntry.data, currentHistoryReferenceTimestampMs()).at;
+    const observed = reading && `SMART health read ${formatTimestamp(reading)}${smartEntry.data.retainedHealth ? " (last clear result)" : ""}.`;
+    return [retryNote, keptNote, observed, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
   }
 
   // A SMART read that missed its deadline shows as unavailable with a Retry
@@ -9148,8 +9203,7 @@
     detailLedControls.classList.toggle("hidden", !showLedControls);
     renderMappingEditorForSlot(slot);
     detailSlotTitle.textContent = detailTitle;
-    detailStatePill.textContent = stateLabel(slot);
-    detailStatePill.className = `state-pill state-${slot.state}`;
+    showBayHealth(slot, diskHealthView(slot, smartEntry?.data, currentHistoryReferenceTimestampMs()));
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
       : [
@@ -9299,8 +9353,8 @@
         button.disabled = true;
       });
       detailSlotTitle.textContent = `${selectedStorageView.label} / ${storageViewSlot.slot_label}`;
-      detailStatePill.textContent = stateLabel(storageViewSlot);
-      detailStatePill.className = `state-pill state-${storageViewSlot.state === "matched" ? "healthy" : (storageViewSlot.state || "unknown")}`;
+      const health = diskHealthView(storageViewSlot, smartEntry?.data, currentHistoryReferenceTimestampMs());
+      showBayHealth(storageViewSlot, health);
       detailKvGrid.innerHTML = [
         (() => {
           const storageViewDetailSlot = {
@@ -9316,7 +9370,7 @@
         kvRow("Layout", selectedStorageView.template_label || selectedStorageView.template_id),
         kvRow("Slot", storageViewSlot.slot_label),
         kvRowIfMeaningful("Configured Size", storageViewSlot.slot_size),
-        kvRow("State", stateLabel(storageViewSlot)),
+        kvRow("State", health.badge || stateLabel(storageViewSlot)),
         kvRow("Device", storageViewSlot.device_name),
         kvRow("Serial", storageViewSlot.serial, true),
         kvRowIfMeaningful("Model", storageViewSlot.model),
@@ -9939,7 +9993,8 @@
     return `The disks of this ${place} couldn't be read. Warnings below say why.`;
   }
 
-  function summarizeMappingHealth(slots, layoutSlotCount, summary) {
+  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null) {
+    let unreported = 0;
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
     (Array.isArray(slots) ? slots : []).forEach((slot) => {
       const slotState = String(slot?.state || "unknown").toLowerCase();
@@ -9954,12 +10009,13 @@
         } else {
           counts.unverified += 1;
         }
-      } else if (occupancy === "unknown" || slotState === "unknown") {
+      } else if (occupancy === "unknown" || (slotState === "unknown" && occupancy !== "present")) {
         counts.unknown += 1;
       } else if (slotState === "empty" || occupancy === "empty") {
         counts.empty += 1;
       } else {
         counts.matched += 1;
+        if (slotState === "unknown" && !reported?.has(slot.slot)) unreported += 1;
       }
     });
     const counted = counts.matched + counts.empty + counts.unmatched + counts.unverified + counts.unknown;
@@ -9982,7 +10038,8 @@
     } else {
       headline = "No disks are reported in this view.";
     }
-    const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown > 0 ? "unknown" : "ok";
+    if (unreported) headline += ` Disk health not reported for ${unreported}.`;
+    const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown + unreported > 0 ? "unknown" : "ok";
     // Disks in other shelves or without a bay are normal. Only a disk that a bay here reports can be missing.
     const extra = summary?.duplicate_disk_view_count || 0;
     const plain = (serial) => String(serial || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -10176,7 +10233,7 @@
     const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
     const notRead = withheld ? withheldStorageViewText() : !selectedView && unreadText;
     const health = notRead ? { headline: notRead, tone: "unknown" }
-      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary);
+      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary, state.reportedHealth);
     if (mappingHealthSummary) {
       setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
       mappingHealthSummary.dataset.tone = health.tone;

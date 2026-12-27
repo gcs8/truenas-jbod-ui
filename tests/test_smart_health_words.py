@@ -97,6 +97,19 @@ def counted(summary: SmartSummaryView) -> bool:
 
 
 class SmartHealthWordsTests(unittest.TestCase):
+    def test_cached_health_carries_the_original_disk_and_deadline_not_the_reply_time(self) -> None:
+        service = _service("linux")
+        slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                        device_name="nvme0n1", serial="SANITIZED-DISK", state=SlotState.unknown)
+        value = json_summary(smart_status={"passed": True})
+        self.assertTrue(service._store_smart_summary_cache(slot, value))
+        cached = asyncio.run(service._get_slot_smart_summary_for_slot_view(slot))
+        self.assertEqual(cached.serial, slot.serial)
+        self.assertEqual(cached.health_read_at, value.health_read_at)
+        self.assertGreater(cached.health_valid_until, cached.health_read_at)
+        exported = asyncio.run(service.cached_export_smart({0: slot}))["0"]
+        self.assertEqual(exported["health_read_at"], value.health_read_at)
+
     def test_every_failure_sentence_of_smartctl_is_failed_with_and_without_its_code(self) -> None:
         for sentence in FAILURE_SENTENCES:
             for words in (sentence, sentence.upper(), f"{sentence} [asc=5d, ascq=10]"):

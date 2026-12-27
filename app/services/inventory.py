@@ -568,6 +568,7 @@ SMART_SUMMARY_VALUE_FIELDS = tuple(
     field_name
     for field_name in SmartSummaryView.model_fields
     if field_name not in {"available", "message", "unavailable_since", "unavailable_reason", "smart_health_words",
+                          "health_read_at", "health_valid_until", "serial", "gptid",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
 OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
@@ -7220,10 +7221,14 @@ class InventoryService(
         ):
             return False
         self._evict_expired_smart_cache_entries()
+        now = utcnow()
+        until = expires_at or now + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
+        if expires_at is None and summary.health_read_at is None and not summary.unavailable_reason:
+            summary.health_read_at = int(now.timestamp() * 1000)
+            summary.health_valid_until = int(until.timestamp() * 1000)
+            summary.serial, summary.gptid = slot_view.serial, slot_view.gptid
         self._smart_cache[cache_key] = summary
-        self._smart_cache_until[cache_key] = expires_at or (
-            utcnow() + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
-        )
+        self._smart_cache_until[cache_key] = until
         self._smart_negative_cache.pop(cache_key, None)
         return True
 

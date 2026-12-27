@@ -320,11 +320,7 @@
       clearFabricAuthorization();
     }
     const reason = error.detail || error.message || "Write access was rejected.";
-    state.writePolicy = {
-      enabled: false,
-      mode: state.writePolicy?.mode || "",
-      reason,
-    };
+    if (Number(error.status) === 401) state.writePolicy = { ...state.writePolicy, enabled: false, reason };
     state.error = reason;
     return true;
   }
@@ -1502,9 +1498,9 @@
     if (!fabricScopeIsCurrent(false)) return null;
     const slot = slotByNumber(slotNumber);
     if (!slot || slot.identity_state === "unknown" || slot.present === false) return null;
-    const identity = [slot.serial, slot.logical_unit_id, slot.gptid].map((value) => String(value || "").trim());
-    if (!identity.some(Boolean)) return null;
-    return JSON.stringify([state.snapshot.selected_system_id, state.snapshot.selected_enclosure_id || null, slot.enclosure_id, slotNumber, slot.device_name, identity]);
+    const identity = globalThis.AppSmartFormatters?.smartDiskId ? AppSmartFormatters.smartDiskId(slot) : slot.serial;
+    if (!identity) return null;
+    return JSON.stringify([state.snapshot.selected_system_id, state.snapshot.selected_enclosure_id || null, slot.enclosure_id, slotNumber, identity]);
   }
 
   function pruneSmartCache() {
@@ -1519,12 +1515,13 @@
   }
 
   function smartSummaryForSlot(slotNumber) {
-    if (!Number.isInteger(Number(slotNumber))) {
-      return null;
-    }
-    if (state.offline) return bootstrap.smartSummaries?.[slotNumber] || null;
-    const key = smartCacheKey(slotNumber);
-    return key ? state.smartSummaries[key] || null : null;
+    if (!Number.isInteger(Number(slotNumber))) return null;
+    const raw = state.offline ? bootstrap.smartSummaries?.[slotNumber] : state.smartSummaries[smartCacheKey(slotNumber)];
+    const data = globalThis.AppSmartFormatters?.readingForDisk?.(slotByNumber(slotNumber), raw) || raw;
+    if (!data || !slotHoldsDisk(slotNumber)) return null;
+    const view = globalThis.AppSmartFormatters?.diskHealthView?.(slotByNumber(slotNumber), data,
+      state.offline ? Date.parse(bootstrap.generated_at || state.snapshot.generated_at) : Date.now());
+    return view?.at ? { ...data, view, healthText: `${view.label} · ${formatTimestamp(view.at)}${data.retainedHealth ? " (last clear result)" : ""}` } : data;
   }
 
   function selectedSmartSlotNumber() {
@@ -1594,7 +1591,7 @@
 
   // The disk Health fact: SMART health and temperature, else the inventory's.
   function smartHealthFact(summary, slot) {
-    const health = summary?.smart_health_status
+    const health = summary?.healthText || summary?.smart_health_status
       || (smartFieldNotRead(summary, "smart_health_status") ? "SMART health not read" : slot?.health || slot?.state);
     const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
       : smartFieldNotRead(summary, "temperature_c") ? "temperature not read"
@@ -1610,7 +1607,7 @@
       return summary.message || "SMART unavailable";
     }
     return [
-      summary.smart_health_status || (smartFieldNotRead(summary, "smart_health_status") ? "health not read" : null),
+      summary.healthText || summary.smart_health_status || (smartFieldNotRead(summary, "smart_health_status") ? "health not read" : null),
       summary.temperature_c != null ? `${summary.temperature_c} C`
         : smartFieldNotRead(summary, "temperature_c") ? "temperature not read" : null,
       formatSmartPowerOn(summary) || (smartPowerOnNotRead(summary) ? "power on not read" : null),
@@ -1649,7 +1646,7 @@
       summary.negotiated_link_rate || notRead("negotiated_link_rate", "link rate not read"),
       summary.sas_address || notRead("sas_address", "SAS address not read") || slot?.sas_address,
     ].filter(Boolean).join(" / ");
-    const health = summary.smart_health_status || notRead("smart_health_status");
+    const health = summary.healthText || summary.smart_health_status || notRead("smart_health_status");
     const temperature = summary.temperature_c != null ? `${summary.temperature_c} C` : notRead("temperature_c");
     const firmware = summary.firmware_version || notRead("firmware_version");
     return `
@@ -1671,13 +1668,9 @@
   function ensureSelectedSmartSummary() {
     if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
-    if (!Number.isInteger(slotNumber) || state.fabric.available === false) {
-      return;
-    }
+    if (!Number.isInteger(slotNumber) || state.fabric.available === false) return;
     const slot = slotByNumber(slotNumber);
-    if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) {
-      return;
-    }
+    if (!slot || (!slot.device_name && !list(slot.smart_device_names).length && !slot.serial)) return;
     const key = smartCacheKey(slotNumber);
     if (!key || state.smartRequests[key]
       || (state.smartSummaries[key] && Date.now() - state.smartSummaryTimes[key] < 300000)) {
@@ -1687,15 +1680,12 @@
     state.smartRequests[key] = owner;
     const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
     fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
+      .catch((error) => ({ available: false, message: error.message || String(error) }))
       .then((summary) => {
         if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = Date.now();
-        state.smartSummaries[key] = summary || { available: false, message: "SMART detail returned an empty payload." };
-      })
-      .catch((error) => {
-        if (!stillCurrent()) return;
-        state.smartSummaryTimes[key] = Date.now();
-        state.smartSummaries[key] = { available: false, message: error.message || String(error) };
+        const next = summary || { available: false, message: "SMART detail returned an empty payload." };
+        state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
       })
       .finally(() => {
         const accepted = stillCurrent();
@@ -3349,7 +3339,7 @@
           ["Raw status", slot?.raw_status?.status],
           ["Descriptor", slot?.raw_status?.descriptor],
         ],
-        status: slot?.state || trace.status || "online",
+        status: smartSummary?.view?.state || slot?.state || trace.status || "unknown",
         nodeId: location.physical ? backplaneNode?.id || zone.id || "" : "",
       }),
       poolTitle && (storageFabric || linuxSes) ? renderDiskPathCard({
@@ -3406,7 +3396,7 @@
           ["Transport", [slot?.transport_protocol, slot?.scsi_hctl, slot?.sg_device].filter(Boolean).join(" / ")],
           ["Attached SAS", slot?.attached_sas_address],
         ],
-        status: slot?.non_identify_state || slot?.state || stateName,
+        status: smartSummary?.view?.state || slot?.non_identify_state || slot?.state || stateName,
         traceId: trace.id,
       }),
     ];
@@ -3610,7 +3600,12 @@
     const backplaneNode = firstTraceNode(trace, fabric, (node) => node?.kind === "backplane");
     const deviceName = trace.metrics?.device_name || slot?.device_name || "";
     const compactDevice = compactDeviceLabel(deviceName, 56);
-    const bayState = slot?.non_identify_state || slot?.state;
+    const smartSummary = smartSummaryForSlot(slotNumber);
+    const bayState = smartSummary?.view?.state || slot?.non_identify_state || slot?.state;
+    if (!state.offline && smartSummary?.view?.expires) {
+      window.clearTimeout(state.expiry);
+      state.expiry = window.setTimeout(() => { if (!state.aliasEditObjectId) renderMap(); }, smartSummary.view.expires - Date.now() + 1);
+    }
     const stateName = ["fault", "unknown"].includes(bayState) ? bayState
       : slot?.health || bayState || pathStates[0]?.state || trace.status || "unknown";
     const location = diskLocation(slotNumber, trace);
@@ -3627,16 +3622,15 @@
     const modelLine = [bayModel, baySize].filter(Boolean).join(" / ");
     const sourceLabel = displayLabel(sourceNode) || pathStates[0]?.controller_label || pathStates[0]?.controller || fabric.system_label || "source";
     const pathLabel = displayLabel(pathNode) || pathStates[0]?.ses_device || pathStates[0]?.path_id || pathStates[0]?.path_type;
-    const smartSummary = smartSummaryForSlot(slotNumber);
     return `
       <div class="fabric-selected-bay">
-        <section class="fabric-selected-bay-hero status-${classToken(stateName)}">
+        <section class="fabric-selected-bay-hero status-${classToken(bayState || stateName)}">
           <div>
             <span class="fabric-stage-title">Selected ${escapeHtml(location.kind)}</span>
             <strong>${escapeHtml(bayLabel)}</strong>
             <small>${escapeHtml(modelLine || compactDevice || "No disk metadata")}</small>
           </div>
-          <span class="fabric-selected-bay-state">${escapeHtml(stateName)}</span>
+          <span class="fabric-selected-bay-state">${escapeHtml(smartSummary?.view?.badge || (stateName === "unknown" ? "Health not reported" : stateName))}</span>
         </section>
 
         <div class="fabric-inspector-fact-grid">
@@ -4700,7 +4694,7 @@
     } catch (error) {
       if (requestToken === state.refreshRequestToken) {
         state.loadError = state.error = error.message || String(error);
-        if (!force && error?.status === 503 && Number.isFinite(error?.retryAfterSeconds)) {
+        if (!force && !revalidation && error?.status === 503 && Number.isFinite(error?.retryAfterSeconds)) {
           scheduleStaleRefetch(requestToken, (Math.max(1, error.retryAfterSeconds) + 1) * 1000);
         }
       }

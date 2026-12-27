@@ -428,6 +428,7 @@
   // The server turns every source's failure words into FAILED and keeps the
   // original words beside it. Words it does not know are no clear result.
   function formatSmartHealthStatusValue(smartEntry) {
+    if (smartEntry?.data?.retainedHealth === "failed" || smartEntry?.data?.predictive_errors > 0) return "FAILED";
     const status = smartEntry?.data?.smart_health_status;
     const words = smartEntry?.data?.smart_health_words;
     if (status) {
@@ -599,7 +600,74 @@
     return Number.isFinite(numeric) ? numeric : null;
   }
 
+  // A device path can be reused. Only a serial, a hardware ID or an actual UUID
+  // identifies a reading. Keep the system, shelf and bay in the callers' keys.
+  function diskIds(disk) {
+    const clean = (x) => String(x ?? "").trim().toLowerCase();
+    const usable = (x) => /^(?:unknown|none|n\/a|0+|(?:sd|hd|vd|xvd)[a-z]+\d*|(?:a?da|nvd|sg|dm-)\d+|nvme\d+(?:n\d+)?|mpx\..*|\/.*)$/.test(x) ? "" : x;
+    const id = clean(disk?.gptid);
+    return [usable(clean(disk?.serial)), usable(clean(disk?.logical_unit_id).replace(/^0x0*/, "")),
+      /^(?:wwn-|naa\.|eui\.|0x)?[a-f\d]{16,32}$|^(?:gptid\/)?[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(id) ? usable(id) : ""];
+  }
+
+  function smartDiskId(disk) {
+    const ids = diskIds(disk);
+    return ids.some(Boolean) ? JSON.stringify(ids) : null;
+  }
+
+  function sameDisk(a, b) {
+    const left = diskIds(a), right = diskIds(b);
+    return left.some((v, i) => v && right[i]) && left.every((v, i) => !v || !right[i] || v === right[i]);
+  }
+
+  function readingForDisk(slot, data) {
+    if (!data?.health_read_at) return data;
+    if (!sameDisk(slot, data)) return { available: false, message: "SMART reading does not identify this disk." };
+    if (!data.retainedHealth && !result(data) && /^(passed|pass|ok|healthy)$/i.test(data.smart_health_status)) {
+      return { ...data, smart_health_status: null, unread_fields: [...(data.unread_fields || []), "smart_health_status"] };
+    }
+    return data;
+  }
+
+  function result(data) {
+    if (!data?.available || !data.health_read_at || data.unavailable_reason || data.layout_bounds === "unavailable") return null;
+    if (data.predictive_errors > 0 || data.smart_health_status === "FAILED") return "failed";
+    if (data.unread_fields?.length || (data.smartctl_exit_status & 7)) return null;
+    return /^(passed|pass|ok|healthy)$/i.test(data.smart_health_status) ? "passed" : null;
+  }
+
+  // Keep only the conclusive health, not a stale temperature or counter. Neither
+  // a cache hit nor starting a retry moves the observation time forward.
+  function mergeSmartReading(previous, next, now = Date.now()) {
+    const old = previous?.retainedHealth || result(previous), incoming = result(next);
+    if (!old || !smartDiskId(previous)) return next;
+    if (next?.health_read_at && !sameDisk(previous, next)) return previous;
+    if (incoming && next.health_read_at <= now && (next.health_read_at > previous.health_read_at
+        || (next.health_read_at === previous.health_read_at && incoming === "failed"))
+        && (incoming === "failed" || next.health_valid_until > now)) return next;
+    const fields = next?.available && next.health_read_at >= previous.health_read_at ? next : previous;
+    return { ...fields, serial: previous.serial, gptid: previous.gptid, logical_unit_id: previous.logical_unit_id,
+      smart_health_status: previous.smart_health_status, smart_health_words: previous.smart_health_words,
+      health_read_at: previous.health_read_at, health_valid_until: previous.health_valid_until,
+      retainedHealth: old, unread_fields: fields.unread_fields?.filter((field) => field !== "smart_health_status") };
+  }
+
+  function diskHealthView(slot, data, now = Date.now()) {
+    const base = slot?.non_identify_state || slot?.state || "unknown";
+    const silent = base === "unknown" && (!slot?.health || /^(unknown!?|n\/a|noncritical)$/i.test(slot.health));
+    const empty = { state: base, label: silent ? "Health not reported" : "" };
+    const word = data?.retainedHealth || result(data);
+    if (!word || slot?.identity_state === "unknown" || !sameDisk(slot, data)) return empty;
+    const failed = word === "failed", at = data.health_read_at;
+    const current = at <= now && now < data.health_valid_until;
+    const label = `SMART ${word}`;
+    return { state: failed ? "fault" : silent && current ? "healthy" : base, at,
+      label: failed || current ? label : `Last ${label} (expired)`,
+      badge: failed || (silent && current) ? label : "", expires: current && !failed ? data.health_valid_until : null };
+  }
+
   return {
+    smartDiskId, mergeSmartReading, diskHealthView, readingForDisk,
     ANNUALIZED_MIN_POWER_ON_HOURS, smartFieldNotRead, smartNotReadOr, formatTemperatureValue,
     formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
     formatSectorSizeValue, formatRotationValue, formatFormFactorValue, formatBooleanFlagValue, formatCacheFlagValue,

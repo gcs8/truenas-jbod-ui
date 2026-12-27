@@ -207,6 +207,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     btoa: (value) => Buffer.from(value, "binary").toString("base64"),
     setTimeout,
     HTMLInputElement, HTMLFormElement, HTMLSelectElement: class {}, HTMLDetailsElement, Element,
+    AppSmartFormatters: require("../../app/static/app_smart_formatters.js"),
     __counters: counters,
     fetch(url, options = {}) {
       fetchLog.push(String(url));
@@ -225,6 +226,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     window: {
       location: { search: "", pathname: new URL(baseURI).pathname, href: baseURI, origin: new URL(baseURI).origin },
       history: { replaceState(_state, _title, url) { replaceStateLog.push(url); } },
+      setTimeout() {}, clearTimeout() {},
       requestAnimationFrame(callback) { callback(); },
       scrollX: 0,
       scrollY: 0,
@@ -730,7 +732,7 @@ for (const status of [401, 403, 500]) {
       post.resolve({ detail: "Synthetic write refusal" }, status);
       await drainFabricTasks();
       assert.equal(page.state.aliasDraft, stale ? "Newer draft" : "First draft");
-      assert.equal(page.state.writePolicy.enabled, stale || status === 500);
+      assert.equal(page.state.writePolicy.enabled, stale || status !== 401);
       assert.equal(page.state.error, stale ? null : "Synthetic write refusal");
       assert.equal(page.requests.filter((request) => request.url.startsWith("/api/sas-fabric?")).length, 0);
     });
@@ -757,6 +759,54 @@ test("alias ownership: failed same-scope refresh stays inert and mismatched succ
   assert.equal(page.requests.filter((request) => request.url.includes("/smart")).length, smartCountBeforeMismatch, "mismatched scope must not request SMART");
   submitFabricAlias(page, form);
   assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
+});
+
+test("a newer failure survives refresh, timeout, partial readings and path renumbering", async () => {
+  const page = loadFabricPage({ controlled: true });
+  const disk = page.state.snapshot.slots[0];
+  const start = Date.now() - 10000;
+  Object.assign(disk, { device_name: "nvme0n1", gptid: "/dev/nvme0n1", state: "unknown" });
+  page.state.mode = "disk";
+  page.state.selectedTraceId = "bay:0";
+  const reading = (status, t) => ({ serial: disk.serial, available: true, smart_health_status: status,
+    health_read_at: start + t, health_valid_until: start + 300000, temperature_c: 32 });
+  const hero = () => diskPanels(page).join("").match(/fabric-selected-bay-hero status-([a-z]+)[\s\S]*?fabric-selected-bay-state">([^<]+)/)?.slice(1);
+  const next = () => {
+    for (const key of Object.keys(page.state.smartSummaryTimes)) page.state.smartSummaryTimes[key] = 0;
+    page.render();
+    return page.requests.at(-1);
+  };
+  const first = next();
+  assert.deepEqual(hero(), ["unknown", "Health not reported"]);
+  first.resolve(reading("PASSED", 1));
+  await drainFabricTasks();
+  assert.deepEqual(hero(), ["healthy", "SMART passed"]);
+  page.render();
+  assert.equal(page.requests.filter(r => r.url.includes("/smart")).length, 1);
+  next().resolve(reading("FAILED", 2));
+  await drainFabricTasks();
+  Object.assign(disk, { health: "ONLINE", state: "healthy", device_name: "nvme2n1", gptid: "/dev/nvme2n1" });
+  const failure = ["fault", "SMART failed"];
+  for (const attempt of [null, 403, 503, reading("STANDBY", 3), reading("PASSED", 1), { ...reading(null, 4), temperature_c: 77 }]) {
+    const request = next();
+    assert.deepEqual(hero(), failure, "pending");
+    if (attempt === null) request.reject(new Error("timeout"));
+    else if (typeof attempt === "number") request.resolve({ detail: "not read" }, attempt);
+    else request.resolve(attempt);
+    await drainFabricTasks();
+    assert.deepEqual(hero(), failure);
+    assert.equal(Object.values(page.state.smartSummaries)[0].health_read_at, start + 2);
+  }
+  assert.match(diskPanels(page).join(""), /77 C/);
+  disk.state = "fault";
+  next().resolve(reading("PASSED", 5));
+  await drainFabricTasks();
+  assert.equal(hero()[0], "fault", "the other source still reports a fault");
+  disk.state = "unknown";
+  disk.health = null;
+  disk.serial = "SANITIZED-REPLACEMENT";
+  page.render();
+  assert.deepEqual(hero(), ["unknown", "Health not reported"]);
 });
 
 function diskPage(bay, options = {}) {

@@ -12794,6 +12794,7 @@ Enclosure Status diagnostic page:
             set(getattr(inventory_module, "SMART_SUMMARY_VALUE_FIELDS", ())),
             set(SmartSummaryView.model_fields)
             - {"available", "message", "unavailable_since", "unavailable_reason",
+               "health_read_at", "health_valid_until", "serial", "gptid",
                "smartctl_exit_status", "smartctl_status_flags", "unread_fields", "smart_health_words"},
         )
 
