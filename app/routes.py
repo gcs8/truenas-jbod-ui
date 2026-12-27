@@ -1615,7 +1615,7 @@ def build_router() -> APIRouter:
         service = registry.get_service(system_id)
         if smart_pickup:
             hits = await service.pick_up_smart([slot], enclosure_id)
-            return hits[0].summary if hits else SmartSummaryView()
+            return hits[0].summary.live_reply() if hits else SmartSummaryView()
         if fresh:
             await ensure_slot_bounds(slot, service, enclosure_id)
             layout_bounds = "verified"
@@ -1643,7 +1643,7 @@ def build_router() -> APIRouter:
                 )
             return SmartSummaryView.model_validate(summary).model_copy(
                 update={"layout_bounds": layout_bounds}
-            )
+            ).live_reply()
         except SMART_READ_FAILURES as exc:
             raise _smart_read_http_exception(
                 exc, operation="SMART read", scope="bay", identifiers={"enclosure": enclosure_id},
@@ -1667,14 +1667,15 @@ def build_router() -> APIRouter:
         try:
             if smart_pickup:
                 hits = await service.pick_up_smart([slot_index], enclosure_id, view_id)
-                return hits[0].summary if hits else SmartSummaryView()
-            return await service.get_storage_view_slot_smart_summary(
+                return hits[0].summary.live_reply() if hits else SmartSummaryView()
+            summary = await service.get_storage_view_slot_smart_summary(
                 view_id,
                 slot_index,
                 selected_enclosure_id=enclosure_id,
                 allow_stale_cache=not fresh,
                 bypass_negative_cache=fresh,
             )
+            return summary.live_reply()
         except SMART_READ_FAILURES as exc:
             raise _smart_read_http_exception(
                 exc, operation="Storage-view SMART read", scope="bay", identifiers={"view": view_id},

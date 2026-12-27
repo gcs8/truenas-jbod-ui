@@ -7,7 +7,7 @@ import re
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, FailFast, Field, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, FailFast, Field, field_validator, model_validator
 from starlette.exceptions import HTTPException
 
 from app.models.smart_health import gives_reason, shorten_words, smart_health_result
@@ -341,9 +341,12 @@ class SmartSummaryView(BaseModel):
     unread_fields: list[str] = Field(default_factory=list)
     message: str | None = None
 
-    @field_serializer("health_age_ms", when_used="json")
-    def _age_on_reply(self, _: int | None) -> int:
-        return max(0, int(utcnow().timestamp() * 1000) - self.health_read_at) if self.health_read_at else 0
+    def live_reply(self) -> SmartSummaryView:
+        """Age is response metadata. Never add it to cached or exported readings."""
+        if self.health_read_at is None:
+            return self
+        age = max(0, int(utcnow().timestamp() * 1000) - self.health_read_at)
+        return self.model_copy(update={"health_age_ms": age})
 
     @model_validator(mode="after")
     def read_smart_health_words(self) -> SmartSummaryView:
@@ -405,6 +408,9 @@ class SmartBatchItem(BaseModel):
 class SmartBatchResponse(BaseModel):
     summaries: list[SmartBatchItem] = Field(default_factory=list)
     layout_bounds: Literal["verified", "unavailable"] | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        self.summaries = [item.model_copy(update={"summary": item.summary.live_reply()}) for item in self.summaries]
 
 
 class SlotView(BaseModel):

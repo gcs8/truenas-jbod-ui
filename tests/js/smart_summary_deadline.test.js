@@ -72,6 +72,26 @@ test("a slot failure in a successful batch explains the kept result", () => {
   assert.match(page.buildSmartNoteText(disk, page.state.smartSummaries.a), /Latest SMART read: Health not read/);
 });
 
+test("batch pickups repaint Heat Map once, with every new measurement, only while shown", async () => {
+  const paints = [];
+  const page = load(["applySmartPrefetchPayload"], {
+    refreshHeatmapTileOverlays: () => paints.push(Object.values(page.state.smartSummaries).map(entry => entry.data.temperature_c)),
+  });
+  const pickUp = async () => {
+    const slots = [0, 1].map(slot => ({ slot, cacheKey: slot, owner: page.startSmartRead(slot) }));
+    page.applySmartPrefetchPayload(slots, { summaries: slots.map(({ slot }) => ({ slot, summary: {
+      available: true, temperature_c: 30, pickup: Promise.resolve({ available: true, temperature_c: 70 + slot }),
+    } })) });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  page.state.heatmap.enabled = true;
+  await pickUp();
+  assert.deepEqual(paints, [[70, 71]]);
+  page.state.heatmap.enabled = false;
+  await pickUp();
+  assert.equal(paints.length, 1);
+});
+
 test("816 bays share two pickup connections and leave Locate independent", async () => {
   const document = { hidden: false };
   let release, open = 0, peak = 0, started = 0, located = false;

@@ -4354,7 +4354,6 @@
     const fields = ["serial", "logical_unit_id", "gptid"];
     const saved = fields.map((field) => String(slot[field] || "").trim().toLowerCase());
     const live = fields.map((field) => String(liveSlot[field] || "").trim().toLowerCase());
-    if (smartDiskIdentity(slot) === smartDiskIdentity(liveSlot)) return true;
     const primary = saved.findIndex(Boolean);
     if (primary < 0 || primary !== live.findIndex(Boolean) || saved[primary] !== live[primary]) return false;
     // An equal primary must not conceal contradictory populated strong fields.
@@ -4662,13 +4661,18 @@
 
   function applySmartPrefetchPayload(slots, payload, error = null) {
     const summaries = new Map((payload.summaries || []).map((item) => [item.slot, item.summary]));
-    slots.forEach(({ slot, cacheKey, owner }) => {
+    const pickups = slots.map(({ slot, cacheKey, owner }) => {
       const data = summaries.get(slot);
       if (!settleSmartRead(cacheKey, owner, data, error, SMART_BATCH_REQUEST_TIMEOUT_MS)) return;
       const entry = state.smartSummaries[cacheKey];
-      data?.pickup?.then(next => {
-        if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt }) && getSelectedLiveSlot()?.slot === slot) renderDetail();
+      return data?.pickup?.then(next => {
+        if (!next || !settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) return false;
+        if (getSelectedLiveSlot()?.slot === slot) renderDetail();
+        return true;
       });
+    });
+    if (pickups.some(Boolean)) Promise.all(pickups).then(updated => {
+      if (state.heatmap.enabled && updated.some(Boolean)) refreshHeatmapTileOverlays();
     });
   }
 

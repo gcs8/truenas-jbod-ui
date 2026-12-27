@@ -111,10 +111,12 @@ class SmartHealthWordsTests(unittest.TestCase):
         self.assertFalse(cached.refresh_pending)
         exported = asyncio.run(service.cached_export_smart({0: slot}))["0"]
         self.assertEqual(exported["health_read_at"], value.health_read_at)
+        self.assertNotIn("health_age_ms", exported)
+        self.assertNotIn("health_age_ms", cached.model_dump(mode="json"))
 
     def test_pickup_waits_for_the_existing_read_but_never_starts_one(self) -> None:
         from datetime import datetime, timedelta, timezone
-        from app.models.domain import InventorySnapshot
+        from app.models.domain import InventorySnapshot, SmartBatchResponse
 
         async def check():
             service = _service("linux")
@@ -134,10 +136,12 @@ class SmartHealthWordsTests(unittest.TestCase):
                 read.side_effect = refresh
                 stale = await service._get_slot_smart_summary_for_slot_view(slot, allow_stale_cache=True)
                 self.assertTrue(stale.refresh_pending)
-                self.assertEqual(stale.model_dump(mode="json")["health_age_ms"], 330000)
+                self.assertEqual(stale.live_reply().model_dump(mode="json")["health_age_ms"], 330000)
                 results = await service.pick_up_smart([0], "front")
                 self.assertEqual(results[0].summary.smart_health_status, "FAILED")
-                self.assertEqual(results[0].model_dump(mode="json")["summary"]["health_age_ms"], 0)
+                batch = SmartBatchResponse(summaries=results).model_dump(mode="json")
+                self.assertEqual(batch["summaries"][0]["summary"]["health_age_ms"], 0)
+                self.assertNotIn("health_age_ms", results[0].model_dump(mode="json")["summary"])
                 service._smart_cache.clear()
                 self.assertEqual(await service.pick_up_smart([0], "front"), [])
                 self.assertEqual(await service.pick_up_smart([0], "other"), [])

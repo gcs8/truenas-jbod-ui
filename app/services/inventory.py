@@ -5723,6 +5723,8 @@ class InventoryService(
         def _cleanup(completed: asyncio.Task[None], *, key: SmartCacheKey = cache_key) -> None:
             if self._smart_refresh_tasks.get(key) is completed:
                 self._smart_refresh_tasks.pop(key, None)
+                if cached is not None and self._smart_cache.get(key) is cached:
+                    cached.refresh_pending = False
             self._log_failed_smart_bays()
             if completed.cancelled():
                 return
@@ -7254,7 +7256,6 @@ class InventoryService(
         until = expires_at or now + timedelta(seconds=max(0, int(self.settings.app.smart_cache_ttl_seconds)))
         if expires_at is None and summary.health_read_at is None and not summary.unavailable_reason:
             summary.health_read_at = int(now.timestamp() * 1000)
-            summary.health_age_ms = 0
             summary.serial, summary.gptid = slot_view.serial, slot_view.gptid
             summary.logical_unit_id = summary.logical_unit_id or slot_view.logical_unit_id
         self._smart_cache[cache_key] = summary
