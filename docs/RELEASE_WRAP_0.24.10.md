@@ -9,7 +9,7 @@ Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
 Published on December 27, 2026, at 9:34 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.10), tag `v0.24.10` on `6b10d9701ae60e99438532b67d96a72890118e6b`.
 
-**Owner decision,** December 27, 2026: publish, and then update the production installation. That update follows this page.
+**Owner decision,** December 27, 2026: publish, and then update the production installation. Both are done.
 
 Source freeze: `3170a427b671b0de614dc8f088cfb8c2f99de22a` on `main`. [#2158](https://github.com/gcs8/truenas-jbod-ui/pull/2158) set the version and collected the changelog. Its tree equals the reviewed head `6df6a4777586c12cbf339f9b4eee2e6ef42dc019`. All gates below ran on that commit. The artifact PR after it changes only docs, wiki, pictures and the demo, all outside the Docker build context. The image IDs below belong to local QA builds and are not registry digests.
 
@@ -78,8 +78,8 @@ All 6 non-closeout PRs on `main` since `v0.24.9` (plus #2138, `no-changelog`, wh
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.9 to the wiki, the changelog and the release notes. Demo rebuilt from the freeze commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.10 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: 6b10d9701ae60e99438532b67d96a72890118e6b; External wiki commit: 6eaf3fb6731779f86a21dde2dcb50d776198b803; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52123788832) succeeded on the tagged commit and checked that the [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
 | GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52123648925) succeeded on the tagged commit. `v0.24.10`, `0.24.10` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:e3becfc7f1b87b8803a0264260a2ac70af06f01a260ada08dd96343a015845be`. Its `linux/amd64` image has OCI revision `6b10d9701ae60e99438532b67d96a72890118e6b` and version `0.24.10`. | Pass | |
-| Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
-| Post-release reopen | yes | Follows the deployments. | Blocked | |
+| Deployment refresh/sniff tests | yes | The QA installation ran the published image first, for eight minutes without a restart or warning. Then production was updated with one restart of about 34 seconds. All containers run the published digest and none has restarted. Bays, outside access and Admin match the state before. The previous digest and a checked, protected FULL are kept as the way back. See [Production update](#production-update). | Pass | |
+| Post-release reopen | yes | Development continues on `main` after `v0.24.10` on `6b10d9701ae60e99438532b67d96a72890118e6b`. The application version remains `0.24.10` until the next release. Follow-ups that need release notes use `changelog.d/` fragments, not a new `Unreleased` section. | Pass | |
 
 ## Version
 
@@ -111,3 +111,23 @@ The time of a full History pass swings between single passes: 207 s and 295 s in
 - No migration rehearsal with a database larger than production ran. The schema is unchanged.
 - The checklist keeps the disposable QA stack until the check after the publication. It was removed before the tag, as for v0.24.9. Ryoko (maintainer agent) accepted this: a test installation in Kubernetes checks the published image instead.
 - All temporary containers, networks, volumes, images and exports are gone. The three retired containers have their names back and are stopped, and the lists of the QA host match those from before the round.
+
+## Production update
+
+On December 27, 2026, at 10:06 AM ET, from v0.24.9 to v0.24.10, with one restart. Checked against readings from just before:
+
+- **Way back:** a fresh encrypted FULL, verified and protected in two places, and the digest of v0.24.9.
+- **Bays:** the same number on all eight systems, no bay in fault state.
+- **History passes over all systems:** 98 s and 145 s, without an error. With v0.24.9: 123 s and 143 s.
+- **Log of the first 70 minutes:** no error, no restart, no refused SSH channel. There is no matching count for v0.24.9 in production, so this alone doesn't prove #2139; #2134 stays open for the comparison on the appliance.
+- **As before the update:** no StorCLI on the ESXi host, QuantaStor refuses one group query, some SSH commands fail on UNVR and UNVR Pro, and SMART health of the NVMe disks of the CORE system can't be read.
+
+Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
+
+| Item | Value |
+| --- | --- |
+| Deployment contract | Kubernetes, not Compose: one StatefulSet with one pod, containers `ui`, `history`, `admin` and `backup-scheduler`, image pinned by digest, changed through a reviewed GitOps pull request, sync without pruning |
+| Image in all four containers | `sha256:e3becfc7f1b87b8803a0264260a2ac70af06f01a260ada08dd96343a015845be`, read back from the running pod, 0 restarts, all ready |
+| Digest before the update, for going back | `sha256:465db21a1b142fa3bebcaf8aac31b091859e6b5d27477a2bfef00d356107b4e3` |
+| Backup receipt | Encrypted FULL in two places, 229,098,306 bytes, same SHA-256, both verified and protected |
+| Rollback | Not needed and not carried out. Way back: revert the GitOps change and recreate the pod |

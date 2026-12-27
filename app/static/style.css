@@ -703,7 +703,7 @@ textarea {
   transition: background 0.15s ease, transform 0.15s ease;
 }
 
-.button:hover:not(:disabled) {
+.button:hover:where(:not(:disabled)) { /* :where keeps the red, selected and secondary buttons' own colours. */
   background: var(--button-hover);
   transform: translateY(-1px);
 }
