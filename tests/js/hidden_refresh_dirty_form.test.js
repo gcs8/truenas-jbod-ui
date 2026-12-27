@@ -301,6 +301,13 @@ test("resetting a replaced mapping form clears its dirty state", () => {
   assert.equal(schedules, 1);
 });
 
+test("editing a disputed bay note starts with the saved identity, not the displayed disk", () => {
+  const h = mappingGenerationFixture();
+  h.sync({ ...h.first, serial: "REPORTED", device_name: "sda", gptid: "new-id",
+    raw_status: { saved_assignment: { serial: "ASSIGNED", device_name: null, gptid: null } } });
+  assert.deepEqual(h.values, { serial: "ASSIGNED", device_name: "", gptid: "", notes: "Original" });
+});
+
 test("synchronizing a saved mapping restarts polling after dirty state clears", () => {
   const state = {
     selectedSystemId: "system-a",

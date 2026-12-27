@@ -9070,6 +9070,8 @@
       return;
     }
     const wasDirty = state.mappingFormDirty;
+    // Editing a note must not replace a disputed assignment with the disk on screen.
+    if (slot.raw_status?.saved_assignment) slot = { ...slot, ...slot.raw_status.saved_assignment };
     const valuesKey = JSON.stringify([
       slot.serial || "", slot.device_name || "", slot.gptid || "", slot.notes || "",
     ]);
@@ -9174,6 +9176,7 @@
         kvRowIfMeaningful("Enclosure", slot.enclosure_label || slot.enclosure_name || slot.enclosure_id),
         kvRowIfMeaningful("LED", ledStatusLabel(slot)),
         kvRowIfMeaningful("Bay reported by", mappingSourceLabel(slot.mapping_source, currentPlatform())),
+        kvRowIfMeaningful("Assignment warning", slot.raw_status?.assignment_warning),
         kvRowIfMeaningful("Notes", slot.notes),
         smartDetailsDisclosure([
           kvRowIfMeaningful("Warning Temp", formatWarningTemperatureValue(smartEntry)),
@@ -9933,7 +9936,7 @@
     return `The disks of this ${place} couldn't be read. Warnings below say why.`;
   }
 
-  function summarizeMappingHealth(slots, layoutSlotCount) {
+  function summarizeMappingHealth(slots, layoutSlotCount, summary) {
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
     (Array.isArray(slots) ? slots : []).forEach((slot) => {
       const slotState = String(slot?.state || "unknown").toLowerCase();
@@ -9977,6 +9980,18 @@
       headline = "No disks are reported in this view.";
     }
     const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown > 0 ? "unknown" : "ok";
+    // Disks in other shelves or without a bay are normal. Only a disk that a bay here reports can be missing.
+    const extra = summary?.duplicate_disk_view_count || 0;
+    const plain = (serial) => String(serial || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+    const shown = new Set((slots || []).map((slot) => plain(slot?.serial)));
+    const hidden = new Set((slots || []).flatMap((slot) => slot?.raw_status?.assignment_readings?.serials || [])
+      .map(plain).filter((serial) => serial && !shown.has(serial))).size;
+    if (summary && (extra || hidden)) {
+      const notice = (extra ? `${extra === 1 ? "One disk is" : `${extra} disks are`} shown more than once. ` : "")
+        + (hidden ? `${hidden === 1 ? "One disk that a bay reports is" : `${hidden} disks that bays report are`} not shown. ` : "")
+        + ((slots || []).some((slot) => slot?.raw_status?.assignment_warning) ? "Check the assignment warnings. " : "");
+      return { ...counts, populated, total, headline: (notice + (tone === "ok" ? "" : headline)).trim(), tone: "warning" };
+    }
     return { ...counts, populated, total, headline, tone };
   }
 
@@ -10158,7 +10173,7 @@
     const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
     const notRead = withheld ? withheldStorageViewText() : !selectedView && unreadText;
     const health = notRead ? { headline: notRead, tone: "unknown" }
-      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
+      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary);
     if (mappingHealthSummary) {
       setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
       mappingHealthSummary.dataset.tone = health.tone;
