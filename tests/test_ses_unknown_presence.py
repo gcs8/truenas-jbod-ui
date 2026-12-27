@@ -120,7 +120,8 @@ class UnknownSesPresenceTests(unittest.TestCase):
                 self.assertEqual(resolution.source, "manual")
                 self.assertIs(resolution.disk, disk)
                 self.assertFalse(resolution.stale_manual_mapping)
-                self.assertEqual(view.state.value, "healthy")
+                # Manual mapping keeps the disk present; without a good health reading its state is unknown (#1960).
+                self.assertEqual(view.state.value, "unknown")
                 self.assertTrue(view.present)
                 self.assertEqual(view.serial, "SANITIZED-MAPPED")
 
@@ -216,7 +217,8 @@ class CoreSesutilShowPresenceTests(unittest.TestCase):
         self.assertEqual(resolution.source, "manual")
         self.assertIs(resolution.disk, disk)
         self.assertFalse(resolution.stale_manual_mapping)
-        self.assertEqual(view.state.value, "healthy")
+        self.assertEqual(view.state.value, "unknown")
+        self.assertTrue(view.present)
 
     def test_show_row_without_a_device_name_or_disk_is_unknown(self) -> None:
         service = self.service()
@@ -233,7 +235,8 @@ class CoreSesutilShowPresenceTests(unittest.TestCase):
         self.assertEqual(named["presence_source"], "sesutil_show")
         resolution, view = self.resolve(service, named, mapping, _disk())
         self.assertEqual(resolution.source, "manual")
-        self.assertEqual(view.state.value, "healthy")
+        self.assertEqual(view.state.value, "unknown")
+        self.assertTrue(view.present)
         # Control: the explicit absence report still wins over a stored mapping.
         empty = _show_candidate("Slot 00  -  -  -  Not installed")
         self.assertIs(empty["present"], False)

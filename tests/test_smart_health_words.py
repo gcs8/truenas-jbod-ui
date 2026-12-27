@@ -141,7 +141,7 @@ class SmartHealthWordsTests(unittest.TestCase):
             ("JSON", json_summary(smart_status={"passed": True}), "PASSED"),
             ("QuantaStor", quantastor_summary("OK"), "OK"),
             ("QuantaStor CLI", quantastor_summary("[PASSED]"), "PASSED"),
-            ("StorCLI", esxi_summary("Onln"), "PASSED"),
+            ("StorCLI", esxi_summary("Onln"), None),
             ("Proxmox", proxmox_inventory.smart_summary(proxmox_slot("OK")), "OK"),
         ):
             with self.subTest(source=source):
@@ -220,7 +220,7 @@ class SecondSourceTests(unittest.TestCase):
         (lambda: text_summary(SAS_LINE + PREDICTED), ("FAILED", PREDICTED)),
     )
     STORCLI = (
-        (lambda: esxi_summary("Onln"), ("PASSED", None)),
+        (lambda: esxi_summary("Onln"), (None, None)),
         (lambda: esxi_summary("GHS"), ("GHS", None)),
         (lambda: esxi_summary("Onln", alert="Yes"), ("FAILED", None)),
     )
@@ -286,7 +286,7 @@ class HistoryPassTests(unittest.TestCase):
     READ_WITHOUT_RESULT = (
         ("Proxmox", ("FAILED!", PREDICTED), "OK", ("UNKNOWN", "UNKNOWN!", "SMART Disabled", "STANDBY", WARM)),
         ("QuantaStor", ("FAILED", PREDICTED), "OK", ("[N/A]", "STANDBY", COUNTER)),
-        ("StorCLI", ("Failed",), "Onln", ("Rbld",)),
+        ("StorCLI", ("Failed",), "UGood", ("Rbld", "Onln", "JBOD")),
         ("smartctl", ("FAILED", PREDICTED), "OK", ("UNKNOWN!", "STANDBY", "N/A", WARM)),
     )
     READERS = {
@@ -300,6 +300,39 @@ class HistoryPassTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = str(Path(temp.name) / "history.db")
+
+    def test_a_replaced_history_database_has_its_own_cutover(self) -> None:
+        store = HistoryStore(self.path)
+        store.health_truth_upgrade_cutover("2026-01-01T00:00:00+00:00")
+        replacement = Path(self.path).with_name("replacement.db")
+        HistoryStore(str(replacement))
+        replacement.replace(self.path)
+        later = "2026-01-02T00:00:00+00:00"
+        self.assertEqual(store.health_truth_upgrade_cutover(later), later)
+        self.assertEqual(HistoryStore(self.path).health_truth_upgrade_cutover("2026-01-03T00:00:00+00:00"), later)
+
+    def test_upgrade_settles_a_silent_disk_only_once_even_over_restart(self) -> None:
+        from dataclasses import replace
+        from history_service.domain import SlotStateRecord
+
+        settings = HistorySettings(sqlite_path=self.path)
+        old = SlotStateRecord(
+            system_id="linux", system_label="Linux", enclosure_key="enc", enclosure_id="enc",
+            enclosure_label="Shelf", slot=0, slot_label="00", present=True, state="healthy",
+            identify_active=False, device_name="sda", serial="SANITIZED-A", model="Disk",
+            gptid=None, pool_name=None, vdev_name=None, health="ONLINE",
+        )
+        silent = replace(old, state="unknown", health=None)
+        store = HistoryStore(self.path)
+        store.upsert_slot_state(old, "2026-01-01T00:00:00+00:00")
+        collector = HistoryCollector(settings, store)
+        collector._record_slot_changes([silent], "2026-01-01T00:01:00+00:00")
+        self.assertEqual(store.list_slot_events("linux", "enc", 0), [])
+        collector._record_slot_changes([old], "2026-01-01T00:02:00+00:00")
+        reopened = HistoryStore(self.path)
+        HistoryCollector(settings, reopened)._record_slot_changes([silent], "2026-01-01T00:03:00+00:00")
+        self.assertEqual([e["event_type"] for e in reopened.list_slot_events("linux", "enc", 0)],
+                         ["slot_state_changed", "slot_state_changed"])
 
     def counts(self, source: str, *passes: tuple[tuple[str, str], ...]) -> list[int]:
         """The count after each pass, where a pass is the (serial, words) of each bay."""

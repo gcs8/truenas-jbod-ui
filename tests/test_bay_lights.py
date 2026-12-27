@@ -264,7 +264,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         for platform in ("scale", "core"):
             with self.subTest(platform=platform):
                 bays = self.bays(platform, saved, ses=letters, api=" " + letters, letters=letters, bmc=False)
-                self.assertEqual([(s.serial, s.state.value) for s in bays[:6]], [(v, "healthy") for v in saved.values()])
+                # Synthetic bay-light fixtures omit health readings, so the base state is unknown.
+                self.assertEqual([(s.serial, s.state.value) for s in bays[:6]], [(v, "unknown") for v in saved.values()])
                 self.assertTrue(any("SER-A" in text and "SER-B" in text for text in self.warnings))
                 self.assertNotIn("assignment_warning", bays[0].raw_status)
 
@@ -330,7 +331,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(platform=platform, lit=lit):
                     slots = self.bays(platform, {0: "SER-B"}, lit=lit)[:2]
                     self.assertEqual([slot.identify_active for slot in slots], expected)
-                    self.assertEqual([slot.non_identify_state for slot in slots], ["healthy", "healthy"])
+                    # Synthetic bay-light fixtures omit health readings, so the base state is unknown.
+                    self.assertEqual([slot.non_identify_state for slot in slots], ["unknown", "unknown"])
 
 
 if __name__ == "__main__":
