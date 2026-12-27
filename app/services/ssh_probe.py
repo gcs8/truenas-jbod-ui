@@ -160,7 +160,7 @@ class _ChannelGate:
                 self._condition.wait(0.05)
                 cancellation.check()
             if self._stopped:
-                raise paramiko.SSHException("SSH channel cleanup was not confirmed; session stopped.")
+                raise RuntimeError("SSH channel cleanup was not confirmed; session stopped.")
             self.active += 1
 
     def stop(self) -> None:
@@ -2121,7 +2121,8 @@ class SSHProbe:
                     if gate is not None and gate.awaits_close and confirmed is not None and not _cancel.cancelled.is_set():
                         # A server that closes slowly must not cost reads: go on without
                         # waiting. A refused open still shrinks the gate and is retried.
-                        gate.awaits_close = confirmed.wait(CHANNEL_CLOSE_WAIT_SECONDS)
+                        if not confirmed.wait(CHANNEL_CLOSE_WAIT_SECONDS):
+                            gate.awaits_close = False
             finally:
                 for stream in streams:
                     try:
