@@ -431,7 +431,7 @@
     {
       "id": "admin.operations", "page": "admin", "safety": "read", "ci": true,
       "steps": [],
-      "covers": ["#refresh-state-button", "#admin-origin-link", "[data-admin-view-button=operations]", "[data-existing-system-id]", "#existing-system-select", "#existing-system-reset-button", "[data-runtime-behavior-key]", "#runtime-behavior-discard-button", "[data-admin-view-switch=builder]"]
+      "covers": ["#refresh-state-button", "#admin-origin-link", "[data-admin-view-button=operations]", "[data-existing-system-id]", "#existing-system-select", "#existing-system-reset-button", "[data-runtime-behavior-key]", "[data-remove-address]", "#runtime-behavior-discard-button", "[data-admin-view-switch=builder]"]
     },
     {
       "id": "admin.containers.kubernetes", "page": "admin", "safety": "read", "ci": true,
@@ -641,6 +641,7 @@
     {"key": "[data-fabric-breadcrumb]", "reason": "Trace breadcrumbs need a multi-hop trace the public demo fabric does not have."},
     {"key": "[data-runtime-action]", "reason": "Container controls need the admin runtime API, which the synthetic fixture does not answer (and their actions are forbidden)."},
     {"key": "[data-runtime-behavior-key]", "reason": "Runtime behaviour editor needs the admin runtime API, which the synthetic fixture does not answer."},
+    {"key": "[data-remove-address]", "reason": "Shown only while a saved Admin address is ignored; it changes what Save sends."},
     {"key": "[data-sas-fabric-expand-slots]", "reason": "Shown only for Connections nodes with more bays than the collapsed row holds; the public demo fabric has none."},
     {"key": "[data-storage-view-candidate-id]", "reason": "Storage-view candidates are an appliance-load read; the fixture answers an empty list."},
     {"key": "[data-tls-server-name]", "reason": "TLS server-name suggestions appear only after a TLS inspection (appliance-load, not run)."},

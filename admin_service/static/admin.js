@@ -1254,7 +1254,7 @@
     const dirty = inputs.some((input) => {
       const baseline = (state.runtimeBehaviorBaseline || fields).find((field) => field.key === input.dataset.runtimeBehaviorKey);
       return baseline && input.value !== String(baseline.value ?? "");
-    });
+    }) || Boolean(elements.runtimeBehaviorFields.querySelector?.("[data-remove-address]:checked"));
     if (state.runtimeBehaviorSaving || (dirty && !discardDraft)) return;
     state.runtimeBehaviorBaseline = fields;
     elements.runtimeBehaviorDetail.textContent = behavior.override_file
@@ -1268,6 +1268,8 @@
         const description = String(field.description || "").trim();
         const minimum = Number(field.minimum);
         const maximum = Number(field.maximum);
+        // An ignored address shows as blank, so removing it needs its own choice.
+        const removable = !disabled && state.configurationWarnings?.some((w) => w.code === "admin_address" && w.key === key);
         const minAttr = Number.isFinite(minimum) ? ` min="${minimum}"` : "";
         const maxAttr = Number.isFinite(maximum) ? ` max="${maximum}"` : "";
         return `
@@ -1277,9 +1279,7 @@
               <span class="runtime-behavior-owner">${escapeHtml(ownerLabel)}</span>
             </span>
             <input
-              type="number"
-              step="1"
-              inputmode="numeric"
+              ${field.type === "url" ? 'type="url"' : 'type="number" step="1" inputmode="numeric"'}
               data-runtime-behavior-key="${escapeHtml(key)}"
               value="${escapeHtml(field.value ?? "")}"
               ${minAttr}
@@ -1288,6 +1288,7 @@
             >
             <small class="runtime-behavior-help">${escapeHtml(description)}</small>
           </label>
+          ${removable ? `<label class="toggle"><input type="checkbox" data-remove-address="${escapeHtml(key)}"><span>Remove the saved ${escapeHtml(field.label || key)}</span></label>` : ""}
         `;
       })
       .join("");
@@ -1311,7 +1312,12 @@
     elements.runtimeBehaviorFields
       ?.querySelectorAll("input[data-runtime-behavior-key]:not(:disabled)")
       .forEach((input) => {
-        values[input.dataset.runtimeBehaviorKey || ""] = input.value;
+        const key = input.dataset.runtimeBehaviorKey || "";
+        const remove = elements.runtimeBehaviorFields.querySelector?.(`[data-remove-address="${key}"]:checked`);
+        // The form can outlive a save, so compare with what was saved last.
+        const saved = state.runtimeBehaviorBaseline?.find((field) => field.key === key)?.value ?? input.defaultValue;
+        if (key.startsWith("admin.") && input.value === saved && !remove) return;
+        values[key] = input.value;
       });
     delete values[""];
     return values;
@@ -1335,20 +1341,28 @@
         body: JSON.stringify({ values }),
       });
       const fields = payload.runtime_behavior?.fields;
-      // The backend returns all loaded timing keys, integer effective values,
-      // and boolean ownership flags. Env-owned values need not fit write limits.
-      const expectedKeys = new Set((state.runtimeBehavior?.fields || []).map((field) => field.key));
+      // Match each field to the type in the loaded form, including read-only fields.
+      const expectedKeys = new Map((state.runtimeBehavior?.fields || []).map((field) => [field.key, field.type]));
       if (!Array.isArray(fields) || !fields.length || fields.length !== expectedKeys.size
           || new Set(fields.map((field) => field?.key)).size !== expectedKeys.size
           || !fields.every((field) => field && typeof field.key === "string"
-            && expectedKeys.has(field.key) && Number.isInteger(field.value)
+            && expectedKeys.has(field.key) && (expectedKeys.get(field.key) === "url"
+              ? typeof field.value === "string" : Number.isInteger(field.value))
             && typeof field.writable === "boolean")) {
         throw new Error("Invalid timing save response.");
       }
       state.runtimeBehavior = payload.runtime_behavior;
+      if (state.configurationWarnings?.some((w) => w.code === "admin_address")) {
+        state.configurationWarnings = state.configurationWarnings.filter((w) => w.code !== "admin_address" || !(w.key in values));
+        renderConfigurationWarnings();
+      }
       state.runtime = payload.runtime || state.runtime;
       state.runtimeBehaviorBaseline = state.runtimeBehavior.fields;
       state.runtimeBehaviorSaving = false;
+      // A saved removal is no draft any more. Edits made during the save still are.
+      elements.runtimeBehaviorFields?.querySelectorAll?.("[data-remove-address]:checked").forEach((box) => {
+        if (box.dataset.removeAddress in values) box.checked = false;
+      });
       renderRuntimeBehaviorSettings();
       renderRuntimeCards();
       const detail = payload.detail || "Timing saved.";
@@ -1358,7 +1372,7 @@
       setBanner(detail, "success");
     } catch (error) {
       const message = [400, 422].includes(error.status)
-        ? `Timing rejected: ${error.message} Your changes are still in the form.`
+        ? `Settings rejected: ${error.message} Your changes are still in the form.`
         : "Timing save outcome is unknown. It may already have been saved. Your changes are still in the form; check the saved timing before saving again."
           + (error.requestId || "");
       if (elements.runtimeBehaviorResult) {

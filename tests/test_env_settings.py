@@ -185,6 +185,41 @@ class EnvSettingsTests(unittest.TestCase):
         self.assertEqual(settings.app.model_dump(), AppConfig().model_dump())
         self.assertEqual([field["key"] for field in fields if not field["writable"]], [])
 
+    def test_saved_admin_addresses_can_be_corrected_in_admin(self) -> None:
+        from app.config import get_settings, save_runtime_behavior_overrides, validate_settings_document
+
+        self.addCleanup(get_settings.cache_clear)
+        path = self.root / "config" / "config.yaml"
+        path.parent.mkdir()
+        saved = {"admin": {"service_url": "ftp://files.example.test", "public_url": "https://user@admin.example.test"}}
+        path.write_text(yaml.safe_dump(saved), encoding="utf-8")
+        with self.env():
+            with self.assertLogs("app.env_values", level="WARNING") as logs:
+                restored = validate_settings_document(saved, source="backup config.yaml")
+            self.assertNotIn("user@", str(logs.output))
+            self.assertFalse(restored.admin.service_url)
+            self.assertFalse(restored.admin.public_url)
+            settings = load_settings(create_directories=False)
+            self.assertEqual(len(settings.admin.address_warnings), 2)
+            self.assertNotIn("user@", str(settings.admin.address_warnings))
+            values = {"admin.service_url": "http://enclosure-admin:8002", "admin.public_url": "https://[2001:db8::1]/setup/"}
+            for bad in ("https:///setup", "http://host:bad", "https://@example.test", "file:///setup"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Admin browser address"):
+                    save_runtime_behavior_overrides(settings, {"admin.public_url": bad})
+            fields = save_runtime_behavior_overrides(settings, values)["fields"]
+            self.assertEqual({f["key"]: f["value"] for f in fields if f["key"] in values}, values)
+            self.assertEqual({f["source"] for f in fields if f["key"] in values}, {"runtime-overrides.yaml"})
+            loaded = load_settings(create_directories=False)
+            self.assertFalse(loaded.admin.address_warnings)
+            self.assertEqual(loaded.admin.public_url, values["admin.public_url"])
+        with self.env(ADMIN_SERVICE_URL="not-an-address"):
+            self.assertIn(".env", load_settings(create_directories=False).admin.address_warnings[0]["message"])
+        with self.env(ADMIN_SERVICE_URL="http://192.0.2.10:8002"):
+            settings = load_settings(create_directories=False)
+            self.assertEqual(settings.admin.service_url, "http://192.0.2.10:8002")
+            with self.assertRaises(ValueError):
+                save_runtime_behavior_overrides(settings, values)
+
     def test_system_setup_opens_admin_at_its_public_address(self) -> None:
         from app import route_support
 
@@ -245,6 +280,8 @@ class EnvSettingsTests(unittest.TestCase):
         for name in ("docker-compose.yml", "docker-compose.dev.yml"):
             services = yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))["services"]
             scheduler = services["enclosure-backup-scheduler"]["environment"]
+            # Admin must know that the main UI's own environment decides this address.
+            self.assertEqual(*(services[service]["environment"]["ADMIN_SERVICE_URL"] for service in ("enclosure-ui", "enclosure-admin")))
             for service in ("enclosure-backup", "enclosure-backup-scheduler"):
                 environment = services[service]["environment"]
                 self.assertEqual(environment["APP_CONFIG_PATH"], "${APP_CONFIG_PATH:-/app/config/config.yaml}")
