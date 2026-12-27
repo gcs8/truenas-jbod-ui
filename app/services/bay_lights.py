@@ -275,6 +275,7 @@ class BayLights:
         }
         self.drives = {slot: bmc_drive_of(disk) for slot, disk in self.placed.items()}
         self.shown: dict[int, DiskRecord | None] = {}
+        self.replaced: list[DiskRecord] = []
         self._api_empty = {slot for slot, bay in (api_bays or {}).items() if _api_row_says_empty(bay)}
         for slot, bay in (api_bays or {}).items():
             # The merged bay keeps the stronger SES name, or fills in the API's when SES has none.
@@ -341,6 +342,7 @@ class BayLights:
         drives = {id(drive): drive for drive in (
             *self.drives.values(), *(self._bmc_drive_of(disk) for disk in self.shown.values()),
         ) if drive is not None}
+        shown_in.update(map(id, self.replaced))
         positions = Counter(_position(drive) for drive in drives.values())
         for view, shown in unlit:
             drive, hint = self._bmc_drive_of(shown), self._serial_hints[view.slot]
