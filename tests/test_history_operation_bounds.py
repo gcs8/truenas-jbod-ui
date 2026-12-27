@@ -77,6 +77,14 @@ class HistoryOperationBoundsTests(unittest.TestCase):
             self._plan(scopes=[{"system_id": "synthetic", "slots": list(range(MAX_TARGETS + 1))}])
         self.assertEqual(raised.exception.limit_name, "target_count")
 
+    def test_history_counts_escaped_identifiers_across_shelves(self) -> None:
+        scopes = [{"system_id": "a", "enclosure_id": '"' * 1600, "slots": list(range(4096))}]
+        self.assertEqual(self._plan(scopes=scopes, metric_limit=1).target_count, 4096)
+        scopes.append({**scopes[0], "system_id": "b"})
+        with self.assertRaises(HistoryBudgetExceeded) as raised:
+            self._plan(scopes=scopes, metric_limit=1)
+        self.assertEqual(raised.exception.limit, MAX_RESPONSE_BYTES)
+
     def test_scope_count_and_duplicate_scope_identity_are_rejected(self) -> None:
         scopes = [
             {"system_id": f"synthetic-{index}", "enclosure_id": "front", "slots": [index]}

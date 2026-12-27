@@ -39,7 +39,7 @@ function functionSource(name) {
 test("backup import inspects, confirms observed mode, then imports with the single-use receipt", () => {
   const source = functionSource("runImportBackup");
   const inspect = source.indexOf("/api/admin/backup/inspect");
-  const confirm = source.indexOf("window.confirm");
+  const confirm = source.indexOf("confirmActionDialog(");
   const importRequest = source.indexOf("/api/admin/backup/import");
 
   assert.ok(inspect >= 0, "inspection request is required");
@@ -101,6 +101,7 @@ function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), co
   const api = loadAdminFunctions([
     ...transportNames, ...restoreNames, "runImportBackup", "readOptionalSecretValue",
     "restartFailureKeys", "describeMaintenanceOutcome", "maintenanceKeys", "describeServices", "serviceName",
+    "describeBackupContents", "importedBackupGroupKeys",
   ], {
     state, elements, navigator,
     setTimeout(callback, ms) { const id = ++timerId; timers.set(id, { callback, ms }); return id; },
@@ -108,7 +109,7 @@ function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), co
     readSelectedImportFile: () => file,
     encodeUtf8Base64: (text) => Buffer.from(text).toString("base64"),
     describeBackupRestoreConfirmation: () => "Restore synthetic backup?",
-    window: { confirm: () => { navigator.onLine = !offline; return confirm; } },
+    confirmActionDialog: async () => { navigator.onLine = !offline; return confirm; },
     fetch: async (url, options) => {
       if (fileError) throw new Error("Cannot read the selected file");
       calls.push({ url, options });
@@ -288,7 +289,8 @@ test("restore form explains mandatory inspection and observed encryption confirm
   assert.match(TEMPLATE, /LAN.*auto-stops/i);
 });
 
-function unpausedDialogFixture(clickAction) {
+function unpausedDialogFixture(choices) {
+  const queue = Array.isArray(choices) ? [...choices] : [choices];
   let focused = null;
   const makeButton = (id) => ({
     id, listeners: {},
@@ -304,15 +306,16 @@ function unpausedDialogFixture(clickAction) {
     removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); },
     showModal() {
       this.open = true;
+      const action = queue.shift() || "cancel";
       setImmediate(() => {
         assert.equal(focused, "cancel", "Cancel must have initial focus");
-        const target = clickAction === "confirm" ? confirmBtn : cancelBtn;
+        const target = action === "confirm" ? confirmBtn : cancelBtn;
         for (const fn of [...(target.listeners.click || [])]) fn();
       });
     },
     close() { this.open = false; },
   };
-  return { dialog, confirmBtn, cancelBtn, risk: { textContent: "" }, getFocused: () => focused };
+  return { dialog, title: { textContent: "" }, confirmBtn, cancelBtn, risk: { textContent: "" }, getFocused: () => focused };
 }
 
 for (const runtime of [
@@ -321,7 +324,7 @@ for (const runtime of [
 ]) {
   for (const choice of ["cancel", "confirm"]) {
     test(`upload restore without Docker control requires extra confirmation (${runtime.mode}, ${choice})`, async () => {
-      const dlg = unpausedDialogFixture(choice);
+      const dlg = unpausedDialogFixture(["confirm", choice]);
       const calls = [];
       const banners = [];
       const state = {
@@ -336,13 +339,15 @@ for (const runtime of [
         backupImportStopToggle: { checked: true },
         backupImportRestartToggle: { checked: true },
         backupUnpausedRestoreDialog: dlg.dialog,
+        backupUnpausedRestoreTitle: dlg.title,
         backupUnpausedRestoreRisk: dlg.risk,
         backupUnpausedRestoreConfirm: dlg.confirmBtn,
         backupUnpausedRestoreCancel: dlg.cancelBtn,
       };
       const api = loadAdminFunctions([
-        ...transportNames, ...restoreNames, "confirmUnpausedRestore", "runImportBackup", "readOptionalSecretValue",
+        ...transportNames, ...restoreNames, "confirmActionDialog", "confirmUnpausedRestore", "runImportBackup", "readOptionalSecretValue",
         "restartFailureKeys", "describeMaintenanceOutcome", "maintenanceKeys", "describeServices", "serviceName",
+        "describeBackupContents", "importedBackupGroupKeys",
       ], {
         state, elements, navigator: { onLine: true }, document: { activeElement: elements.backupImportButton },
         UNPAUSED_RESTORE_RISK: "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.",
@@ -389,4 +394,86 @@ test("admin.js treats any unavailable runtime as unpaused restore and never hide
   assert.doesNotMatch(SOURCE, /restoreUnavailable/);
   assert.doesNotMatch(TEMPLATE, /backup-import-controls|backup-import-unavailable/);
   assert.match(TEMPLATE, /id="backup-import-note"/);
+});
+
+test("export and import messages name actual server-reported backup contents (#2016)", async () => {
+  const api = loadAdminFunctions(["describeBackupContents", "importedBackupGroupKeys"]);
+  assert.equal(api.describeBackupContents(["config_file", "profile_file"]), "settings");
+  assert.equal(api.describeBackupContents(["config_file", "history_db"]), "settings and History");
+  assert.equal(
+    api.describeBackupContents(["config_file", "history_db", "ssh_keys", "tls_trust"]),
+    "settings, History, SSH keys and TLS certificates"
+  );
+  assert.equal(api.describeBackupContents(["mapping_file"]), "bay assignments");
+  assert.equal(api.describeBackupContents([]), "");
+
+  // Preserved absent groups and unrestored history are excluded even if manifest listed them.
+  assert.deepEqual(
+    api.importedBackupGroupKeys({
+      included_groups: ["config_file", "history_db", "ssh_keys"],
+      preserved_absent_groups: ["history_db", "ssh_keys"],
+      restored_history_database: false,
+    }),
+    ["config_file"]
+  );
+
+  // Upload import banner names actual contents and never overstates "Full backup".
+  const fixture = uploadFixture({
+    imported: () => jsonResponse(200, restoreResult({
+      included_groups: ["config_file", "profile_file"],
+      preserved_absent_groups: [],
+      restored_history_database: false,
+    })),
+  });
+  await fixture.api.runImportBackup();
+  assert.equal(fixture.banners.at(-1).message, "Backup imported from synthetic.tar.zst (settings).");
+  assert.doesNotMatch(fixture.banners.at(-1).message, /Full backup/i);
+  assert.equal(fixture.elements.backupImportResult.textContent, "Imported synthetic.tar.zst (settings).");
+});
+
+test("confirmActionDialog focuses Cancel, cancels on Escape, returns focus, and disabled danger buttons have >= 4.5:1 contrast (#2016)", async () => {
+  const trigger = { isConnected: true, focused: 0, focus() { this.focused += 1; } };
+  const dlg = unpausedDialogFixture("cancel");
+  const listeners = {};
+  dlg.dialog.addEventListener = (type, fn) => { (listeners[type] ||= []).push(fn); };
+  dlg.dialog.removeEventListener = (type, fn) => { listeners[type] = (listeners[type] || []).filter((f) => f !== fn); };
+  dlg.dialog.showModal = () => {
+    dlg.dialog.open = true;
+    setImmediate(() => {
+      assert.equal(dlg.getFocused(), "cancel");
+      for (const fn of [...(listeners.cancel || [])]) fn({ preventDefault() {} });
+    });
+  };
+  const api = loadAdminFunctions(["confirmActionDialog"], {
+    document: { activeElement: trigger },
+    elements: {
+      backupUnpausedRestoreDialog: dlg.dialog,
+      backupUnpausedRestoreTitle: dlg.title,
+      backupUnpausedRestoreRisk: dlg.risk,
+      backupUnpausedRestoreConfirm: dlg.confirmBtn,
+      backupUnpausedRestoreCancel: dlg.cancelBtn,
+    },
+  });
+  const ok = await api.confirmActionDialog("Stop History?", "History pauses.", "Stop History", trigger);
+  assert.equal(ok, false);
+  assert.equal(dlg.dialog.open, false);
+  assert.equal(trigger.focused, 1, "Escape returns focus to the button that opened the dialog");
+  assert.match(TEMPLATE, /id="backup-unpaused-restore-dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="backup-unpaused-restore-title"[^>]*aria-describedby="backup-unpaused-restore-risk"/);
+
+  // Disabled danger button styles in both Admin and Main UI have flat muted surfaces and >= 4.5:1 contrast.
+  const adminCss = fs.readFileSync(path.resolve(__dirname, "../../admin_service/static/admin.css"), "utf8");
+  const mainCss = fs.readFileSync(path.resolve(__dirname, "../../app/static/style.css"), "utf8");
+  assert.match(adminCss, /\.button\.danger:disabled\s*\{[^}]*opacity:\s*1/s);
+  assert.match(mainCss, /\.button\.danger:disabled\s*\{[^}]*opacity:\s*1/s);
+  const ratio = (c1, c2) => {
+    const lum = (hex) => {
+      const n = [0, 2, 4].map((i) => parseInt(hex.slice(1 + i, 3 + i), 16) / 255)
+        .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * n[0] + 0.7152 * n[1] + 0.0722 * n[2];
+    };
+    const [a, b] = [lum(c1), lum(c2)].sort((x, y) => y - x);
+    return (a + 0.05) / (b + 0.05);
+  };
+  assert.ok(ratio("#a2b8cf", "#18222e") >= 4.5, "Admin disabled danger button text contrast >= 4.5:1");
+  assert.ok(ratio("#95a3b3", "#1a212b") >= 4.5, "Main UI disabled danger button text contrast >= 4.5:1");
 });

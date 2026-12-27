@@ -55,7 +55,7 @@ function fixture(method, { realTransport = false, status = 200 } = {}) {
     source_profile_id: "base", rows: 1, columns: 2, slot_count: 2 });
   const bindings = { state, elements, URLSearchParams, AbortController, setTimeout, clearTimeout,
     DEFAULT_REQUEST_TIMEOUT_MS: 60000, SERVER_REQUEST_ID_PATTERN: /^[0-9a-f]{32}$/,
-    window: { confirm: () => true },
+    window: {}, confirmActionDialog: () => true,
     setBanner: (message, tone) => banners.push({ message, tone }),
     fetchJson: (url, options) => { const d = deferred(); requests.push({ ...d, url, options }); return d.promise; },
     fetch: async (url, options) => { const d = deferred(); requests.push({ ...d, url, options }); const body = await d.promise;
@@ -122,6 +122,7 @@ test("profile deletion fallback reconciles nonselected storage pins using the cu
   // Use the production catalog lookup, not the fixture's permissive capability lookup.
   vm.runInContext(functionSource("getProfileById"), p.context);
   const run = p.api.deleteCustomProfile();
+  await Promise.resolve(); await Promise.resolve();
   p.requests[0].resolve({ ...valid("deleteCustomProfile"), profiles: [p.state.profiles[1]] });
   for (let i = 0; i < 8; i++) await Promise.resolve();
   p.refreshes[0].resolve(false); await run;
@@ -139,6 +140,7 @@ function valid(method) {
   return { ok: true, system_id: "system-a", deleted_label: "System A", systems: [{ id: "system-b", label: "System B" }], default_system_id: "system-b", history_purge: { requested: false, ok: true, summary: null, detail: "Saved history left in place." } };
 }
 async function settle(probe, result) {
+  for (let i = 0; i < 4 && !probe.requests.length; i++) await Promise.resolve();
   probe.requests[0].resolve(result);
   // The real timeout/body reader crosses more microtasks than the stub. Drain
   // the same bounded sequence on baseline and candidate, including readbacks.
@@ -152,6 +154,7 @@ for (const method of methods) {
     for (const failed of [false, true]) {
       test(`${method}: ${mode} fences stale ${failed ? "error and finalizer" : "success and finalizer"}`, async () => {
         const p = fixture(method), run = p.api[method]();
+        for (let i = 0; i < 4 && !p.requests.length; i++) await Promise.resolve();
         p.change(mode); const before = p.snapshot(), renderCount = p.renders.length, bannerCount = p.banners.length;
         if (failed) p.requests[0].reject(new Error("Synthetic refusal")); else await settle(p, valid(method));
         await run;
@@ -220,6 +223,7 @@ for (const method of ["saveCustomProfile", "deleteCustomProfile"]) {
     for (const failed of [false, true]) {
       test(`${method}: ${mode} retires delayed readback ${failed ? "error" : "success"}`, async () => {
         const p = fixture(method), run = p.api[method]();
+        for (let i = 0; i < 4 && !p.requests.length; i++) await Promise.resolve();
         p.requests[0].resolve(valid(method)); for (let i = 0; i < 8; i++) await Promise.resolve();
         assert.equal(p.refreshes.length, 1); p.change(mode); const before = p.snapshot(), banners = p.banners.length;
         if (failed) p.refreshes[0].reject(new Error("Synthetic readback unavailable")); else p.refreshes[0].resolve();
@@ -370,7 +374,9 @@ for (const method of ["saveCustomProfile", "deleteCustomProfile"]) {
     p.context.currentStagedEsxiHostPrepPackages = () => []; p.context.renderRuntimeCards = () => {};
     p.context.loadOrphanedHistory = () => {};
     vm.runInContext(["refreshState", "startRefreshState", "runRefreshState"].map(name => functionSource(name)).join("\n"), p.context);
-    const run = p.api[method](); p.requests[0].resolve(valid(method));
+    const run = p.api[method]();
+    for (let i = 0; i < 4 && !p.requests.length; i++) await Promise.resolve();
+    p.requests[0].resolve(valid(method));
     for (let i = 0; i < 8; i++) await Promise.resolve();
     p.requests[1].reject(new Error("Synthetic state read failed")); await run;
     assert.equal(p.counts().builderLoads, 0); assert.equal(p.elements.setupProfile.value, "profile-a");
@@ -384,6 +390,7 @@ for (const method of methods) {
   for (const ownership of ["identical A-B-A target", "same-visit revision only"]) {
     test(`${method}: ${ownership} is not admitted by value equality`, async () => {
       const p = fixture(method), run = p.api[method]();
+      for (let i = 0; i < 4 && !p.requests.length; i++) await Promise.resolve();
       if (ownership === "identical A-B-A target") p.state.setupEditorGeneration += 2;
       else p.state.setupDraftRevision += 2;
       // Only secret input changes. The non-secret target and builder remain
@@ -421,6 +428,7 @@ for (const phase of ["DELETE", "readback"]) {
   for (const failed of [false, true]) {
     test(`profile delete setup input: ${phase} ${failed ? "refusal" : "success"} retires synchronously without stale finalizer`, async () => {
       const p = profileDeleteInputFixture(), run = p.api.deleteCustomProfile();
+      await Promise.resolve(); await Promise.resolve();
       assert.equal(p.requests.length, 1);
       assert.equal(p.elements.profileBuilderDeleteButton.disabled, true);
       if (phase === "readback") {
@@ -453,9 +461,11 @@ for (const phase of ["DELETE", "readback"]) {
 for (const failed of [false, true]) {
   test(`profile delete setup input: successor action keeps controls through retired ${failed ? "refusal" : "success"}`, async () => {
     const p = profileDeleteInputFixture(), first = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     p.editSetupLabel();
     assert.equal(p.elements.profileBuilderDeleteButton.disabled, false);
     const second = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     assert.equal(p.requests.length, 2, "eligible successor can dispatch");
     assert.equal(p.elements.profileBuilderDeleteButton.disabled, true);
     const before = p.snapshot(), banners = p.banners.length, renders = p.renders.length;
@@ -581,6 +591,7 @@ for (const presence of ["absent", "referenced same ID", "recreated same ID"]) {
     const p = profileDeleteCatalogFixture();
     const priorRead = p.context.refreshState({ quiet: true, catalogOnly: true });
     const run = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     p.requests[1].resolve({ ...valid("deleteCustomProfile"), profiles: remainingProfiles() });
     await drainDeleteMicrotasks();
     assert.equal(p.requests.length, 2, "real post-delete read queues behind the existing read");
@@ -612,6 +623,7 @@ for (const replacement of ["newer entries", "fresh equal snapshot", "multiple pu
     const p = profileDeleteCatalogFixture(), oldCatalog = p.state.profiles;
     const priorRead = p.context.refreshState({ quiet: true, catalogOnly: true });
     const run = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     let catalog = replacement === "fresh equal snapshot" ? oldCatalog.map(profile => ({ ...profile })) : [
       { id: "custom-b", label: "Newer B", is_custom: true, reference_count: 0 },
       { id: "custom-c", label: "Newer C", is_custom: true, reference_count: 0 },
@@ -641,6 +653,7 @@ test("profile delete catalog precedence: successful queued follow-up supersedes 
   const p = profileDeleteCatalogFixture();
   const priorRead = p.context.refreshState({ quiet: true, catalogOnly: true });
   const run = p.api.deleteCustomProfile();
+  await Promise.resolve(); await Promise.resolve();
   p.requests[1].resolve({ ...valid("deleteCustomProfile"), profiles: remainingProfiles() });
   await drainDeleteMicrotasks();
   p.requests[0].resolve({ profiles: remainingProfiles(), systems: p.state.systems });
@@ -660,6 +673,7 @@ for (const move of ["different profile", "same-profile revisit", "builder draft"
     const p = profileDeleteCatalogFixture();
     const priorRead = p.context.refreshState({ quiet: true, catalogOnly: true });
     const run = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     p.requests[1].resolve({ ...valid("deleteCustomProfile"), profiles: remainingProfiles() });
     await drainDeleteMicrotasks();
     const catalog = [...remainingProfiles(), { id: "custom-c", label: "Successor C", is_custom: true }];
@@ -690,6 +704,7 @@ for (const failure of ["rejected read", "invalid state"]) {
     const p = profileDeleteReadbackFixture(), catalog = remainingProfiles();
     p.elements.profileBuilderLabel.value = "Retained dirty builder label";
     const run = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     p.requests[0].resolve({ ...valid("deleteCustomProfile"), profiles: catalog });
     await drainDeleteMicrotasks();
     assert.equal(p.requests[1].url, "/api/admin/state");
@@ -716,6 +731,7 @@ for (const failure of ["rejected read", "invalid state"]) {
 
 test("profile delete eligibility: healthy readback takes precedence and resets the originating builder", async () => {
   const p = profileDeleteReadbackFixture(), run = p.api.deleteCustomProfile();
+  await Promise.resolve(); await Promise.resolve();
   p.requests[0].resolve({ ...valid("deleteCustomProfile"), profiles: remainingProfiles() });
   await drainDeleteMicrotasks();
   const catalog = [{ ...remainingProfiles()[0], label: "Newer readback B" }, { id: "custom-c", is_custom: true }];
@@ -733,6 +749,7 @@ for (const failure of ["refusal", "ok only", "wrong target", "includes deleted p
   test(`profile delete eligibility: ${failure} does not confirm or reconcile deletion`, async () => {
     const p = profileDeleteReadbackFixture(), catalog = p.state.profiles;
     const run = p.api.deleteCustomProfile();
+    await Promise.resolve(); await Promise.resolve();
     if (failure === "refusal") p.requests[0].reject(new Error("Synthetic delete refusal"));
     else {
       const body = { ...valid("deleteCustomProfile"), profiles: remainingProfiles() };
@@ -756,6 +773,7 @@ for (const phase of ["DELETE", "readback"]) {
   for (const move of ["different profile", "same-profile revisit", "builder draft", "setup draft"]) {
     test(`profile delete eligibility: ${phase} completion preserves successor ${move} controls and catalog`, async () => {
       const p = profileDeleteReadbackFixture(), run = p.api.deleteCustomProfile();
+      await Promise.resolve(); await Promise.resolve();
       if (phase === "readback") {
         p.requests[0].resolve({ ...valid("deleteCustomProfile"), profiles: remainingProfiles() });
         await drainDeleteMicrotasks();

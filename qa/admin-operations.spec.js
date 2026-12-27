@@ -357,6 +357,11 @@ test.describe("admin sidecar smoke", () => {
     const button = result.getByRole("button", { name: "Restart main UI now" });
     await expect(button).toBeVisible();
     await button.click();
+    const confirmDialog = page.locator("#backup-unpaused-restore-dialog");
+    await expect(confirmDialog).toBeVisible();
+    await expect(page.locator("#backup-unpaused-restore-cancel")).toBeFocused();
+    await expect(page.locator("#backup-unpaused-restore-risk")).toContainText("main UI and Storage Fabric");
+    await page.locator("#backup-unpaused-restore-confirm").click();
     await expect(page.locator("#admin-status-banner")).toContainText("Main UI is running and healthy.");
     expect(restartCalls).toEqual(["POST"]);
   });
@@ -494,6 +499,8 @@ test.describe("admin backups library", () => {
     await expect(dialog.locator("#backup-restore-passphrase")).toBeFocused();
     await dialog.getByRole("button", { name: "Check backup" }).click();
     await expect(dialog).toContainText("Restoring replaces all current settings, mappings and history with this backup. Continue?");
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    expect(await dialog.locator(".backup-dialog-actions button").allTextContents()).toEqual(["Restore", "Cancel"]);
     expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);
     await dialog.getByRole("button", { name: "Restore", exact: true }).click();
     await expect(dialog).toContainText("Restored.");
@@ -535,12 +542,93 @@ test.describe("admin backups library", () => {
   test("clean up previews the plan and applies exactly its token", async ({ page }) => {
     const seen = await fakeBackupApi(page);
     await openBackups(page);
-    await page.locator("#backup-library-cleanup-button").click();
+    const cleanupBtn = page.locator("#backup-library-cleanup-button");
+    await cleanupBtn.click();
     const dialog = page.getByRole("dialog", { name: "Clean up old backups" });
     await expect(dialog).toContainText("never verified, and older than 1 day (it is 2 days old)");
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    expect(await dialog.locator(".backup-dialog-actions button").allTextContents()).toEqual(["Delete 1", "Cancel"]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(cleanupBtn).toBeFocused();
+    expect(seen.some((call) => call.key === "POST /api/admin/backups/lifecycle/apply")).toBe(false);
+    await cleanupBtn.click();
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
     await dialog.getByRole("button", { name: "Delete 1" }).click();
     await expect(dialog).toContainText("Deleted 1 copy.");
     const applied = seen.find((call) => call.key === "POST /api/admin/backups/lifecycle/apply");
     expect(JSON.parse(applied.body)).toEqual({ plan_token: "synthetic-plan" });
+  });
+
+  test("risky container actions ask first with Cancel focused, backup messages name server contents, and disabled danger buttons stay readable", async ({ page }) => {
+    const runtime = {
+      available: true, detail: null,
+      containers: [
+        { key: "ui", name: "truenas-jbod-ui", label: "Main UI", description: "Main UI.", status: "running", status_text: "Up (healthy)", running: true, health: "healthy", lifecycle_state: "normal", lifecycle_label: "Normal", can_stop: true, can_start: false, can_restart: true },
+        { key: "history", name: "truenas-jbod-history", label: "History", description: "History.", status: "running", status_text: "Up (healthy)", running: true, health: "healthy", lifecycle_state: "normal", lifecycle_label: "Normal", can_stop: true, can_start: false, can_restart: true },
+      ],
+    };
+    const posts = [];
+    await page.route("**/api/admin/runtime/containers/**", async (route) => {
+      posts.push(new URL(route.request().url()).pathname);
+      await route.fulfill({ json: { ok: true, runtime } });
+    });
+    await page.route("**/api/admin/runtime", (route) => route.fulfill({ json: { ok: true, runtime } }));
+    await page.route("**/api/admin/backup/export*", (route) => route.fulfill({
+      status: 200,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="synthetic.tar.zst"',
+        "X-Backup-Packaging": "tar.zst",
+        "X-Backup-Included-Groups": "config_file,profile_file",
+      },
+      body: Buffer.from("synthetic"),
+    }));
+    await gotoAdmin(page);
+    await showRuntime(page, runtime);
+
+    // Stopping a container asks first, explains impact, focuses Cancel, and Escape cancels cleanly.
+    const stopHistory = page.locator('[data-runtime-action="stop"][data-container-key="history"]');
+    await stopHistory.click();
+    const dialog = page.locator("#backup-unpaused-restore-dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveAttribute("aria-labelledby", "backup-unpaused-restore-title");
+    await expect(dialog).toHaveAttribute("aria-describedby", "backup-unpaused-restore-risk");
+    await expect(page.locator("#backup-unpaused-restore-risk")).toContainText("Disk history recording and charts will pause");
+    await expect(page.locator("#backup-unpaused-restore-cancel")).toBeFocused();
+    expect(await dialog.locator(".backup-dialog-actions button").allTextContents()).toEqual(["Stop History", "Cancel"]);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(stopHistory).toBeFocused();
+    expect(posts).toEqual([]);
+
+    // Export message names server-reported contents (settings only), not "Full backup" or ticked boxes.
+    await page.locator("#backup-export-passphrase").fill("synthetic-test-passphrase");
+    await page.locator("#backup-export-button").click();
+    await expect(page.locator("#admin-status-banner")).toContainText("Backup exported as tar.zst (settings).");
+    await expect(page.locator("#admin-status-banner")).not.toContainText("Full backup");
+
+    // Disabled danger buttons look flat/muted and meet WCAG AA >= 4.5:1 text contrast.
+    const contrast = await page.evaluate(() => {
+      const btn = document.getElementById("backup-import-button");
+      const wasDisabled = btn.disabled;
+      btn.disabled = true;
+      const cs = getComputedStyle(btn);
+      const parseRgb = (s) => (s.match(/\d+/g) || [0, 0, 0]).slice(0, 3).map(Number);
+      const lum = ([r, g, b]) => {
+        const ch = (v) => { const n = v / 255; return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+      };
+      const fg = lum(parseRgb(cs.color));
+      const bg = lum(parseRgb(cs.backgroundColor));
+      const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+      const bgImage = cs.backgroundImage;
+      const opacity = Number(cs.opacity);
+      btn.disabled = wasDisabled;
+      return { ratio, bgImage, opacity };
+    });
+    expect(contrast.bgImage).toBe("none");
+    expect(contrast.opacity).toBe(1);
+    expect(contrast.ratio).toBeGreaterThanOrEqual(4.5);
   });
 });

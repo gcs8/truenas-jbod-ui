@@ -6,6 +6,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Callable
 
 from fastapi import HTTPException, Request
@@ -116,14 +117,13 @@ async def read_limited_request_body(request: Request, *, limit: int, detail: str
                 raise HTTPException(status_code=413, detail=detail)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="Invalid Content-Length header.") from exc
-    chunks: list[bytes] = []
-    total = 0
+    # Keep one buffer even if the transport delivers many small chunks.
+    body = BytesIO()
     async for chunk in request.stream():
-        total += len(chunk)
-        if total > limit:
+        if body.tell() + len(chunk) > limit:
             raise HTTPException(status_code=413, detail=detail)
-        chunks.append(chunk)
-    return b"".join(chunks)
+        body.write(chunk)
+    return body.getvalue()
 
 
 # History has no list of extra host names: without a public origin, only an IP

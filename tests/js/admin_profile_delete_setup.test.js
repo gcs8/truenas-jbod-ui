@@ -131,12 +131,24 @@ function fixture(selection = "custom-a", running = true) {
     runtime: { available: true, containers: [{ key: "ui", running }] } });
   const response = (status, body) => ({ ok: status >= 200 && status < 300, status,
     headers: { get: () => null }, json: async () => body });
+  const confirmDialog = { open: false, listeners: {}, addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); },
+    removeEventListener(t, fn) { this.listeners[t] = (this.listeners[t] || []).filter((f) => f !== fn); },
+    showModal() { this.open = true; for (const fn of [...(nodes.get("backup-unpaused-restore-confirm").listeners.click || [])]) fn(); },
+    close() { this.open = false; }, removeAttribute() { this.open = false; } };
+  const makeDlgBtn = () => ({ textContent: "", listeners: {}, focus() {},
+    addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); },
+    removeEventListener(t, fn) { this.listeners[t] = (this.listeners[t] || []).filter((f) => f !== fn); } });
+  nodes.set("backup-unpaused-restore-dialog", confirmDialog);
+  nodes.set("backup-unpaused-restore-title", { textContent: "" });
+  nodes.set("backup-unpaused-restore-risk", { textContent: "" });
+  nodes.set("backup-unpaused-restore-confirm", makeDlgBtn());
+  nodes.set("backup-unpaused-restore-cancel", makeDlgBtn());
   const context = vm.createContext({ URLSearchParams, AbortController, DOMException, console,
     document: { getElementById: id => nodes.get(id) || null,
       querySelector: selector => selector === ".setup-panel" ? panel : null,
       querySelectorAll: selector => selector.startsWith("button") ? [nodes.get("profile-builder-delete-button"), nodes.get("profile-builder-save-button")] : [] },
     window: { ADMIN_BOOTSTRAP: statePayload(originalProfiles()), location: { search: "" },
-      addEventListener() {}, confirm: () => true },
+      addEventListener() {} },
     setTimeout: callback => { const id = ++timerSequence; timers.set(id, callback); return id; },
     clearTimeout: id => timers.delete(id),
     requestAnimationFrame: callback => { const id = ++timerSequence; frames.set(id, callback); return id; },
@@ -181,13 +193,13 @@ function fixture(selection = "custom-a", running = true) {
       field.textContent, field.innerHTML, field.style]));
   return { api, state, elements, requests, nodes, panel, statePayload, rawSnapshot, controlsSnapshot,
     paint: () => api.flushStorageViewRender(),
-    clickDelete: () => elements.profileBuilderDeleteButton.dispatch("click") };
+    clickDelete: async () => { elements.profileBuilderDeleteButton.dispatch("click"); await Promise.resolve(); await Promise.resolve(); } };
 }
 
 async function drain() { for (let i = 0; i < 80; i++) await Promise.resolve(); }
 async function completeDelete(p, readback, catalog = remainingProfiles()) {
   const offset = p.requests.length;
-  p.clickDelete();
+  await p.clickDelete();
   assert.equal(p.requests[offset].options.method, "DELETE", "real registered delete callback dispatched");
   p.requests[offset].reply(deleteResult()); await drain();
   assert.equal(p.requests[offset + 1].url, "/api/admin/state", "real catalog-only readback dispatched");
@@ -295,7 +307,7 @@ for (const readback of ["success", "fallback"]) {
 
 test("profile delete storage: model-only invalidation retires queued catalog read notification ownership", async () => {
   const p = fixture("custom-b"); pinStorageProfile(p, "custom-a");
-  p.clickDelete(); p.requests[0].reply(deleteResult()); await drain();
+  await p.clickDelete(); p.requests[0].reply(deleteResult()); await drain();
   const queued = p.api.refreshState({ quiet: false, catalogOnly: true });
   p.requests[1].reject(new Error("Synthetic deletion readback failure")); await drain();
   assert.equal(p.requests[2].url, "/api/admin/state", "real queued read starts after the deletion readback");
@@ -368,7 +380,7 @@ for (const readback of ["success", "fallback"]) {
   });
   test(`profile delete setup: ${readback} empty catalog clears geometry and permits automatic submission`, async () => {
     const p = fixture(); pinStorageProfile(p, "custom-a");
-    p.clickDelete(); p.requests[0].reply({ ...deleteResult(), profiles: [] }); await drain();
+    await p.clickDelete(); p.requests[0].reply({ ...deleteResult(), profiles: [] }); await drain();
     if (readback === "success") p.requests[1].reply(p.statePayload([]));
     else p.requests[1].reject(new Error("Synthetic readback failure"));
     await drain(); p.paint();
@@ -386,7 +398,7 @@ for (const replacement of ["different entries", "equal snapshot", "same-ID recre
   test(`profile delete setup: newer ${replacement} admitted during DELETE survives fallback`, async () => {
     const p = fixture(); pinStorageProfile(p, "custom-a");
     const raw = p.rawSnapshot();
-    p.clickDelete();
+    await p.clickDelete();
     const read = p.api.refreshState({ quiet: true, catalogOnly: true });
     const catalog = replacement === "equal snapshot" ? originalProfiles()
       : replacement === "same-ID recreation" ? [profile("custom-a", 5, "Recreated A"), ...remainingProfiles()]
@@ -413,7 +425,7 @@ for (const [phase, completion] of ["DELETE", "readback"].flatMap(phase =>
   ["success", "fallback"].map(completion => [phase, completion]))) {
   for (const move of ["setup edit", "storage edit", "new builder", "same builder revisit", "successor delete"]) {
     test(`profile delete setup: retired ${phase} ${move} does not overwrite successor controls on ${completion}`, async () => {
-      const p = fixture(); pinStorageProfile(p, "custom-a"); p.clickDelete();
+      const p = fixture(); pinStorageProfile(p, "custom-a"); await p.clickDelete();
       if (phase === "readback") { p.requests[0].reply(deleteResult()); await drain(); }
       if (move === "setup edit") {
         p.elements.setupSystemLabel.value = "  Successor draft  "; p.elements.setupSystemLabel.dispatch("input");
@@ -425,7 +437,7 @@ for (const [phase, completion] of ["DELETE", "readback"].flatMap(phase =>
       } else if (move === "same builder revisit") p.elements.profileBuilderLoadButton.dispatch("click");
       else {
         p.elements.setupSystemLabel.dispatch("input");
-        p.clickDelete();
+        await p.clickDelete();
         assert.equal(p.elements.profileBuilderDeleteButton.disabled, true);
       }
       p.paint();
@@ -478,7 +490,7 @@ for (const move of ["setup input", "storage input", "builder revisit"]) {
       })));
       // Surviving/recreated controls must be true no-ops, including hidden pins.
       if (membership === "surviving") p.state.storageViews[1].profile_id = "custom-b";
-      p.clickDelete(); p.requests[0].reply(deleteResult()); await drain();
+      await p.clickDelete(); p.requests[0].reply(deleteResult()); await drain();
       assert.equal(p.requests[1].url, "/api/admin/state");
       if (move === "setup input") {
         p.elements.setupSystemLabel.value = "  Successor raw label  "; p.elements.setupSystemLabel.dispatch("input");
@@ -594,7 +606,7 @@ test("current catalog validity: ordinary full read corrects every submitted mode
 for (const invalid of ["refusal", "ok only", "wrong target", "deleted ID remains"]) {
   test(`profile delete setup: ${invalid} cannot reconcile setup controls`, async () => {
     const p = fixture(); pinStorageProfile(p, "custom-a");
-    const catalog = p.state.profiles, raw = p.rawSnapshot(); p.clickDelete();
+    const catalog = p.state.profiles, raw = p.rawSnapshot(); await p.clickDelete();
     const body = invalid === "ok only" ? { ok: true } : invalid === "wrong target" ? { ...deleteResult(), profile_id: "custom-b" }
       : invalid === "deleted ID remains" ? { ...deleteResult(), profiles: originalProfiles() } : { detail: "Synthetic refusal" };
     p.requests[0].reply(body, invalid === "refusal" ? 400 : 200); await drain(); p.paint();
@@ -608,7 +620,7 @@ for (const invalid of ["refusal", "ok only", "wrong target", "deleted ID remains
 }
 
 test("profile delete setup: invalid state read admits validated fallback and clears actual save payload", async () => {
-  const p = fixture(), raw = p.rawSnapshot(); p.clickDelete();
+  const p = fixture(), raw = p.rawSnapshot(); await p.clickDelete();
   p.requests[0].reply(deleteResult()); await drain();
   p.requests[1].reply({ profiles: [], systems: null }); await drain(); p.paint();
   assert.equal(p.elements.setupProfile.value, "");
@@ -625,7 +637,7 @@ test("profile delete setup: referenced/built-in/absent profiles stay ineligible 
     if (capability === "session stopped") p.state.sessionStopped = true;
     p.elements.profileBuilderLabel.dispatch("input");
     assert.equal(p.elements.profileBuilderDeleteButton.disabled, true, capability);
-    p.clickDelete(); await drain(); assert.equal(p.requests.length, 0);
+    await p.clickDelete(); await drain(); assert.equal(p.requests.length, 0);
     assert.equal(p.state.storageViews[0].profile_id, "custom-a");
   }
 });

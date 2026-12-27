@@ -1263,6 +1263,31 @@ def quantastor_node_discovery_seed_hosts(payload: QuantastorNodeDiscoveryRequest
     return hosts
 
 
+def quantastor_discovery_hosts_are_readable(payload: QuantastorNodeDiscoveryRequest) -> bool:
+    return all(
+        InventoryService._normalize_host_identity(host)
+        for host in (payload.ssh_host, *(node.host for node in payload.ha_nodes))
+        if normalize_text(host)
+    )
+
+
+def quantastor_discovery_uses_saved_ssh(payload: QuantastorNodeDiscoveryRequest, system: Any) -> bool:
+    """Whether every host that discovery will contact is one of the system's own, with the same SSH sign-in."""
+    ssh = system.ssh
+    saved_hosts = {
+        InventoryService._normalize_host_identity(host)
+        for host in (ssh.host, *ssh.extra_hosts, *(node.host for node in ssh.ha_nodes))
+    }
+    return (
+        ssh.enabled
+        and system.truenas.platform == "quantastor"
+        and payload.ssh_port == ssh.port
+        and normalize_text(payload.ssh_user) == normalize_text(ssh.user)
+        and payload.ssh_strict_host_key_checking == ssh.strict_host_key_checking
+        and saved_hosts.issuperset(quantastor_node_discovery_seed_hosts(payload))
+    )
+
+
 def quantastor_request_node_host_map(payload: QuantastorNodeDiscoveryRequest) -> dict[str, list[str]]:
     host_map: dict[str, list[str]] = {}
     api_host = InventoryService._normalize_host_identity(payload.truenas_host)

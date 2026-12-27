@@ -3048,33 +3048,6 @@ class InventoryService(
         self._touch_snapshot_key(cache_key)
         return snapshot, True
 
-    def _remember_led_snapshot(
-        self,
-        cache_key: str,
-        snapshot: InventorySnapshot,
-        *,
-        request_sequence: int | None = None,
-    ) -> None:
-        scope_keys = {cache_key}
-        if snapshot.selected_enclosure_id:
-            scope_keys.add(snapshot.selected_enclosure_id)
-        for scope_key in scope_keys:
-            if request_sequence is not None:
-                if (
-                    request_sequence < self._led_targets_retired_at_sequence
-                    and scope_key not in (self._canonical_enclosure_options or {})
-                ):
-                    continue
-                previous_sequence = self._led_slot_target_sequences.get(scope_key, -1)
-                if previous_sequence > request_sequence:
-                    continue
-                self._led_slot_target_sequences[scope_key] = request_sequence
-            for target_key in tuple(self._led_slot_targets):
-                if target_key[0] == scope_key:
-                    self._led_slot_targets.pop(target_key, None)
-            for slot_view in snapshot.slots:
-                self._led_slot_targets[(scope_key, slot_view.slot)] = slot_view.model_copy(deep=True)
-
     def _remove_snapshot_state_key(self, cache_key: str, *, cancel_task: bool = False) -> bool:
         # Callers that cancel a refresh are invalidations and fence in-flight
         # builds; the others are cleanup of a change already recorded (#1113).
@@ -3355,23 +3328,6 @@ class InventoryService(
             self._remove_snapshot_state_key(key, cancel_task=True)
         self._forget_led_targets(removed_keys, request_sequence=request_sequence)
         return True
-
-    def _forget_led_targets(self, enclosure_ids: set[str], *, request_sequence: int) -> None:
-        """Drop remembered locate targets on retired enclosures.
-
-        A retired shelf's old /dev/sesN can be reassigned to another shelf, so
-        a stale tab must not keep sending locate commands through it. Raising
-        the retirement watermark blocks an older in-flight build from
-        remembering those targets again, without keeping a record per id.
-        """
-        if not enclosure_ids:
-            return
-        for target_key, target in tuple(self._led_slot_targets.items()):
-            if target_key[0] in enclosure_ids or target.enclosure_id in enclosure_ids:
-                self._led_slot_targets.pop(target_key, None)
-        for enclosure_id in enclosure_ids:
-            self._led_slot_target_sequences.pop(enclosure_id, None)
-        self._led_targets_retired_at_sequence = max(self._led_targets_retired_at_sequence, request_sequence)
 
     def _invalidate_sas_fabric_cache(self) -> None:
         self._sas_fabric_cache_generation += 1
@@ -6289,12 +6245,25 @@ class InventoryService(
         invalidate_snapshot: bool = True,
     ) -> dict[str, Any]:
         slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
-        if slot_view is not None and self._led_target_needs_snapshot_reread(slot_view):
+        if (slot_view is None and selected_enclosure_id is None and self.peek_cached_snapshot(exact=True) is None) or (
+            slot_view is not None and self._led_target_needs_snapshot_reread(slot_view)
+        ):
             # A remembered target is used without a snapshot read only when the
             # press itself can confirm it reaches this bay. Otherwise read the
             # current snapshot first, as before #926.
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
+            shelf = selected_enclosure_id or self._canonical_default_enclosure_id
+            if shelf and snapshot.selected_enclosure_id not in (None, shelf):
+                raise self._led_pre_dispatch_error("This shelf couldn't be read just now. Refresh and try again.")
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
+            if (
+                slot_view and slot_view.led_backend == "supermicro_bmc" and action != LedAction.clear
+                and self._snapshot_has_trusted_topology(snapshot) and self._read_failure(snapshot)
+            ):
+                # The BMC names no bay for this drive, so only a new list can say where it is.
+                raise self._led_pre_dispatch_error(
+                    "The disk list couldn't be read just now, and an older one could light another bay. Refresh and try again."
+                )
         if not slot_view:
             raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
@@ -6372,11 +6341,13 @@ class InventoryService(
                 raise self._led_pre_dispatch_error(
                     "The Supermicro BMC can only turn the locate light on or off."
                 )
+            bmc_slot = slot_view.raw_status.get("bmc_slot_number")
             started = time.perf_counter()
             await self._run_bmc_drive_identify(
                 controller_id,
                 physical_index,
                 requested_active,
+                *([(bmc_slot, slot_view.raw_status.get("bmc_enclosure_id"))] if isinstance(bmc_slot, int) else []),
             )
             self._log_led_action(
                 slot_view, device="supermicro-bmc", element=physical_index,
@@ -6401,23 +6372,6 @@ class InventoryService(
             **confirmation,
             **({"warning": notice} if notice else {}),
         }
-
-    def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
-        request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-        remembered = self._led_slot_targets.get((request_scope, slot))
-        if remembered is not None:
-            return remembered
-        snapshot = (
-            self._cache.get(selected_enclosure_id)
-            if selected_enclosure_id is not None
-            else self.peek_cached_snapshot()
-        )
-        if snapshot is not None and (
-            selected_enclosure_id is None
-            or snapshot.selected_enclosure_id == selected_enclosure_id
-        ):
-            self._remember_led_snapshot(request_scope, snapshot)
-        return self._led_slot_targets.get((request_scope, slot))
 
     @staticmethod
     def _locate_action_state(action: LedAction) -> bool | None:
@@ -16851,34 +16805,6 @@ class InventoryService(
             admission.release()
 
     @staticmethod
-    def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
-        """Whether a remembered locate target must be refreshed before a press.
-
-        SES targets are checked inside the locate session against the shelf
-        their device reported, so they need a recorded shelf ID. The TrueNAS
-        API addresses the bay by enclosure ID and slot, and a UniFi NVR's bays
-        are fixed in its one chassis; neither can reach another drive. A
-        Supermicro BMC controller/physical index can be reassigned by a
-        controller rescan or replacement and cannot be checked in the press,
-        so it always rereads (#926).
-        """
-        backend = slot_view.led_backend
-        if backend == "supermicro_bmc":
-            return True
-        if backend == "unifi_fault":
-            return False
-        if backend == "api":
-            # Its SSH fallback runs the SES path, so that target must be checkable.
-            if not (slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None):
-                return False
-        elif backend not in {"ssh", "scale_sg_ses", "quantastor_sg_ses"}:
-            return False
-        targets = [target for target in (slot_view.ssh_ses_targets or []) if isinstance(target, dict)]
-        if not targets:
-            return True
-        return any(not normalize_text(target.get("enclosure_id")) for target in targets)
-
-    @staticmethod
     def _led_target_moved(slot_view: SlotView, *, not_dispatched: bool = False) -> LedTargetMovedError:
         exc = LedTargetMovedError(
             f"The enclosure device for bay {slot_view.slot_label} no longer reports the shelf it was "
@@ -16886,10 +16812,6 @@ class InventoryService(
         )
         exc.not_dispatched = not_dispatched
         return exc
-
-    def _forget_led_target(self, slot: int, selected_enclosure_id: str | None) -> None:
-        request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-        self._led_slot_targets.pop((request_scope, slot), None)
 
     def _led_ssh_semaphore_for_host(self, host: str | None) -> asyncio.Semaphore:
         key = self._ssh_host_key(host)
