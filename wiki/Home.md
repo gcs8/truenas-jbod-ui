@@ -25,7 +25,7 @@ For v0.24.10, see the
 and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.10.md).
 See [[Upgrading]] before changing an existing deployment.
 For upgrades from v0.24.8, read the
-[v0.24.9 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.9.md)
+[v0.24.10 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.10.md)
 and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.9.md).
 For upgrades from v0.24.7, read the
 [v0.24.8 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.8.md)
@@ -54,7 +54,7 @@ and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archiv
 For upgrades from v0.23.x, read the
 [v0.24.0 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md)
 and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.0.md).
-New installations use `v0.24.9`; follow [[Quick Start|Quick-Start]] so the
+New installations use `v0.24.10`; follow [[Quick Start|Quick-Start]] so the
 Compose file and image tag stay matched.
 
 ## What runs
