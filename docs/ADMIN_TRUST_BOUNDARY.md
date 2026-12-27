@@ -54,6 +54,11 @@ a setting. If you open the admin or main UI by a DNS name, list that name, for
 example `ADMIN_ALLOWED_HOSTS=jbod.example.test`, without a scheme or port.
 Changes from any other name return 403. Reads are not affected.
 
+Every Admin answer tells the browser not to show it inside another page
+(`Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`).
+Link to Admin from a dashboard instead of embedding it. The main UI can still be
+embedded.
+
 For the main UI on port `8080`, network mode allows reads and writes without a
 login. Persistent mapping and alias changes, mapping imports, enclosure or drive
 LED actions, and system locator changes are available to anyone who can reach

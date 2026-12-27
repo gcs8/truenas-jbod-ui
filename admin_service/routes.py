@@ -54,6 +54,8 @@ from admin_service.route_support import (
     logger,
     observe_backup_route,
     project_runtime_observation,
+    quantastor_discovery_hosts_are_readable,
+    quantastor_discovery_uses_saved_ssh,
     quantastor_node_discovery_seed_hosts,
     quantastor_request_node_host_map,
     reload_app_settings,
@@ -919,26 +921,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 or not ssh_sink_hosts
             ):
                 return True
-            return system.ssh.enabled and credential_authorities_are_approved(
-                ssh_credential_authorities(
-                    platform="quantastor",
-                    hosts=ssh_sink_hosts,
-                    port=payload.ssh_port,
-                    username=payload.ssh_user,
-                    strict_host_key_checking=payload.ssh_strict_host_key_checking,
-                ),
-                ssh_credential_authorities(
-                    platform=system.truenas.platform,
-                    hosts=[
-                        system.ssh.host,
-                        *system.ssh.extra_hosts,
-                        *(node.host for node in system.ssh.ha_nodes),
-                    ],
-                    port=system.ssh.port,
-                    username=system.ssh.user,
-                    strict_host_key_checking=system.ssh.strict_host_key_checking,
-                ),
-            )
+            return quantastor_discovery_uses_saved_ssh(payload, system)
 
         try:
             payload = payload.model_copy(
@@ -955,30 +938,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                         payload.system_id,
                         payload.ssh_password,
                         lambda system: system.ssh.password,
-                        lambda system: system.ssh.enabled
-                        and credential_authorities_are_approved(
-                            ssh_credential_authorities(
-                                platform="quantastor",
-                                hosts=[
-                                    payload.ssh_host,
-                                    *(node.host for node in payload.ha_nodes),
-                                ],
-                                port=payload.ssh_port,
-                                username=payload.ssh_user,
-                                strict_host_key_checking=payload.ssh_strict_host_key_checking,
-                            ),
-                            ssh_credential_authorities(
-                                platform=system.truenas.platform,
-                                hosts=[
-                                    system.ssh.host,
-                                    *system.ssh.extra_hosts,
-                                    *(node.host for node in system.ssh.ha_nodes),
-                                ],
-                                port=system.ssh.port,
-                                username=system.ssh.user,
-                                strict_host_key_checking=system.ssh.strict_host_key_checking,
-                            ),
-                        ),
+                        lambda system: quantastor_discovery_hosts_are_readable(payload)
+                        and quantastor_discovery_uses_saved_ssh(payload, system),
                     ),
                 }
             )
