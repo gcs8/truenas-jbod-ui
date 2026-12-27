@@ -26,7 +26,7 @@
   "admin_service/services/account_bootstrap.py": {
     "findings": {
       "private_posix_host_path": {
-        "sha256:21c44eae006ea516a4bb49b36fba6e5735d41beffbc98c12c84869fd9ac34cd1": 3
+        "sha256:d8cd409e75ab5d709e2f7bcec925af68024e084456d69c384b09720acbc198c1": 2
       }
     },
     "reason": "Reviewed source literal or validation pattern; exact detector counts are pinned."

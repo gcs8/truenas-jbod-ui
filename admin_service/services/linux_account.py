@@ -32,13 +32,64 @@ planned_groups() {
 }
 """
 
+# Never inspect or change the account's SSH files in the setup shell. Both
+# runners use /bin/sh even when the account has no interactive login shell.
+KEY_RUN = r"""
+as_service() (
+    export home_dir pubkey uid
+    if command -v runuser >/dev/null; then runuser -u "$svc_user" -- /bin/sh -c "$1" 9<&-
+    else su -s /bin/sh -c "$1" "$svc_user" 9<&-; fi
+)
+command -v runuser >/dev/null || command -v su >/dev/null || { echo TNJ_BOOTSTRAP_REFUSAL=key_runner >&2; exit 1; }
+home_dir=$(awk -F: -v user="$svc_user" '$1 == user { print $6; exit }' /etc/passwd)
+if [ -z "$home_dir" ]; then home_dir=$(getent passwd "$svc_user" | cut -d: -f6); fi
+"""
+
+KEY_CHECK = r"""
+set -eu
+refuse() { echo "TNJ_BOOTSTRAP_REFUSAL=$1" >&2; exit 1; }
+[ "$uid" -gt 0 ] && [ "$(id -u)" = "$uid" ] || refuse key_runner
+case $home_dir in /*) ;; *) refuse key_home ;; esac
+[ ! -L "$home_dir" ] || [ "$(stat -c %u "$home_dir")" = 0 ] || refuse key_home
+[ -d "$home_dir" ] && [ -x "$home_dir" ] || refuse key_home
+ssh_dir=$home_dir/.ssh
+authorized_keys_path=$ssh_dir/authorized_keys
+[ ! -L "$ssh_dir" ] || refuse key_directory
+if [ -e "$ssh_dir" ]; then
+    [ -d "$ssh_dir" ] && [ -O "$ssh_dir" ] && [ -x "$ssh_dir" ] || refuse key_directory
+    [ ! -L "$authorized_keys_path" ] || refuse key_file
+    if [ -e "$authorized_keys_path" ]; then
+        [ -f "$authorized_keys_path" ] && [ -O "$authorized_keys_path" ] &&
+            [ "$(stat -c %h "$authorized_keys_path")" = 1 ] || refuse key_file
+    fi
+else [ -w "$home_dir" ] || refuse key_home; fi
+"""
+
+KEY_PREPARE = r"""
+keys_new=0; key_added=0; dir_new=0
+undo_key() {
+    set +e
+    if [ "$keys_new" = 1 ] && [ ! -L "$authorized_keys_path" ] && [ -f "$authorized_keys_path" ] &&
+       contents=$(cat "$authorized_keys_path"); then
+        # The whole key, or the start of it if the disk was full.
+        case $pubkey in "$contents"*) rm -f "$authorized_keys_path" ;; esac
+    fi
+    if [ "$key_added" = 1 ] && [ -e "$authorized_keys_path" ]; then echo "TNJ_LEFT=key:$authorized_keys_path"; fi
+    if [ "$dir_new" = 1 ]; then rmdir "$ssh_dir" 2>/dev/null || echo "TNJ_LEFT=folder:$ssh_dir"; fi
+}
+trap undo_key EXIT
+trap 'exit 1' HUP INT TERM PIPE
+umask 077
+if [ ! -d "$ssh_dir" ]; then mkdir "$ssh_dir"; dir_new=1; fi
+chmod 700 "$ssh_dir"
+if [ ! -e "$authorized_keys_path" ]; then (set -C; : > "$authorized_keys_path"); keys_new=1; fi
+[ -r "$authorized_keys_path" ] && [ -w "$authorized_keys_path" ] || chmod 600 "$authorized_keys_path"
+"""
+
 # Every step notes what it is about to make, so that undo_setup can tell this
 # run's work from what was there before. Undo in reverse order.
 UNDO = r"""
 made_dirs=
-key_step=0
-keys_new=0
-key_added=0
 account_made=0
 home_new=0
 home_listing=
@@ -56,14 +107,6 @@ list_home() {
 }
 home_unchanged() {
     [ -d "$home_dir" ] && [ ! -L "$home_dir" ] && [ -n "$home_listing" ] && [ "$(list_home)" = "$home_listing" ]
-}
-undo_key() {
-    [ "$key_step" = 1 ] || return 0
-    if [ "$keys_new" = 1 ] && [ -f "$authorized_keys_path" ] && [ ! -L "$authorized_keys_path" ]; then
-        # The whole key, or the start of it if the disk was full.
-        case $pubkey in "$(cat "$authorized_keys_path")"*) rm -f "$authorized_keys_path" ;; esac
-    fi
-    if [ "$key_added" = 1 ] && [ -e "$authorized_keys_path" ]; then echo "TNJ_LEFT=key:$authorized_keys_path"; fi
 }
 undo_account() {
     [ "$account_made" != 0 ] || return 0
@@ -88,7 +131,6 @@ undo_account() {
 undo_setup() {
     trap '' HUP INT TERM PIPE
     set +e
-    undo_key
     printf '%s\n' "$made_dirs" | while IFS= read -r dir; do
         [ -n "$dir" ] && ! rmdir "$dir" 2>/dev/null && [ -d "$dir" ] || continue
         # A backup that has to stay names its own folder.

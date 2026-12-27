@@ -43,12 +43,18 @@ def member_of(user):
     row = account(user)
     return [g for g in rows(group) if g[2] == row[3] or user in g[3].split(",")]
 if name == "uname": print("Linux")
-elif name == "chown":
-    if "chown" in faults: sys.exit(1)
-    if "term" in faults: os.kill(os.getppid(), signal.SIGTERM)
+elif name == "runuser":
+    assert args[:5] == ["-u", "jbodmap", "--", "/bin/sh", "-c"]
+    os.environ["AS_USER"] = args[1]
+    os.execv(args[3], args[3:])
+elif name == "chmod":
+    if args[0] == "600":
+        if "chmod" in faults: sys.exit(1)
+        if "term" in faults: os.kill(os.getppid(), signal.SIGTERM)
+    os.chmod(args[1], int(args[0], 8))
 elif name == "getent": print(group.read_text(), end="")
 elif name == "id":
-    user = args[-1]
+    user = args[-1] if len(args) > 1 else os.environ.get("AS_USER", "root")
     if not account(user): sys.exit(1)
     groups = member_of(user)
     print({"-u": account(user)[2], "-Gn": " ".join(g[0] for g in groups), "-gn": groups[0][0],
@@ -99,7 +105,7 @@ class PretendHost(BootstrapRemoteExecFixture):
             (root / folder).mkdir(parents=True)
         (root / "host.py").write_text(f"#!{sys.executable} -IS\n" + HOST)
         (root / "host.py").chmod(0o755)
-        for name in ("uname", "chown", "getent", "id", "visudo", "sudo", *(("useradd", "userdel") if useradd else ()),
+        for name in ("uname", "runuser", "chmod", "getent", "id", "visudo", "sudo", *(("useradd", "userdel") if useradd else ()),
                      *(("qs",) if platform == "quantastor" else ())):
             (root / "bin" / name).symlink_to(root / "host.py")
         (root / "etc/passwd").write_text("root:x:0:0::/root:/bin/sh\n")
@@ -192,6 +198,28 @@ class CheckMatchesSetupTests(PretendHost):
                         self.service.bootstrap_service_account(self.request())
                     self.assertEqual(refused.exception.report["code"], code)
                     self.assertEqual(self.tree(), before)
+
+    def test_key_paths_stay_in_the_service_home(self):
+        for platform, path in zip(PLATFORMS, (".ssh", ".ssh/authorized_keys")):
+            with self.subTest(path=path):
+                self.build(platform, account=True)
+                target = self.root / "elsewhere"
+                link = self.home / path
+                if path == ".ssh":
+                    target.mkdir(mode=0o755)
+                else:
+                    link.parent.mkdir(mode=0o755)
+                    target.write_bytes(b"keep this line")
+                link.symlink_to(target)
+                before = self.tree()
+                check = self.service.preflight(self.request())
+                self.assertEqual(self.tree(), before)
+                script = self.service._build_remote_script(self.request(), SYNTHETIC_PUBLIC_KEY)
+                result = self.run_script("/bin/sh -s", stdin_data=script + "\n")
+                self.assertEqual(self.tree(), before)
+                self.assertFalse(result.ok)
+                self.assertFalse(check["ok"])
+                self.assertIn(path, check["detail"])
 
     def test_good_hosts_still_pass_both(self):
         limited = "%users web1=(ALL) ALL\n%operators ALL=(ALL) ALL\n%sudo ALL=(ALL) ALL\n"
@@ -289,8 +317,8 @@ class StoppedSetupTests(PretendHost):
             "last sudo check fails": {"faults": "visudo"},
             "last sudo check fails, account was there": {"faults": "visudo", "account": True, "keys": "ssh-ed25519 OTHER me\n"},
             "last sudo check fails, no sudoers.d": {"faults": "visudo", "account": True, "include": False},
-            "key step fails": {"faults": "chown"},
-            "key step fails, account was there": {"faults": "chown", "account": True},
+            "key step fails": {"faults": "chmod"},
+            "key step fails, account was there": {"faults": "chmod", "account": True},
             "stopped by a signal": {"faults": "term"},
         }
         for index, (label, host) in enumerate(hosts.items()):
@@ -330,7 +358,7 @@ class StoppedSetupTests(PretendHost):
 
     def test_never_rewrites_a_key_file_that_was_there(self):
         other = "ssh-ed25519 OTHER me\n"
-        self.build(account=True, keys=other, faults="chown")
+        self.build(account=True, keys=other, faults="chmod")
         message, _, _ = self.stopped()
         self.assertIn("This app's SSH key. Delete its line in /home/jbodmap/.ssh/authorized_keys", message)
         self.assertEqual((self.home / ".ssh/authorized_keys").read_text(), other + SYNTHETIC_PUBLIC_KEY + "\n")
