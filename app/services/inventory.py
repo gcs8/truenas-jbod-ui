@@ -102,7 +102,7 @@ from app.services.bmc_bays import (
     mark_unread_view_bays, profile_bmc_slot_numbers, raid_list_gap, record_ambiguous_bmc_bay,
     undrawn_disks_text,
 )
-from app.services import bay_assignments
+from app.services import bay_assignments, core_nvme
 from app.services.bay_lights import (
     LED_READING_SOURCES,
     BayLights,
@@ -5297,7 +5297,7 @@ class InventoryService(
                 if live_bay[1] not in {None, snapshot.selected_enclosure_id}:
                     snapshot = await self.cached_export_snapshot(live_bay[1])
                 mapped = next((bay for bay in snapshot.slots if bay.slot == live_bay[0]), None)
-                if mapped is None or self._smart_disk_identity(mapped) != self._smart_disk_identity(candidate):
+                if mapped is None or self._smart_cache_key(mapped)[5] != self._smart_cache_key(candidate)[5]:
                     continue
                 candidate = mapped
             slots[slot.slot_index] = candidate
@@ -6151,6 +6151,11 @@ class InventoryService(
         # is identity-unknown, so nothing cached may be restored onto it.
         if self._slot_identity_state(slot_view) == "unknown":
             return False
+        if self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(normalize_device_name(slot_view.device_name) or ""):
+            # A saved serial cannot supply its own proof for a new controller read.
+            serial = normalize_text(slot_view.serial)
+            if not serial or serial != normalize_text(entry.slot_fields.get("serial")):
+                return False
         shared_identity = False
         for field_name in SLOT_IDENTITY_FIELDS:
             current = normalize_text(getattr(slot_view, field_name))
@@ -7138,13 +7143,20 @@ class InventoryService(
         # builder's ``smart_device_names``, never restored from saved details.
         # A display name (saved, multipath or manual mapping) is not a target.
         own_node_paths_only = self.system.truenas.platform == "quantastor"
+        candidates = self._smart_candidate_devices(slot_view, own_node_paths_only=own_node_paths_only)
+        identity = self._smart_disk_identity(slot_view)
+        if self.system.truenas.platform == "core" and (disk := next(filter(core_nvme.NVD.fullmatch, candidates), None)):
+            current = normalize_device_name(slot_view.device_name)
+            candidates = [current if current and core_nvme.NVD.fullmatch(current) else disk]
+            if identity[0] == "serial":
+                identity = ("serial", slot_view.serial.strip())
         return (
             self.system.id,
             self.system.truenas.platform,
             normalize_text(slot_view.enclosure_id) or UNSCOPED_KEY,
             slot_view.slot,
-            tuple(self._smart_candidate_devices(slot_view, own_node_paths_only=own_node_paths_only)),
-            self._smart_disk_identity(slot_view),
+            tuple(candidates),
+            identity,
         )
 
     def _smart_cache_generation_token(
@@ -7289,6 +7301,10 @@ class InventoryService(
         if self.system.truenas.platform == "esxi" and slot_view.raw_status.get("storcli_missing"):
             return SmartSummaryView(available=False, message="SMART unavailable: StorCLI is not installed on ESXi.")
         candidates = list(cache_key[4])
+        if (self.system.truenas.platform == "core" and candidates and core_nvme.NVD.fullmatch(candidates[0])
+                and is_placeholder_lun(slot_view.serial or "")):
+            return SmartSummaryView(available=False, temperature_c=slot_view.temperature_c,
+                                    message="NVMe SMART withheld: the inventory serial number is missing.")
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
         cached = self._smart_cache.get(cache_key)
@@ -7439,7 +7455,7 @@ class InventoryService(
         generation_token: SmartCacheGenerationToken,
         allow_stale_cache: bool,
         detail_batch: SmartDetailBatch | None = None,
-        core_payloads: tuple[str, Any] | None = None,
+        core_payloads: tuple[str | TrueNASAPIError, Any] | None = None,
     ) -> SmartSummaryView:
         # Single-slot/background loaders also keep disk operations off the loop.
         batch = detail_batch or SmartDetailBatch(self.slot_detail_store)
@@ -7591,6 +7607,7 @@ class InventoryService(
 
         last_error: str | None = None
         reason: SmartFailureReason = "unavailable"
+        nvd = self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(candidates[0])
         api_summary: SmartSummaryView | None = None
         api_candidate: str | None = None
         for candidate in candidates:
@@ -7598,6 +7615,8 @@ class InventoryService(
                 with perf_stage("smart.api.fetch_json", candidate=candidate):
                     if core_payloads is not None and candidate == candidates[0]:
                         payload = core_payloads[0]
+                        if isinstance(payload, TrueNASAPIError):
+                            raise payload
                     else:
                         payload = await self._fetch_disk_smartctl_bounded(candidate, ["-a", "-j"])
             except TrueNASAPIError as exc:
@@ -7607,10 +7626,15 @@ class InventoryService(
                 reason = smart_failure_reason(exc)
                 continue
 
-            api_summary = self._merge_smart_summary(
-                slot_view,
-                self._parse_smart_payload_for_slot(slot_view, payload),
-            )
+            if nvd:
+                api_summary = core_nvme.parse(payload, slot_view.serial)
+                if not api_summary.available:
+                    return self._rejected_nvme_read(slot_view, api_summary, cache_key, generation_token)
+                api_summary = self._merge_smart_summary(slot_view, api_summary)
+            else:
+                api_summary = self._merge_smart_summary(
+                    slot_view, self._parse_smart_payload_for_slot(slot_view, payload),
+                )
             api_candidate = candidate
             break
 
@@ -7666,11 +7690,16 @@ class InventoryService(
             return api_summary
 
         if self.system.ssh.enabled:
-            ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
-                candidates,
-                device_type=smartctl_device_type,
-                slot_view=slot_view,
-            )
+            if nvd:
+                ssh_summary, ssh_error = await core_nvme.over_ssh(
+                    candidates[0], slot_view.serial, self._run_ssh_planned_commands, self._smartctl_ssh_failure,
+                )
+                if ssh_summary is not None and not ssh_summary.available:
+                    return self._rejected_nvme_read(slot_view, ssh_summary, cache_key, generation_token)
+            else:
+                ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
+                    candidates, device_type=smartctl_device_type, slot_view=slot_view,
+                )
             if ssh_summary is not None:
                 ssh_summary = self._merge_smart_summary(slot_view, ssh_summary)
                 if self._admit_smart_summary_to_saved_row(
@@ -7687,6 +7716,8 @@ class InventoryService(
             last_error = _smart_ssh_failure_public_message(ssh_error) if ssh_error else None
             if ssh_error:
                 _log_smart_ssh_failure(ssh_error)
+        elif nvd:
+            last_error = "CORE could not read NVMe SMART through the API. Enable SSH in Admin for a controller read."
 
         fallback = self._fallback_smart_summary(
             slot_view,
@@ -7695,6 +7726,14 @@ class InventoryService(
         cached_fallback = await merge_fallback(fallback, reason)
         self._observe_smart_summary_request("fallback")
         return cached_fallback or fallback
+
+    def _rejected_nvme_read(
+        self, slot: SlotView, summary: SmartSummaryView, key: SmartCacheKey, generation: SmartCacheGenerationToken,
+    ) -> SmartSummaryView:
+        if self._smart_request_is_current(key, generation):
+            self._remove_smart_cache_keys([key])
+        summary.temperature_c = slot.temperature_c
+        return summary
 
     def _smart_call_timeout_seconds(self) -> float:
         # One budget for every SMART middleware call. `smartctl_batch` already
@@ -7764,6 +7803,10 @@ class InventoryService(
                             text_selected = []
                             for item, payload in zip(selected, json_payloads):
                                 slot, candidates, future = item
+                                if core_nvme.NVD.fullmatch(candidates[0]) and isinstance(payload, (str, TrueNASAPIError)):
+                                    # Controller JSON is complete; never request namespace-ambiguous text.
+                                    payloads[future] = (payload, None)
+                                    continue
                                 if isinstance(payload, BaseException):
                                     self._smart_failed_bays.add(self._smart_cache_key(slot)[:4])
                                     # One disk's failure is one slot's fallback.
@@ -15439,7 +15482,10 @@ class InventoryService(
                     device_name = parsed_multipath.device_name
                     multipath_source = "gmultipath list"
                     grouped_multipath = (geom_key, parsed_multipath, False)
-            serial = normalize_text(disk.get("serial") or disk.get("serial_lunid") or disk.get("lunid"))
+            if self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(device_name or ""):
+                serial = normalize_text(disk.get("serial")) if isinstance(disk.get("serial"), str) else None
+            else:
+                serial = normalize_text(disk.get("serial") or disk.get("serial_lunid") or disk.get("lunid"))
             model = normalize_text(disk.get("model"))
             size_bytes = disk.get("size") if isinstance(disk.get("size"), int) else None
             logical_block_size = self._extract_logical_block_size(disk, size_bytes)
@@ -16085,7 +16131,9 @@ class InventoryService(
 
         identity_mapping = None if stale_manual_mapping else mapping
         serial = disk.serial if disk else normalize_text(raw_slot_status.get("serial_hint"))
-        if not serial and identity_mapping:
+        if not serial and identity_mapping and not (
+            self.system.truenas.platform == "core" and core_nvme.NVD.fullmatch(device_name or "")
+        ):
             serial = identity_mapping.serial
         size_bytes = _read_capacity_bytes(disk.size_bytes if disk else None)
         if size_bytes is None:

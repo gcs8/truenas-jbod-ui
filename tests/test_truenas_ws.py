@@ -610,6 +610,18 @@ class SmartctlBatchTests(unittest.IsolatedAsyncioTestCase):
                 self.client.smartctl_batch(disks, args, max_concurrency=budget), test_timeout,
             )
 
+    async def test_core_nvd_asks_for_a_current_controller_in_both_paths(self):
+        for platform in ("core", "scale"):
+            self.client.config.platform = platform
+            peer = SyntheticDDPPeer()
+            with patch("app.services.truenas_ws.connect", peer.connect):
+                await self.client.fetch_disk_smartctl("nvd7")
+                await self.client.smartctl_batch(["da3", "nvd7"], max_concurrency=1)
+            nvd = ["nvd7", ["-a", "-j"]]
+            if platform == "core":
+                nvd.append({"cache": False})
+            self.assertEqual(peer.requests, [nvd, ["da3", ["-a", "-j"]], nvd])
+
     async def test_single_call_answers_ddp_ping_control(self):
         peer = PingGatedDDPPeer()
         with patch("app.services.truenas_ws.connect", peer.connect):

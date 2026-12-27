@@ -140,6 +140,19 @@ Do not replace its anchored SMART arguments with wildcards. The SMART regular
 expressions require sudo 1.9.10 or newer. On older hosts, enumerate exact
 per-device commands.
 
+### NVMe SMART
+
+CORE looks up the controller for each `nvd` disk when the app asks for SMART.
+If the API returns the reading, no SSH permission is needed. If that call
+fails, the app can use SSH to run `nvmecontrol nsid nvdN` and then `smartctl`
+on the controller it names. The disk and controller numbers can differ.
+Namespaces on one controller share its health and percentage used. The app
+shows neither if either serial number is missing or the two differ.
+
+For an older SSH account, **Check setup** in Admin reports whether the
+`/sbin/nvmecontrol ^nsid nvd[0-9]+$` rule is installed. To add it, run
+**Set up the user** again with sudo rules enabled. No write access is needed.
+
 ## 3. Configure the enriched system
 
 ```yaml
