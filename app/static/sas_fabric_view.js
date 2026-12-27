@@ -4573,7 +4573,7 @@
     window.SasFabricTopology.attach(elements.mapPanel, elements.topologySearch, elements.topologySearchStatus, { clearSelection: clearFabricSelection, requestRender: render });
   }
 
-  function render(healthOnly) { // true: repaint only, never read SMART
+  function render() {
     const focusMemory = rememberFocus();
     const scrollMemory = [rememberScroll(elements.mapPanel), rememberScroll(elements.inspectorBody)];
     const regionScrollMemory = [
@@ -4591,7 +4591,7 @@
     renderFabricReadUiAuth();
     if (state.mode === "topology" && state.fabric && state.fabric.available !== false) attachTopology();
     renderMap(pageScroll);
-    if (healthOnly !== true) ensureSelectedSmartSummary();
+    if (arguments[0] !== true) ensureSelectedSmartSummary(); // render(true) only repaints, it never reads SMART
     syncLocation();
     scrollMemory.forEach(restoreScroll);
     regionScrollMemory.forEach(restoreRegionScroll);

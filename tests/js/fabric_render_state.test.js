@@ -240,7 +240,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     document,
   });
   const source = FABRIC_SOURCE
-    .replace("function render(healthOnly) {", "function render(healthOnly) { __counters.renders += 1;")
+    .replace("function render() {", "function render() { __counters.renders += 1;")
     .replace(/\}\)\(\);\s*$/, `
     window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
