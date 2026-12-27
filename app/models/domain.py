@@ -1300,6 +1300,7 @@ class SystemSetupRequest(BaseModel):
     bmc_username: str | None = None
     bmc_password: str | None = None
     bmc_verify_ssl: bool = False
+    first_bmc_bay_number: int | None = Field(default=None, strict=True, ge=0, le=65535)
     bmc_timeout_seconds: int = 15
     default_profile_id: str | None = None
     storage_views: list[StorageViewRequest] | None = None

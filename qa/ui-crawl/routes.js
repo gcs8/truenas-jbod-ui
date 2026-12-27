@@ -65,6 +65,7 @@ const READING_NON_GET = new Set([
   "ui POST /api/export/enclosure-snapshot/estimate",
   "history POST /api/history/scopes/bundle",
   "admin POST /api/admin/system-setup/sudoers-preview",
+  "admin POST /api/admin/system-setup/bmc-bays",
   "admin POST /api/admin/system-setup/quantastor-nodes",
   "admin POST /api/admin/tls/inspect",
 ]);

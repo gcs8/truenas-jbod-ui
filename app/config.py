@@ -676,6 +676,8 @@ class SystemConfig(BaseModel):
     label: str | None = None
     truenas: TrueNASConfig = Field(default_factory=TrueNASConfig)
     ssh: SSHConfig = Field(default_factory=SSHConfig)
+    # Absent preserves the original, population-dependent IPMI drawing (#1959).
+    first_bmc_bay_number: int | None = Field(default=None, strict=True, ge=0, le=65535)
     bmc: BMCConfig = Field(default_factory=BMCConfig)
     default_profile_id: str | None = None
     enclosure_profiles: dict[str, str] = Field(default_factory=dict)

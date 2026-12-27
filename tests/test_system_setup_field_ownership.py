@@ -105,6 +105,7 @@ FORM_KEEPS_WHEN_OMITTED: dict[str, Callable[[Path], Any]] = {
 # is first created, or edited in config.yaml or elsewhere. A re-save must keep
 # each of them.
 NOT_FORM_OWNED: dict[str, Callable[[Path], Any]] = {
+    "first_bmc_bay_number": lambda root: 0,
     "enclosure_profiles": lambda root: {"synthetic-enclosure": "synthetic-profile"},
     "truenas.api_dialect": lambda root: "jsonrpc",
     "truenas.api_version": lambda root: "v25.10.0",
@@ -239,6 +240,47 @@ def _limited_system(limit: int = 1) -> SystemConfig:
         label="Before",
         truenas=TrueNASConfig(host="https://nas.example.test", api_key="synthetic-api-key", max_concurrent_calls=limit),
     )
+
+
+class BmcNumberingTests(_ConfigMixin, unittest.TestCase):
+    def test_suggestion_requires_distinct_numbers_and_never_saves(self) -> None:
+        from tests.bmc_fixtures import FakeBMC
+        from app.config import Settings
+
+        service = FakeBMC([[0, 2]])
+        self.addCleanup(service.close)
+        cfg = service.config()
+        request = SystemSetupRequest(platform="ipmi", label="Synthetic", truenas_host="", bmc_enabled=True,
+                                     bmc_host=cfg.host, bmc_username=cfg.username, bmc_password=cfg.password,
+                                     default_profile_id="generic-front-12-3x4")
+        route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/bmc-bays")
+        with patch("admin_service.routes.reload_app_settings", return_value=Settings(config_file=str(self.config_path))):
+            for controllers, text in (([[0, 2]], "Only 0"), ([[1, 12]], "Only 1"), ([[1, 2]], "Both"),
+                                      ([[0, 12]], "Neither"), ([[0], None], "complete"), ([[0], [0]], "unique")):
+                service.controllers = controllers
+                result = json.loads(asyncio.run(route.endpoint(request)).body)
+                self.assertIn(text, result["advice"])
+                self.assertNotIn("SANITIZED", str(result))
+                self.assertFalse(self.config_path.exists())
+
+    def test_only_new_systems_can_confirm_and_ordinary_edits_keep_the_choice(self) -> None:
+        request = dict(platform="ipmi", label="Synthetic", truenas_host="", bmc_enabled=True,
+                       bmc_host="bmc.example.test", bmc_username="synthetic", bmc_password="synthetic",
+                       default_profile_id="generic-front-12-3x4")
+        self._write(SystemConfig(id="legacy", truenas=TrueNASConfig(platform="ipmi")))
+        for system_id, first in (("zero", 0), ("one", 1), ("legacy", None)):
+            with self.subTest(system_id):
+                if first is not None:
+                    self._save(dict(request, system_id=system_id, first_bmc_bay_number=first))
+                update = dict(request, system_id=system_id, replace_existing=True, label="Edited")
+                self._save(update)
+                saved = self._raw_saved(system_id)
+                self.assertEqual(saved.get("first_bmc_bay_number"), first)
+                self.assertEqual("first_bmc_bay_number" in saved, first is not None)
+                before = self.config_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "existing system"):
+                    self._save(dict(update, first_bmc_bay_number=0 if first != 0 else 1))
+                self.assertEqual(self.config_path.read_bytes(), before)
 
 
 class LabelOnlySaveKeepsCallLimitTests(_ConfigMixin, unittest.TestCase):

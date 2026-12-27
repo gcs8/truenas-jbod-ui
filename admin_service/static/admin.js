@@ -1775,6 +1775,7 @@
     if (!elements.setupCreateButton) {
       return;
     }
+    elements.bmcBays?.sync();
     elements.setupCreateButton.textContent = isEditingLoadedSystem()
       ? "Save changes"
       : "Save system";
@@ -2125,6 +2126,7 @@
       elements.setupProfile.value = "";
       state.selectedProfileId = "";
     }
+    elements.bmcBays?.sync();
   }
 
   function currentPinnedProfileId() {
@@ -4458,6 +4460,7 @@
     document.querySelectorAll("[data-bmc-field]").forEach((field) => {
       field.disabled = !enabled;
     });
+    elements.bmcBays?.sync();
     if (elements.setupBmcHelp) {
       if (ipmiOnly) {
         elements.setupBmcHelp.textContent = "This system is read through its management controller. Pick a chassis layout in step 1 so empty bays can be drawn.";
@@ -5857,6 +5860,7 @@
         preserve: preserveRedactedSecrets,
       }),
       bmc_verify_ssl: Boolean(elements.setupBmcVerifySsl?.checked),
+      ...elements.bmcBays?.choice(),
       bmc_timeout_seconds: Number(elements.setupBmcTimeoutSeconds?.value) || 15,
       default_profile_id: elements.setupProfile?.value || null,
       // Generated views stay out of the saved config until the user changes them (#953).
@@ -8545,6 +8549,11 @@
   }
 
   async function createSystem() {
+    elements.bmcBays?.sync();
+    if (elements.bmcBays && !elements.bmcBays.field.reportValidity()) {
+      setBanner("Confirm the first BMC bay number in the management controller settings.", "error");
+      return;
+    }
     const payload = collectSetupPayload({ preserveRedactedSecrets: true });
     if (!payload.label || !payload.truenas_host) {
       setBanner("System label and host are required before saving.", "error");
@@ -9720,6 +9729,10 @@
   }) || null;
   backupLibrary?.bind();
 
+  elements.bmcBays = window.setupBmcBays?.({
+    elements, state, isEditingLoadedSystem, getSystemById, currentPinnedProfile,
+    collectSetupPayload, captureAdminEditorOperation, fetchJson,
+  });
   bindEvents();
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });

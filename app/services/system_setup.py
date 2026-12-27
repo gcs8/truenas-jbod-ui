@@ -1108,6 +1108,13 @@ class SystemSetupService:
                 "ssh": _apply_form_fields(base.ssh, ssh_updates),
                 "bmc": _apply_form_fields(base.bmc, bmc_updates),
             }
+            if "first_bmc_bay_number" in payload.model_fields_set:
+                first = payload.first_bmc_bay_number
+                if existing_system is not None and first != existing_system.first_bmc_bay_number:
+                    raise ValueError("Changing the first BMC bay number on an existing system is not available yet.")
+                if first is not None and payload.platform != "ipmi":
+                    raise ValueError("First BMC bay number is only for BMC-only systems.")
+                system_updates["first_bmc_bay_number"] = first
             if payload.auto_storage_views is not None:
                 system_updates["auto_storage_views"] = payload.auto_storage_views
             if payload.view_order is not None:

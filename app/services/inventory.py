@@ -98,9 +98,9 @@ from app.services.inventory_ssh_failures import (
     InventorySSHFailureMixin,
 )
 from app.services.bmc_bays import (
-    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bay_list_gap, bays_with_disk, bmc_list_gap,
+    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bay_list_gap, bays_with_disk, ipmi_bay_numbers,
     mark_unread_view_bays, profile_bmc_slot_numbers, raid_list_gap, record_ambiguous_bmc_bay,
-    undrawn_disks_text,
+    needs_bmc_number,
 )
 from app.services import bay_assignments
 from app.services.bay_lights import (
@@ -8738,7 +8738,9 @@ class InventoryService(
             }
         if bmc_inventory is not None:
             with perf_stage("inventory.bmc.build_platform_context"):
-                bmc_context = self._build_bmc_platform_context(bmc_inventory)
+                bmc_context = self._build_bmc_platform_context(
+                    bmc_inventory, numbered=self.system.truenas.platform == "ipmi" and self.system.first_bmc_bay_number is not None,
+                )
             if self.system.truenas.platform == "ipmi":
                 platform_context = bmc_context
             else:
@@ -9917,27 +9919,11 @@ class InventoryService(
         disks_by_key = {key: disk for disk in disk_records for key in disk.lookup_keys if key_counts[key] == 1}
         disks_by_slot, ambiguous_bmc_slots = admit_bmc_bays(disk_records)
 
-        bmc_slot_hints = profile_bmc_slot_numbers(selected_profile)
-        gap = bmc_list_gap(bmc_inventory)
-        discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
-        bays, listed = frame.actual_slot_ids(), disk_records
-        if bmc_inventory.controller_read_failed and not bmc_slot_hints.keys() >= set(bays):
-            # A counted controller's read failed: counting bays in reported order would move every disk after its own.
-            discovered_slot_numbers, gap = [], f"{gap}, so the order of the bays isn't known"
-            undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
-            warnings.extend([undrawn] if undrawn else [])
-            listed = [disk for disk in disk_records if disk.slot is None or disk.slot in bmc_slot_hints.values()]
-        bay_numbers = {
-            slot: bmc_slot_hints.get(slot, discovered_slot_numbers[ordinal] if ordinal < len(discovered_slot_numbers) else None)
-            for ordinal, slot in enumerate(bays)
-        }
+        first = self.system.first_bmc_bay_number if needs_bmc_number(selected_profile) else None
+        bay_numbers, listed, gap = ipmi_bay_numbers(
+            selected_profile, frame.actual_slot_ids(), first, bmc_inventory, disk_records, warnings,
+        )
         drive_list = self._drive_list_check(frame, listed, bay_numbers, gap)
-        if not bmc_slot_hints and discovered_slot_numbers:
-            warnings.append(
-                f"Bays are numbered in the order the BMC reported them, but that order isn't certain: {gap}. Verify against the chassis."
-                if bmc_inventory.unread_controllers else
-                "Bays are numbered in the order the BMC reported them; verify against the chassis."
-            )
 
         empty_ssh = ParsedSSHData()
         loaded_mappings = frame.loaded_mappings
@@ -9978,7 +9964,7 @@ class InventoryService(
                 disk=disk,
                 source="bmc-slot" if disk is not None else "unknown",
             )
-            if mapping and disk is None:
+            if mapping and disk is None and first is None:
                 resolution = self._resolve_disk_for_slot(
                     slot,
                     selected_option.id,
@@ -10001,16 +9987,21 @@ class InventoryService(
                 enclosure_meta=selected_meta,
                 raw_slot_status=_manual_only_slot_status(raw_slot_status, frame.selected_profile),
                 disk=disk,
-                mapping=mapping,
+                mapping=mapping if first is None else None,
                 ssh_data=empty_ssh,
                 api_topology_members={},
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
-            bay_assignments.warn(warnings, slot_view, mapping, disk)
+            if first is not None and mapping:
+                # Keep the bay note without lending a missing or different disk any saved identity.
+                slot_view.notes = mapping.notes
+                bay_assignments.warn(warnings, slot_view, mapping, disk, "" if disk and disk.serial else "No serial read here.")
+            else:
+                _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
+                bay_assignments.warn(warnings, slot_view, mapping, disk)
             slot_views.append(slot_view)
 
-        drive_list.warn(slot_views, warnings)
+        drive_list.warn(slot_views, warnings, first=first)
         return frame.result(slot_views)
 
     def _correlate_scale_linux(
@@ -14020,7 +14011,7 @@ class InventoryService(
         return bmc_disks_by_serial.pop(next(iter(serial_keys)), None)
 
     @staticmethod
-    def _build_bmc_platform_context(bmc_inventory: BMCInventory) -> dict[str, Any]:
+    def _build_bmc_platform_context(bmc_inventory: BMCInventory, *, numbered: bool = False) -> dict[str, Any]:
         return {
             "source": "supermicro_bmc",
             "system_model": bmc_inventory.system_model,
@@ -14031,7 +14022,7 @@ class InventoryService(
             "drive_count": len(bmc_inventory.drives),
             # A redacted export masks the serials it finds here, also in the warning that names these disks.
             **({"listed_drives": [{"slot_number": drive.slot_number, "serial": drive.serial} for drive in bmc_inventory.drives]}
-               if bmc_inventory.controller_read_failed else {}),
+               if numbered or bmc_inventory.controller_read_failed else {}),
             "controllers": [
                 {
                     "controller_id": controller.controller_id,

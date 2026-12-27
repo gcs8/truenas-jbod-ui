@@ -46,6 +46,61 @@ def profile_bmc_slot_numbers(profile: Any) -> dict[int, int]:
     }
 
 
+def needs_bmc_number(profile: Any) -> bool:
+    if not profile or profile.manual_mapping_only:
+        return False
+    hints = profile_bmc_slot_numbers(profile)
+    return any(slot is not None and slot not in hints for row in profile.slot_layout for slot in row)
+
+
+def numbered_bays(bays: Iterable[int], hints: dict[int, int], first: int) -> dict[int, int | None]:
+    """Use rendered IDs, not screen order, printed labels or the rank of a populated bay."""
+    reserved = set(hints.values())
+    return {slot: hints.get(slot, None if first + slot in reserved else first + slot) for slot in bays}
+
+
+def ipmi_bay_numbers(profile: Any, bays: list[int], first: int | None, inventory: BMCInventory,
+                     disks: list[DiskRecord], warnings: list[str]) -> tuple[dict[int, int | None], list[DiskRecord], str | None]:
+    hints, gap = profile_bmc_slot_numbers(profile), bmc_list_gap(inventory)
+    if first is not None:
+        numbers = numbered_bays(bays, hints, first)
+        if None in numbers.values():
+            warnings.append("A BMC bay number is already used by the layout. Check the layout in Admin.")
+        return numbers, disks, gap
+
+    # Old assignments and History use the rank of a populated bay, not its BMC number.
+    if needs_bmc_number(profile):
+        warnings.append(
+            "The first BMC bay number is not confirmed. Bays can shift when you pull or add a disk. "
+            "Compare the serial number before pulling a disk. "
+            "Confirm the first BMC bay number in Admin when available for existing systems."
+        )
+    reported = sorted({disk.slot for disk in disks if isinstance(disk.slot, int)})
+    if inventory.controller_read_failed and not hints.keys() >= set(bays):
+        reported, gap = [], f"{gap}, so the order of the bays isn't known"
+        if message := undrawn_disks_text(disk for disk in disks if disk.slot not in hints.values()):
+            warnings.append(message)
+        disks = [disk for disk in disks if disk.slot is None or disk.slot in hints.values()]
+    elif not hints and reported and inventory.unread_controllers:
+        warnings.append(f"The bay order isn't certain: {gap}. Verify against the chassis.")
+    return {slot: hints.get(slot, reported[i] if i < len(reported) else None)
+            for i, slot in enumerate(bays)}, disks, gap
+
+
+def bmc_number_advice(profile: Any, inventory: BMCInventory) -> str:
+    bays = {slot for row in profile.slot_layout for slot in row if slot is not None}
+    hints = profile_bmc_slot_numbers(profile)
+    reported = {drive.slot_number for drive in inventory.drives}
+    if (inventory.drive_list_gap or not reported or None in reported or len(reported) != len(inventory.drives)):
+        return "The BMC did not give a complete list with unique bay numbers. Check the chassis before choosing."
+    fits = [first for first in (0, 1) if reported <= set(numbered_bays(bays, hints, first).values())]
+    if not fits:
+        return "Neither 0 nor 1 fits every reported bay. Check the layout and the BMC's numbering."
+    if len(fits) == 2:
+        return "Both 0 and 1 fit the reported bays. Check which number the BMC uses for the first bay."
+    return f"Only {fits[0]} fits the reported bays. Confirm the first BMC bay number before saving."
+
+
 def admit_bmc_bays(
     bmc_disk_records: Iterable[DiskRecord],
 ) -> tuple[dict[int, DiskRecord], dict[int, list[DiskRecord]]]:
@@ -279,13 +334,17 @@ class DriveListCheck:
             # The hardware puts this disk in no bay here, so nothing contradicts the assignment.
             raw_slot_status["present"] = None
 
-    def warn(self, views: Iterable[SlotView], warnings: list[str]) -> None:
+    def warn(self, views: Iterable[SlotView], warnings: list[str], *, first: int | None = None) -> None:
         views = list(views)
         shown = _shown_disks(views)
         missing: dict[str, list[DiskRecord]] = {}
         for disk in self._homeless:
-            if not _is_shown(disk, shown):
+            if first is not None or not _is_shown(disk, shown):
                 missing.setdefault(_lister(disk), []).append(disk)
+        if first is not None and (outside := missing.pop(BMC, [])):
+            names = [f"{disk.serial or 'Disk without serial'} (BMC bay {disk.slot if disk.slot is not None else 'not reported'})"
+                     for disk in outside]
+            warnings.append(f"Not drawn: {_some(names)}. Check the layout and First BMC bay number ({first}) in Admin.")
         for lister, disks in missing.items():
             numbers = [disk.slot for disk in disks if disk.slot is not None]
             by_hand = not self._gap and all(_serial(disk) in self._assignable for disk in disks)
