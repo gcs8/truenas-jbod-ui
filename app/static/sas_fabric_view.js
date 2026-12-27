@@ -1080,7 +1080,7 @@
     }
     globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     if (!headers["Smart-Pickup"] && /\/slots\/(?:\d+\/smart|smart-batch)(?:\?|$)/.test(url) && globalThis.AppSmartFormatters?.collectSmart) {
-      return AppSmartFormatters.collectSmart(payload, () => fetchJson(url, { ...options, headers: { ...headers, "Smart-Pickup": "true" } }));
+      return AppSmartFormatters.collectSmart(payload, (signal) => fetchJson(url, { ...options, signal, headers: { ...headers, "Smart-Pickup": "true" } }), options.signal);
     }
     return payload;
   }

@@ -96,7 +96,7 @@ test("816 bays share two pickup connections and leave Locate independent", async
   const document = { hidden: false };
   let release, open = 0, peak = 0, started = 0, located = false;
   const gate = new Promise(resolve => { release = resolve; });
-  const page = load(["fetchJson"], { document, fetch: async (url, { headers }) => {
+  const page = load(["fetchJson"], { AbortController, document, fetch: async (url, { headers }) => {
     if (url.endsWith("/led")) located = true;
     if (headers["Smart-Pickup"]) {
       started++;

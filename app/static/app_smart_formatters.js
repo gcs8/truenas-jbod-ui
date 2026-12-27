@@ -636,18 +636,33 @@
   const remaining = (data, capture) => 3600000 - (capture != null ? Date.parse(capture) - data.health_read_at
     : data.health_age_ms + (data.received == null ? 0 : Math.max(0, tick() - data.received, Date.now() - data.receivedWall)));
 
-  // Only follow-ups use these two lanes. Interactive requests never wait here.
+  // Only batch follow-ups use these two lanes. Interactive requests never wait here.
   const pickups = [Promise.resolve(), Promise.resolve()];
 
+  // A follow-up has its own deadline from its start, not what waiting left of the
+  // first request's. If the page cancelled that request, the follow-up ends too.
+  function pickupSignal(first, timeoutMs) {
+    const cancel = new AbortController();
+    const follow = () => { if (first.reason?.name !== "TimeoutError") cancel.abort(first.reason); };
+    if (first?.aborted) follow();
+    else first?.addEventListener("abort", follow, { once: true });
+    const deadline = AbortSignal.timeout(timeoutMs);
+    return AbortSignal.any ? AbortSignal.any([cancel.signal, deadline]) : deadline;
+  }
+
   // Only the server knows the age. Pick up the already running refresh once per response.
-  async function collectSmart(payload, pickup) {
+  async function collectSmart(payload, request, signal) {
     const rows = Array.isArray(payload?.summaries) ? payload.summaries.map(item => item.summary) : [payload];
     if (!rows.some(d => d?.refresh_pending === true)) return payload;
     const received = tick(), polledAt = Date.now();
     if (globalThis.document?.hidden) return payload;
+    const pickup = async () => request(pickupSignal(signal, payload.summaries ? 30000 : 15000));
+    if (!payload.summaries) {
+      const fresh = await pickup().catch(() => null); // One selected bay: a person waits for it.
+      return { ...(mergeSmartReading({ ...payload, received, receivedWall: polledAt }, fresh) || payload), polledAt };
+    }
     const fresh = pickups.shift().then(() => globalThis.document?.hidden ? null : pickup()).catch(() => null);
     pickups.push(fresh.then(() => undefined));
-    if (!payload.summaries) return { ...(mergeSmartReading({ ...payload, received, receivedWall: polledAt }, await fresh) || payload), polledAt };
     const answers = fresh.then(batch => new Map((batch?.summaries || []).map(item => [item.slot, item.summary])));
     for (const { slot, summary } of payload.summaries) summary.pickup = answers.then(map => map.get(slot));
     return payload;

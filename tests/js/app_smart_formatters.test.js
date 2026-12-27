@@ -81,7 +81,7 @@ test("a stale batch gets one pickup; desktop clock skew affects neither order no
   for (const skew of [-600000, -500, 360000]) {
     let tick = 10;
     const at = 1700000000000;
-    const sandbox = vm.createContext({ performance: { now: () => tick }, Date: class extends Date { static now() { return at + skew; } } });
+    const sandbox = vm.createContext({ AbortController, AbortSignal, performance: { now: () => tick }, Date: class extends Date { static now() { return at + skew; } } });
     vm.runInContext(fs.readFileSync(MODULE_PATH, "utf8"), sandbox);
     const { mergeSmartReading, diskHealthView, collectSmart } = sandbox.AppSmartFormatters;
     const disk = { serial: "SANITIZED-A", state: "unknown" };
@@ -103,6 +103,33 @@ test("a stale batch gets one pickup; desktop clock skew affects neither order no
     }
     assert.equal(calls, 1);
   }
+});
+
+test("a queued pickup starts with its own deadline, a cancelled one doesn't run on, one bay never queues", async () => {
+  const { collectSmart } = require(MODULE_PATH);
+  const timedOut = AbortSignal.abort(new DOMException("late", "TimeoutError"));
+  const stale = { available: true, serial: "SANITIZED-A", smart_health_status: "PASSED", health_read_at: 1, health_age_ms: 0, refresh_pending: true };
+  const failed = { ...stale, refresh_pending: false, health_read_at: 2, smart_health_status: "FAILED" };
+  const release = [], started = [];
+  const batches = await Promise.all([0, 1, 2].map((slot) => collectSmart({ summaries: [{ slot, summary: { ...stale } }] }, (signal) => {
+    started.push(signal.aborted);
+    return new Promise((resolve) => release.push(() => resolve({ summaries: [{ slot, summary: failed }] })));
+  }, timedOut)));
+  await new Promise(setImmediate);
+  assert.deepEqual(started, [false, false], "two batch pickups at once");
+  assert.equal((await collectSmart({ ...stale }, async () => failed)).smart_health_status, "FAILED", "the selected bay doesn't wait for them");
+  release.shift()();
+  await new Promise(setImmediate);
+  assert.deepEqual(started, [false, false, false], "the third starts with a live signal");
+  release.forEach((done) => done());
+  assert.equal((await batches[2].summaries[0].summary.pickup).smart_health_status, "FAILED");
+  assert.equal((await collectSmart({ ...stale }, () => { throw new Error("no signal"); })).smart_health_status, "PASSED", "a failed pickup keeps the reading");
+  const page = new AbortController();
+  let running;
+  await collectSmart({ ...stale }, async (signal) => { running = signal; page.abort(); return failed; }, page.signal);
+  assert.equal(running.aborted, true, "leaving the page's request ends its pickup");
+  await collectSmart({ ...stale }, async (signal) => { running = signal; return failed; }, page.signal);
+  assert.equal(running.aborted, true);
 });
 
 test("sleep counts toward pass age even when the monotonic clock pauses", () => {
