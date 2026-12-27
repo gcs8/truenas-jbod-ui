@@ -55,7 +55,7 @@ function functionSource(name) {
   assert.fail(`function ${name} must have a complete body`);
 }
 
-const RETRY_HELPERS = ["busyReadRetryDelayMs", "busyReadRetryMessage", "snapshotExportRetryDelayMs", "retryBusyRead", "smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage"];
+const RETRY_HELPERS = ["busyReadRetryDelayMs", "busyReadRetryMessage", "snapshotExportRetryDelayMs", "retryBusyRead", "smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "startSmartSummaryRead", "settleSmartSummaryEntry", "smartKeptReadingNote"];
 
 function constantValue(name) {
   const match = APP_SOURCE.match(new RegExp(`const ${name} = (\\d+);`));

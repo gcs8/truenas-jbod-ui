@@ -260,4 +260,31 @@ test("missing age and failed sources remain cautious during revalidation", async
   expect(http.fabricReads).toBe(2);
   expect(http.errors).toEqual([]);
 });
+
+test("Storage Fabric retries a busy 503 refresh with Retry-After and loads cleanly (#1950)", async ({ page }) => {
+  const http = await openFabric(page, [{ cacheState: "hit", ageSeconds: 1 }]);
+  let busyAttempts = 0;
+  await page.route("**/api/sas-fabric*", async (route) => {
+    busyAttempts += 1;
+    if (busyAttempts === 1) {
+      return route.fulfill({
+        status: 503,
+        headers: { "Retry-After": "1" },
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "The inventory is still refreshing. Try again in a moment." }),
+      });
+    }
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ ...fixture.fabric, snapshot_cache_state: "hit", source_cache_state: "hit" }),
+    });
+  });
+  await page.locator("#fabric-refresh-button").click();
+  await expect(statusText(page)).toContainText("Trying again in 1 s (retry 1 of 3)");
+  await page.clock.runFor(1100);
+  await expect.poll(() => busyAttempts).toBe(2);
+  await expect(chip(page)).toHaveText(/DATA LOADED$/);
+  await expect(statusText(page)).toHaveText("Loaded 3 traces for current selection.");
+  expect(http.errors).toEqual([]);
+});
 };

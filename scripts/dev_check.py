@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXED_JAVASCRIPT_PATHS = (
     "app/static/app.js",
     "app/static/app_inventory_age.js",
+    "app/static/ui_shared_helpers.js",
     "app/static/app_smart_formatters.js",
     "app/static/app_storage_view_tiles.js",
     "app/static/app_history_view_helpers.js",
@@ -80,6 +81,7 @@ CI_SOURCE_GATE_WORKFLOW_COMMANDS: Mapping[str, str] = {
             "shopt -s nullglob",
             "node --check app/static/app.js",
             "node --check app/static/app_inventory_age.js",
+            "node --check app/static/ui_shared_helpers.js",
             "node --check app/static/app_smart_formatters.js",
             "node --check app/static/app_storage_view_tiles.js",
             "node --check app/static/app_history_view_helpers.js",

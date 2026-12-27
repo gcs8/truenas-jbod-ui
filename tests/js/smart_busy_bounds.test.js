@@ -28,7 +28,7 @@ function functionSource(name) {
 const FUNCTIONS = [
   "scheduleSmartPrefetch", "runSmartPrefetch", "currentSmartPrefetchScopeKey", "shouldUseSingleSmartPrefetchRequest",
   "requestSmartBatchForSlots", "applySmartPrefetchPayload", "applySmartPrefetchError", "candidateSlotsForSmartPrefetch",
-  "smartEntryNeedsRead", "startSmartRead", "settleSmartRead", "readBusySmartLater", "isSmartEntryCurrent", "isSmartEntryInFlight",
+  "smartEntryNeedsRead", "startSmartSummaryRead", "startSmartRead", "settleSmartSummaryEntry", "settleSmartRead", "readBusySmartLater", "isSmartEntryCurrent", "isSmartEntryInFlight",
   "smartSummaryAgeMs", "getSmartSummaryEntry", "smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage",
   "busyReadRetryDelayMs", "busyReadRetryMessage", "retryBusyRead", "waitMs", "smartPrefetchPending", "ensureSmartSummaryOnInteraction",
   "ensureSmartSummary", "getSelectedLiveSlot", "readStorageViewSmart", "ensureStorageViewSmartSummary",

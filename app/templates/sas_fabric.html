@@ -172,6 +172,7 @@
 </script>
 {% endblock %}
 {% block scripts %}
+<script src="{{ url_for('static', path='ui_shared_helpers.js') }}?v={{ app_version }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_transport.js') }}?v={{ app_version }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_topology_layout.js') }}?v={{ app_version }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_topology_ui.js') }}?v={{ app_version }}" defer></script>

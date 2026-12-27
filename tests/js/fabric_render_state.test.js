@@ -11,6 +11,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const ROOT = path.resolve(__dirname, "../..");
+const SHARED_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/ui_shared_helpers.js"), "utf8");
 const FABRIC_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view.js"), "utf8");
 
 function functionSource(name) {
@@ -193,6 +194,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       if (!elements.has(id)) elements.set(id, makeElement(id, focusLog));
       return elements.get(id);
     },
+    body: { classList: { classes: new Set(), toggle(name, force) { if (force === undefined ? !this.classes.has(name) : force) this.classes.add(name); else this.classes.delete(name); } } },
     querySelectorAll(selector) {
       return selector === "[data-fabric-back-link]" && backLink ? [backLink] : [];
     },
@@ -201,8 +203,9 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       handlers.set(type, handler);
     },
   };
+  const timers = [];
   const sandbox = vm.createContext({
-    AbortSignal, URLSearchParams, URL, TextEncoder, console, Date, Math, Number, String, Array, Object, Set, Map, WeakMap, JSON, Boolean, Error, Promise,
+    AbortSignal, DOMException, URLSearchParams, URL, TextEncoder, console, Date, Math, Number, String, Array, Object, Set, Map, WeakMap, JSON, Boolean, Error, Promise,
     encodeURIComponent,
     btoa: (value) => Buffer.from(value, "binary").toString("base64"),
     setTimeout,
@@ -213,8 +216,12 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       if (controlled) {
         return new Promise((resolve, reject) => requests.push({
           url: String(url), options, reject,
-          resolve(payload, status = 200) {
-            resolve({ ok: status < 400, status, json: async () => payload });
+          resolve(payload, status = 200, headers = {}) {
+            resolve({
+              ok: status < 400, status,
+              headers: { get: (name) => headers[name] ?? null },
+              json: async () => payload,
+            });
           },
         }));
       }
@@ -226,6 +233,8 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       location: { search: "", pathname: new URL(baseURI).pathname, href: baseURI, origin: new URL(baseURI).origin },
       history: { replaceState(_state, _title, url) { replaceStateLog.push(url); } },
       requestAnimationFrame(callback) { callback(); },
+      setTimeout(callback, delay) { const id = timers.length + 1; timers.push({ id, callback, delay, cleared: false }); return id; },
+      clearTimeout(id) { const timer = timers.find((t) => t.id === id); if (timer) timer.cleared = true; },
       scrollX: 0,
       scrollY: 0,
       SAS_FABRIC_BOOTSTRAP: {
@@ -239,12 +248,14 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
   const source = FABRIC_SOURCE
     .replace("function render() {", "function render() { __counters.renders += 1;")
     .replace(/\}\)\(\);\s*$/, `
-    window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
+    window.__fabricTest = { state, elements, render, renderInspector, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, applySnapshot, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
+  vm.runInContext(SHARED_SOURCE.replace("typeof globalThis !== \"undefined\" ? globalThis : this", "window"), sandbox);
   vm.runInContext(source, sandbox);
   return {
     ...sandbox.window.__fabricTest,
-    fabric, elements, handlers, focusLog, fetchLog, replaceStateLog, counters, document,
+    fabric, elements, handlers, focusLog, fetchLog, replaceStateLog, counters, document, timers,
+    flushTimers() { timers.splice(0).forEach((t) => { if (!t.cleared) t.callback(); }); },
     HTMLInputElement, HTMLFormElement, HTMLDetailsElement, Element, requests,
     resolvePending() {
       pending.splice(0).forEach((resolve) => resolve());
@@ -557,6 +568,7 @@ function resolveFabricRefresh(page, fabric, { graph = fabric, error = null } = {
         { id: "enc-1", label: "First Shelf" }, { id: "enc-2", label: "Second Shelf" },
       ],
       slots: fabric.snapshot.slots,
+      ...(fabric.snapshot.write_policy ? { write_policy: fabric.snapshot.write_policy } : {}),
     });
   }
 }
@@ -730,7 +742,7 @@ for (const status of [401, 403, 500]) {
       post.resolve({ detail: "Synthetic write refusal" }, status);
       await drainFabricTasks();
       assert.equal(page.state.aliasDraft, stale ? "Newer draft" : "First draft");
-      assert.equal(page.state.writePolicy.enabled, stale || status === 500);
+      assert.equal(page.state.writePolicy.enabled, stale || status !== 401);
       assert.equal(page.state.error, stale ? null : "Synthetic write refusal");
       assert.equal(page.requests.filter((request) => request.url.startsWith("/api/sas-fabric?")).length, 0);
     });
@@ -1029,4 +1041,145 @@ test("an unfocused event sample keeps its horizontal offset across a re-render",
   const [rebuilt] = panel.querySelectorAll("[data-fabric-diagnostic-scroll-key]");
   assert.equal(rebuilt.scrollLeft, 180);
   assert.equal(page.focusLog.length, 0, "nothing is focused that was not focused before");
+});
+
+// #1950: Storage Fabric SMART failure/partial protection, rename lockout, and busy retry.
+for (const [kind, settleBad] of [
+  ["timeout", (req) => req.reject(new DOMException("signal timed out", "TimeoutError"))],
+  ["503 busy", (req) => req.resolve({ detail: "The inventory is still refreshing. Try again in a moment." }, 503, { "Retry-After": "1" })],
+  ["refused HTTP 403", (req) => req.resolve({ detail: "SMART access refused." }, 403)],
+  ["refused JSON available:false", (req) => req.resolve({ available: false, message: "SMART refused by host." })],
+  ["partial unread health", (req) => req.resolve({ available: true, smart_health_status: null, temperature_c: 40, unread_fields: ["smart_health_status"] })],
+  ["partial missing health", (req) => req.resolve({ available: true, smart_health_status: null, temperature_c: 40 })],
+]) {
+  test(`SMART ${kind} never replaces known FAILED with ONLINE or empty on page, Disk Path, Topology, or SMART table`, async () => {
+    const page = diskPage(0);
+    const first = page.requests.find((request) => request.url.includes("/slots/0/smart"));
+    first.resolve({ available: true, smart_health_status: "FAILED", smart_health_words: "Pre-Fail", temperature_c: 61 });
+    await drainFabricTasks();
+
+    const [key] = Object.keys(page.state.smartSummaries);
+    assert.ok(key);
+    page.state.smartSummaries[key].requestedAt = 1;
+    page.state.smartSummaries[key].readAt = Date.parse("2026-11-11T12:00:00Z");
+    const smartBefore = page.requests.length;
+    page.render();
+    let handled = 0;
+    while (handled < 5) {
+      const pending = page.requests.slice(smartBefore + handled).filter((r) => r.url.includes("/slots/0/smart"));
+      if (!pending.length) break;
+      for (const req of pending) {
+        handled += 1;
+        settleBad(req);
+      }
+      await drainFabricTasks();
+      if (kind === "503 busy" && handled < 4) {
+        page.flushTimers();
+        await drainFabricTasks();
+      } else {
+        break;
+      }
+    }
+    if (kind === "503 busy") assert.equal(handled, 4, "busy SMART retries 3 times after initial attempt");
+    else assert.equal(handled, 1);
+
+    const [diskHtml, inspectorHtml] = diskPanels(page);
+    page.state.mode = "topology";
+    page.renderInspector(page.state.fabric, true);
+    const topoHtml = page.elements.get("fabric-inspector-body").innerHTML;
+
+    for (const [label, html] of [["Disk Path", diskHtml], ["Inspector", inspectorHtml], ["Topology", topoHtml]]) {
+      assert.match(html, /FAILED \(Pre-Fail\)/, `${label} keeps FAILED (Pre-Fail) after ${kind}`);
+      assert.doesNotMatch(html, /fabric-selected-bay-state">ONLINE/, `${label} hero never falls back to ONLINE`);
+      assert.doesNotMatch(html, /<em>Health<\/em>ONLINE/, `${label} Health never falls back to ONLINE`);
+      assert.match(html, /older reading|showing the reading from|Showing the reading from/, `${label} notes the reading is older`);
+    }
+    if (kind === "timeout") {
+      assert.match(inspectorHtml, /id="fabric-smart-retry-button"/, "timeout offers Retry SMART button");
+      const beforeRetry = page.requests.length;
+      page.handleFabricActivation({ closest: (sel) => (sel === "#fabric-smart-retry-button" ? {} : null) });
+      const retryReq = page.requests.slice(beforeRetry).find((r) => r.url.includes("/slots/0/smart"));
+      assert.ok(retryReq, "clicking Retry SMART dispatches a fresh read");
+      retryReq.resolve({ available: true, smart_health_status: "PASSED", temperature_c: 34 });
+      await drainFabricTasks();
+    } else {
+      page.state.smartSummaries[key].requestedAt = 1;
+      delete page.state.smartSummaries[key].retryNotBefore;
+      const beforeClear = page.requests.length;
+      page.render();
+      const clearReq = page.requests.slice(beforeClear).find((r) => r.url.includes("/slots/0/smart"));
+      assert.ok(clearReq);
+      clearReq.resolve({ available: true, smart_health_status: "PASSED", temperature_c: 34 });
+      await drainFabricTasks();
+    }
+    page.state.mode = "disk";
+    page.render();
+    const [clearedDisk, clearedInspector] = diskPanels(page);
+    assert.match(clearedDisk, /<em>Health<\/em>PASSED \/ 34 C/);
+    assert.match(clearedInspector, /fabric-selected-bay-state">ONLINE/);
+    assert.doesNotMatch(clearedInspector, /Showing the reading from|showing the reading from/);
+  });
+}
+
+test("Storage Fabric 403 rename refusal leaves controls usable and refresh syncs write_policy", async () => {
+  const page = loadFabricPage({
+    controlled: true,
+    writePolicy: { enabled: true, mode: "network", public_origin: "https://jbod.example.test" },
+  });
+  const { form } = openFabricAlias(page);
+  submitFabricAlias(page, form);
+  const firstPost = page.requests.find((request) => request.options.method === "POST");
+  firstPost.resolve({ detail: "Cross-origin Main UI mutation rejected." }, 403);
+  await drainFabricTasks();
+  assert.equal(page.state.writePolicy.enabled, true, "403 must not disable all renaming");
+  assert.match(page.state.error, /Open the UI at https:\/\/jbod\.example\.test/);
+
+  submitFabricAlias(page, form);
+  const posts = page.requests.filter((request) => request.options.method === "POST");
+  assert.equal(posts.length, 2, "second rename is still allowed after a 403");
+
+  const next = fabricResponse();
+  next.snapshot.write_policy = { enabled: false, mode: "read_only", reason: "Read-only display." };
+  const refresh = page.refreshFabric(false);
+  resolveFabricRefresh(page, next);
+  await refresh;
+  assert.equal(page.state.writePolicy.mode, "read_only");
+  assert.equal(page.state.writePolicy.enabled, false);
+  assert.equal(page.document.body.classList.classes.has("read-only-display"), true);
+});
+
+test("refreshFabric retries busy 503 with Retry-After on cached reads, never on forced reads", async () => {
+  const page = loadFabricPage({ controlled: true });
+  const refresh = page.refreshFabric(false);
+  const initialInv = page.requests.filter((r) => r.url.includes("/api/inventory"));
+  const initialFab = page.requests.filter((r) => r.url.includes("/api/sas-fabric"));
+  initialInv.at(-1).resolve({ detail: "The inventory is still refreshing. Try again in a moment." }, 503, { "Retry-After": "1" });
+  initialFab.at(-1).resolve({ detail: "The inventory is still refreshing. Try again in a moment." }, 503, { "Retry-After": "1" });
+  await drainFabricTasks();
+  assert.match(page.elements.get("fabric-status-text").textContent, /Trying again in 1 s \(retry 1 of 3\)/);
+  page.flushTimers();
+  await drainFabricTasks();
+  const retryInv = page.requests.filter((r) => r.url.includes("/api/inventory"));
+  const retryFab = page.requests.filter((r) => r.url.includes("/api/sas-fabric"));
+  assert.equal(retryInv.length, initialInv.length + 1);
+  assert.equal(retryFab.length, initialFab.length + 1);
+  const ok = fabricResponse();
+  retryInv.at(-1).resolve({
+    selected_system_id: ok.system_id, selected_enclosure_id: ok.selected_enclosure_id,
+    systems: [{ id: "demo", label: "First System" }], enclosures: [{ id: "enc-1", label: "First Shelf" }],
+    slots: ok.snapshot.slots,
+  });
+  retryFab.at(-1).resolve(ok);
+  await refresh;
+  assert.equal(page.state.loadError, null);
+  assert.equal(page.state.fabricScopeReady, true);
+  assert.doesNotMatch(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+
+  const forcedCountBefore = page.requests.filter((r) => r.url.includes("/api/inventory")).length;
+  const forced = page.refreshFabric(true);
+  page.requests.filter((r) => r.url.includes("/api/inventory")).at(-1).resolve({ detail: "Still refreshing" }, 503, { "Retry-After": "1" });
+  page.requests.filter((r) => r.url.includes("/api/sas-fabric")).at(-1).resolve({ detail: "Still refreshing" }, 503, { "Retry-After": "1" });
+  await forced;
+  assert.equal(page.requests.filter((r) => r.url.includes("/api/inventory")).length, forcedCountBefore + 1);
+  assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
 });

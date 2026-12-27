@@ -9,6 +9,7 @@ const path = require("node:path");
 const repoRoot = path.resolve(__dirname, "..");
 const appSource = fs.readFileSync(path.join(repoRoot, "app/static/app.js"), "utf8");
 const inventoryAgeSource = fs.readFileSync(path.join(repoRoot, "app/static/app_inventory_age.js"), "utf8");
+const uiSharedHelpersSource = fs.readFileSync(path.join(repoRoot, "app/static/ui_shared_helpers.js"), "utf8");
 const smartFormattersSource = fs.readFileSync(path.join(repoRoot, "app/static/app_smart_formatters.js"), "utf8");
 const storageViewTilesSource = fs.readFileSync(path.join(repoRoot, "app/static/app_storage_view_tiles.js"), "utf8");
 const historyViewHelpersSource = fs.readFileSync(path.join(repoRoot, "app/static/app_history_view_helpers.js"), "utf8");
@@ -154,6 +155,7 @@ test("saved-view selection protects and then rebinds the real mapping form", asy
       return;
     }
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: inventoryAgeSource });
+    if (url.pathname === "/static/ui_shared_helpers.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: uiSharedHelpersSource });
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: smartFormattersSource });
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: storageViewTilesSource });
     if (url.pathname === "/static/app_history_view_helpers.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: historyViewHelpersSource });
@@ -257,6 +259,7 @@ test("effective order is flat, opens first, and explicit URL selection wins", as
       return;
     }
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: inventoryAgeSource });
+    if (url.pathname === "/static/ui_shared_helpers.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: uiSharedHelpersSource });
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: smartFormattersSource });
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: storageViewTilesSource });
     if (url.pathname === "/static/app_history_view_helpers.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: historyViewHelpersSource });
@@ -315,6 +318,7 @@ test("selected enclosure B cannot supply live actions to the owner-backed Primar
       return;
     }
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: inventoryAgeSource });
+    if (url.pathname === "/static/ui_shared_helpers.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: uiSharedHelpersSource });
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: smartFormattersSource });
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: storageViewTilesSource });
     if (url.pathname === "/static/app_history_view_helpers.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: historyViewHelpersSource });

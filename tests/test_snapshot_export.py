@@ -964,7 +964,8 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
                     io_chart_mode="total",
                 )
 
-        self.assertEqual(reads, {"style.css": 1, "app.js": 1, "app_smart_formatters.js": 1,
+        self.assertEqual(reads, {"style.css": 1, "app.js": 1, "ui_shared_helpers.js": 1,
+                                 "app_smart_formatters.js": 1,
                                  "app_storage_view_tiles.js": 1, "app_history_view_helpers.js": 1,
                                  "hyper-m2-gen3-card.png": 1})
 

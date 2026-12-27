@@ -44,7 +44,8 @@ const NAMES = [
   "escapeHtml", "formatInteger", "formatSmartBytes", "formatSmartPowerOn", "smartPowerOnNotRead",
   "formatSmartPowerOnFact", "smartFieldNotRead", "smartSummaryLine", "renderSmartSummaryCard", "smartHealthFact",
 ];
-const sandbox = vm.createContext({ state: { smartRequests: {} }, smartCacheKey: () => "k", current: null });
+const uiShared = require("../../app/static/ui_shared_helpers");
+const sandbox = vm.createContext({ state: { smartRequests: {} }, smartCacheKey: () => "k", current: null, uiShared, formatTimestamp: (v) => String(v) });
 sandbox.smartSummaryForSlot = () => sandbox.current;
 vm.runInContext(`${NAMES.map(functionSource).join("\n")}\nthis.loaded = { ${NAMES.join(", ")} };`, sandbox);
 const fabric = sandbox.loaded;
@@ -108,4 +109,16 @@ test("the disk Health fact does not replace an unread SMART value with the inven
   assert.equal(fabric.smartHealthFact(summary({ smart_health_status: "PASSED", temperature_c: 30 }), slot), "PASSED / 30 C");
   assert.equal(fabric.smartHealthFact(summary({}), slot), "OK / 41 C");
   assert.equal(fabric.smartHealthFact(null, { state: "matched" }), "matched");
+});
+
+test("Storage Fabric formats smart_health_words and unknown health text like the main page (#2086)", () => {
+  const preFail = summary({ smart_health_status: "FAILED", smart_health_words: "Pre-Fail", temperature_c: 52 });
+  assert.equal(fabric.smartHealthFact(preFail, { health: "ONLINE" }), "FAILED (Pre-Fail) / 52 C");
+  assert.equal(fabric.smartSummaryLine(preFail), "FAILED (Pre-Fail) / 52 C");
+  assert.ok(card(preFail).includes("<em>Health</em>FAILED (Pre-Fail)"));
+
+  const unclear = summary({ smart_health_status: "UNKNOWN", temperature_c: 34 });
+  assert.equal(fabric.smartHealthFact(unclear, { health: "ONLINE" }), "no clear result (UNKNOWN) / 34 C");
+  assert.equal(fabric.smartSummaryLine(unclear), "no clear result (UNKNOWN) / 34 C");
+  assert.ok(card(unclear).includes("<em>Health</em>no clear result (UNKNOWN)"));
 });

@@ -7,7 +7,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const ROOT = path.resolve(__dirname, "../..");
-const APP_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8");
+const APP_SOURCE = require("./helpers/main_page_source").mainPageSource();
+const SHARED_HELPERS = require("../../app/static/ui_shared_helpers");
 const TEMPLATE = fs.readFileSync(path.join(ROOT, "app/templates/index.html"), "utf8");
 const FABRIC_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view.js"), "utf8");
 const FABRIC_TEMPLATE = fs.readFileSync(path.join(ROOT, "app/templates/sas_fabric.html"), "utf8");
@@ -73,7 +74,14 @@ function functionSource(source, name) {
 }
 
 function loadFunctions(names, context = {}) {
-  const sandbox = vm.createContext({ URLSearchParams, ...context });
+  const sandbox = vm.createContext({
+    URLSearchParams,
+    describeSharedWriteRejection: SHARED_HELPERS.describeWriteRejection,
+    buildAuthenticatedHeaders: SHARED_HELPERS.buildAuthenticatedHeaders,
+    applyWriteRejection: SHARED_HELPERS.applyWriteRejection,
+    resolveSnapshotWritePolicy: SHARED_HELPERS.resolveSnapshotWritePolicy,
+    ...context,
+  });
   const source = names.map((name) => functionSource(APP_SOURCE, name)).join("\n");
   const exports = names.map((name) => `this.__${name} = ${name};`).join("\n");
   vm.runInContext(`${source}\n${exports}`, sandbox, { filename: "write-policy-affordance.behavior.js" });
@@ -81,7 +89,7 @@ function loadFunctions(names, context = {}) {
 }
 
 function loadFabricFunctions(names, context = {}) {
-  const sandbox = vm.createContext({ ...context });
+  const sandbox = vm.createContext({ uiShared: SHARED_HELPERS, ...context });
   const source = names.map((name) => functionSource(FABRIC_SOURCE, name)).join("\n");
   const exports = names.map((name) => `this.__${name} = ${name};`).join("\n");
   vm.runInContext(`${source}\n${exports}`, sandbox, { filename: "fabric-write-policy.behavior.js" });
@@ -528,9 +536,19 @@ test("Storage Fabric rejects blocked alias writes and adopts 401/403 details", (
   forbidden.status = 403;
   forbidden.detail = "Synthetic origin refusal.";
   assert.equal(fns.handleFabricWriteRejection(forbidden), true);
-  assert.equal(state.writePolicy.enabled, false);
-  assert.equal(state.writePolicy.reason, "Synthetic origin refusal.");
+  assert.equal(state.writePolicy.enabled, true, "a 403 refuses one rename and leaves controls usable (#1950)");
+  assert.equal(fns.fabricAliasWriteAttributes(), "");
   assert.equal(state.error, "Synthetic origin refusal.");
+
+  state.writePolicy = fns.normalizeFabricWritePolicy({
+    enabled: true, mode: "network", reason: "", public_origin: "https://jbod.example.test",
+  });
+  const originDenied = new Error("Cross-origin Main UI mutation rejected.");
+  originDenied.status = 403;
+  originDenied.detail = "Cross-origin Main UI mutation rejected.";
+  assert.equal(fns.handleFabricWriteRejection(originDenied), true);
+  assert.equal(state.writePolicy.enabled, true);
+  assert.equal(state.error, "This server does not allow changes from this address. Open the UI at https://jbod.example.test.");
 });
 
 test("main UI Basic credentials stay in memory and are sent only on explicit same-origin auth requests", async () => {

@@ -7,7 +7,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const ROOT = path.resolve(__dirname, "../..");
-const APP_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8");
+const APP_SOURCE = require("./helpers/main_page_source").mainPageSource();
+const SHARED_HELPERS = require("../../app/static/ui_shared_helpers");
 const FABRIC_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view.js"), "utf8");
 
 function functionSource(source, name) {
@@ -73,7 +74,7 @@ function functionSource(source, name) {
 }
 
 // #1161: SMART summary reads carry a native deadline through these helpers.
-const SMART_DEADLINE_HELPERS = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartEntryNeedsRead", "startSmartRead", "settleSmartRead"];
+const SMART_DEADLINE_HELPERS = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartEntryNeedsRead", "startSmartSummaryRead", "startSmartRead", "settleSmartSummaryEntry", "settleSmartRead"];
 function smartDeadlineHelpers(source) {
   return source.includes("function smartSummaryRequestSignal(")
     ? SMART_DEADLINE_HELPERS.map((name) => functionSource(source, name)).join("\n")
@@ -92,7 +93,8 @@ function raceSandbox(context) {
     inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope",
     captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {},
     renderStorageViewRuntimeStatus() {}, fetchStorageViewRuntime() {}, fetchSasFabric() {},
-    AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, ...context,
+    AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
+    busyReadRetryDelayMs: SHARED_HELPERS.busyReadRetryDelayMs, uiShared: SHARED_HELPERS, ...context,
   });
 }
 

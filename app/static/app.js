@@ -1,4 +1,14 @@
 (function () {
+  // Shared write-policy, busy-read retry, and SMART settlement helpers live in
+  // ui_shared_helpers.js, loaded by both main and Storage Fabric pages (#1950).
+  const {
+    BUSY_READ_RETRY_LIMIT, BUSY_READ_RETRY_MAX_DELAY_MS, SMART_SUMMARY_REQUEST_TIMEOUT_MS,
+    normalizeWritePolicy, describeWriteRejection: describeSharedWriteRejection,
+    encodeBasicAuthorization, buildAuthenticatedHeaders, applyWriteRejection, resolveSnapshotWritePolicy,
+    busyReadRetryDelayMs, busyReadRetryMessage, waitMs, retryBusyRead,
+    isSmartSummaryTimeout, smartSummaryFailureMessage, startSmartSummaryRead,
+    settleSmartSummaryEntry, smartKeptReadingNote,
+  } = window.TnjUiShared;
   // The pure SMART value formatters are defined in app_smart_formatters.js,
   // which the page loads before this script.
   const {
@@ -41,15 +51,8 @@
     : "auto";
   const SMART_PREFETCH_SINGLE_THRESHOLD = Math.max(1, Number(bootstrap.smartPrefetchSingleThreshold) || 128);
   const SMART_PREFETCH_CHUNK_SIZE = Math.max(1, Number(bootstrap.smartPrefetchChunkSize) || 24);
-  // Bounded retries of a read answered "still refreshing" (#1144); see retryBusyRead.
-  const BUSY_READ_RETRY_LIMIT = 3;
-  const BUSY_READ_RETRY_MAX_DELAY_MS = 10000;
   const SMART_BUSY_PAUSE_MS = 60000;
   const SMART_PREFETCH_BATCH_CONCURRENCY = Math.max(1, Number(bootstrap.smartPrefetchBatchConcurrency) || 2);
-  // A SMART summary read that has not answered by this deadline is aborted and
-  // releases its bay (#1161). Storage Fabric uses the same deadline
-  // (sas_fabric_view.js); tests/js/smart_summary_deadline.test.js keeps them equal.
-  const SMART_SUMMARY_REQUEST_TIMEOUT_MS = 15000;
   // A cold batch can need several rounds of disk reads, unlike a single bay.
   const SMART_BATCH_REQUEST_TIMEOUT_MS = 60000;
 
@@ -3253,56 +3256,17 @@
     appVersionNote.className = "meta-note version-note version-note-update-available";
   }
 
-  // Effective write policy for the main UI. Offline snapshots have no
-  // policy. Basic-mode credentials exist only in this page's state.
-  function normalizeWritePolicy(raw) {
-    if (!raw || typeof raw !== "object") {
-      return { enabled: true, mode: "", reason: "", publicOrigin: "" };
-    }
-    const publicOrigin = typeof raw.publicOrigin === "string"
-      ? raw.publicOrigin
-      : (typeof raw.public_origin === "string" ? raw.public_origin : "");
-    return {
-      enabled: raw.enabled !== false,
-      mode: typeof raw.mode === "string" ? raw.mode : "",
-      reason: typeof raw.reason === "string" ? raw.reason : "",
-      publicOrigin,
-    };
-  }
-
   // Each refresh carries the server policy, so a page told "no" follows the
   // server again; a signed-in Basic-mode page keeps its own enabled state.
   function syncWritePolicyFromSnapshot(snapshot) {
-    const raw = snapshot?.write_policy;
-    if (!raw || typeof raw !== "object") {
-      return false;
-    }
-    const policy = normalizeWritePolicy(raw);
-    if (policy.mode === "basic" && state.writeAuthorization) {
-      policy.enabled = true;
-      policy.reason = "";
-    }
+    const policy = resolveSnapshotWritePolicy(snapshot, state.writeAuthorization);
+    if (!policy) return false;
     applyWritePolicy(policy);
     return true;
   }
 
   function describeWriteRejection(error) {
-    // Both the "Main UI" wording and the older "Read UI" wording, so a stale
-    // tab or an older server still gets the plain sentence.
-    const originRefusals = [
-      "Cross-origin Main UI mutation rejected.",
-      "Main UI authorization mode is unavailable.",
-      "Cross-origin Read UI mutation rejected.",
-      "Read UI authorization mode is unavailable.",
-    ];
-    const detail = typeof error?.detail === "string" ? error.detail : "";
-    if (!originRefusals.includes(detail)) {
-      return detail || error?.message || `Request failed with ${Number(error?.status) || 403}`;
-    }
-    const origin = state.writePolicy?.publicOrigin || "";
-    return origin
-      ? `This server does not allow changes from this address. Open the UI at ${origin}.`
-      : "This server does not allow changes from this address.";
+    return describeSharedWriteRejection(error, state.writePolicy);
   }
 
   function writePolicyAllowsWrites() {
@@ -3373,31 +3337,8 @@
     });
   }
 
-  function encodeBasicAuthorization(username, password) {
-    const bytes = new TextEncoder().encode(`${username}:${password}`);
-    let binary = "";
-    bytes.forEach((byte) => {
-      binary += String.fromCharCode(byte);
-    });
-    return `Basic ${btoa(binary)}`;
-  }
-
   function readUiAuthenticatedHeaders(url, headers = {}) {
-    if (state.writePolicy?.mode === "network") {
-      return headers;
-    }
-    if (!state.writeAuthorization) {
-      const failure = new Error("Sign in to make changes.");
-      failure.status = 401;
-      throw failure;
-    }
-    const target = new URL(url, window.location.href);
-    if (target.origin !== window.location.origin) {
-      const failure = new Error("Write credentials can only be sent to a same-origin endpoint.");
-      failure.status = 403;
-      throw failure;
-    }
-    return { ...headers, Authorization: state.writeAuthorization };
+    return buildAuthenticatedHeaders(url, headers, state.writePolicy, state.writeAuthorization, "Sign in to make changes.", window.location);
   }
 
   function clearReadUiAuthorization() {
@@ -3532,25 +3473,9 @@
   }
 
   function handleWriteRejection(error) {
-    const status = Number(error?.status);
-    if (status !== 401 && status !== 403) {
-      return false;
-    }
-    if (status === 401) {
-      clearReadUiAuthorization();
-      applyWritePolicy({
-        enabled: false,
-        mode: state.writePolicy?.mode || "",
-        publicOrigin: state.writePolicy?.publicOrigin || "",
-        reason: typeof error?.detail === "string" && error.detail
-          ? error.detail
-          : error?.message || `Request failed with ${status}`,
-      });
-      return true;
-    }
-    // A 403 refuses one request. The controls stay usable; the message says
-    // what to do, and the next refresh re-syncs the policy from the server.
-    error.message = describeWriteRejection(error);
+    const outcome = applyWriteRejection(error, state.writePolicy, clearReadUiAuthorization);
+    if (!outcome.handled) return false;
+    if (outcome.policy) applyWritePolicy(outcome.policy);
     return true;
   }
 
@@ -4475,38 +4400,19 @@
 
   // The new owner of a read. `readAt` is when the shown reading was taken, `requestedAt` when it was last asked for.
   function startSmartRead(cacheKey) {
-    const entry = state.smartSummaries[cacheKey];
-    const data = entry?.transient && !entry.readAt ? null : entry?.data || null;
-    const owner = {
-      loading: !data,
-      refreshing: Boolean(data),
-      data,
-      readAt: data ? entry.readAt : undefined,
-      requestedAt: Date.now(),
-      generation: state.smartSummaryGeneration,
-    };
+    const owner = startSmartSummaryRead(state.smartSummaries[cacheKey], state.smartSummaryGeneration);
     state.smartSummaries[cacheKey] = owner;
     return owner;
   }
 
-  // Stores the outcome of a read, unless another read owns the disk by now. Only an
-  // answer is a reading (#1999): a failed read keeps the last one with its own time.
+  // Stores the outcome of a read, unless another read owns the disk by now. Only
+  // a complete answer replaces a reading (#1950, #1999).
   function settleSmartRead(cacheKey, owner, data, error = null, timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
     if (state.smartSummaries[cacheKey] !== owner) return false;
-    const now = Date.now();
-    const failure = error ? smartSummaryFailureMessage(error, timeoutMs) : data ? null : "SMART prefetch returned no data for this slot.";
-    state.smartSummaries[cacheKey] = {
-      loading: false,
-      refreshing: false,
-      data: data || owner.data || { available: false, message: failure },
-      readAt: data ? now : owner.readAt,
-      requestedAt: now,
-      generation: owner.generation,
-      ...(failure && owner.data ? { keptAfter: failure } : {}),
-      ...(isSmartSummaryTimeout(error) ? { timedOut: true, timeoutMs } : {}),
-      ...(busyReadRetryDelayMs(error) === null ? {}
-        : { transient: true, retryNotBefore: now + Math.max(1000, error.retryAfterSeconds * 1000) }),
-    };
+    state.smartSummaries[cacheKey] = settleSmartSummaryEntry(owner, data, error, {
+      timeoutMs,
+      emptyMessage: "SMART prefetch returned no data for this slot.",
+    });
     return true;
   }
 
@@ -4517,17 +4423,6 @@
     return state.smartReadController && AbortSignal.any
       ? AbortSignal.any([deadline, state.smartReadController.signal])
       : deadline;
-  }
-
-  function isSmartSummaryTimeout(error) {
-    return error?.name === "TimeoutError";
-  }
-
-  function smartSummaryFailureMessage(error, timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
-    if (isSmartSummaryTimeout(error)) {
-      return `SMART did not answer within ${Math.round(timeoutMs / 1000)} s, so its details are unavailable.`;
-    }
-    return error?.message || String(error);
   }
 
   function isSmartEntryInFlight(entry) {
@@ -8911,13 +8806,8 @@
       : null;
     // While a "still refreshing" SMART read waits to retry (#1144).
     const retryNote = (smartEntry?.loading || smartEntry?.refreshing) ? smartEntry.retryNote : null;
-    // A failed read keeps the last reading (#1161). Say so, with the time of that reading.
-    const lastReading = smartEntry?.readAt ? `the reading from ${formatTimestamp(new Date(smartEntry.readAt).toISOString())}` : "the last reading";
-    const keptNote = smartEntry?.keptAfter && smartEntry.data?.available !== false
-      ? (smartEntry.timedOut
-        ? `SMART did not answer within ${Math.round((smartEntry.timeoutMs ?? SMART_SUMMARY_REQUEST_TIMEOUT_MS) / 1000)} s; showing ${lastReading}.`
-        : `SMART was not read again: ${smartEntry.keptAfter.replace(/[.\s]*$/, "")}. Showing ${lastReading}.`)
-      : null;
+    // A failed or partial read keeps the last reading (#1161, #1950). Say so, with its time.
+    const keptNote = smartEntry?.keptAfter ? smartKeptReadingNote(smartEntry, formatTimestamp, SMART_SUMMARY_REQUEST_TIMEOUT_MS) : null;
     return [retryNote, keptNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
   }
 
@@ -10805,46 +10695,10 @@
     return Number(value);
   }
 
-  // A read answered by a retryable 503 (503 with Retry-After, such as "The
-  // inventory is still refreshing", #1144) is tried again after the server's
-  // Retry-After, a bounded number of times, instead of ending in an error.
-  // Never used for writes, identify lights or forced refreshes.
-  function busyReadRetryDelayMs(error) {
-    if (error?.status !== 503 || !Number.isFinite(error?.retryAfterSeconds)) return null;
-    return Math.min(Math.max(error.retryAfterSeconds * 1000, 1000), BUSY_READ_RETRY_MAX_DELAY_MS);
-  }
-
   // Explicit export retries must not run earlier than the server's Retry-After.
   function snapshotExportRetryDelayMs(error) {
     if (busyReadRetryDelayMs(error) === null) return null;
     return Math.max(1000, error.retryAfterSeconds * 1000);
-  }
-
-  function busyReadRetryMessage(attempt, delayMs) {
-    return `The inventory is still refreshing. Trying again in ${Math.round(delayMs / 1000)} s (retry ${attempt} of ${BUSY_READ_RETRY_LIMIT}).`;
-  }
-
-  function waitMs(delayMs) {
-    return new Promise((resolve) => window.setTimeout(resolve, delayMs));
-  }
-
-  async function retryBusyRead(read, options = {}) {
-    const isCurrent = options.isCurrent || (() => true);
-    const onRetry = options.onRetry || null;
-    const wait = options.wait || waitMs;
-    const limit = options.limit || BUSY_READ_RETRY_LIMIT;
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        return await read();
-      } catch (error) {
-        const delayMs = busyReadRetryDelayMs(error);
-        if (delayMs === null || attempt > limit || !isCurrent()) throw error;
-        if (onRetry) onRetry(attempt, delayMs, error);
-        await wait(delayMs);
-        // A superseded read ends with its last error; callers ignore it.
-        if (!isCurrent()) throw error;
-      }
-    }
   }
 
   async function sendScopedRequest(url, options = {}, queryParams = null) {

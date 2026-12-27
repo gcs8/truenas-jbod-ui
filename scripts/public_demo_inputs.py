@@ -38,6 +38,7 @@ PUBLIC_DEMO_INPUT_PATHS: tuple[Path, ...] = tuple(
             Path("scripts/public_demo_inputs.py"),
             Path("scripts/public_demo_source_parity.py"),
             Path("app/static/app.js"),
+            Path("app/static/ui_shared_helpers.js"),
             Path("app/static/app_smart_formatters.js"),
             Path("app/static/app_storage_view_tiles.js"),
             Path("app/static/app_history_view_helpers.js"),
