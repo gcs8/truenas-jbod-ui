@@ -68,6 +68,7 @@ FIELDS_WITHOUT_AN_IDENTIFIER = {
         "system_id enclosure_id slot_fields smart_fields smart_updated_at unavailable_since collection_binding "
         "updated_at"
     ),
+    "SlotSmartHealth": "words",
     "SlotView": (
         "slot_label enclosure_id enclosure_label enclosure_name smart_device_type model size_human "
         "persistent_id_label pool_name vdev_name vdev_class topology_label health last_smart_test_type "

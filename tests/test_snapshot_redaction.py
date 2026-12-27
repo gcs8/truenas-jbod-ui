@@ -49,11 +49,12 @@ FIELDS_THAT_STAY = {
     "ObservedBayPaths": "source",
     "PlatformCapability": "label summary sources requirements",
     "SasPortView": "attached_type attached_reason negotiated_link_rate",
+    "SlotSmartHealth": "words",
     "SlotStateRecord": (
         "slot_label state device_name model pool_name vdev_name health persistent_id_label topology_label multipath_device "
         "multipath_mode multipath_state multipath_primary_path multipath_alternate_path multipath_active_paths "
         "multipath_passive_paths multipath_failed_paths multipath_other_paths multipath_active_controllers "
-        "multipath_passive_controllers multipath_failed_controllers metric_observations_json"
+        "multipath_passive_controllers multipath_failed_controllers metric_observations_json last_seen_at"
     ),
     "SlotView": (
         "slot_label device_name smart_device_names smart_device_type model size_human persistent_id_label pool_name vdev_name "

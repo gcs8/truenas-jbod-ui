@@ -264,7 +264,7 @@ class SlotSmartHealth(BaseModel):
 
     result: Literal["healthy", "failed"]
     words: str | None = None
-    read_at: datetime
+    read_at: datetime = Field(default_factory=utcnow)
     current: bool = True
 
 

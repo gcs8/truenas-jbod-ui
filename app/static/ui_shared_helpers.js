@@ -308,7 +308,8 @@
 
   function displaySlotState(slot, smartEntry, occupancy, { fallbackLabel = "", isViewSlot = false, now = Date.now() } = {}) {
     const smartFact = occupancy === "present" ? effectiveSmartHealth(slot, smartEntry, now) : null;
-    const serverBase = slot?.non_identify_state || (slot?.state === "matched" ? "healthy" : slot?.state) || "unknown";
+    const rawNonId = slot?.non_identify_state && slot.non_identify_state !== "identify" ? slot.non_identify_state : null;
+    const serverBase = rawNonId || (slot?.state === "matched" ? "healthy" : slot?.state) || "unknown";
     let base = serverBase;
     const healthWord = String(slot?.health || "").trim();
     const placeholder = !healthWord || PLACEHOLDER_HEALTH_WORDS.has(healthWord.toLowerCase());
