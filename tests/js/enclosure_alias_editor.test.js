@@ -826,3 +826,16 @@ test("template and stylesheet expose an accessible inline alias editor", () => {
   assert.match(STYLES, /\.system-select-card\s*\{[^}]*flex:\s*1 1 14rem;/s);
   assert.match(STYLES, /\.enclosure-select-card\s*\{[^}]*flex:\s*1 1 24rem;/s);
 });
+
+test("inside another page the browser itself asks, otherwise the page's own dialog", async () => {
+  for (const framed of [true, false]) {
+    const asked = [];
+    const own = {};
+    const window = { self: own, top: framed ? {} : own, confirm: (message) => { asked.push(message); return true; } };
+    const context = vm.createContext({ window, confirmActionDialogEl: null, confirmActionConfirm: null, confirmActionCancel: null });
+    const confirmActionDialog = vm.runInContext(`(${functionSource(APP_SOURCE, "confirmActionDialog")})`, context);
+    // Without the dialog in the page, nothing is confirmed.
+    assert.equal(await confirmActionDialog("Remove name?", "Really?"), framed);
+    assert.deepEqual(asked, framed ? ["Really?"] : []);
+  }
+});
