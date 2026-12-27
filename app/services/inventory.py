@@ -7481,7 +7481,9 @@ class InventoryService(
                 raise
             summary = SmartSummaryView(available=False, temperature_c=slot_view.temperature_c,
                                        unavailable_reason="unavailable", message="TrueNAS did not answer in time.")
-            self._admit_smart_summary_to_saved_row(slot_view, summary, expected_generation=generation_token, cache_key=cache_key)
+            # Also on disk: after a restart the last reading must not pass for a new one.
+            await self._persist_smart_summary(slot_view, summary, cache_key, generation_token,
+                                              detail_batch or SmartDetailBatch(self.slot_detail_store), flush=detail_batch is None)
         except _SmartIdentityConflict as exc:
             if self._smart_request_is_current(cache_key, generation_token):
                 self._remove_smart_cache_keys([cache_key])
@@ -7493,6 +7495,22 @@ class InventoryService(
         elif self._smart_cache_generation_token(cache_key) == generation_token:
             self._smart_negative_cache.pop(cache_key, None)
         return summary
+
+    async def _persist_smart_summary(
+        self, slot_view: SlotView, summary: SmartSummaryView, cache_key: SmartCacheKey,
+        generation_token: SmartCacheGenerationToken, batch: SmartDetailBatch, *, flush: bool,
+    ) -> None:
+        if not self._admit_smart_summary_to_saved_row(
+            slot_view, summary, expected_generation=generation_token, cache_key=cache_key,
+        ):
+            return
+        entry = self._build_slot_detail_entry(slot_view, smart_summary=summary, loaded_entries=await batch.entries())
+        if entry is not None:
+            batch.pending.append(entry)
+            batch.generations.append((self, cache_key, generation_token))
+        if flush:
+            await batch.flush()
+        self._observe_inventory_cache_metrics()
 
     async def _load_uncached_smart_summary(
         self,
@@ -7510,19 +7528,7 @@ class InventoryService(
         await batch.entries()
 
         async def persist(summary: SmartSummaryView) -> None:
-            if not self._admit_smart_summary_to_saved_row(
-                slot_view, summary, expected_generation=generation_token, cache_key=cache_key,
-            ):
-                return
-            entry = self._build_slot_detail_entry(
-                slot_view, smart_summary=summary, loaded_entries=await batch.entries(),
-            )
-            if entry is not None:
-                batch.pending.append(entry)
-                batch.generations.append((self, cache_key, generation_token))
-            if detail_batch is None:
-                await batch.flush()
-            self._observe_inventory_cache_metrics()
+            await self._persist_smart_summary(slot_view, summary, cache_key, generation_token, batch, flush=detail_batch is None)
 
         async def persisted_summary() -> SmartSummaryView | None:
             return self._build_persisted_smart_summary(

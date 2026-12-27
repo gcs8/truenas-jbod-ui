@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, ManualMapping, SlotState, SlotView, StorageViewRuntimeSlot, StorageViewRuntimeView
+from app.services.inventory import SmartDetailBatch
 from app.services.parsers import ParsedSSHData
 from app.services.ssh_probe import SSHCommandResult
 from app.services.truenas_ws import TrueNASAPIError, TrueNASWebsocketClient
@@ -229,3 +230,26 @@ class CoreNvmeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timed_out.temperature_c, 31)
         self.assertEqual(timed_out.unavailable_reason, "unavailable")
         self.assertIn("in time", timed_out.message)
+
+    async def test_queue_timeout_is_remembered_after_a_restart(self):
+        async def after_restart():
+            batch = SmartDetailBatch(self.service.slot_detail_store)
+            return self.service._build_persisted_smart_summary(self.slots[0], loaded_entries=await batch.entries())
+
+        payload = {**json.loads(reading("TEST-A")), "power_on_time": {"hours": 5}}
+        self.api.fetch_disk_smartctl.side_effect = None
+        self.api.fetch_disk_smartctl.return_value = json.dumps(payload)
+        await self.service.get_slot_smart_summary(0)
+        self.assertIsNone((await after_restart()).unavailable_since)
+        self.service.system.truenas.timeout_seconds = 0.05
+        key = self.service._smart_cache_key(self.slots[0])
+        self.service._smart_cache_until[key] -= timedelta(minutes=6)
+        gate = self.service._core_smart_calls
+        await gate.acquire()
+        await gate.acquire()
+        try:
+            await self.service.get_slot_smart_summary(0, allow_stale_cache=False)
+        finally:
+            gate.release()
+            gate.release()
+        self.assertIsNotNone((await after_restart()).unavailable_since)
