@@ -14058,8 +14058,7 @@ class InventoryService(
         bay_identify_active = raw_slot_status.get("identify_active")
         shown_disk = bay.resolution.disk
         if bay.replaced:
-            # Preserve which BMC rows remain for later bays and the unread-bay light fallback.
-            self._match_bmc_disk_by_serial(bay.replaced, bmc_disks_by_serial)
+            # Its BMC row, with a fault it may report, stays for the bay that still shows this disk.
             bay_lights.replaced.append(bay.replaced)
         shown_drive = self._match_bmc_disk_by_serial(shown_disk, bmc_disks_by_serial)
         if shown_drive is not None:

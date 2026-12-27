@@ -9953,7 +9953,7 @@
     if (summary && (extra || hidden)) {
       const notice = (extra ? `${extra === 1 ? "One disk is" : `${extra} disks are`} shown more than once. ` : "")
         + (hidden ? `${hidden === 1 ? "One disk that a bay reports is" : `${hidden} disks that bays report are`} not shown. ` : "")
-        + "Check the assignment warnings. ";
+        + ((slots || []).some((slot) => slot?.raw_status?.assignment_warning) ? "Check the assignment warnings. " : "");
       return { ...counts, populated, total, headline: (notice + (tone === "ok" ? "" : headline)).trim(), tone: "warning" };
     }
     return { ...counts, populated, total, headline, tone };

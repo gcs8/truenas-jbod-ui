@@ -40,7 +40,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False, bay_1=None, letters="AB", assigned_id=None):
+             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf=""):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -58,6 +58,9 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
 
         raw = TrueNASRawData(enclosures=[], disks=[], pools=[], disk_temperatures={}, smart_test_results=[])
         data, overlay = ParsedSSHData(), ParsedSSHData()
+        for bay, letter in enumerate(first_shelf):  # sesutil's first shelf fills the bare slot list of every shelf.
+            raw.disks.append(dict(name=f"sd{letter.lower()}", serial=f"SER-{letter}"))
+            data.ses_slot_to_device[bay] = f"sd{letter.lower()}"
         for bay, letter in enumerate(letters):
             name, serial = f"sd{letter.lower()}", f"SER-{letter}"
             if platform in {"core", "scale"}:
@@ -279,6 +282,17 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("sdb", self.service._smart_candidate_devices(first))
                 self.assertTrue(any("SER-A" in text and "SER-B" in text for text in self.warnings))
                 self.assertEqual(first.raw_status["saved_assignment"]["serial"], "SER-B")
+                if platform not in {"linux", "esxi", "ipmi"}:  # A fault that the BMC reports must stay visible.
+                    self.assertEqual([bay.raw_status["bmc_serial"] for bay in bays[:2]], ["SER-A", "SER-B"])
+
+    def test_bare_slot_numbers_of_the_first_shelf_say_nothing_about_another_shelf(self):
+        for platform in ("core", "scale"):
+            with self.subTest(platform=platform):
+                bays = self.bays(platform, ASSIGNMENTS["right"], first_shelf="YZ")
+                self.assertEqual([bay.serial for bay in bays[:2]], ["SER-A", "SER-B"])
+                self.assertEqual([text for text in self.warnings if "saved assignment" in text], [])
+                bays = self.bays(platform, ASSIGNMENTS["disk of the next bay"], first_shelf="YZ")
+                self.assertEqual([bay.serial for bay in bays[:2]], ["SER-A", "SER-B"])
 
     def test_an_assignment_still_decides_which_disk_is_shown(self) -> None:
         # With no second copy or a full swap, the assignment still wins.

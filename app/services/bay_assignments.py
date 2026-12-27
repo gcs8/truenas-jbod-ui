@@ -43,15 +43,18 @@ def decide(bays: dict[int, Bay], disks: list[DiskRecord], manual_only: bool) -> 
     for slot, bay in bays.items():
         disk = bay.resolution.disk
         placed.add(_plain(disk.serial if disk else bay.status.get("serial_hint")))
-        names = {r.disk.serial for r in bay.readings if r.disk.serial}
-        if hint := bay.status.get("serial_hint"):
+        # A bare slot number can come from another shelf. It counts only where the bay has nothing better.
+        readings = [r for r in bay.readings if not r.unscoped] or bay.readings
+        names = {r.disk.serial for r in readings if r.disk.serial}
+        hint = bay.status.get("serial_hint")
+        if hint and all(_other_serial(hint, name) for name in names):  # not just the same serial cut short
             names.add(hint)
         serials = {_plain(name) for name in names}
         conflict = bay.status.get("presence_conflict") or bay.status.get("sas_address_conflict")
         key = next(iter(serials)) if len(serials) == 1 and not conflict else None
-        if key and slot_occupancy(bay.status) != "empty" and all(r.disk.serial for r in bay.readings):
+        if key and slot_occupancy(bay.status) != "empty" and all(r.disk.serial for r in readings):
             locations[key].append(slot)
-            for reading in bay.readings:
+            for reading in readings:
                 if not reading.unscoped and reading.mapping_source not in {SERIAL_TEXT, API_ROW}:
                     clear[slot] = reading
                     break
@@ -113,4 +116,6 @@ def warn_shelf(warnings: list[str], views: list[SlotView], bays: dict[int, Bay])
         reason = bay.reason
         if bay.other is not None:
             reason += f" The saved disk is reported in bay {labels[bay.other]}."
+        if bay.replaced:
+            reason += f" This page shows {view.serial}."
         warn(warnings, view, bay.mapping, bay.resolution.disk, reason.strip())
