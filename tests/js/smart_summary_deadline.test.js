@@ -527,3 +527,20 @@ test("rule 4: end of reads is always signalled even when the first read throws",
   assert.equal(ctx.state.smartViewRun.done, true, "run.done must be set even if slot 0 throws");
   assert.equal(pickups, 1, "readsDone must be signalled so slot 0 follow-up does not hang");
 });
+
+test("a dropped pickup asks again for the selected bay only, and never in a hidden tab", async () => {
+  for (const [selected, hidden, requests] of [[3, false, 2], [4, false, 1], [3, true, 1]]) {
+    let calls = 0;
+    const context = load(["ensureSmartSummary"], {
+      document: { hidden }, getSelectedLiveSlot: () => ({ slot: selected }),
+      sendScopedRequest: async () => {
+        calls += 1;
+        return { available: true, ...(calls === 1 ? { pickup: Promise.resolve(undefined) } : {}) };
+      },
+    });
+    await context.ensureSmartSummary({ slot: 3 });
+    for (let i = 0; i < 5; i += 1) await new Promise(setImmediate);
+    assert.equal(calls, requests);
+    assert.equal(context.state.smartSummaries["system|enc|3"].requestedAt > 0, requests === 2);
+  }
+});

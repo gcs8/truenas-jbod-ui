@@ -1685,9 +1685,9 @@
         if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = summary?.polledAt ?? Date.now();
         const next = summary || { available: false, message: "SMART detail returned an empty payload." };
-        const shown = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
-        state.smartSummaries[key] = shown;
+        const shown = state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
         summary?.pickup?.then((fresh) => {
+          if (fresh === undefined && state.smartSummaries[key] === shown) state.smartSummaryTimes[key] = 0;
           if (!fresh || state.smartSummaries[key] !== shown || smartCacheKey(slotNumber) !== key) return;
           state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(shown, fresh) || fresh;
           if (!state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) render(true);

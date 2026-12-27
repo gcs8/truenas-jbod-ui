@@ -12227,8 +12227,12 @@
     paint();
     const entry = state.smartSummaries[cacheKey];
     payload?.pickup?.then((next) => {
-      if (next === undefined && state.smartSummaries[cacheKey] === entry) entry.requestedAt = 0;
-      else if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint();
+      if (next === undefined && state.smartSummaries[cacheKey] === entry) {
+        entry.requestedAt = 0;
+        // Bays hovered later pushed it out. The selected one is asked for again now.
+        const selected = getSelectedLiveSlot();
+        if (!globalThis.document?.hidden && selected && getSmartCacheKey(selected) === cacheKey) void ensureSmartSummary(selected);
+      } else if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint();
     });
   }
 
