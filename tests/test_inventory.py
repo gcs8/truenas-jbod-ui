@@ -7664,7 +7664,8 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
                 return None, "synthetic unavailable"
 
             service._fetch_smart_summary_over_ssh = AsyncMock(side_effect=fetch_summary)
-            with patch.object(inventory_module, "utcnow", side_effect=lambda: current):
+            with (patch.object(inventory_module, "utcnow", side_effect=lambda: current),
+                  patch("app.services.inventory_snapshot_reads.utcnow", side_effect=lambda: current)):
                 await service._get_slot_smart_summary_for_slot_view(slot)
                 await service._get_slot_smart_summary_for_slot_view(slot)
                 self.assertEqual(attempts, 1)
