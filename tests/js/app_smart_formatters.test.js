@@ -131,7 +131,7 @@ test("LUN spelling does not hide FAILED or join a different LUN", () => {
     assert.equal(diskHealthView({ ...disk, logical_unit_id: lun + "1" }, failed).state, "healthy");
   }
   const reading = (logical_unit_id) => ({ ...disk, available: true, logical_unit_id, health_read_at: 1, smart_health_status: "FAILED" });
-  const padded = { ...disk, logical_unit_id: "0x0000000000000001" };
+  const padded = { ...disk, logical_unit_id: "0x" + "1".padStart(16, "0") };
   assert.equal(diskHealthView(padded, reading("0x1")).state, "fault", "hex padding is no difference");
   assert.equal(diskHealthView(padded, reading("0x10")).state, "healthy");
   assert.equal(diskHealthView({ ...disk, logical_unit_id: "t10.00a" }, reading("t10.0a")).state, "healthy", "opaque IDs stay exact");
