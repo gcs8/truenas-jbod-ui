@@ -9944,13 +9944,17 @@
       headline = "No disks are reported in this view.";
     }
     const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown > 0 ? "unknown" : "ok";
+    // Disks in other shelves or without a bay are normal. Only a disk that a bay here reports can be missing.
     const extra = summary?.duplicate_disk_view_count || 0;
-    const missing = summary?.unplaced_disk_count || 0;
-    if (extra || missing) {
-      const distinct = summary.rendered_unique_disk_count;
-      const notice = `${distinct} distinct disk${distinct === 1 ? "" : "s"} shown. `
-        + (extra ? `Repeated disk views: ${extra}. ` : "") + (missing ? `Disks not shown here: ${missing}. ` : "");
-      return { ...counts, populated: distinct, total, headline: (notice + (tone === "ok" ? "" : headline)).trim(), tone: "warning" };
+    const plain = (serial) => String(serial || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+    const shown = new Set((slots || []).map((slot) => plain(slot?.serial)));
+    const hidden = new Set((slots || []).flatMap((slot) => slot?.raw_status?.assignment_readings?.serials || [])
+      .map(plain).filter((serial) => serial && !shown.has(serial))).size;
+    if (summary && (extra || hidden)) {
+      const notice = (extra ? `${extra === 1 ? "One disk is" : `${extra} disks are`} shown more than once. ` : "")
+        + (hidden ? `${hidden === 1 ? "One disk that a bay reports is" : `${hidden} disks that bays report are`} not shown. ` : "")
+        + "Check the assignment warnings. ";
+      return { ...counts, populated, total, headline: (notice + (tone === "ok" ? "" : headline)).trim(), tone: "warning" };
     }
     return { ...counts, populated, total, headline, tone };
   }

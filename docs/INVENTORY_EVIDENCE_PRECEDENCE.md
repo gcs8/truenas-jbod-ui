@@ -63,7 +63,7 @@ A live SES empty result is checked before a stored manual mapping. The mapping r
 
 The order below gives the starting picture. On CORE, SCALE, Linux and QuantaStor, a saved serial can give way to a single different disk that the bay itself identifies. Its serial must identify one record, with no other placement or clear reading elsewhere on this shelf. The original record must still be shown in an unchanged bay. A bare slot number, device name without a serial, or similar spelling alone cannot make that change. Conflicting readings count only in their own bay. A manual-only layout keeps its assignments.
 
-A warning names the disagreement even when the picture stays the same. ESXi and BMC keep their existing order and flag notes saved for another disk. The editor keeps the saved fields. SMART and History use the disk shown, while bay events, notes and lights stay with the bay. The summary counts distinct disks, extra appearances and disks not shown in this enclosure, not in the whole system.
+A warning names the disagreement even when the picture stays the same. ESXi and BMC keep their existing order and flag notes saved for another disk. The editor keeps the saved fields. SMART and History use the disk shown, while bay events, notes and lights stay with the bay. The summary says when a disk is shown more than once, or when a bay of this shelf reports a disk that no bay shows. Disks in other shelves or without a bay are normal and don't count.
 
 ## Disk-resolution order and labels
 

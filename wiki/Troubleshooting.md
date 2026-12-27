@@ -93,7 +93,7 @@ Good next steps:
 
 ### A saved assignment disagrees with the bay
 
-If a disk appears twice, a bay that clearly reports a different disk shown nowhere else can show that disk instead. Otherwise the picture stays the same. The summary counts repeated appearances and disks not shown here. The warning names the saved disk. **Identify** still lights the bay. Check the serial at the chassis before pulling a disk. **Remove assignment** clears the saved choice. Editing the note does not confirm it.
+If a disk appears twice, a bay that clearly reports a different disk shown nowhere else can show that disk instead. Otherwise the picture stays the same. The summary says so when a disk is shown more than once, or when a bay reports a disk that isn't shown. The warning names the saved disk. **Identify** still lights the bay. Check the serial at the chassis before pulling a disk. **Remove assignment** clears the saved choice. Editing the note does not confirm it.
 
 ### BMC bays are unknown
 

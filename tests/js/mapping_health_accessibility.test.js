@@ -94,12 +94,16 @@ test("mapping health reports all matched and names the bay sources in plain word
     { slot: 2, state: "empty", present: false, mapping_source: "empty" },
   ];
   assert.equal(summarizeMappingHealth(slots, 3).headline, "All 2 disks are in known bays.");
-  const duplicate = summarizeMappingHealth(slots, 3, {
-    rendered_unique_disk_count: 1, duplicate_disk_view_count: 1, unplaced_disk_count: 1,
-  });
-  assert.equal(duplicate.populated, 1);
+  // Disks in another shelf or without a bay are normal on a healthy system.
+  const elsewhere = { duplicate_disk_view_count: 0, unplaced_disk_count: 12 };
+  assert.deepEqual(summarizeMappingHealth(slots, 3, elsewhere), summarizeMappingHealth(slots, 3));
+  const disputed = [
+    { ...slots[0], serial: "SER-B", raw_status: { assignment_readings: { serials: ["ser_a", "SER-B"] } } },
+    { ...slots[1], serial: "SER-B" },
+  ];
+  const duplicate = summarizeMappingHealth(disputed, 2, { duplicate_disk_view_count: 1, unplaced_disk_count: 1 });
   assert.equal(duplicate.tone, "warning");
-  assert.match(duplicate.headline, /Repeated disk views: 1.*Disks not shown here: 1/);
+  assert.match(duplicate.headline, /^One disk is shown more than once\. One disk that a bay reports is not shown\./);
   assert.equal(mappingHealthSourceNote(slots), "Bay positions come from: TrueNAS API, saved assignment.");
   assert.equal(mappingHealthSourceNote([{ slot: 0, state: "unknown", mapping_source: "unknown" }]), "Bay positions: source unknown.");
   assert.doesNotMatch(mappingHealthSourceNote(slots), /evidence|snapshot:/i);
