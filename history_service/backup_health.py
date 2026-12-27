@@ -69,10 +69,11 @@ def late_full_backup(schedule_info: Any, now: datetime) -> tuple[bool, datetime 
     try:
         run1 = cron.next_after_utc(since, tz)
         run2 = cron.next_after_utc(run1, tz)
+        margin = min(timedelta(hours=6), max(timedelta(minutes=5), (run2 - run1) / 6))
+        # A run due shortly after a good backup, for example one started by hand, was not missed.
+        run2 = cron.next_after_utc(cron.next_after_utc(since + margin, tz), tz)
     except CronError:
         return False, None, False
-    interval = run2 - run1
-    margin = min(timedelta(hours=6), max(timedelta(minutes=5), interval / 6))
     return now > run2 + margin, since, had_success
 
 

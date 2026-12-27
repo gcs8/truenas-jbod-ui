@@ -225,7 +225,7 @@ class LostHistoryTests(unittest.TestCase):
 
     def test_the_scheduler_notices_a_loss_between_two_backups(self) -> None:
         self.history()
-        self.nights(-3, -2)
+        self.nights(-2, -1)  # Two missed nights would be a finding of their own.
         with self.scheduler() as scheduler:
             scheduler.next_full_at = None
             clock = [1000.0]

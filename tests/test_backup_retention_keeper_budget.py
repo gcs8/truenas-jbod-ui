@@ -1366,7 +1366,10 @@ class CoverageSchedulerTests(SchedulerTestBase):
                     if kind == "config":
                         self.night(scheduler, kind=kind)
                     with self.subTest(state=state, kind=kind):
-                        problems = " ".join(backup_archive_problems(self._paths.status_file, now=self.now))
+                        # Two nights with settings backups only: that the full backup is late is true as well.
+                        problems = " ".join(
+                            text for text in backup_archive_problems(self._paths.status_file, now=self.now)
+                            if not text.startswith("Full backup is late"))
                         (self.assertIn if state == "unreadable" else self.assertNotIn)(name, problems)
                         self.assertEqual(bool(problems), state == "unreadable")
         self.survivors(scheduler, [name, newest], locations=("nas",))
