@@ -700,7 +700,7 @@ class BackupScheduler:
             "included_groups": list(groups),
         }
 
-    def _status_payload(self, *, lost: dict[str, Any] | None = None, check_loss: bool = True) -> dict[str, Any]:
+    def _status_payload(self, lost: dict[str, Any] | None) -> dict[str, Any]:
         with self._state_lock:
             payload: dict[str, Any] = {
                 "schema_version": STATUS_SCHEMA_VERSION,
@@ -736,29 +736,28 @@ class BackupScheduler:
                     "at": _iso(newest.made), "began": newest.began, "verified": newest.state == GOOD,
                     "database": str(store.file_path.absolute()),
                 }
-            if check_loss:
-                payload["lost_history"] = self._published_loss = self._lost_history()
-                self._loss_checked = self._monotonic()
-            else:
-                payload["lost_history"] = lost
+            payload["lost_history"] = lost
         return payload
 
     def _write_status(self) -> None:
         path = self.paths.status_file
         if path is None:
             return
-        payload = self._status_payload()
+        with self._state_lock:
+            self._published_loss = self._lost_history()
+            self._loss_checked = self._monotonic()
+            payload = self._status_payload(self._published_loss)
         try:
             write_shared_status(path, payload, app_gid=self.app_gid)
         except Exception as exc:  # noqa: BLE001 - status is advisory; never fail a backup on it
             logger.warning("Backup archive status could not be written (%s).", type(exc).__name__)
 
-    def health_findings(self, *, lost: dict[str, Any] | None = None, check_loss: bool = True) -> list[BackupFinding]:
+    def health_findings(self) -> list[BackupFinding]:
+        """Only looks: what is published is for ``_write_status`` to change, or tick() misses a loss."""
         from history_service import restore_marker
 
-        payload = self._status_payload(lost=lost, check_loss=check_loss)
         return evaluate_backup_health(
-            archive=payload, scheduled=None, archive_expected=False, scheduled_expected=False,
+            archive=self._status_payload(self._lost_history()), scheduled=None, archive_expected=False, scheduled_expected=False,
             now=self._clock(), restore_paused=restore_marker.has_marker(restore_marker.config_folder()),
         )
 
@@ -1949,7 +1948,7 @@ class BackupScheduler:
         config = self.policy.config
         full = self.policy.full
         lost = self._lost_history()
-        findings = self.health_findings(lost=lost, check_loss=False)
+        findings = self.health_findings()
         warnings = [f.message for f in findings if f.code == "class_late"]
         problems = [f.message for f in findings if f.code == "no_usable_history"]
         return {

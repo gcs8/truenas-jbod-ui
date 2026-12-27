@@ -554,6 +554,21 @@ class LostHistoryTests(unittest.TestCase):
                 for job, names in self.files().items():
                     self.assertFalse(names & good[job], f"{job}: full backups work, and the usual limits apply again")
 
+    def test_asking_the_scheduler_for_its_health_does_not_swallow_a_loss(self) -> None:
+        self.history()
+        self.nights(-3, -2)
+        status_file = Path(os.environ["BACKUP_ARCHIVE_STATUS_FILE"])
+        with self.scheduler() as scheduler:
+            scheduler.tick()
+            self.lose()
+            self.history()
+            self.assertIn("lost_history", [finding.code for finding in scheduler.health_findings()])
+            later = scheduler._monotonic() + 120
+            scheduler._monotonic = lambda: later
+            scheduler.next_full_at = None
+            scheduler.tick()
+            self.assertIsNotNone(json.loads(status_file.read_text())["lost_history"])
+
     def test_what_cannot_be_seen_is_not_called_fine(self) -> None:
         self.history()
         self.nights(-3, -2)
