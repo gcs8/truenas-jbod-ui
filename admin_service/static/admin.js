@@ -5239,7 +5239,7 @@
       return;
     }
     if (bundleType === "debug" && Boolean(elements.debugScrubSecretsToggle?.checked) && group.sensitive) {
-      setBanner("Turn off secrets scrubbing before including locked secret paths in a debug bundle.", "info");
+      setBanner("Debug bundles never include keys or trust files.", "info");
       return;
     }
     const selectedKeys = selectedBundlePathKeys(bundleType);
@@ -6704,7 +6704,7 @@
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
       const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
-      const detail = [kept.length && `Set aside damaged history files: ${kept.join(", ")}.`, payload.history_follow_up].filter(Boolean).map((note) => ` ${note}`).join("");
+      const detail = [kept.length && `Set aside damaged history files: ${kept.join(", ")}.`, payload.history_follow_up, payload.key_notice].filter(Boolean).map((note) => ` ${note}`).join("");
       return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
@@ -7821,7 +7821,7 @@
   function describeBackupRestoreConfirmation(inspection) {
     return `${describeBackupInspection(inspection)}\n\n` +
       (inspection?.app_version_note ? `${inspection.app_version_note}\n\n` : "") +
-      "Restoring replaces all current settings, mappings and history with this backup. Continue?";
+      "Restoring replaces the selected settings, mappings and history. Populated SSH and TLS folders are kept whole, not merged. Existing host pins stay in place. Continue?";
   }
 
   function confirmActionDialog(title, message, confirmLabel = "Continue", fallbackFocus = null) {

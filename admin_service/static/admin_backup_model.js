@@ -101,6 +101,7 @@
     const labels = {
       enabled: "On",
       schedule: "Schedule",
+      include_keys: "Include SSH keys, TLS trust and known hosts",
       trigger: "Taken",
       keep_count: "Copies kept",
       local_keep: "Copies kept here",

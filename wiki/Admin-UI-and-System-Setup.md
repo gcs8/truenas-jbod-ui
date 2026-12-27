@@ -552,6 +552,9 @@ show a **Restart main UI now** button next to the save result.
 
 ## Backup, restore, debug, and demo data
 
+Keep a copy of the backup passphrase off this server. It unlocks private keys
+in encrypted Full backups, including offsite copies. Save `.env` separately.
+
 Admin has Docker control only when it can read the containers. With Docker
 control, Admin stops the main UI and History in any non-stopped state and
 verifies from Docker that they stopped before replacing data; a missing

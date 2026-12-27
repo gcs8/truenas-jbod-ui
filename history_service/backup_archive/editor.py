@@ -174,6 +174,8 @@ def load_editor_view(config_path: str | Path, environ: Mapping[str, str]) -> dic
         stored = _mapping(section.get(class_name))
         defaults = model().model_dump()
         values = {name: stored.get(name, defaults[name]) for name in CLASS_FIELDS[class_name]}
+        if class_name == "full":
+            values["include_keys"] = effective.full.include_keys if effective else False
         for name, env_name in locks[class_name].items():
             if effective is not None:
                 values[name] = getattr(getattr(effective, class_name), name)

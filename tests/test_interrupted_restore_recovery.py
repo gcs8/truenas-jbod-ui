@@ -61,7 +61,7 @@ PASSPHRASE = "synthetic-restore-passphrase-0001"
 PRIOR_RUNTIME = b"app: {source_bundle_cache_ttl_seconds: 60}\n"
 CANDIDATE_RUNTIME = b"app: {source_bundle_cache_ttl_seconds: 123}\n"
 CANDIDATE_MAPPING = b"{}\n"
-PRIOR_TLS = ["prior.pem"]
+PRIOR_TLS = [".gitkeep"]  # Restore only swaps empty trust folders, never live certificates.
 CANDIDATE_TLS = ["candidate.pem"]
 CRASH_EXIT = 23
 FINISHED_EXIT = 24
@@ -281,7 +281,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
         target = _deployment(Path(self._directory.name) / name, "prior")
         target.runtime.write_bytes(PRIOR_RUNTIME)
         target.tls.mkdir()
-        (target.tls / PRIOR_TLS[0]).write_bytes(b"synthetic prior trust\n")
+        (target.tls / PRIOR_TLS[0]).touch()
         self.prior_generation_id = json.loads(
             (target.segments / "catalog.json").read_text(encoding="utf-8")
         )["generation_id"]
