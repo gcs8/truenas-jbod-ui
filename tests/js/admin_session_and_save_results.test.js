@@ -176,6 +176,10 @@ test("a save response that needs a restart renders a Restart main UI button and 
       runtimeActions.push([key, action]);
       return Promise.resolve(true);
     },
+    confirmRuntimeAction: (key, action) => {
+      runtimeActions.push([key, action]);
+      return Promise.resolve(true);
+    },
   });
   const result = new FakeElement();
   const runtime = { containers: [{ key: "ui", label: "Main UI", restart_required: true }] };
@@ -511,7 +515,8 @@ test("a system delete that finds admin stopped leaves Delete disabled", async ()
       state,
       elements: sparseElements({ sessionBanner: new FakeElement({ classes: ["hidden"] }), existingSystemDeleteButton: deleteButton }),
       document: fakeDocument([deleteButton]),
-      window: { clearInterval() {}, confirm: () => true },
+      window: { clearInterval() {} },
+      confirmActionDialog: async () => true,
       getSystemById: () => system,
       historyRowCountForSystem: () => 0,
       setBanner() {},
@@ -770,6 +775,10 @@ test("export and import results name services by label and only mention pauses t
       runtimeActions.push([key, action]);
       return Promise.resolve(true);
     },
+    confirmRuntimeAction: (key, action) => {
+      runtimeActions.push([key, action]);
+      return Promise.resolve(true);
+    },
   });
 
   const untouched = new FakeElement();
@@ -929,6 +938,31 @@ test("saving with SSH enabled, reuse mode, and no key is refused before any requ
   assert.equal(createButton.disabled, false);
 });
 
+test("a draft that changed behind the secrets question is not sent", async () => {
+  const banners = [];
+  let requests = 0;
+  const state = { sshKeys: [], loadedSystemId: "a", setupEditorGeneration: 1, setupDraftRevision: 1 };
+  const { createSystem } = loadFunctions(["createSystem"], {
+    state,
+    elements: sparseElements({
+      setupSystemId: new FakeElement({ value: "a2" }),
+      setupCreateButton: new FakeElement(),
+      setupResult: new FakeElement(),
+    }),
+    collectSetupPayload: () => ({ system_id: "a2", label: "Copy", truenas_host: "https://nas.example.test" }),
+    normalizeKeyMode: (value) => value,
+    syncApiSecretReentry: () => "API key",
+    confirmActionDialog: async () => { state.setupDraftRevision += 1; return true; },
+    setBanner: (message, tone) => banners.push([message, tone]),
+    fetchJson: async () => { requests += 1; return {}; },
+  });
+
+  await createSystem();
+
+  assert.equal(requests, 0);
+  assert.match(banners[0][0], /changed while the question was open/);
+});
+
 // A rejected save keeps the draft.
 
 test("a cross-origin rejection keeps the form draft and says so", async () => {
@@ -985,7 +1019,7 @@ test("a profile still used by systems disables Delete with a Used-by title and s
       elements: sparseElements({ profileBuilderResult: result }),
       getProfileById: () => ({ id: "lab-4x4", label: "Lab 4x4", is_custom: true, reference_count: 2 }),
       setBanner: (message, tone) => banners.push([message, tone]),
-      window: { confirm: () => { confirms += 1; return true; } },
+      confirmActionDialog: async () => { confirms += 1; return true; },
       fetchJson: async () => { requests += 1; return {}; },
     }
   );

@@ -141,12 +141,14 @@ async function acknowledge(request) {
 }
 async function finished(page) { await expect(page.locator("#setup-create-button")).toBeEnabled(); }
 async function expectDiscard(page, target = "Synthetic A") {
-  const dialogs = [];
-  const handler = async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss(); };
-  page.on("dialog", handler);
   await page.locator("#existing-system-reset-button").click();
-  page.off("dialog", handler);
-  expect(dialogs).toEqual([`Discard unsaved changes to ${target}?`]);
+  const dialog = page.locator("#backup-unpaused-restore-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(page.locator("#backup-unpaused-restore-risk")).toHaveText(`Discard unsaved changes to ${target}?`);
+  await expect(page.locator("#backup-unpaused-restore-cancel")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#existing-system-reset-button")).toBeFocused();
 }
 function clean(pending) { expect(pending.errors).toEqual([]); expect(pending.unexpected).toEqual([]); }
 function candidate(target, device = "sda") {
@@ -223,8 +225,10 @@ test("A completion cannot rebind B IDs, dirty protection or saved-secret context
   const pending = await openFixture(page);
   await page.locator("#setup-system-label").fill("Submitted A");
   const request = await save(page, pending);
-  page.once("dialog", (dialog) => dialog.accept());
   await page.locator('[data-existing-system-id="system-b"]').click();
+  await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+  await expect(page.locator("#backup-unpaused-restore-cancel")).toBeFocused();
+  await page.locator("#backup-unpaused-restore-confirm").click();
   await page.locator("#setup-system-label").fill("Later B");
   await acknowledge(request);
   await finished(page);
@@ -265,10 +269,8 @@ test("unchanged save acknowledges its draft; rejected save and retry keep existi
   const accepted = await save(page, pending);
   await acknowledge(accepted);
   await finished(page);
-  const dialogs = [];
-  page.on("dialog", async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss(); });
   await page.locator("#existing-system-reset-button").click();
-  expect(dialogs).toEqual([]);
+  await expect(page.locator("#backup-unpaused-restore-dialog")).toBeHidden();
   await expect(page.locator("#setup-system-id")).toHaveValue("");
   clean(pending);
 });
@@ -691,8 +693,9 @@ for (const mode of ["open", "closed", "successor", "new draft", "refresh pending
     await expect.poll(() => p.states).toBe(before.states + 1);
     if (p.holdState) {
       await expect.poll(() => p.heldStates.length).toBe(1);
-      page.once("dialog", dialog => dialog.accept());
       await page.locator('[data-existing-system-id="system-b"]').click();
+      await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+      await page.locator("#backup-unpaused-restore-confirm").click();
       await page.locator('[data-storage-view-id="view-b"]').click();
       await page.locator("#setup-system-label").fill("Later B");
       p.holdState = false;
@@ -1136,12 +1139,8 @@ test('Reset to defaults button after save retains dirty protection', async ({pag
 
 
 async function expectCleanReset(page) {
-  const dialogs = [];
-  const handler = async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss(); };
-  page.on("dialog", handler);
   await page.locator("#existing-system-reset-button").click();
-  page.off("dialog", handler);
-  expect(dialogs).toEqual([]);
+  await expect(page.locator("#backup-unpaused-restore-dialog")).toBeHidden();
   await expect(page.locator("#setup-system-id")).toHaveValue("");
 }
 
@@ -1201,8 +1200,9 @@ test("loaded selection and explicit discard establish clean generations, but new
   await page.locator('[data-existing-system-id="system-a"]').click();
   await page.locator("#setup-system-label").fill("Submitted A");
   const r = await save(page, p);
-  page.once("dialog", dialog => dialog.accept());
   await page.locator("#existing-system-reset-button").click();
+  await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+  await page.locator("#backup-unpaused-restore-confirm").click();
   await page.locator('[data-existing-system-id="system-a"]').click();
   await acknowledge(r); await finished(page);
   await expectCleanReset(page);
@@ -1240,8 +1240,10 @@ test("Trust and Replace use the checked system even without a saved command list
   });
   for (const action of ["trust", "replace"]) {
     await page.locator("#setup-preflight-button").click();
-    page.once("dialog", (dialog) => dialog.accept());
     await page.locator(`#setup-${action}-host-key`).click();
+    await expect(page.locator("#backup-unpaused-restore-dialog")).toBeVisible();
+    await expect(page.locator("#backup-unpaused-restore-cancel")).toBeFocused();
+    await page.locator("#backup-unpaused-restore-confirm").click();
     await expect(page.locator("#setup-preflight-result")).toContainText(`Saved ${fingerprint}`);
   }
   expect(writes.map((request) => request.action)).toEqual(["trust", "replace"]);

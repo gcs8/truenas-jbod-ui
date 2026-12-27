@@ -169,8 +169,10 @@ const bayHistory = page => page.evaluate(() => smartTest.getSelectedHistoryTarge
 async function restoreBays(page, http) {
   await page.route("**/api/mappings/import/**", route => route.fulfill({ json: { revision: "one", import_digest: "test" } }));
   await page.route("**/api/mappings/import?**", route => route.fulfill({ json: { snapshot: http.snapshot, imported: 1 } }));
-  page.once("dialog", dialog => dialog.accept());
   await page.locator("#mapping-import-file").setInputFiles({ name: "test.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+  await expect(page.locator("#confirm-action-dialog")).toBeVisible();
+  await expect(page.locator("#confirm-action-cancel")).toBeFocused();
+  await page.locator("#confirm-action-confirm").click();
 }
 
 test("bay save retires older inventory and keeps one SMART owner and keyboard focus", async ({ page }) => {

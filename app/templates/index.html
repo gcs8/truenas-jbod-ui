@@ -223,6 +223,16 @@
       </div>
     </form>
   </dialog>
+  <dialog id="confirm-action-dialog" class="snapshot-export-dialog" aria-modal="true" aria-labelledby="confirm-action-title" aria-describedby="confirm-action-message">
+    <div class="snapshot-export-form">
+      <h2 id="confirm-action-title">Confirm action</h2>
+      <p id="confirm-action-message" class="subtle"></p>
+      <div class="button-row">
+        <button class="button danger" id="confirm-action-confirm" type="button">Continue</button>
+        <button class="button secondary" id="confirm-action-cancel" type="button">Cancel</button>
+      </div>
+    </div>
+  </dialog>
   {% endif %}
 
   {% if not snapshot_mode and upgrade_notice %}
