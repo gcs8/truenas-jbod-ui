@@ -1254,7 +1254,7 @@
     const dirty = inputs.some((input) => {
       const baseline = (state.runtimeBehaviorBaseline || fields).find((field) => field.key === input.dataset.runtimeBehaviorKey);
       return baseline && input.value !== String(baseline.value ?? "");
-    });
+    }) || Boolean(elements.runtimeBehaviorFields.querySelector?.("[data-remove-address]:checked"));
     if (state.runtimeBehaviorSaving || (dirty && !discardDraft)) return;
     state.runtimeBehaviorBaseline = fields;
     elements.runtimeBehaviorDetail.textContent = behavior.override_file
@@ -1268,6 +1268,8 @@
         const description = String(field.description || "").trim();
         const minimum = Number(field.minimum);
         const maximum = Number(field.maximum);
+        // An ignored address shows as blank, so removing it needs its own choice.
+        const removable = !disabled && state.configurationWarnings?.some((w) => w.code === "admin_address" && w.key === key);
         const minAttr = Number.isFinite(minimum) ? ` min="${minimum}"` : "";
         const maxAttr = Number.isFinite(maximum) ? ` max="${maximum}"` : "";
         return `
@@ -1286,6 +1288,7 @@
             >
             <small class="runtime-behavior-help">${escapeHtml(description)}</small>
           </label>
+          ${removable ? `<label class="toggle"><input type="checkbox" data-remove-address="${escapeHtml(key)}"><span>Remove the saved ${escapeHtml(field.label || key)}</span></label>` : ""}
         `;
       })
       .join("");
@@ -1310,7 +1313,8 @@
       ?.querySelectorAll("input[data-runtime-behavior-key]:not(:disabled)")
       .forEach((input) => {
         const key = input.dataset.runtimeBehaviorKey || "";
-        if (key.startsWith("admin.") && input.value === input.defaultValue) return;
+        const remove = elements.runtimeBehaviorFields.querySelector?.(`[data-remove-address="${key}"]:checked`);
+        if (key.startsWith("admin.") && input.value === input.defaultValue && !remove) return;
         values[key] = input.value;
       });
     delete values[""];

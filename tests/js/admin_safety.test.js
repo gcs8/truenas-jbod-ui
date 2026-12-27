@@ -189,6 +189,28 @@ test("a timing edit leaves untouched addresses and their warnings alone", () => 
   assert.equal(collectRuntimeBehaviorValues()["admin.public_url"], "");
 });
 
+test("an ignored address offers its removal, and only a ticked box sends the blank", () => {
+  const input = {dataset: {runtimeBehaviorKey: "admin.service_url"}, type: "url", defaultValue: "", value: ""};
+  let html = "", ticked = false;
+  const holder = {querySelectorAll: () => [input], set innerHTML(value) {html = value;},
+    querySelector: (selector) => ticked && (selector === "[data-remove-address]:checked" || selector === '[data-remove-address="admin.service_url"]:checked') ? {} : null};
+  const field = {key: "admin.service_url", label: "Admin service address", type: "url", value: "", writable: true};
+  const state = {runtimeBehavior: {fields: [field]}, configurationWarnings: [{code: "admin_address", key: "admin.service_url"}]};
+  const api = load(["collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}},
+    escapeHtml: String, runtimeBehaviorOwnerLabel: () => ""});
+  api.renderRuntimeBehaviorSettings();
+  assert.match(html, /data-remove-address="admin\.service_url"/);
+  assert.deepEqual({...api.collectRuntimeBehaviorValues()}, {});
+  ticked = true;
+  assert.deepEqual({...api.collectRuntimeBehaviorValues()}, {"admin.service_url": ""});
+  html = "";
+  api.renderRuntimeBehaviorSettings();
+  assert.equal(html, "", "an unrelated refresh keeps the tick");
+  state.configurationWarnings = [];
+  api.renderRuntimeBehaviorSettings({discardDraft: true});
+  assert.doesNotMatch(html, /data-remove-address/);
+});
+
 async function timingSaveProbe(response) {
   const original = {fields: timingFields()};
   const runtime = {containers: ["keep"]};
