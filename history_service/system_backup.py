@@ -25,7 +25,7 @@ import zlib
 from collections.abc import Collection, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
@@ -586,7 +586,6 @@ class _ExportSourceSnapshot:
     member_count: int = 1  # Reserve the manifest before discovering any sources.
     total_bytes: int = 0
     file_backed_full: bool = False
-    pin_warnings: list[str] = field(default_factory=list)
 
     def admit_entry(self) -> None:
         self.member_count += 1
@@ -639,12 +638,8 @@ class _ExportSourceSnapshot:
                     source_path,
                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                 )
-        except backup_known_hosts.UnsafeSource as exc:
-            if group_key != KNOWN_HOSTS_KEY:
-                raise PermissionError from None
-            self.pin_warnings.append(f"Skipped ssh.known_hosts_path {source_path}: {exc}.")
-            yield None
-            return
+        except backup_known_hosts.UnsafeSource:
+            raise PermissionError from None
         except FileNotFoundError:
             yield None
             return
@@ -1137,7 +1132,7 @@ class _ImportActivationTransaction:
             staged_member,
             staged_path,
             owner=file_owner,
-            mode=0o600 if private else file_mode,
+            mode=backup_keys.restore_mode(file_owner) if private else file_mode,
         )
         self._sibling_artifacts[staged_path] = "file"
         self._fsync_directory(target_path.parent)
@@ -1200,7 +1195,7 @@ class _ImportActivationTransaction:
                 staged_path,
                 file_descriptor,
                 owner=file_owner,
-                mode=0o600 if private else file_mode,
+                mode=backup_keys.restore_mode(file_owner) if private else file_mode,
             )
             os.close(file_descriptor)
             file_descriptor = -1
@@ -1659,7 +1654,7 @@ class _ImportActivationTransaction:
                     self._staged_member(member_key),
                     staged_target,
                     owner=target_owner,
-                    mode=0o600 if private else (
+                    mode=backup_keys.restore_mode(target_owner) if private else (
                         self._existing_mode(existing_target, directory=False) or self._MISSING_FILE_MODE
                     ),
                 )
@@ -2434,6 +2429,7 @@ class SystemBackupService:
         packaging: ArchivePackaging = "tar.zst",
         included_paths: list[str] | None = None,
         encrypted_outer_envelope: bool,
+        scheduled: bool = False,
         stream_encrypted: bool = False,
     ) -> FileBackupArtifact:
         app_settings = self._load_app_settings()
@@ -2482,6 +2478,9 @@ class SystemBackupService:
                     ),
                 ),
             )
+            for group in bundle_groups:
+                if group.unreadable and not scheduled:
+                    raise ValueError(f"Could not read all of {group.label}. Check file access or clear that selection.")
             if segmented_snapshot is not None:
                 for segment_path in segmented_snapshot.segment_paths:
                     segment_id = segment_path.stem
@@ -2618,6 +2617,7 @@ class SystemBackupService:
             packaging="7z" if uses_file_backed_history and not stream_encrypted else "tar.zst",
             included_paths=included_paths,
             encrypted_outer_envelope=not uses_file_backed_history,
+            scheduled=True,
             stream_encrypted=stream_encrypted,
         )
         if not uses_file_backed_history:
@@ -3620,7 +3620,7 @@ class SystemBackupService:
             if not sensitive and key not in STRUCTURED_YAML_GROUP_KEYS:
                 continue
             if dest in active_destinations and (
-                backup_keys.read_only(dest.target_path) or (sensitive and backup_keys.read_only(dest.target_path.parent))
+                backup_keys.read_only(dest.target_path) or (sensitive and backup_keys.occupied(dest.target_path))
             ):
                 destinations[key] = replace(dest, read_only=True)
                 active_destinations.remove(dest)
@@ -4993,7 +4993,7 @@ class SystemBackupService:
                         source_path=str(path), present=True, content=None, file_path=snapshot,
                     ))
             group.present = bool(members)
-            group.warnings = (*warnings, *source_snapshot.pin_warnings)
+            group.warnings = tuple(warnings)
         return group, members
 
     def _collect_file_group(

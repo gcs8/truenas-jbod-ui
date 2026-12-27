@@ -129,13 +129,16 @@ second one refuses and asks you to wait. This needs file locks. On a share
 without them the second restore is not refused, and a running restore is
 reported as interrupted until it ends.
 
-**Keys and trust:** Restore writes files with mode `0600` and the destination
-folder's owner. It keeps populated SSH and TLS folders, existing host pins and
-read-only files, and says what it kept. Supply missing credentials for the
+**Keys and trust:** Restore uses the destination folder's owner and mode `0600`
+for files, or `0640` for app-owned keys, trust and pins when the separate backup
+user needs to read them through `APP_GID`. Populated SSH and TLS folders and
+existing host pins stay in place, even on separate mounts. Restore skips and
+reports read-only targets. A `0400` or `0444` settings file in a writable folder
+can still be replaced and keeps its mode. Supply missing credentials for the
 systems listed. For custom pins, set the matching `ssh.known_hosts_path` locally
 before restoring. An archive cannot choose an arbitrary destination.
 
-**A writable file or target folder mounted on its own,** such as only `config.yaml`,
+**A target that needs replacing but is mounted on its own,** such as only `config.yaml`,
 `config/ssh`, `config/tls`, `history.db` or `history/segments`, can't be
 replaced. Restore refuses it before pausing services, changing files or writing
 the interrupted-restore note, names the path, and leaves the inspection receipt
@@ -450,11 +453,12 @@ including remote copies. An existing policy without `backups.full.include_keys`
 keeps leaving them out. Use **Backups → Edit settings** to opt in or out, then
 restart the scheduler. For a hand-written policy set `include_keys` explicitly.
 Without the passphrase the job stops. It never falls back to a plain backup.
+Before going back to v0.24.10, remove `backups.full.include_keys` or restore the pre-upgrade `config.yaml` so the scheduler can start.
 
 The list shows which groups each copy holds. An unreadable key leaves its group
-out and raises a warning. On a non-root installation, give the backup user read
-access by running it as the key owner with the existing backup folders and
-passphrase prepared for that UID. Do not make keys public. Separate secret
+out and raises a warning. Manual exports stop instead: check file access or
+clear the group. With the non-root overlay, check that `APP_GID` can read the
+files and traverse their folders. Do not make keys public. Separate secret
 mounts and external stores stay outside the backup.
 
 `schedule` is a five-field cron expression (`minute hour day-of-month month

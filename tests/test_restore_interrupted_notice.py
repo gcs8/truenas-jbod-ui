@@ -1307,6 +1307,15 @@ os._exit(0)
                 mount_path = live.root / mounted.relative_to(target.root)
                 folder_path = live.root / expected_folder.relative_to(target.root)
                 mountinfo = self._mountinfo_file(mount_path)
+                if label == "Known Hosts":
+                    # A populated pin file stays in place, even on its own writable mount.
+                    current = os.urandom(48)
+                    mount_path.write_bytes(current)
+                    with patch.object(restore_marker, "_MOUNTINFO", mountinfo):
+                        result = live.service().import_bundle_from_file(archive_path, passphrase=PASSPHRASE)
+                    self.assertTrue(mount_path.read_bytes() == current)
+                    self.assertIn(label, result["key_notice"])
+                    continue
                 called: list[str] = []
                 with (
                     patch.object(restore_marker, "_MOUNTINFO", mountinfo),
@@ -1476,7 +1485,15 @@ os._exit(0)
         for kind in ("ordinary", "segmented"):
             with self.subTest(kind=kind):
                 target = self.install(kind)
-                target.config.chmod(0o555)
+                # A folder already read-only at preflight is skipped. Losing write
+                # access after admission must still refuse before the first marker.
+                claim = restore_marker._claim
+
+                def lose_access(folder, **kwargs):
+                    if folder == target.config:
+                        folder.chmod(0o555)
+                    return claim(folder, **kwargs)
+
                 try:
                     # Run in a child, refuse, assert no marker was ever placed in history, then SIGKILL immediately.
                     read_end, write_end = os.pipe()
@@ -1491,7 +1508,7 @@ os._exit(0)
                                     marker_written.append(str(dst))
                                 real_replace(src, dst)
 
-                            with patch.object(os, "replace", spy_replace):
+                            with patch.object(os, "replace", spy_replace), patch.object(restore_marker, "_claim", lose_access):
                                 try:
                                     self.restore(target, kind)
                                     payload = {"refused": False, "error": "", "written": marker_written}
@@ -1532,9 +1549,8 @@ os._exit(0)
             digest = backup_service.preflight_import_bundle_file(archive, passphrase=PASSPHRASE, expected_encrypted=True)
             receipt = receipts.issue_digest(digest, observed_encryption_mode="encrypted")["receipt"]
 
-            target.config.chmod(0o555)
             try:
-                with self.assertRaisesRegex(ValueError, "Nothing was changed"):
+                with patch.object(restore_marker, "_claim", lose_access), self.assertRaisesRegex(ValueError, "Nothing was changed"):
                     self._run_with_receipt(maintenance, receipts, archive, receipt)
             finally:
                 target.config.chmod(0o755)

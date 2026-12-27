@@ -39,13 +39,32 @@ def files(root: Path, admit: Callable[[], None]) -> Iterator[tuple[Path, int]]:
                     yield Path(entry.path), info.st_size
 
 
+def restore_mode(owner: tuple[int, int] | None) -> int:
+    """Only share app-owned files with the non-root overlay's separate backup user."""
+    try:
+        uid, gid = int(os.environ["APP_UID"]), int(os.environ["APP_GID"])
+        # Older overlays use 0:APP_GID for Admin and default to backup UID 1000.
+        backup = int(os.getenv("BACKUP_UID") or (1000 if os.geteuid() == 0 else uid))
+    except (KeyError, ValueError):
+        return 0o600
+    if (os.getenv("APP_SERVICE_ROLE") == "admin" and owner == (uid, gid) and uid > 0
+            and os.getegid() == gid > 0 and backup >= 0 and backup != uid):
+        return 0o640
+    return 0o600
+
+
 def read_only(path: Path) -> bool:
     try:
+        # Atomic replacement needs access to the folder, not write bits on a regular file.
+        if path.is_dir() or mounted(path):
+            if not (path.stat().st_mode & 0o222 and os.access(path, os.W_OK)):
+                return True
+        path = path.parent
         while not path.exists():
             if path == path.parent:
                 return True
             path = path.parent
-        return not (path.stat().st_mode & 0o222 and os.access(path, os.W_OK))
+        return not (path.stat().st_mode & 0o222 and os.access(path, os.W_OK | os.X_OK))
     except PermissionError:
         return True
 

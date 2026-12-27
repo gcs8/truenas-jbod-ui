@@ -489,7 +489,7 @@ test.describe("admin backups library", () => {
     const dialog = page.getByRole("dialog", { name: "Restore from this backup" });
     await expect(dialog.locator("#backup-restore-passphrase")).toBeFocused();
     await dialog.getByRole("button", { name: "Check backup" }).click();
-    await expect(dialog).toContainText("Restoring replaces all current settings, mappings and history with this backup. Continue?");
+    await expect(dialog).toContainText("Populated SSH and TLS folders are kept whole, not merged.");
     await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
     expect(await dialog.locator(".backup-dialog-actions button").allTextContents()).toEqual(["Restore", "Cancel"]);
     expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);

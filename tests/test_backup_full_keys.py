@@ -24,10 +24,10 @@ class FullKeysTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "config/config.yaml"
         self.db = self.root / "history/history.db"
-        self.password = secrets.token_hex(20)
-        self.password_file = self.root / "password"
-        self.password_file.write_text(self.password)
-        self.password_file.chmod(0o600)
+        with tempfile.NamedTemporaryFile(dir=self.root, mode="w", delete=False) as fixture:
+            fixture.write(secrets.token_hex(20))
+            self.password_file = Path(fixture.name)
+        self.password = self.password_file.read_text()
         for folder, mode in (("status", 0o2750), ("journal", 0o2770), ("remote", 0o700)):
             (self.root / folder).mkdir()
             (self.root / folder).chmod(mode)
@@ -123,7 +123,7 @@ class FullKeysTests(unittest.TestCase):
 
     def test_existing_key_and_read_only_trust_folder(self):
         self.archive()
-        self.config.write_text(self.settings + "# externally managed\n")
+        self.config.write_text(self.settings + "# hardened file\n")
         self.config.chmod(0o444)
         self.key.parent.mkdir()
         newer = os.urandom(70)
@@ -135,11 +135,82 @@ class FullKeysTests(unittest.TestCase):
         result = self.restore()
         self.assertTrue(self.key.read_bytes() == newer)
         self.assertFalse(list(trust.iterdir()))
-        self.assertIn("Config", result["key_notice"])
-        self.assertTrue(self.config.read_text().endswith("# externally managed\n"))
+        self.assertNotIn("Config", result["key_notice"])
+        self.assertEqual(self.config.read_text(), self.settings)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o444)
         self.assertIn("SSH", result["key_notice"])
         self.assertIn("TLS", result["key_notice"])
         self.assertTrue((self.root / "data/known_hosts").exists())
+
+    def test_manual_export_refuses_incomplete_groups(self):
+        service = self.scheduler().backup_service
+        for path, key, label in zip(self.files, ("ssh_keys", "tls_trust", "known_hosts"),
+                                    ("SSH Keys", "TLS Trust", "Known Hosts")):
+            with self.subTest(group=key):
+                saved = path.with_suffix(".original")
+                path.rename(saved)
+                path.symlink_to(saved)
+                try:
+                    with self.assertRaisesRegex(ValueError, f"{label}.*access.*clear"):
+                        service.export_bundle(encrypt=True, passphrase=self.password, included_paths=[key])
+                finally:
+                    saved.replace(path)
+        archive = service.export_bundle(encrypt=True, passphrase=self.password,
+                                        included_paths=["config_file", "history_db"])
+        self.assertFalse(any(group["sensitive"] and group["present"] for group in archive.manifest["groups"]))
+
+    def test_read_only_settings_folder_is_kept_and_reported(self):
+        self.archive()
+        self.config.write_text("systems: []\n")
+        self.config.parent.chmod(0o555)
+        self.addCleanup(self.config.parent.chmod, 0o755)
+        result = self.restore()
+        self.assertIn("Config", result["key_notice"])
+        self.assertEqual(self.config.read_text(), "systems: []\n")
+        self.assertTrue(self.db.exists())
+
+    def test_readable_hardened_settings_are_replaceable(self):
+        self.archive()
+        self.config.write_text("systems: []\n")
+        self.config.chmod(0o400)
+        self.restore()
+        self.assertEqual(self.config.read_text(), self.settings)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o400)
+
+    def test_populated_key_mount_and_read_only_config_mount_are_kept(self):
+        self.archive()
+        self.config.write_text("systems: []\n")
+        self.config.chmod(0o444)
+        self.key.parent.mkdir()
+        newer = os.urandom(40)
+        self.key.write_bytes(newer)
+        mounts = self.root / "mountinfo"
+        mounts.write_text(f"40 31 252:0 / {self.key.parent} rw - tmpfs tmpfs rw\n"
+                          f"41 31 252:0 / {self.config} ro - tmpfs tmpfs ro\n")
+        with patch.object(restore_marker, "_MOUNTINFO", mounts):
+            result = self.restore()
+        self.assertIn("Config", result["key_notice"])
+        self.assertIn("SSH", result["key_notice"])
+        self.assertEqual(self.config.read_text(), "systems: []\n")
+        self.assertTrue(self.key.read_bytes() == newer)
+        self.assertTrue((self.root / "config/tls/trust.pem").is_file())
+
+    def test_same_backup_uid_keeps_keys_private(self):
+        self.archive()
+        uid, gid = os.geteuid(), os.getegid()
+        os.environ.update(APP_UID=str(uid), APP_GID=str(gid), BACKUP_UID=str(uid), APP_SERVICE_ROLE="admin")
+        self.restore()
+        for path in self.files:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_only_separate_backup_identity_can_read_with_app_group(self):
+        self.archive()
+        uid, gid = os.geteuid(), os.getegid()
+        os.environ.update(APP_UID=str(uid), APP_GID=str(gid), BACKUP_UID=str(uid + 1), APP_SERVICE_ROLE="admin")
+        self.restore()
+        for path in self.files:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertTrue(path.read_bytes() == self.files[path])
 
     def test_read_only_key_folder_does_not_block_other_groups(self):
         self.archive()

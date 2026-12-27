@@ -7821,7 +7821,7 @@
   function describeBackupRestoreConfirmation(inspection) {
     return `${describeBackupInspection(inspection)}\n\n` +
       (inspection?.app_version_note ? `${inspection.app_version_note}\n\n` : "") +
-      "Restoring replaces all current settings, mappings and history with this backup. Continue?";
+      "Restoring replaces the selected settings, mappings and history. Populated SSH and TLS folders are kept whole, not merged. Existing host pins stay in place. Continue?";
   }
 
   function confirmActionDialog(title, message, confirmLabel = "Continue", fallbackFocus = null) {

@@ -2305,7 +2305,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             with patch.object(system_backup_module, "MAX_ARCHIVE_COMPRESSION_RATIO", 1):
                 with self.assertRaisesRegex(ValueError, "compression ratio"):
                     service.inspect_bundle_file(artifact.path, passphrase="synthetic")
-            config_member.unlink()
+            shutil.rmtree(self.tls_dir)  # Restore keeps populated trust folders as a whole.
             self.assertTrue(service.import_bundle_from_file(artifact.path, passphrase="synthetic")["ok"])
             self.assertEqual(config_member.read_bytes(), data)
             self.assertEqual(hashlib.sha256(segment.read_bytes()).hexdigest(), sealed["sha256"])
@@ -7012,9 +7012,8 @@ sys.stdout.flush()
             custom.unlink()
             custom.parent.rmdir()
             custom.parent.symlink_to(config.parent, target_is_directory=True)
-            manifest = self.backup_service.export_bundle(**options).manifest
-            self.assertTrue(any(str(custom) in warning and "symlink" in warning for warning in manifest["warnings"]))
-            self.assertCountEqual([f["source_path"] for f in manifest["files"]], [str(default), str(other), str(covered)])
+            with self.assertRaisesRegex(ValueError, "Known Hosts.*access.*clear"):
+                self.backup_service.export_bundle(**options)
 
     def test_encrypted_backup_round_trip_restores_locked_secret_paths(self) -> None:
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False):
