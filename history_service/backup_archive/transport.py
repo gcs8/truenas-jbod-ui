@@ -445,10 +445,7 @@ class LocalDirectoryTarget(_TargetBase):
         self._confine_to = Path(confine_to) if confine_to is not None else None
         self._local_archive_root = Path(local_archive_root) if local_archive_root is not None else None
         self._root_real: Path | None = None
-        # Identity lasts for this connection only. New folders are recorded on creation.
-        self._identity: os.stat_result | None = None
-        with suppress(FileNotFoundError, NotADirectoryError):
-            self._identity = os.lstat(self._root if confine_to else os.path.realpath(self._root))
+        self._read_files: dict[str, os.stat_result] = {}
         # The scheduler supplies policy-wide identity admission. It must run at
         # each mutation, including when lifecycle reuses an already-open target.
         self.before_mutation: Callable[[], None] = lambda: None
@@ -458,10 +455,7 @@ class LocalDirectoryTarget(_TargetBase):
         # A local directory never crosses the network; NFS reports its mount security.
         return self._encrypted
 
-    def _ensure_root(self) -> Path:
-        if self._root_real is not None:
-            return self._root_real
-        root_abs = self._root.absolute()
+    def _check_overlap(self, root_abs: Path) -> None:
         if self._local_archive_root is not None:
             try:
                 overlaps_local = filesystem_roots_overlap(self._local_archive_root, root_abs)
@@ -472,6 +466,11 @@ class LocalDirectoryTarget(_TargetBase):
                     "Filesystem archive target must not overlap the local archive root."
                 )
 
+    def _ensure_root(self) -> Path:
+        if self._root_real is not None:
+            return self._root_real
+        root_abs = self._root.absolute()
+        self._check_overlap(root_abs)
         if self._confine_to is not None:
             base = Path(os.path.realpath(self._confine_to))
             try:
@@ -496,19 +495,9 @@ class LocalDirectoryTarget(_TargetBase):
                 try:
                     metadata = os.lstat(current)
                 except FileNotFoundError:
-                    try:
+                    with suppress(FileExistsError):
                         os.mkdir(current, 0o750)
-                    except FileExistsError as exc:
-                        try:
-                            metadata = os.lstat(current)
-                        except OSError as lstat_exc:
-                            raise ArchiveTransportError("Archive root is not a directory.") from lstat_exc
-                        if stat.S_ISLNK(metadata.st_mode):
-                            raise ArchiveTransportError("Archive root resolves outside its mount.") from exc
-                        if not stat.S_ISDIR(metadata.st_mode):
-                            raise ArchiveTransportError("Archive root is not a directory.") from exc
-                    else:
-                        metadata = os.lstat(current)
+                    metadata = os.lstat(current)
                 except OSError as exc:
                     raise ArchiveTransportError("Archive root could not be inspected.") from exc
                 if stat.S_ISLNK(metadata.st_mode):
@@ -534,34 +523,25 @@ class LocalDirectoryTarget(_TargetBase):
                 raise ArchiveTransportError("Archive root is not a directory.")
             real = Path(os.path.realpath(self._root))
 
-        if self._local_archive_root is not None:
-            try:
-                overlaps_local = filesystem_roots_overlap(self._local_archive_root, real)
-            except ArchiveConfigError as exc:
-                raise ArchiveTransportError(str(exc)) from exc
-            if overlaps_local:
-                raise ArchiveTransportError(
-                    "Filesystem archive target must not overlap the local archive root."
-                )
-        if self._identity is None:
-            self._identity = os.lstat(real)
+        self._check_overlap(real)
         self._root_real = real
         return real
 
     @contextmanager
-    def _folder(self, parents: tuple[str, ...] = (), *, create: bool = False) -> Iterator[int]:
+    def _folder(self, parents: tuple[str, ...] = (), *, create: bool = False) -> Iterator[tuple[int, os.stat_result]]:
         root = self._ensure_root()
-        assert self._identity is not None
         flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
         fd = os.open(root.anchor, flags)
         try:
             try:
-                for part in root.parts[1:]:
-                    child = os.open(part, flags, dir_fd=fd)
+                # A real open of the last component activates an idle automount.
+                for index, part in enumerate(root.parts[1:], 1):
+                    mode = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW if index == len(root.parts) - 1 else flags
+                    child = os.open(part, mode, dir_fd=fd)
                     os.close(fd)
                     fd = child
-                if (not os.path.samestat(self._identity, os.fstat(fd))
-                        or (root != self._root.absolute() and Path(os.path.realpath(self._root)) != root)):
+                identity = os.fstat(fd)
+                if root != self._root.absolute() and Path(os.path.realpath(self._root)) != root:
                     raise ArchiveTransportError("The backup folder changed. Try again when it is available.")
             except OSError as exc:
                 raise ArchiveTransportError("The backup folder is unavailable. Try again when it is back.") from exc
@@ -575,17 +555,27 @@ class LocalDirectoryTarget(_TargetBase):
                     raise ArchiveTransportError("Archive object parent is not a plain directory.") from exc
                 os.close(fd)
                 fd = child
-            yield fd
+            yield fd, identity
         finally:
             os.close(fd)
+
+    def _recheck(self, parents: tuple[str, ...], parent: int, identity: os.stat_result) -> None:
+        try:
+            with self._folder(parents) as (current, root):
+                if os.path.samestat(root, identity) and os.path.sameopenfile(current, parent):
+                    return
+        except OSError as exc:
+            raise ArchiveTransportError("The backup folder is unavailable. Try again when it is back.") from exc
+        raise ArchiveTransportError("The backup folder changed. Try again when it is available.")
 
     def put(self, local_path: Path, name: str) -> StoredObject:
         self.before_mutation()
         parts = validate_object_name(name)
-        with self._folder(parts[:-1], create=True) as parent:
-            return self._publish(local_path, name, parent, self._ensure_root().joinpath(*parts))
+        with self._folder(parts[:-1], create=True) as (parent, identity):
+            return self._publish(local_path, name, parent, identity)
 
-    def _publish(self, local_path: Path, name: str, parent: int, final: Path) -> StoredObject:
+    def _publish(self, local_path: Path, name: str, parent: int, identity: os.stat_result) -> StoredObject:
+        final = self._ensure_root() / name
         partial = final.name + PARTIAL_SUFFIX
         flags = (
             os.O_WRONLY
@@ -607,8 +597,8 @@ class LocalDirectoryTarget(_TargetBase):
                     back_size, back_sha = _hash_stream(readback, expected_size=size)
                 _check_readback(self.provider, size, sha, back_size, back_sha)
                 self.before_mutation()
-                with self._folder():
-                    os.replace(partial, final.name, src_dir_fd=parent, dst_dir_fd=parent)
+                self._recheck(validate_object_name(name)[:-1], parent, identity)
+                os.replace(partial, final.name, src_dir_fd=parent, dst_dir_fd=parent)
             except BaseException:
                 try:
                     os.unlink(partial, dir_fd=parent)
@@ -642,8 +632,10 @@ class LocalDirectoryTarget(_TargetBase):
 
     def list(self, prefix: str = "") -> list[RemoteObject]:
         prefix = _validate_prefix(prefix)
-        with self._folder() as root:
-            return self._list(root, prefix)
+        with self._folder() as (root, identity):
+            results = self._list(root, prefix)
+            self._recheck((), root, identity)
+            return results
 
     def _list(self, root: int, prefix: str) -> list[RemoteObject]:
         results: list[RemoteObject] = []
@@ -667,23 +659,40 @@ class LocalDirectoryTarget(_TargetBase):
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         parts = validate_object_name(name)
-        with self._folder(parts[:-1]) as parent, _open_local_source(Path(parts[-1]), directory=parent) as (source, _size):
+        with self._folder(parts[:-1]) as (parent, identity), _open_local_source(Path(parts[-1]), directory=parent) as (source, _size):
             with _download_destination(local_path) as target:
-                return _copy_stream(source, target.write, limit)
+                version = os.fstat(source.fileno())
+                result = _copy_stream(source, target.write, limit)
+                self._recheck(parts[:-1], parent, identity)
+                self._read_files[name] = version
+                return result
 
-    def _delete(self, name: str) -> None:
+    def _delete(self, name: str, keepers: dict[str, tuple[int, str]]) -> None:
         self.before_mutation()
         parts = validate_object_name(name)
-        with suppress(FileNotFoundError), self._folder(parts[:-1]) as parent:
+        with suppress(FileNotFoundError), self._folder(parts[:-1]) as (parent, identity):
             if stat.S_ISDIR(os.lstat(parts[-1], dir_fd=parent).st_mode):
                 raise ArchiveTransportError("Archive delete refuses to remove a directory.")
             self.before_mutation()
-            with self._folder():
-                os.unlink(parts[-1], dir_fd=parent)
+            # A remount between reads may have brought different copies into view.
+            for keeper, expected in keepers.items():
+                route = validate_object_name(keeper)
+                if route[:-1] != parts[:-1]:
+                    raise ArchiveTransportError("The kept copy is in another folder.")
+                with _open_local_source(Path(route[-1]), directory=parent) as (source, _):
+                    seen, current = self._read_files.get(keeper), os.fstat(source.fileno())
+                    if (seen and os.path.samestat(seen, current) and seen.st_size == current.st_size
+                            and seen.st_ctime_ns == current.st_ctime_ns and seen.st_mtime_ns == current.st_mtime_ns):
+                        continue
+                    if _hash_stream(source, expected_size=expected[0]) != expected:
+                        raise ArchiveTransportError("The kept copy changed. Nothing was removed.")
+                    self._read_files[keeper] = current
+            self._recheck(parts[:-1], parent, identity)
+            os.unlink(parts[-1], dir_fd=parent)
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str, *, keepers: dict[str, tuple[int, str]] | None = None) -> None:
         try:
-            self._delete(name)
+            self._delete(name, keepers or {})
         except OSError as exc:
             if exc.errno in _STORAGE_GONE_ERRNOS:
                 raise ConnectionError(f"{self.provider} archive location is unavailable.") from exc
@@ -1781,7 +1790,7 @@ def open_target(
     provider = settings.provider
     if provider == "filesystem":
         yield LocalDirectoryTarget(
-            Path("/").joinpath(*normalized_root_parts(settings.root)),
+            Path(settings.root),
             local_archive_root=Path(local_archive_root) if local_archive_root is not None else None,
         )
     elif provider == "ftp":

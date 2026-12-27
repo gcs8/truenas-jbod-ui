@@ -527,10 +527,54 @@ class FilesystemTargetTests(_TempCase):
                 self.assertEqual(source.read_bytes(), b"keep")
                 root.unlink()
                 root.mkdir()
+                self.assertEqual(target.list(), [])
+                self.assertTrue(target.put(source, source.name).verified)
+
+    def test_opened_mount_and_folder_names_are_used_as_they_are(self):
+        root = self.tmp / "my folder "
+        root.mkdir()
+        (root / "existing").write_bytes(b"old")
+        original = os.lstat
+
+        def idle(path, **kwargs):
+            return original(self.tmp) if path in (root, str(root)) else original(path, **kwargs)
+
+        for suffix in ("/", "/."):
+            settings = ArchiveTargetSettings(target_id="nas", provider="filesystem", root=str(root) + suffix)
+            with self.subTest(suffix=suffix), mock.patch.object(os, "lstat", idle), open_target(settings) as target:
+                self.assertIn("existing", [obj.name for obj in target.list()])
+                target.put(self.source(b"new"), "saved")
+                self.assertEqual((root / "saved").read_bytes(), b"new")
+                self.assertFalse((self.tmp / "my folder").exists())
+
+    def test_upload_and_delete_recheck_the_containing_folder(self):
+        root = self.tmp / "archive"
+        source = self.source(b"local")
+        for action in ("put", "delete"):
+            parent = root / action
+            parent.mkdir(parents=True)
+            (parent / "old").write_bytes(b"keep")
+            calls = 0
+
+            def change_parent():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    parent.rename(self.tmp / action)
+                    parent.mkdir()
+                    (parent / "old").write_bytes(b"other")
+
+            with self.subTest(action=action), open_target(self.settings()) as target:
+                target.before_mutation = change_parent
                 with self.assertRaises(ArchiveTransportError):
-                    target.list()
-                fresh = transport.LocalDirectoryTarget(root, **options)
-                self.assertTrue(fresh.put(source, source.name).verified)
+                    if action == "put":
+                        target.put(source, "put/new")
+                    else:
+                        target.delete("delete/old")
+                self.assertEqual((self.tmp / action / "old").read_bytes(), b"keep")
+                self.assertEqual((parent / "old").read_bytes(), b"other")
+                self.assertFalse((self.tmp / action / "new").exists())
+                self.assertEqual(source.read_bytes(), b"local")
 
     def test_folder_changes_during_upload(self) -> None:
         root = self.tmp / "archive"
