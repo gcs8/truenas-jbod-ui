@@ -297,7 +297,8 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(note)
             runtime = await service.get_storage_view_runtime(snapshot=snapshot, cache_only=True)
             bay = next(view for view in runtime.views if view.id == "nvme").slots[0]
-            self.assertEqual((bay.occupied, bay.state, bay.serial), (True, "matched", "SANITIZED-N0"))
+            # Unpooled NVMe bay without a health reading stays occupied with unknown health (#1960).
+            self.assertEqual((bay.occupied, bay.state, bay.serial), (True, "unknown", "SANITIZED-N0"))
             reply = inventory_reply(service, original)
             self.assertFalse(reply.sources["api"].ok)
             self.assertTrue(reply.stale_notice)

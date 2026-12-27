@@ -265,13 +265,14 @@ class InventorySnapshotReadMixin:
         return slot
 
     def apply_cached_smart_health(self, snapshot: InventorySnapshot) -> InventorySnapshot:
-        if not self._smart_cache_live or not snapshot.slots:
+        if not getattr(self, "_smart_cache_live", None) or not snapshot.slots:
             return snapshot
         self._evict_expired_smart_cache_entries()
         if not self._smart_cache_live:
             return snapshot
-        if self._smart_health_applied is not None and self._smart_health_applied[0] is snapshot:
-            return self._smart_health_applied[1]
+        applied = getattr(self, "_smart_health_applied", None)
+        if applied is not None and applied[0] is snapshot:
+            return applied[1]
         updated = [self._slot_with_cached_smart_health(slot) for slot in snapshot.slots]
         result = snapshot if all(new is old for new, old in zip(updated, snapshot.slots)) else snapshot.model_copy(update={"slots": updated})
         self._smart_health_applied = (snapshot, result)
