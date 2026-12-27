@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -364,6 +365,59 @@ writer.commit()
 os._exit(0)
 """, target.database], check=True, timeout=10)
         self.assertGreater(Path(f"{target.database}-wal").stat().st_size, 0)
+
+    def damage_log_only(self, target: Deployment, suffix: str) -> None:
+        # A valid main file, but SQLite replays a bad page from the log.
+        with closing(sqlite3.connect(target.database, isolation_level=None)) as db:
+            size, = db.execute("PRAGMA page_size").fetchone()
+            if suffix == "-journal":
+                db.executescript("PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; BEGIN; PRAGMA user_version=42;")
+                journal = Path(f"{target.database}-journal")
+                data = bytearray(journal.read_bytes())
+                db.rollback()
+                sector, = struct.unpack_from(">I", data, 20)
+                page = sector + 4
+                data[page:page + 128] = b"\xff" * 128
+                seed, = struct.unpack_from(">I", data, 12)
+                checksum = seed + sum(data[page + i] for i in range(size - 200, 0, -200))
+                struct.pack_into(">I", data, page + size, checksum & 0xffffffff)
+                journal.write_bytes(data)
+                return
+            root, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='slot_events'").fetchone()
+        self.leave_wal(target)
+        wal = Path(f"{target.database}-wal")
+        data = bytearray(wal.read_bytes())
+        # Keep the cumulative SQLite checksum valid so the bad frame is read.
+        a, b = struct.unpack_from(">II", data, 24)
+        for pos in range(32, len(data), 24 + size):
+            if struct.unpack_from(">I", data, pos)[0] == root:
+                data[pos + 24:pos + 152] = b"\xff" * 128
+            frame = data[pos:pos + 8] + data[pos + 24:pos + 24 + size]
+            for x, y in struct.iter_unpack(">II" if data[3] & 1 else "<II", frame):
+                a = (a + x + b) & 0xffffffff
+                b = (b + y + a) & 0xffffffff
+            struct.pack_into(">II", data, pos + 16, a, b)
+        wal.write_bytes(data)
+
+    def test_segmented_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
+        for suffix in ("-wal", "-journal"):
+            with self.subTest(suffix=suffix):
+                target = self.install("segmented")
+                self.damage_log_only(target, suffix)
+                before = {p.name: p.read_bytes() for p in target.history.glob("history.db*")
+                          if p.name.endswith((".db", "-wal", "-shm", "-journal"))}
+                # Only count the evidence renames. The main file moves last.
+                self.assertIsNotNone(self.killed(target, "segmented", len(before), calls=()))
+                record, = target.history.glob("*.damaged-before-restore-*.pending")
+                stem = record.with_suffix("")
+                self.assertTrue(Path(f"{stem}{suffix}").exists())
+                self.assertEqual(target.database.read_bytes(), before["history.db"])
+                result = self.restore(target, "segmented")
+                expected = {p.replace("history.db", str(stem)): data for p, data in before.items()}
+                self.assertCountEqual(result["set_aside_history_files"], expected)
+                for path, data in expected.items():
+                    self.assertEqual(Path(path).read_bytes(), data)
+                self.assertEqual(target.history_label(), "new")
 
     def test_segmented_restore_keeps_and_lists_the_damaged_files(self) -> None:
         for suffixes in (("", "-wal", "-shm"), ("",), ("", "-journal", "-wal", "-shm")):
