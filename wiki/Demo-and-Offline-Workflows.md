@@ -46,13 +46,13 @@ See [[Admin UI and System Setup|Admin-UI-and-System-Setup]] for the setup flow.
 
 Select an enclosure or storage view in the main UI, then choose `Export Snapshot`. The export is one self-contained HTML file. It can include the selected slot and frozen history samples when history is available and selected.
 
-Use this file to share a bay map without granting access to the live application. Review the file before sharing it. `Redact sensitive IDs` applies bounded aliases and masks, but it does not inspect every free-form value.
+Use this file to share a bay map without granting access to the live application. Review the file before sharing it. `Redact sensitive IDs` applies bounded aliases and masks, but it does not inspect every free-form value. Redacted snapshots made by v0.24.9 and earlier can still contain real serial numbers and disk IDs; v0.24.10 fixes this.
 
 See [[History and Snapshot Export|History-and-Snapshot-Export]].
 
 ## Create a debug bundle
 
-Use `Debug Bundle` in Admin to collect selected configuration, history, logs, and support files. Apply the scrub options that fit the recipient, then inspect the archive before sending it. Bundles made by v0.24.7 or v0.24.8 can still contain real serial numbers and disk IDs even with scrubbing enabled; v0.24.9 fixes this, and `debug/README.txt` inside the bundle lists what a search cannot find.
+Use `Debug Bundle` in Admin to collect selected configuration, history, logs, and support files. Apply the scrub options that fit the recipient, then inspect the archive before sending it. Bundles made by v0.24.7 or v0.24.8 can still contain real serial numbers and disk IDs even with scrubbing enabled (fixed in v0.24.9), and bundles made by v0.24.9 and earlier with `Remove passwords and keys` can still contain passwords typed into saved SSH commands (fixed in v0.24.10). `debug/README.txt` inside the bundle lists what a search cannot find.
 
 A debug bundle is not an HTML viewer and cannot be restored. See [[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]].
 

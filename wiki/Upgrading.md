@@ -5,6 +5,37 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.10](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.10.md):
+
+- **If you shared files from v0.24.9 or earlier:** redacted snapshot exports
+  (**Redact sensitive IDs**) made by v0.24.9 and earlier can still contain real
+  serial numbers and disk IDs, and debug bundles made with **Remove passwords
+  and keys** can contain passwords that were typed into saved SSH commands.
+  Files saved earlier do not change: treat them as containing those values,
+  change any such password, and make a new copy after updating.
+- **Embedding pages:** Admin can no longer be shown inside another page, such
+  as a dashboard tile; link to it in its own tab instead. The main page can
+  still be embedded, and risky actions inside a frame use the browser's own
+  confirmation question again as in v0.24.9 (open the app in its own tab if
+  your browser blocks frame prompts).
+- **Request and import limits:** requests and bay-assignment imports far above
+  any real size are now refused, and the error names the limit.
+- **Linux and QuantaStor account setup:** setup now installs the SSH key as the
+  service account. If the service account's home folder is missing or owned by
+  root below a group-writable folder (for example `/usr/local` on Debian),
+  setup refuses instead of changing it; create the home folder for the account
+  first or move it under a root-owned folder such as `/home`. Existing accounts
+  keep working.
+- **Missed nightly full backups:** if the backup scheduler's nightly full
+  backup misses two scheduled runs (plus a short schedule margin), health on
+  the main page, Admin and the Backups page turns yellow and says **Full backup
+  is late**. One missed night stays quiet.
+- **Going back to v0.24.9:** start the v0.24.9 image and restore the encrypted
+  FULL backup from before the update (v0.24.9 refuses backups created by
+  v0.24.10). Finish any interrupted segmented History restore before going
+  back, because v0.24.9's segmented recovery command does not clear a
+  `*.damaged-before-restore-*.pending` lock on its own.
+
 For [v0.24.9](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.9.md):
 
 - **Debug bundles:** v0.24.9 fixes **Remove disk serial numbers** so it replaces

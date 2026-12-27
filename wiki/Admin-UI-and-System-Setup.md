@@ -81,6 +81,8 @@ With the shipped Compose file, the Admin service:
 
 - listens on port `8082`
 - keeps running until you stop it, unless you set the timer below
+- refuses to load inside another page, such as a dashboard tile; link to it in
+  its own tab instead
 - stays separate from the main UI so the read path can remain standalone if
   you do not want the extra write-capable maintenance surface up all the time
 

@@ -135,7 +135,7 @@ Enable `Redact sensitive IDs` to apply stable aliases such as `host-01` and `enc
 
 The fields that decide how the page is drawn stay as they are, including the names of built-in layouts. If a shelf has the same name as its layout, that name stays readable there. A serial number of letters only, or a number under 8 digits, is masked in disk fields and device names, but not in other text.
 
-This is a bounded identifier scrub, not a complete privacy filter. Compressed IPv6 addresses and arbitrary free-form values may remain. The model, firmware, capacity, health, metrics, pool names, and unclassified text remain in the artifact. Review the exported file before sharing it.
+This is a bounded identifier scrub, not a complete privacy filter. Compressed IPv6 addresses and arbitrary free-form values may remain. The model, firmware, capacity, health, metrics, pool names, and unclassified text remain in the artifact. Redacted snapshots made by v0.24.9 and earlier can still contain real serial numbers and disk IDs; v0.24.10 fixes this. Review the exported file before sharing it.
 
 ## Choose snapshot, debug bundle, or backup
 
