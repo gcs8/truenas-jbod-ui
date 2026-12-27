@@ -1573,13 +1573,13 @@
 
   // The disk Health fact: SMART health and temperature, else the inventory's.
   function smartHealthFact(summary, slot) {
-    return uiShared.formatSmartHealthFact?.(summary, slot) ?? "";
+    return uiShared.formatSmartHealthFact(summary, slot, slotOccupancy(slot));
   }
 
   function smartSummaryLine(summary, entry = null) {
-    return uiShared.formatSmartSummaryLine?.(summary, entry, {
+    return uiShared.formatSmartSummaryLine(summary, entry, {
       formatPowerOn: formatSmartPowerOn, powerOnNotRead: smartPowerOnNotRead, formatTime: formatTimestamp,
-    }) ?? "";
+    });
   }
 
   function renderSmartSummaryCard(slotNumber, slot) {
@@ -1614,7 +1614,7 @@
       summary.negotiated_link_rate || notRead("negotiated_link_rate", "link rate not read"),
       summary.sas_address || notRead("sas_address", "SAS address not read") || slot?.sas_address,
     ].filter(Boolean).join(" / ");
-    const health = (typeof uiShared !== "undefined" && uiShared?.formatSmartHealthText ? uiShared.formatSmartHealthText(summary) : summary.smart_health_status) || notRead("smart_health_status");
+    const health = uiShared.formatSmartHealthText(summary) || notRead("smart_health_status");
     const temperature = summary.temperature_c != null ? `${summary.temperature_c} C` : notRead("temperature_c");
     const firmware = summary.firmware_version || notRead("firmware_version");
     return `

@@ -639,7 +639,8 @@ class PlatformParityFixtureTests(unittest.IsolatedAsyncioTestCase):
                         f"{dev} slot {slot_number} resolved {view.device_name!r}, expected {device!r}",
                     )
                     self.assertTrue(view.present, f"{dev} slot {slot_number} should be present")
-                    self.assertEqual(view.state, SlotState.healthy)
+                    # Capture has no pool; bays whose SES says OK stay healthy, Noncritical stays unknown.
+                    self.assertEqual(view.state, SlotState.healthy if view.health == "OK" else SlotState.unknown)
 
                 empty_views = [view for view in resolved.values() if view.slot not in gt]
                 self.assertEqual(len(empty_views), 84 - len(gt))

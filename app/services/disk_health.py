@@ -14,7 +14,7 @@ from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_
 
 # Words of a failed disk, found anywhere in the text, and StorCLI's
 # abbreviations (offline, unconfigured bad), found as whole words.
-_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|\b(?:offln|ubad|ubunsp)\b")
+_FAILED = re.compile(r"fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
 # A disk can take this word from its pool, so it is a warning for the disk.
 _DEGRADED = re.compile(r"degrad|\bdgrd\b")
 # "No fault" and "0 faults" report none. SES "Noncritical" is a condition code
@@ -24,7 +24,7 @@ _DENIED = re.compile(r"\b(?:no|zero|0)\s+(?:faults?|failures?)\b|\bnon[-\s]?crit
 # ZFS (and its spares), StorCLI (and its spares), SES, Redfish and vendors.
 _GOOD = frozenset({
     "online", "avail", "inuse", "onln", "optl", "optimal", "ugood", "dhs", "ghs", "jbod",
-    "ok", "good", "healthy", "normal", "pass", "passed",
+    "ok", "good", "healthy", "normal", "pass", "passed", "smart passed",
 })
 _SES_FLAGS = (
     ("ses_fault_sensed", "critical", "fault sensed"),
@@ -51,6 +51,10 @@ def _bad_grade(text: str) -> str | None:
 
 def health_is_bad(*values: str | None) -> bool:
     return any(_bad_grade(value) is not None for value in values if value)
+
+
+def health_is_good(*values: str | None) -> bool:
+    return any(_grade_words(value) == "good" for value in values if value)
 
 
 def _grade_words(text: str) -> str:
@@ -82,9 +86,13 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
     raw = slot.raw_status if isinstance(slot.raw_status, dict) else {}
     drive = raw.get("storcli_physical_drive")
     drive = drive if isinstance(drive, dict) else {}
+    if isinstance(drive.get("storcli_physical_drive"), dict):
+        drive = drive["storcli_physical_drive"]
     # An ESXi drive without a StorCLI state, and every plain Linux disk, gets
     # "ONLINE" from the inventory without a reading.
     own = normalize_text(drive.get("state") if drive else slot.health)
+    if not own and slot.health in {"SMART passed", "SMART failed"}:
+        own = slot.health
     if platform == "linux" and own == "ONLINE":
         own = None
     found = [(_grade_words(own), _words(own))] if own else []
@@ -97,7 +105,7 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
         _apply_ses_status_bytes(decoded, text if isinstance(text, str) else None, None)
     found += [(grade, words) for key, grade, words in _SES_FLAGS
               if raw.get(key) is True or getattr(decoded, key.removeprefix("ses_"))]
-    if (normalize_text(drive.get("smart_alert")) or "").lower() == "yes" or (drive.get("predictive_errors") or 0) > 0:
+    if (normalize_text(drive.get("smart_alert")) or "").lower() in {"yes", "true", "1", "on", "enabled"} or (drive.get("predictive_errors") or 0) > 0:
         found.append(("warning", "predicted failure"))
     for grade in ("critical", "warning"):
         words = list(dict.fromkeys(text for item, text in found if item == grade))
@@ -105,6 +113,6 @@ def disk_health(slot: SlotView, platform: str) -> dict[str, str]:
             return {"health_grade": grade, "health_text": ", ".join(words)}
     if (slot.non_identify_state or slot.state) == SlotState.fault:
         return {"health_grade": "warning", "health_text": "fault in the bay view"}
-    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive):
+    if not found or ((slot.non_identify_state or slot.state) == SlotState.unknown and not drive and found[0][0] == "good"):
         return {"health_grade": "not_read", "health_text": ""}
     return dict(zip(("health_grade", "health_text"), found[0]))

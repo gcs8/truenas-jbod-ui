@@ -257,3 +257,107 @@ test("a copyable row offers Copy for an identifier, not for text standing in for
   assert.equal(offersCopy(""), false);
   assert.equal(sandbox.kvRow("Serial", "SYNTHETIC-0", false).includes("copy-button"), false);
 });
+
+test("failed SMART marks the bay tile separately from its pool state, and unread health says not reported", () => {
+  const created = [];
+  const makeTile = (initialClasses = []) => {
+    const classes = new Set(initialClasses);
+    const children = [];
+    return {
+      children,
+      classList: {
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+        contains: (name) => classes.has(name),
+      },
+      querySelector: (selector) => children.find((child) => selector === `.${child.className}`) || null,
+      appendChild: (node) => { children.push(node); return node; },
+    };
+  };
+  const sandbox = vm.createContext({
+    document: {
+      createElement: (tag) => {
+        const node = { tag, className: "", textContent: "", remove() { this.removed = true; } };
+        created.push(node);
+        return node;
+      },
+    },
+    currentPlatform: () => "core",
+    persistentIdLabel: () => "GPTID",
+    appendSmartTooltipMetrics: () => {},
+    appendHeatmapTooltipLines: (lines) => lines,
+    formatSesHostValue: () => "n/a",
+    formatSesStateValue: () => "n/a",
+    escapeHtml: (value) => String(value ?? ""),
+  });
+  vm.runInContext([
+    "slotOccupancy", "stateLabel", "slotLocationLabel", "isPlaceholderHintLabel", "slotPrimaryLabel",
+    "liveSlotSecondaryLabel", "formatSlotHealth", "buildTooltipLines", "smartEntryFailed", "promoteSlotFromSmart",
+    "applySmartFaultToTile", "summarizeMappingHealth",
+  ].map((name) => functionSource(name)).join("\n") + "\nthis.api = { slotPrimaryLabel, liveSlotSecondaryLabel, buildTooltipLines, promoteSlotFromSmart, applySmartFaultToTile, summarizeMappingHealth };", sandbox);
+
+  const tile = makeTile(["slot-tile", "state-healthy"]);
+  const onlineSlot = { slot: 0, slot_label: "00", present: true, presence_known: true, state: "healthy", device_name: "da0", pool_name: "tank", health: "ONLINE" };
+  sandbox.api.applySmartFaultToTile(tile, { data: { smart_health_status: "FAILED" } });
+  assert.equal(tile.classList.contains("state-healthy"), true);
+  assert.equal(tile.classList.contains("smart-failed"), true);
+  assert.equal(tile.children.length, 1);
+  assert.equal(tile.children[0].textContent, "SMART FAIL");
+  assert.equal(sandbox.api.liveSlotSecondaryLabel(onlineSlot, null), "tank");
+
+  sandbox.api.applySmartFaultToTile(tile, { data: { smart_health_status: "PASSED" } });
+  assert.equal(tile.classList.contains("smart-failed"), false);
+  assert.equal(created[0].removed, true);
+
+  const unreadSlot = { slot: 1, slot_label: "01", present: true, presence_known: true, state: "unknown", device_name: null, pool_name: null, health: null };
+  assert.equal(sandbox.api.slotPrimaryLabel(unreadSlot), "PRESENT");
+  assert.equal(sandbox.api.liveSlotSecondaryLabel(unreadSlot, null), "Not reported");
+  assert.ok(sandbox.api.buildTooltipLines(unreadSlot, null).includes("Health: not reported"));
+  assert.equal(sandbox.api.summarizeMappingHealth([unreadSlot], 1).headline, "The only disk is in a known bay.");
+  assert.equal(sandbox.api.promoteSlotFromSmart(unreadSlot, { data: { available: true, smart_health_status: "PASSED" } }), true);
+  assert.equal(unreadSlot.state, "healthy");
+  assert.equal(unreadSlot.health, "SMART passed");
+  assert.equal(sandbox.api.liveSlotSecondaryLabel(unreadSlot, null), "SMART passed");
+});
+
+test("Storage Fabric formats unknown SMART health words as no clear result", () => {
+  const fabricSource = fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view.js"), "utf8");
+  const extract = (name) => {
+    const start = fabricSource.indexOf(`function ${name}(`);
+    assert.notEqual(start, -1, `missing ${name}`);
+    const bodyStart = fabricSource.indexOf("{", fabricSource.indexOf(")", start));
+    let depth = 0;
+    for (let i = bodyStart; i < fabricSource.length; i += 1) {
+      if (fabricSource[i] === "{") depth += 1;
+      else if (fabricSource[i] === "}") { depth -= 1; if (depth === 0) return fabricSource.slice(start, i + 1); }
+    }
+    throw new Error(`unterminated ${name}`);
+  };
+  const uiShared = require("../../app/static/ui_shared_helpers");
+  const sandbox = vm.createContext({
+    formatSmartPowerOn: () => "",
+    smartPowerOnNotRead: () => false,
+    formatSmartBytes: () => "",
+    formatInteger: (v) => String(v),
+    formatTimestamp: (v) => String(v),
+    escapeHtml: (v) => String(v ?? ""),
+    smartSummaryForSlot: () => sandbox.currentSummary,
+    smartCacheKey: () => "k",
+    state: { smartRequests: {} },
+    uiShared,
+  });
+  vm.runInContext(
+    ["formatSmartPowerOnFact", "smartFieldNotRead", "slotOccupancy", "smartHealthFact", "smartSummaryLine", "renderSmartSummaryCard"]
+      .map(extract).join("\n") + "\nthis.api = { smartHealthFact, smartSummaryLine, renderSmartSummaryCard };",
+    sandbox,
+  );
+  const unclear = { available: true, smart_health_status: "STANDBY", temperature_c: 32 };
+  sandbox.currentSummary = unclear;
+  assert.equal(uiShared.formatSmartHealthText(unclear), "no clear result (STANDBY)");
+  assert.equal(sandbox.api.smartHealthFact(unclear, {}), "no clear result (STANDBY) / 32 C");
+  assert.equal(sandbox.api.smartSummaryLine(unclear), "no clear result (STANDBY) / 32 C");
+  assert.ok(sandbox.api.renderSmartSummaryCard(0, {}).includes("no clear result (STANDBY)"));
+  assert.equal(
+    uiShared.formatSmartHealthText({ smart_health_status: "FAILED", smart_health_words: "Predicted failure" }),
+    "FAILED (Predicted failure)",
+  );
+});

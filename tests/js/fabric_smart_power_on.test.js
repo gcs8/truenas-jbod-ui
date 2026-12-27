@@ -142,6 +142,7 @@ const NAMES = [
   "smartPowerOnNotRead",
   "formatSmartPowerOnFact",
   "smartFieldNotRead",
+  "slotOccupancy",
   "smartSummaryLine",
   "renderSmartSummaryCard",
 ];

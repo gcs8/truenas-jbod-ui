@@ -460,6 +460,13 @@ def summarize_record(record: SlotStateRecord | None, event_type: str) -> str | N
     return record.serial or record.device_name or record.slot_label
 
 
+_UNREPORTED_HEALTH_PREVIOUS = frozenset({
+    ("healthy", None), ("healthy", "ONLINE"), ("healthy", "SMART passed"), ("unknown", None),
+    ("matched", None), ("matched", "ONLINE"), ("matched", "SMART passed"),
+})
+_UNREPORTED_HEALTH_CURRENT = frozenset({("unknown", None), ("healthy", "SMART passed"), ("matched", "SMART passed")})
+
+
 def build_slot_events(
     previous: SlotStateRecord | None,
     current: SlotStateRecord,
@@ -471,6 +478,12 @@ def build_slot_events(
     events: list[SlotEvent] = []
     for event_type, field_names in EVENT_GROUPS.items():
         if event_type != "slot_state_changed" and previous.present != current.present:
+            continue
+        if (event_type == "slot_state_changed"
+                and slot_occupancy(previous) == "present" and slot_occupancy(current) == "present"
+                and previous.identify_active == current.identify_active
+                and (previous.state, previous.health) in _UNREPORTED_HEALTH_PREVIOUS
+                and (current.state, current.health) in _UNREPORTED_HEALTH_CURRENT):
             continue
         changes: dict[str, dict[str, Any]] = {}
         for field_name in field_names:
