@@ -20,7 +20,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
-from app.env_values import LOG_LEVELS, annotation_is_text, env_is_set, env_text, parse_env_scalar
+from app.env_values import LOG_LEVELS, annotation_is_text, env_is_set, env_text, parse_env_scalar, warn_once
 from app.secret_files import load_secret_environment_value
 from app.services.external_ssh_keys import platform_key_binding
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
@@ -663,11 +663,57 @@ class HistoryConfig(BaseModel):
         return value
 
 
+ADMIN_ADDRESSES = {"service_url": "Admin service address", "public_url": "Admin browser address"}
+
+
+def _admin_address(value: Any) -> str:
+    if value is None or isinstance(value, str) and not value.strip():
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            url = urlsplit(text)
+            if (url.scheme in {"http", "https"} and url.hostname and url.username is None
+                    and url.port != 0 and not re.search(r"[\s\\\x00-\x1f\x7f]", text)
+                    and re.fullmatch(r"(?:\[[^]]+\]|[\w.-]+)(?::[0-9]+)?", url.netloc)):
+                return text
+        except ValueError:
+            pass
+    raise ValueError("Use an HTTP or HTTPS address with a host and no username or password, or leave it blank.")
+
+
 class AdminSurfaceConfig(BaseModel):
     service_url: str = ""
     public_url: str | None = None
     port: int = 8082
     timeout_seconds: float = 0.75
+    _warnings: list[dict[str, str]] = PrivateAttr(default_factory=list)
+
+    @property
+    def address_warnings(self) -> list[dict[str, str]]:
+        return self._warnings
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def read_addresses(cls, data: Any, handler: Any) -> AdminSurfaceConfig:
+        if not isinstance(data, dict):
+            return handler(data)
+        values, warnings = dict(data), []
+        for key, label in ADMIN_ADDRESSES.items():
+            if key not in values or (key == "public_url" and values[key] is None):
+                continue
+            try:
+                values[key] = _admin_address(values[key])
+            except ValueError as exc:
+                values.pop(key)
+                env = f"ADMIN_{key.upper()}"
+                where = f"{env} in .env" if env_is_set(env) else "Timing and Admin addresses"
+                message = f"{label} (admin.{key}) was ignored. Check {where}. {exc}"
+                warn_once(message)
+                warnings.append({"code": "admin_address", "key": f"admin.{key}", "message": message})
+        result = handler(values)
+        result._warnings = warnings
+        return result
 
 
 class SystemConfig(BaseModel):
@@ -1221,18 +1267,22 @@ def _load_runtime_overrides_config(
     captured_files: Mapping[Path, bytes | None] | None = None,
 ) -> dict[str, Any]:
     loaded = _load_yaml_config(config_path, read_yaml_file, captured_files)
+    overrides = {}
+    addresses = loaded.get("admin")
+    if isinstance(addresses, dict):
+        overrides["admin"] = {k: addresses[k] for k in ADMIN_ADDRESSES if k in addresses}
     app_payload = loaded.get("app")
     if not isinstance(app_payload, dict):
-        return {}
+        return overrides
     allowed_app_fields = set(RUNTIME_BEHAVIOR_APP_FIELDS) | RUNTIME_BEHAVIOR_LEGACY_APP_FIELDS
     filtered_app = {
         key: value
         for key, value in app_payload.items()
         if key in allowed_app_fields
     }
-    if not filtered_app:
-        return {}
-    return {"app": filtered_app}
+    if filtered_app:
+        overrides["app"] = filtered_app
+    return overrides
 
 
 def _has_path(source: dict[str, Any], path: tuple[str, ...]) -> bool:
@@ -1350,6 +1400,17 @@ def runtime_behavior_settings_payload(settings: Settings | None = None) -> dict[
                 "writable": owner == "admin",
             }
         )
+    for key, label in ADMIN_ADDRESSES.items():
+        env = f"ADMIN_{key.upper()}"
+        locked = env_is_set(env)
+        source = env if locked else ("runtime-overrides.yaml" if _has_path(runtime_overrides, ("admin", key))
+                                     else "config.yaml" if _has_path(yaml_config, ("admin", key)) else "defaults")
+        fields.append({
+            "key": f"admin.{key}", "label": label, "type": "url", "writable": not locked, "source": source,
+            "value": getattr(effective_settings.admin, key) or "", "owner": ".env" if locked else "admin",
+            "description": "Address the main UI checks. ADMIN_SERVICE_URL in the main UI's environment wins." if key == "service_url"
+            else "Where System Setup opens. ADMIN_PUBLIC_URL in the main UI's environment wins.",
+        })
     return {
         "owner_labels": {
             "admin": "Admin",
@@ -1418,6 +1479,15 @@ def _save_runtime_behavior_overrides(
     runtime_overrides = _load_runtime_overrides_config(runtime_overrides_path)
     clean_values: dict[str, int] = {}
     for field_name, raw_value in values.items():
+        key = field_name.removeprefix("admin.")
+        if field_name.startswith("admin.") and key in ADMIN_ADDRESSES:
+            if env_is_set(f"ADMIN_{key.upper()}"):
+                raise ValueError(f"{ADMIN_ADDRESSES[key]} is set in the environment.")
+            try:
+                runtime_overrides.setdefault("admin", {})[key] = _admin_address(raw_value)
+            except ValueError as exc:
+                raise ValueError(f"{ADMIN_ADDRESSES[key]}: {exc}") from None
+            continue
         metadata = RUNTIME_BEHAVIOR_APP_FIELDS.get(field_name)
         if metadata is None:
             raise ValueError(f"Unknown runtime behavior setting '{field_name}'.")

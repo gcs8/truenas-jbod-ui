@@ -175,6 +175,75 @@ const timingKeys = ["refresh_interval_seconds", "snapshot_cache_ttl_seconds", "s
 function timingFields() {
   return timingKeys.map((key, index) => ({key, value: index ? 0 : 30, writable: index !== 4}));
 }
+test("a timing edit leaves untouched addresses and their warnings alone", () => {
+  const inputs = [
+    {dataset: {runtimeBehaviorKey: timingKeys[0]}, value: "45"},
+    {dataset: {runtimeBehaviorKey: "admin.service_url"}, type: "url", defaultValue: "", value: ""},
+    {dataset: {runtimeBehaviorKey: "admin.public_url"}, type: "text", defaultValue: "https://admin.example.test", value: "https://admin.example.test"},
+  ];
+  const state = {configurationWarnings: [{code: "admin_address", key: "admin.service_url"}]};
+  const elements = {runtimeBehaviorFields: {querySelectorAll: () => inputs}};
+  const {collectRuntimeBehaviorValues} = load(["collectRuntimeBehaviorValues"], {state, elements});
+  assert.deepEqual({...collectRuntimeBehaviorValues()}, {[timingKeys[0]]: "45"});
+  inputs[2].value = "";
+  assert.equal(collectRuntimeBehaviorValues()["admin.public_url"], "");
+});
+
+test("an ignored address offers its removal, and only a ticked box sends the blank", () => {
+  const input = {dataset: {runtimeBehaviorKey: "admin.service_url"}, type: "url", defaultValue: "", value: ""};
+  let html = "", ticked = false;
+  const holder = {querySelectorAll: () => [input], set innerHTML(value) {html = value;},
+    querySelector: (selector) => ticked && (selector === "[data-remove-address]:checked" || selector === '[data-remove-address="admin.service_url"]:checked') ? {} : null};
+  const field = {key: "admin.service_url", label: "Admin service address", type: "url", value: "", writable: true};
+  const state = {runtimeBehavior: {fields: [field]}, configurationWarnings: [{code: "admin_address", key: "admin.service_url"}]};
+  const api = load(["collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}},
+    escapeHtml: String, runtimeBehaviorOwnerLabel: () => ""});
+  api.renderRuntimeBehaviorSettings();
+  assert.match(html, /data-remove-address="admin\.service_url"/);
+  assert.deepEqual({...api.collectRuntimeBehaviorValues()}, {});
+  ticked = true;
+  assert.deepEqual({...api.collectRuntimeBehaviorValues()}, {"admin.service_url": ""});
+  html = "";
+  api.renderRuntimeBehaviorSettings();
+  assert.equal(html, "", "an unrelated refresh keeps the tick");
+  state.configurationWarnings = [];
+  api.renderRuntimeBehaviorSettings({discardDraft: true});
+  assert.doesNotMatch(html, /data-remove-address/);
+});
+
+test("saving a removal clears its box and lets the form refresh again", async () => {
+  const keys = ["admin.service_url", "admin.public_url"];
+  const inputs = keys.map((key) => ({dataset: {runtimeBehaviorKey: key}, type: "url", defaultValue: "", value: ""}));
+  let boxes = keys.map((key, index) => ({dataset: {removeAddress: key}, checked: index === 0})), html = "";
+  const holder = {
+    querySelectorAll: (selector) => selector.includes("remove-address") ? boxes.filter((box) => box.checked) : inputs,
+    querySelector: (selector) => boxes.find((box) => box.checked && (selector.startsWith("[data-remove-address]") || selector.includes(`"${box.dataset.removeAddress}"`))) || null,
+    set innerHTML(value) {html = value; boxes = keys.filter((key) => value.includes(`data-remove-address="${key}"`)).map((key) => ({dataset: {removeAddress: key}, checked: false}));},
+  };
+  const fields = keys.map((key) => ({key, label: key, type: "url", value: "", writable: true}));
+  const state = {runtimeBehavior: {fields}, runtimeBehaviorBaseline: fields, configurationWarnings: keys.map((key) => ({code: "admin_address", key}))};
+  const posts = [];
+  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state,
+    elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}},
+    fetchJson: async (_url, {body}) => {posts.push(JSON.parse(body).values); return {runtime_behavior: {fields: fields.map((field) => ({...field}))}};},
+    escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderConfigurationWarnings() {}, renderRuntimeCards() {}, setBanner() {},
+  });
+  await api.saveRuntimeBehaviorSettings();
+  assert.deepEqual(boxes.map((box) => [box.dataset.removeAddress, box.checked]), [["admin.public_url", false]]);
+  assert.match(html, /admin\.public_url/);
+  await api.saveRuntimeBehaviorSettings();
+  assert.deepEqual(posts, [{"admin.service_url": ""}, {}], "the removal is sent once");
+});
+
+test("an address edit is compared with the last save, not with the first drawing of the form", () => {
+  const input = {dataset: {runtimeBehaviorKey: "admin.public_url"}, defaultValue: "", value: ""};
+  const state = {runtimeBehaviorBaseline: [{key: "admin.public_url", value: "https://admin.example.test"}]};
+  const {collectRuntimeBehaviorValues} = load(["collectRuntimeBehaviorValues"], {state, elements: {runtimeBehaviorFields: {querySelectorAll: () => [input]}}});
+  assert.deepEqual({...collectRuntimeBehaviorValues()}, {"admin.public_url": ""}, "cleared again after a save");
+  input.value = "https://admin.example.test";
+  assert.deepEqual({...collectRuntimeBehaviorValues()}, {});
+});
+
 async function timingSaveProbe(response) {
   const original = {fields: timingFields()};
   const runtime = {containers: ["keep"]};

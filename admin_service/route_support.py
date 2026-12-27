@@ -742,6 +742,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "layout_slot_number_base": settings.layout.slot_number_base,
         "configuration_warnings": [
             *({"code": "restore_interrupted", "message": line} for line in [interrupted_restore_notice()] if line),
+            *settings.admin.address_warnings,
             *build_unknown_config_key_warnings(settings),
             *build_profile_reference_warnings(settings),
             *combined_shelf_warnings,
