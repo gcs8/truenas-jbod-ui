@@ -3213,13 +3213,7 @@ class InventoryService(
                             self._source_bundle = None
                         self._record_enclosure_discovery_window(candidate)
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
-                    if known and enclosure_discovery_incomplete_reason(candidate):
-                        # Half a read can add a shelf, but never takes away one that others still use.
-                        self._record_enclosure_discovery_window(candidate)
-                        options = self._canonical_enclosure_options = {**(self._canonical_enclosure_options or known), **options}
-                        discovered_snapshot = None
-                        break
-                    if not options and not trusted_topology:
+                    if not options and not trusted_topology and not known:
                         # Optional enrichment can be incomplete despite a successful discovery.
                         return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
                     self._replace_canonical_options_from_trusted_snapshot(
@@ -3337,6 +3331,10 @@ class InventoryService(
         if request_sequence < self._canonical_options_request_sequence:
             return False
         options = {option.id: option for option in snapshot.enclosures}
+        incomplete = bool(self._canonical_enclosure_options and enclosure_discovery_incomplete_reason(snapshot))
+        if incomplete:
+            # Half a read can add a shelf, but never takes away one that others still use.
+            options = {**(self._canonical_enclosure_options or {}), **options}
         if not options and snapshot.selected_enclosure_id is not None:
             return False
         removed_keys = set(self._canonical_enclosure_options or {}) - set(options)
@@ -3345,9 +3343,9 @@ class InventoryService(
         # An explicit refresh keeps the current default unless the refresh
         # retired it, so viewing one enclosure never moves everyone else's
         # default page to it (#915).
-        if default_selection and snapshot.selected_enclosure_id in options:
+        if default_selection and not incomplete and snapshot.selected_enclosure_id in options:
             self._canonical_default_enclosure_id = snapshot.selected_enclosure_id
-        elif default_selection or self._canonical_default_enclosure_id not in options:
+        elif (default_selection and not incomplete) or self._canonical_default_enclosure_id not in options:
             self._canonical_default_enclosure_id = next(iter(options), None)
         self._canonical_options_request_sequence = request_sequence
         self._canonical_options_source_publication = source_publications[-1] if source_publications else None

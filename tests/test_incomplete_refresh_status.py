@@ -254,6 +254,8 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
                 cooled_down()
                 found = await service.get_snapshot(selected_enclosure_id="shelf-c")
                 self.assertEqual(found.selected_enclosure_id, "shelf-c")
+                self.assertEqual(list(service._canonical_enclosure_options), ["shelf-a", "shelf-b", "shelf-c"])
+                self.assertEqual((await service.get_snapshot(selected_enclosure_id="shelf-b")).selected_enclosure_id, "shelf-b")
                 # A complete read may remove shelves.
                 shelves, complete = ["shelf-a"], True
                 cooled_down()
