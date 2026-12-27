@@ -351,3 +351,19 @@ test("the main page loads the module before app.js, both deferred", () => {
   assert.equal(BASE_TEMPLATE.split(appTag).length - 1, 1);
   assert.ok(BASE_TEMPLATE.indexOf(moduleTag) < BASE_TEMPLATE.indexOf(appTag));
 });
+
+test("the latest hovered or selected bay is picked up first and old ones are dropped", async () => {
+  const page = vm.createContext({ AbortController, AbortSignal, performance, setTimeout, clearTimeout });
+  vm.runInContext(fs.readFileSync(MODULE_PATH, "utf8"), page);
+  const started = [], release = [];
+  const ask = (bay) => page.AppSmartFormatters.collectSmart({ available: true, refresh_pending: true }, () => {
+    started.push(bay);
+    return new Promise((resolve) => release.push(() => resolve({ bay })));
+  });
+  const bays = [];
+  for (let bay = 0; bay < 6; bay += 1) bays.push(await ask(bay));
+  for (let i = 0; i < 6; i += 1) { await new Promise(setImmediate); release.shift()?.(); }
+  assert.deepEqual(started, [0, 5, 4, 3]);
+  assert.equal(await bays[1].pickup, undefined, "dropped, so the page asks again later");
+  assert.equal((await bays[5].pickup).bay, 5);
+});

@@ -684,7 +684,13 @@
     const fresh = new Promise((resolve) => {
       const enqueue = () => {
         if (pickupDropped(signal, options?.isCurrent)) { resolve(); return; }
-        lane.queue.push({ kind, wave, signal, isCurrent: options?.isCurrent, pool: options?.pool, timeoutMs: isBatch ? 30000 : 15000, request, resolve });
+        const job = { kind, wave, signal, isCurrent: options?.isCurrent, pool: options?.pool, timeoutMs: isBatch ? 30000 : 15000, request, resolve };
+        if (background) lane.queue.push(job);
+        else {
+          // Hovering asks for one bay after another. The latest goes first, and older ones are due again later.
+          lane.queue.unshift(job);
+          lane.queue.splice(3).forEach((old) => old.resolve());
+        }
         drainPickups(lane);
       };
       if (live && options?.after) options.after.then(enqueue); else enqueue();

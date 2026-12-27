@@ -12226,7 +12226,10 @@
     };
     paint();
     const entry = state.smartSummaries[cacheKey];
-    payload?.pickup?.then((next) => { if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint(); });
+    payload?.pickup?.then((next) => {
+      if (next === undefined && state.smartSummaries[cacheKey] === entry) entry.requestedAt = 0;
+      else if (next && settleSmartRead(cacheKey, entry, { ...next, polledAt: entry.requestedAt })) paint();
+    });
   }
 
   async function ensureStorageViewSmartSummary(view, slot, smartPickup = null) {
