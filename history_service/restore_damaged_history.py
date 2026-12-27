@@ -1,4 +1,4 @@
-"""Let a FULL restore replace a v1 history database that cannot be snapshotted.
+"""Let a FULL restore replace a history database that cannot be snapshotted.
 
 A healthy database, or one SQLite can recover, never gets here. Anything else is
 renamed, never copied or deleted, and the incoming database takes its place.
@@ -7,11 +7,13 @@ renamed, never copied or deleted, and the incoming database takes its place.
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import re
 import shutil
 import sqlite3
 import stat
+from collections.abc import Callable
 from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +43,10 @@ def _is_record(main: Path, name: str) -> bool:
     return re.fullmatch(re.escape(main.name + _PREFIX) + stamp + r"\.pending", name) is not None
 
 
+def pending_restore(main: Path) -> bool:
+    return main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
+
+
 def check_restore_intent(main: Path, name: str) -> None:
     # The name alone stops startup, including after a short write. History
     # need not be able to read a private record created by a different UID.
@@ -61,12 +67,14 @@ def _is_special(path: Path) -> bool:
     return not stat.S_ISREG(path.lstat().st_mode)
 
 
-def _same(path: Path, expected: os.stat_result | None) -> bool:
+def _same(path: Path, expected: os.stat_result | None, *, unchanged: bool = False) -> bool:
     """Whether ``path`` is still the file seen earlier, or still absent."""
     try:
         found = path.lstat()
     except FileNotFoundError:
         return expected is None
+    if unchanged and expected and (found.st_size != expected.st_size or found.st_mtime_ns != expected.st_mtime_ns):
+        return False
     return expected is not None and os.path.samestat(found, expected)
 
 
@@ -74,13 +82,14 @@ def _code(error: sqlite3.Error) -> int:
     return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF
 
 
-def _reports_damage(connection: sqlite3.Connection) -> bool:
+def _reports_damage(connection: sqlite3.Connection, *, snapshot: bool = True) -> bool:
     from history_service.store import count_oversized_restored_timestamps
 
     try:
         result = str(connection.execute("PRAGMA quick_check(1)").fetchone()[0])
         # The rollback snapshot scans these. quick_check can miss what stops it.
-        count_oversized_restored_timestamps(connection)
+        if snapshot:
+            count_oversized_restored_timestamps(connection)
     except UnicodeDecodeError:
         return True
     except sqlite3.Error as error:
@@ -107,8 +116,8 @@ def _has_open_log(main: Path) -> bool:
     return False
 
 
-def _is_damaged(main: Path, scratch: Path) -> bool:
-    """Check a private copy, where SQLite can replay a log or journal.
+def _is_damaged(main: Path, scratch: Path, *, strict: bool = False) -> bool:
+    """Check a private copy for replay, or a stopped segmented database in place.
 
     History itself is only read, and no file appears next to it. The copy is
     opened like the snapshot's source: SQLite checks less on a read-only file.
@@ -117,33 +126,88 @@ def _is_damaged(main: Path, scratch: Path) -> bool:
     or if a running writer changes the files each time, the snapshot decides.
     """
     def state() -> dict[Path, tuple[int, int, int]]:
-        found = {path: path.stat() for path in _present(main) if not path.name.endswith("-shm")}
+        found = {path: path.lstat() for path in _present(main)}
+        for path, info in found.items():
+            if strict and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                raise ValueError(f"History needs a single-link regular file: {path.name}.")
+        found.pop(Path(f"{main}-shm"), None)
         return {path: (info.st_ino, info.st_size, info.st_mtime_ns) for path, info in found.items()}
 
     for _ in range(3):
         try:
             before = state()
+            if strict:
+                if main not in before:
+                    continue
+                wal = Path(f"{main}-wal")
+                if Path(f"{main}-journal") not in before and (wal not in before or not before[wal][1]):
+                    with closing(sqlite3.connect(main.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                        damaged = _reports_damage(db, snapshot=False)
+                    if state() == before:
+                        return damaged
+                    continue
+                if shutil.disk_usage(scratch).free < sum(size for _, size, _ in before.values()):
+                    raise OSError(errno.ENOSPC, "No room for the History check copy")
             with TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as folder:
                 for path in before:
                     shutil.copyfile(path, Path(folder, path.name))
                 with closing(sqlite3.connect(Path(folder, main.name))) as connection:
-                    damaged = _reports_damage(connection)
-            if not damaged:
+                    damaged = _reports_damage(connection, snapshot=not strict)
+            if not damaged and not strict:
                 return False
             if state() == before:
-                return True
+                return damaged
         except FileNotFoundError:
             continue  # A running writer finished with its journal.
         except (OSError, sqlite3.Error):
+            if strict:
+                raise  # Segmented restore has no rollback snapshot to check instead.
             return _has_open_log(main)
+    if strict:
+        raise ValueError("History changed during the check. Stop History and retry the restore.")
     return False
+
+
+def segmented_damage(store: HistoryStore, scratch: Path, checkpoint: Callable[[Path], None]) -> DamagedHistory | None:
+    """Under the writer lock, before a checkpoint can change the evidence."""
+    main = store.file_path
+    checked = main.lstat() if path_entry_exists(main) else None
+    if checked is None:
+        return DamagedHistory(store, None) if pending_restore(main) else None
+    try:
+        damaged = _is_damaged(main, scratch, strict=True)
+    except OSError as error:
+        if error.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            raise
+        logging.getLogger(__name__).warning("No space for the History check copy. Trying the live checkpoint instead.")
+        checkpoint(main)
+        checked = main.lstat()
+        damaged = _is_damaged(main, scratch, strict=True)
+        if damaged:
+            logging.getLogger(__name__).warning("History is damaged. Its WAL was folded in before setting it aside.")
+    return DamagedHistory(store, checked) if damaged else None
+
+
+def _pending_files(records: list[Path]) -> list[str]:
+    return [str(p) for record in records for p in _present(record.with_suffix(""))]
+
+
+def finish_pending(main: Path, *, recovering: bool = False) -> list[str]:
+    records = [p for p in main.parent.iterdir() if _is_record(main, p.name)]
+    if not records or (recovering and (_present(main) != [main] or _is_damaged(main, main.parent, strict=True))):
+        return []  # Never clear an incomplete recovery's startup fence.
+    kept = _pending_files(records)
+    for record in records:
+        record.unlink()
+    restore_marker._fsync_directory(main.parent)
+    return kept
 
 
 def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, DamagedHistory | None]:
     main = store.file_path
     present = _present(main)
     checked = main.lstat() if main in present else None
-    interrupted = main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
+    interrupted = pending_restore(main)
     # SQLite refuses a sidecar that is a link. Leave that to it, and never move one.
     linked = any(_is_special(path) for path in present if path != main)
     if interrupted or (present and not linked and (checked is None or _is_damaged(main, directory.parent))):
@@ -215,7 +279,7 @@ class DamagedHistory:
         seeds: tuple[tuple[str, int], ...] | None,
     ) -> None:
         """Called with both store locks held, after all incoming member checks."""
-        from history_service.store import HistoryStore, RENAME_NOREPLACE, VALIDATED_MEMBER_CHANGED_MESSAGE
+        from history_service.store import HistoryStore, VALIDATED_MEMBER_CHANGED_MESSAGE
 
         store = self.store
         store._refuse_private_copy_side_files(path)
@@ -231,15 +295,23 @@ class DamagedHistory:
         if self.checked is not None:
             os.fchmod(descriptor, stat.S_IMODE(owner.st_mode))
         prepared = store._hash_private_publication_descriptor(descriptor)
-        self.candidate = os.fstat(descriptor)
+        self.set_aside(os.fstat(descriptor))
+        store._publish_replacement(
+            path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
+        )
+
+    def set_aside(self, candidate: os.stat_result) -> None:
+        from history_service.store import RENAME_NOREPLACE
+
+        store = self.store
+        self.candidate = candidate
         store._require_no_pending_quarantine_intent(restoring=True)
         store._require_no_pending_lifecycle_markers()
-        if not _same(self.main, self.checked):
+        if not _same(self.main, self.checked, unchanged=True):
             raise ValueError("The History database was replaced during the restore. Restore the backup again.")
         names = sorted(os.listdir(self.main.parent))
         self.earlier = [self.main.with_name(name) for name in names if _is_record(self.main, name)]
-        self.kept = [str(self.main.with_name(name)) for name in names
-                     if self.earlier and name.startswith(self.main.name + _PREFIX) and not name.endswith(".pending")]
+        self.kept = _pending_files(self.earlier)
         for live in _present(self.main):
             if _is_special(live):
                 raise ValueError(f"{live.name} is not a regular file. Remove it, then restore the backup again.")
@@ -252,9 +324,6 @@ class DamagedHistory:
             self.cleared = True
             store._fsync_directory(self.main.parent)
             self._require_only()
-            store._publish_replacement(
-                path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
-            )
         except OSError as error:
             if error.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
                 raise ValueError("History needs a filesystem that supports rename without overwriting.") from error
@@ -330,3 +399,7 @@ class DamagedHistory:
         # Earlier interrupted restores still need their record, or this one.
         if all(map(path_entry_exists, self.earlier)):
             self._clear()
+        else:  # A failed final sync may have removed the records naming earlier evidence.
+            for record in self.earlier:
+                if not path_entry_exists(record):
+                    store._publish_quarantine_intent(record)

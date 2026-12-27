@@ -121,7 +121,7 @@ from history_service.segmented_restore import (
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
-from history_service.restore_damaged_history import DamagedHistory, rollback_copy
+from history_service.restore_damaged_history import DamagedHistory, finish_pending, rollback_copy, segmented_damage
 from history_service.restore_marker import RestoreMarker, require_replaceable_targets, sibling as restore_sibling
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
@@ -852,7 +852,7 @@ class _ImportActivationTransaction:
     def commit(self) -> None:
         if self._anchor_folder is not None:
             self._record_import_decision("commit")
-        if self.damage is not None:
+        if self.damage is not None and self._prepared_segmented_restore is None:
             self.damage.commit()
         self._committed = True
 
@@ -1225,7 +1225,6 @@ class _ImportActivationTransaction:
             raise ValueError(SEGMENTED_CATALOG_NOT_SET_MESSAGE)
         store._segment_reader_cache = None
         store._segment_reader_identity = None
-        self._checkpoint_hot_database(store.file_path)
         hot_entry = self._record_target(
             store.file_path,
             expected_kind="file",
@@ -1242,6 +1241,13 @@ class _ImportActivationTransaction:
             raise ValueError("Live segmented history directory target is invalid.")
         self._ensure_parent_hierarchy(store.file_path.parent)
         self._ensure_parent_hierarchy(catalog_path.parent.parent)
+
+        try:
+            self.damage = segmented_damage(store, self.rollback_root, self._checkpoint_hot_database)
+            if self.damage is None:
+                self._checkpoint_hot_database(store.file_path)
+        except (OSError, sqlite3.Error) as error:
+            raise ValueError(f"Cannot check the History database: {error}. Check access and free space, then retry.") from error
 
         transaction_id = self.restore_id
         staged_hot_path = restore_sibling(store.file_path, "restore", transaction_id)
@@ -1310,6 +1316,12 @@ class _ImportActivationTransaction:
             hot_member_key=hot_member_key,
             segment_members=segment_members,
         )
+        if self.damage is not None:
+            # Keep the evidence outside the journal's disposable prior generation.
+            # Its own .pending record fences startup until commit or another restore.
+            self.damage.set_aside(staged_hot_path.lstat())
+            hot_entry.kind = "missing"
+            journal_payload["hot"]["prior"] = {"kind": "missing"}
         self._prepared_segmented_restore = _PreparedSegmentedRestore(
             store=store,
             hot_member_key=hot_member_key,
@@ -3462,6 +3474,11 @@ class SystemBackupService:
                         elif transaction.committed:
                             notice.finished()  # Only the clean-up failed.
                         if transaction.rollback_completed:
+                            # Journal recovery refuses sidecars. Put them back only once it is gone.
+                            if segmented_activation is not None and transaction.damage is not None:
+                                if path_entry_exists(activation_pending_path(self.store.file_path)):
+                                    raise
+                                transaction.damage.rollback()
                             notice.undone()
                         raise
                     if marker is not None:
@@ -3472,6 +3489,10 @@ class SystemBackupService:
                         )
                         transaction.remove_import_seals()
                         marker = None
+                        if transaction.damage is not None:
+                            transaction.damage.commit()
+                        else:
+                            result["set_aside_history_files"] = finish_pending(self.store.file_path)
                     notice.finished()
                     return result
             except Exception:
