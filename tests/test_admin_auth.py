@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +18,7 @@ from pydantic import SecretStr, ValidationError
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
 from starlette.responses import Response, StreamingResponse
 
 # Must precede admin_service.main, which builds its app at import time.
@@ -408,6 +409,59 @@ class AdminAuthenticationTests(unittest.TestCase):
         self.assertEqual(headerless_post_status, 404)
         self.assertEqual(same_origin_post_status, 404)
         self.assertEqual(cross_site_post_status, 403)
+
+    @patch("admin_service.services.runtime_health._probe", return_value={"status_text": "Not reachable."})
+    def test_every_kind_of_answer_asks_not_to_be_framed(self, _: Any) -> None:
+        settings = AdminSettings(
+            auth_mode="basic", public_origin=ADMIN_TEST_PUBLIC_ORIGIN, auth_username="admin", auth_password=MARKER_ALPHA)
+        with patch("admin_service.main.get_admin_settings", return_value=settings):
+            app = create_app()
+
+        @app.get("/api/admin/broken")
+        def broken() -> None:
+            raise RuntimeError("synthetic")
+
+        @app.get("/api/admin/own-policy")
+        def own_policy() -> Response:
+            return Response(headers={"Content-Security-Policy": "default-src 'self'"})
+
+        async def answer(path: str, authorization: str | None, method: str = "GET") -> tuple[int, Headers]:
+            sent: list[dict[str, Any]] = []
+
+            async def send(message: dict[str, Any]) -> None:
+                sent.append(message)
+
+            async def receive() -> dict[str, Any]:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            headers = [(b"host", b"admin.example.test")]
+            if authorization:
+                headers.append((b"authorization", authorization.encode("ascii")))
+            scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
+                     "path": path, "raw_path": path.encode(), "query_string": b"", "headers": headers, "root_path": "",
+                     "client": ("192.0.2.7", 1234), "server": ("admin.example.test", 80)}
+            with suppress(RuntimeError):  # Starlette raises again once the 500 is sent.
+                await app(scope, receive, send)
+            return sent[0]["status"], Headers(raw=sent[0]["headers"])
+
+        signed_in = basic_header("admin", MARKER_ALPHA)
+        for name, path, authorization, method, status in (
+            ("page", "/", signed_in, "GET", 200),
+            ("static file", "/static/admin.js", signed_in, "GET", 200),
+            ("API", "/api/admin/ssh-keys", signed_in, "GET", 200),
+            ("health", "/livez", None, "GET", 200),
+            ("sign-in", "/", None, "GET", 401),
+            ("not found", "/api/admin/none", signed_in, "GET", 404),
+            ("wrong method", "/", signed_in, "PUT", 405),
+            ("server error", "/api/admin/broken", signed_in, "GET", 500),
+        ):
+            with self.subTest(name):
+                got, headers = asyncio.run(answer(path, authorization, method))
+                self.assertEqual(got, status)
+                self.assertEqual(headers.getlist("content-security-policy"), ["frame-ancestors 'none'"])
+                self.assertEqual(headers.getlist("x-frame-options"), ["DENY"])
+        _, headers = asyncio.run(answer("/api/admin/own-policy", signed_in))
+        self.assertEqual(headers.getlist("content-security-policy"), ["default-src 'self', frame-ancestors 'none'"])
 
     def test_clean_backup_targets_rejects_empty_list(self) -> None:
         with self.assertRaisesRegex(ValidationError, "clean_backup_targets"):
