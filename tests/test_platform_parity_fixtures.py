@@ -212,7 +212,7 @@ class PlatformParityFixtureTests(unittest.IsolatedAsyncioTestCase):
         fixture = fixture_json("quantastor_optional_failures.json")
 
         class FixtureQuantastorClient(QuantastorRESTClient):
-            def _request_json(self, endpoint: str, params=None):
+            def _request_json(self, endpoint: str, params=None, *, deadline=None):
                 return fixture[endpoint]
 
         client = FixtureQuantastorClient(

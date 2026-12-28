@@ -5,8 +5,8 @@ import base64
 import json
 import logging
 import re
-import threading
 import time
+from contextlib import suppress
 from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -23,9 +23,11 @@ from app.services.tls_context import (
     urlopen_with_tls_config,
 )
 from app.services.truenas_ws import (
+    INVENTORY_DEADLINE_MULTIPLIER,
     LocalServiceError,
     TrueNASAPIError,
     TrueNASRawData,
+    TrueNASWebsocketClient,
     bounded_remote_reason,
     classify_remote_failure,
     error_body_read_category,
@@ -74,8 +76,10 @@ def _log_and_check_retry(endpoint: str, payload: dict[str, Any]) -> bool:
     fields = error if isinstance(error, dict) else payload
     reason = bounded_remote_reason(error if isinstance(error, str) else
                                    fields.get("message") or fields.get("detail") or payload.get("message"))
+    # A missing field named authMode is not an authentication refusal (#2188).
+    failure = re.sub(r"TypeNotFound\(Type not found: [\w.]+\)", "TypeNotFound", f"{reason} {payload}")
     phrase = re.match(
-        r"(?ai)(?:(?:server|resource|database|system|service|device|grid|request|connection) (?:is )?)?"
+        r"(?ai)TypeNotFound(?=\(|$)|(?:(?:server|resource|database|system|service|device|grid|request|connection) (?:is )?)?"
         r"(?:busy|overloaded|unavailable|temporarily unavailable|locked|timed out|timeout|refused|failed|"
         r"internal server error|too many requests|authentication failed|access denied|no method with name)(?=$|[ :,;]|\.$)",
         reason or "",
@@ -85,7 +89,7 @@ def _log_and_check_retry(endpoint: str, payload: dict[str, Any]) -> bool:
         r"auth|log[ _-]?(?:in|on)|sign[ _-]?in|password|credential|token|session|permission|denied|forbidden|privilege|"
         r"tls|ssl|certificat|trust|fingerprint|pin mismatch|\b(?:401|403|32601)\b|"
         r"(?:no(?: such)?|unknown|unsupported|invalid|missing)[ _-]*method|method.{0,80}(?:not|unknown|unsupported|invalid)",
-        f"{reason} {payload}", re.I,
+        failure, re.I,
     )
 
 
@@ -101,16 +105,12 @@ class QuantastorRESTClient:
         self.config = config
 
     async def fetch_all(self) -> TrueNASRawData:
-        finished = threading.Event()
-        required = (self._fetch_required_list(endpoint, finished)
-                    for endpoint in ("storageSystemEnum", "physicalDiskEnum", "storagePoolEnum"))
-        try:
-            systems, disks, pools, *optional = await asyncio.gather(
-                *required, *(asyncio.to_thread(self._fetch_optional_list, endpoint) for endpoint in OPTIONAL_ENDPOINTS),
-            )
-        finally:
-            # A sibling failure stops retries, not first reads still queued in the executor.
-            finished.set()
+        # Several requests at once can elicit TypeNotFound from a grid (#2188).
+        deadline = time.monotonic() + INVENTORY_DEADLINE_MULTIPLIER * self.config.timeout_seconds
+        systems = await self._fetch_required_list("storageSystemEnum", deadline)
+        disks = await self._fetch_required_list("physicalDiskEnum", deadline)
+        pools = await self._fetch_required_list("storagePoolEnum", deadline)
+        optional = [await self._fetch_optional_list(name, deadline) for name in OPTIONAL_ENDPOINTS]
         pool_devices, ha_groups, hw_disks, hw_enclosures = (rows or [] for rows in optional)
         return TrueNASRawData(
             enclosures=systems,
@@ -128,52 +128,48 @@ class QuantastorRESTClient:
 
     async def fetch_network_ports(self) -> list[dict[str, Any]]:
         # Every grid node's ports, with owner UUID and gateway, through any one endpoint.
-        return await asyncio.to_thread(self._fetch_optional_list, "targetPortEnum") or []
+        return await self._fetch_optional_list("targetPortEnum") or []
 
-    async def _fetch_required_list(
-        self, endpoint: str, finished: threading.Event | None = None,
-    ) -> list[dict[str, Any]]:
-        deadline = time.monotonic() + self.config.timeout_seconds
-        payload = await asyncio.to_thread(self._request_json, endpoint, {"flags": 0})
+    async def _read(self, endpoint: str, deadline: float) -> Any:
+        await asyncio.sleep(0)  # Deliver cancellation before dispatching the next request.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            worker = asyncio.create_task(asyncio.to_thread(self._request_json, endpoint, {"flags": 0}, deadline=deadline))
+            if cancelled := await TrueNASWebsocketClient._drain_owned(worker):
+                raise cancelled
+            return worker.result()
+
+    async def _fetch_required_list(self, endpoint: str, deadline: float = float("inf")) -> list[dict[str, Any]]:
+        deadline = min(deadline, time.monotonic() + self.config.timeout_seconds)
+        try:
+            payload = await self._read(endpoint, deadline)
+        except TimeoutError as exc:
+            raise TrueNASAPIError(f"Quantastor endpoint {endpoint} timed out.", category="timeout", method=endpoint) from exc
         if (self._is_error_payload(payload) and _log_and_check_retry(endpoint, payload)
-                and deadline - time.monotonic() > 1 and not (finished and finished.is_set())):
-            def retry():
-                # Check in the worker: the read may have ended during the pause or in the queue.
-                if finished and finished.is_set():
-                    return payload
-                answer = self._request_json(endpoint, {"flags": 0}, deadline=deadline)
-                if self._is_error_payload(answer):
-                    _log_and_check_retry(endpoint, answer)
-                return answer
-
-            try:
-                async with asyncio.timeout(deadline - time.monotonic()):
-                    await asyncio.sleep(1)
-                    payload = await asyncio.to_thread(retry)
-            except TimeoutError:
-                pass  # Keep the original refusal when the retry ran out of time.
+                and deadline - time.monotonic() > 1):
+            await asyncio.sleep(1)
+            with suppress(TimeoutError):  # Keep the first refusal if the retry runs out of time.
+                payload = await self._read(endpoint, deadline)
+                if self._is_error_payload(payload):
+                    _log_and_check_retry(endpoint, payload)
         if self._is_error_payload(payload):
             raise TrueNASAPIError(
                 f"Quantastor endpoint {endpoint} reported an API error.",
                 category="remote_error",
                 method=endpoint,
             )
-        if not self._is_valid_collection_payload(payload):
-            raise TrueNASAPIError(
-                f"Quantastor endpoint {endpoint} returned no usable rows.",
-                category="response_invalid",
-                method=endpoint,
-            )
-        rows = self._ensure_list(payload)
-        if not rows:
-            allows_empty = endpoint in REQUIRED_ENDPOINTS_ALLOWING_EMPTY_ROWS
-            if not allows_empty or not self._is_explicit_empty_collection(payload):
-                raise TrueNASAPIError(
-                    f"Quantastor endpoint {endpoint} returned no usable rows.",
-                    category="response_invalid",
-                    method=endpoint,
-                )
-        return rows
+        # Only a list or a single list wrapper can pass validation, including for empty pools.
+        if self._is_valid_collection_payload(payload):
+            rows = self._ensure_list(payload)
+            if rows or endpoint in REQUIRED_ENDPOINTS_ALLOWING_EMPTY_ROWS:
+                return rows
+        raise TrueNASAPIError(
+            f"Quantastor endpoint {endpoint} returned no usable rows.",
+            category="response_invalid",
+            method=endpoint,
+        )
 
     @staticmethod
     def _is_valid_collection_payload(payload: Any) -> bool:
@@ -188,22 +184,11 @@ class QuantastorRESTClient:
         rows = payload[wrapper_keys[0]]
         return isinstance(rows, list) and all(isinstance(item, dict) for item in rows)
 
-    @staticmethod
-    def _is_explicit_empty_collection(payload: Any) -> bool:
-        if isinstance(payload, list):
-            return not payload
-        if isinstance(payload, dict):
-            for key in SUPPORTED_COLLECTION_KEYS:
-                if key in payload:
-                    value = payload[key]
-                    return isinstance(value, list) and not value
-        return False
-
-    def _fetch_optional_list(self, endpoint: str) -> list[dict[str, Any]] | None:
+    async def _fetch_optional_list(self, endpoint: str, deadline: float = float("inf")) -> list[dict[str, Any]] | None:
         """The rows, or None when the request failed. An empty list is an answer; None is not (#1962)."""
         try:
-            payload = self._request_json(endpoint, {"flags": 0})
-        except TrueNASAPIError as exc:
+            payload = await self._read(endpoint, min(deadline, time.monotonic() + self.config.timeout_seconds))
+        except (TrueNASAPIError, TimeoutError) as exc:
             # Retain the endpoint and failure kind without logging response bodies.
             logger.warning(
                 "Quantastor endpoint %s failed (%s); continuing without it.",
@@ -212,7 +197,7 @@ class QuantastorRESTClient:
             )
             return None
         if self._is_error_payload(payload):
-            logger.warning("Quantastor endpoint %s returned an API error payload; continuing without it.", endpoint)
+            _log_and_check_retry(endpoint, payload)
             return None
         rows = self.read_rows(payload)
         if rows is None:
