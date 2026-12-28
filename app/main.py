@@ -28,6 +28,7 @@ from app.route_support import (
     SETTINGS_RUNTIME,
     after_config_reload,
     EXCEPTION_RESPONSES,
+    get_history_backend,
     get_inventory_registry,
     get_release_status_service,
     logger,
@@ -41,6 +42,7 @@ from app.route_support import (
 )
 from app.router_inclusion import include_router_preserving_route_objects
 from app.routes import build_router, read_limited_request_body
+from app.services.inventory_registry import run_overviews
 from app.services.json_state_budget import MAX_JSON_STATE_FILE_BYTES
 from app.settings_reload import install_config_reload
 from app.services.backup_health import backup_status_available
@@ -142,6 +144,7 @@ def create_app() -> FastAPI:
             warm_task = asyncio.create_task(
                 registry.prewarm_all(warm_smart=startup_settings.app.startup_warm_smart_enabled)
             )
+        overview = asyncio.create_task(run_overviews(get_inventory_registry, get_history_backend))
         release_task = asyncio.create_task(get_release_status_service().run_periodic_refresh())
         # A daemon thread, so a slow DNS miss here never holds up shutdown.
         stopping = threading.Event()
@@ -152,6 +155,8 @@ def create_app() -> FastAPI:
             yield
         finally:
             stopping.set()
+            overview.cancel()
+            await asyncio.gather(overview, return_exceptions=True)
             if release_task is not None and not release_task.done():
                 release_task.cancel()
                 try:

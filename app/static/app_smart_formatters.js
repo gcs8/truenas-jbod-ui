@@ -47,6 +47,7 @@
     if (smartFieldNotRead(smartEntry, "last_test_type", "last_test_status")) {
       return "not read";
     }
+    if (slot.smart_test_overview && !(data?.last_test_type && data?.last_test_status)) return data?.last_test_status || data?.last_test_type || slot.smart_test_overview;
     const testType = data?.last_test_type || slot.last_smart_test_type;
     const testStatus = data?.last_test_status || slot.last_smart_test_status;
     const ageHours = data?.last_test_age_hours;

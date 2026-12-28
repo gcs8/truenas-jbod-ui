@@ -3399,7 +3399,7 @@
           ["Multipath state", slot?.multipath?.state || slot?.multipath?.provider_state],
           ["SMART", smartSummaryLine(smartSummary)],
           ["Power on", formatSmartPowerOnFact(smartSummary)],
-          ["Last SMART test", [slot?.last_smart_test_type, slot?.last_smart_test_status].filter(Boolean).join(" / ")],
+          ["Last SMART test", slot?.smart_test_overview ? smartSummary?.last_test_status || slot.smart_test_overview : [slot?.last_smart_test_type, slot?.last_smart_test_status].filter(Boolean).join(" / ")],
           ["Transport", [slot?.transport_protocol, slot?.scsi_hctl, slot?.sg_device].filter(Boolean).join(" / ")],
           ["Attached SAS", slot?.attached_sas_address],
         ],

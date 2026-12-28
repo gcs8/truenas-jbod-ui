@@ -243,8 +243,11 @@ class JsonRpcMissingMethodTests(unittest.IsolatedAsyncioTestCase):
         peer = MissingMethodJsonRpcPeer("smart.test.results")
         client = TrueNASWebsocketClient(jsonrpc_config())
         with patch("app.services.truenas_ws.connect", peer.connect):
+            payload = await client.fetch_all()
+            self.assertNotIn("smart.test.results", [m["method"] for m in peer.sent])
             with self.assertLogs("app.services.truenas_ws", level="INFO") as logs:
-                payload = await client.fetch_all()
+                async with client._session() as ws:
+                    self.assertEqual(await client._fetch_smart_test_results(lambda m, p: client._call(ws, m, p)), [])
         self.assertEqual(payload.smart_test_results, [])
         self.assertEqual(payload.disks, [{"name": "sda"}])
         self.assertEqual(payload.enclosures, [{"id": "synthetic-enclosure"}])
@@ -253,7 +256,7 @@ class JsonRpcMissingMethodTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload.enclosure_query_failed)
         self.assertEqual([record.levelname for record in logs.records], ["INFO"])
         self.assertIn("smart.test.results is unavailable", logs.output[0])
-        self.assertEqual((peer.connections, peer.logins, peer.closes), (1, 1, 1))
+        self.assertEqual((peer.connections, peer.logins, peer.closes), (2, 2, 2))
 
     async def test_non_missing_method_error_stays_a_per_disk_failure(self) -> None:
         peer = MissingMethodJsonRpcPeer("disk.smartctl", {

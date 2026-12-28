@@ -2,22 +2,87 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
+from functools import partial
 
 from app.config import Settings, SystemConfig
 from app.services.inventory import InventoryService
 from app.services.mapping_store import MappingStore
+from app.services.parsers import normalize_device_name, parse_smart_test_results
 from app.services.profile_registry import ProfileRegistry
 from app.services.proxmox_api import ProxmoxClient
 from app.services.quantastor_api import QuantastorRESTClient
+from app.services.quantastor_smart import is_placeholder_lun
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
 from app.services.ssh_probe import SSHConnectionBudget, SSHProbe, ssh_connect_options
 from app.services.slot_detail_store import SlotDetailStore
 from app.services.storage_views import printed_bay_of_shelf
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.services.truenas_ws import TrueNASWebsocketClient
+from app.services.truenas_ws import normalize_disk_inventory_rows
 
 
 logger = logging.getLogger(__name__)
+
+
+async def _collect_overview(service: InventoryService):
+    async with asyncio.timeout(60), service.truenas_client._session() as ws:
+        call = partial(service.truenas_client._call, ws)
+
+        async def identities():
+            names = {}
+            for row in normalize_disk_inventory_rows(await call("disk.query", [[]])):
+                name = (normalize_device_name(row.get("name") or row.get("devname")) or "").lower()
+                serial = row.get("serial")
+                names[name] = serial.strip() if name not in names and isinstance(serial, str) else ""
+            return names
+
+        before = await identities()
+        results = await service.truenas_client._fetch_smart_test_results(call)
+        if not results:  # No replacement evidence, including SCALE without this method.
+            return
+        after = await identities()
+    stamp = datetime.now(timezone.utc).isoformat(timespec="minutes")
+    answers = {}
+    for name, row in parse_smart_test_results(results).items():
+        serial = before.get(name, "")
+        detail = ": ".join(filter(None, [row["description"], row["status_verbose"] or row["status"]]))
+        if detail and not is_placeholder_lun(serial) and serial == after.get(name):
+            hours = f" (@ {row['lifetime']}h)" if type(row["lifetime"]) is int else ""
+            answers[name, serial] = f"Overview {stamp}: {detail}{hours}"
+    service.test_overview = answers or service.test_overview
+
+
+async def read_due_overviews(registry, history):
+    for key, service in list(registry()._services.items()):
+        if service.system.truenas.platform not in {"core", "scale"} or service._source_bundle is None:
+            continue
+        limiter = service.truenas_client.call_limiter
+
+        def busy():
+            return (limiter.overview or limiter.active or asyncio.get_running_loop().time() < limiter.overview_due.get(key, 0)
+                    or service._source_bundle_lock.locked() or service._snapshot_activity or service._snapshot_refresh_tasks
+                    or service._core_api_inventory_tasks or service._source_bundle_refresh_task
+                    or service._smart_batch_tasks or service._smart_load_tasks or service._smart_refresh_tasks)
+
+        if (busy() or (await history().get_status())["collector"].get("collection_running")
+                or registry()._services.get(key) is not service or busy()):
+            continue
+        limiter.overview_due[key] = asyncio.get_running_loop().time() + 6 * 3600
+        limiter.overview = asyncio.create_task(_collect_overview(service))
+        try:
+            await limiter.overview
+        finally:
+            limiter.overview = None
+
+
+async def run_overviews(registry, history):
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await read_due_overviews(registry, history)
+        except Exception as exc:
+            logger.warning("Self-test overview unavailable (%s).", type(exc).__name__)
 
 
 class SystemNotConfiguredError(LookupError):

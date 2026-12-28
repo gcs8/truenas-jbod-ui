@@ -457,6 +457,7 @@ class SlotView(BaseModel):
     multipath: MultipathView | None = None
     observed_paths: ObservedBayPaths | None = Field(default=None, exclude_if=lambda value: value is None)
     temperature_c: int | None = None
+    smart_test_overview: str | None = Field(default=None, exclude_if=lambda value: value is None)
     last_smart_test_type: str | None = None
     last_smart_test_status: str | None = None
     last_smart_test_lifetime_hours: int | None = None
@@ -1183,6 +1184,7 @@ class StorageViewRuntimeSlot(BaseModel):
     persistent_id_label: str | None = None
     health: str | None = None
     temperature_c: int | None = None
+    smart_test_overview: str | None = Field(default=None, exclude_if=lambda value: value is None)
     last_smart_test_type: str | None = None
     last_smart_test_status: str | None = None
     last_smart_test_lifetime_hours: int | None = None

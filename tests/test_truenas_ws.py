@@ -185,13 +185,13 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
 
         payload = await client.fetch_all()
 
-        self.assertEqual(client.max_active_calls, 5)
+        self.assertEqual(client.max_active_calls, 4)
         self.assertEqual(payload.enclosures[0]["id"], "enc-1")
         self.assertEqual(payload.disks[0]["name"], "da0")
         self.assertEqual(payload.pools[0]["name"], "tank")
         self.assertEqual(payload.disk_temperatures["da0"], 30)
         self.assertIsNotNone(payload.disk_temperatures_at)
-        self.assertEqual(payload.smart_test_results[0]["status"], "SUCCESS")
+        self.assertEqual(payload.smart_test_results, [])
 
     async def test_fetch_all_retains_other_payloads_when_only_enclosures_fail(self) -> None:
         class EnclosureFailureClient(TrueNASWebsocketClient):
@@ -228,7 +228,7 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.disks, [{"name": "da0"}])
         self.assertEqual(payload.pools, [{"name": "tank"}])
         self.assertEqual(payload.disk_temperatures, {"da0": 30})
-        self.assertEqual(payload.smart_test_results, [{"disk": "da0", "status": "SUCCESS"}])
+        self.assertEqual(payload.smart_test_results, [])
 
     async def test_fetch_all_failure_cancels_sibling_calls_instead_of_leaving_them_pending(self) -> None:
         class OneErrorWS:
@@ -270,7 +270,7 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(leftover, [])
         self.assertEqual(sorted(fake_ws.methods), sorted([
-            "disk.query", "disk.temperatures", "enclosure.query", "pool.query", "smart.test.results",
+            "disk.query", "disk.temperatures", "enclosure.query", "pool.query",
         ]))
 
     async def test_fetch_all_preserves_fetch_failure_when_reader_also_fails_during_close(self) -> None:
@@ -361,7 +361,7 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
 
             async def send(self, _raw_message: str) -> None:
                 self.sent_count += 1
-                if self.sent_count == 5:
+                if self.sent_count == 4:
                     self.all_calls_sent.set()
 
             async def recv(self) -> str:
@@ -374,9 +374,9 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
                 yield ReaderFailureWS()
 
         with self.assertRaises(RuntimeError) as caught:
-            # All five inventory calls must be in flight before this peer's
-            # reader fails, so allow five at once (#1072).
-            await ReaderFailureClient(TrueNASConfig(api_key="token", max_concurrent_calls=5)).fetch_all()
+            # All four inventory calls must be in flight before this peer's
+            # reader fails, so allow four at once (#1072).
+            await ReaderFailureClient(TrueNASConfig(api_key="token", max_concurrent_calls=4)).fetch_all()
 
         self.assertIs(caught.exception, reader_error)
 
@@ -1031,8 +1031,8 @@ class NormalOperationPeer:
         if self.mode in ("normal", "shared_budget"):
             if self.mode == "shared_budget":
                 await asyncio.sleep(0.04)
-            elif self.delay and message["method"] in ("smart.test.results", "enclosure.set_slot_status", "disk.smartctl"):
-                # One slow call per operation, like CORE's smart.test.results.
+            elif self.delay and message["method"] in ("disk.temperatures", "enclosure.set_slot_status", "disk.smartctl"):
+                # One slow call per operation.
                 await asyncio.sleep(self.delay)
             self.reply(message)
         elif self.mode in ("ping", "ping_success", "blocked_pong"):
@@ -1179,9 +1179,7 @@ class NormalOperationDeadlineChecks:
                 self.assertTrue(peer.started.is_set(), "must reach method after delayed authentication")
 
     async def test_inventory_read_gets_a_longer_deadline_than_one_call(self):
-        # CORE's smart.test.results can take several times one call's timeout
-        # on a large shelf. Only fetch_all gets the longer budget, and it stays
-        # bounded when the appliance never answers.
+        # Inventory spans multiple calls but remains bounded when the server never answers.
         self.client.config.timeout_seconds = 0.05
         with patch("app.services.truenas_ws.INVENTORY_DEADLINE_MULTIPLIER", INVENTORY_DEADLINE_MULTIPLIER):
             for name in self.operations:
@@ -1215,7 +1213,7 @@ class NormalOperationDeadlineChecks:
                     self.assertEqual(result.disks, [{"name": "da0"}])
                     self.assertEqual(result.pools, [{"name": "synthetic-pool"}])
                     self.assertEqual(result.disk_temperatures, {"da0": 30})
-                    self.assertEqual(result.smart_test_results, [{"disk": "da0", "status": "SUCCESS"}])
+                    self.assertEqual(result.smart_test_results, [])
                     self.assertFalse(result.enclosure_query_failed)
                 elif name == "set_slot_status":
                     self.assertIsNone(result)
@@ -1715,10 +1713,10 @@ class CompletedReplyChecks:
         for operation in ("fetch_all", "smartctl_batch"):
             for close_code in (1000, 1011):
                 with self.subTest(real=real, outcome=outcome, operation=operation, close_code=close_code):
-                    # CORE needs exactly five inventory replies in either dialect.
+                    # CORE needs exactly four inventory replies in either dialect.
                     self.client.config.platform = "core"
                     self.client.config.timeout_seconds = 0.2
-                    count = 5 if operation == "fetch_all" else 2
+                    count = 4 if operation == "fetch_all" else 2
                     exits = []
                     connection = None
                     if real:
@@ -1793,7 +1791,7 @@ class CompletedReplyChecks:
                                 self.assertEqual(result.enclosures, [{"id": "synthetic-enclosure"}])
                                 self.assertEqual(result.pools, [{"name": "synthetic-pool"}])
                                 self.assertEqual(result.disk_temperatures, {"da0": 30})
-                                self.assertEqual(result.smart_test_results, [{"disk": "da0", "status": "SUCCESS"}])
+                                self.assertEqual(result.smart_test_results, [])
                                 self.assertFalse(result.enclosure_query_failed)
                             else:
                                 self.assertEqual(task.result(), ["synthetic SMART"] * 2)

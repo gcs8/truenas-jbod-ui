@@ -532,6 +532,8 @@ class MiddlewareCallLimiter:
         self.active = 0
         # Most calls this process has had in flight at once (#1072).
         self.peak_active = 0
+        self.overview: asyncio.Task | None = None
+        self.overview_due: dict[str, float] = {}
         # Configured systems whose clients use this limiter, for metrics.
         self.system_ids: set[str] = set()
         self._waiters: deque[asyncio.Future[None]] = deque()
@@ -1103,7 +1105,7 @@ class _PendingLogin:
 # #537: how much longer than one call the whole phase may take before the
 # remaining positions are reported instead of started.
 SMART_BATCH_PHASE_DEADLINE_MULTIPLIER = 2
-# A full inventory read is five middleware calls, and CORE's
+# Keep a whole-inventory deadline separate from the optional overview. CORE's
 # `smart.test.results` alone can take several times one call's timeout on a
 # large shelf. LED and single-disk SMART calls keep the plain timeout.
 INVENTORY_DEADLINE_MULTIPLIER = 4
@@ -1214,7 +1216,6 @@ class TrueNASWebsocketClient:
                 asyncio.create_task(self._fetch_disks(dispatcher.call)),
                 asyncio.create_task(self._fetch_pools(dispatcher.call)),
                 asyncio.create_task(self._fetch_disk_temperatures(dispatcher.call)),
-                asyncio.create_task(self._fetch_smart_test_results(dispatcher.call)),
             ]
             gathered = asyncio.gather(*fetch_tasks)
             primary: BaseException | None = None
@@ -1230,7 +1231,7 @@ class TrueNASWebsocketClient:
                         # incomplete calls (including blocked sends) still fail.
                         if not all(task.done() for task in fetch_tasks):
                             raise
-                enclosure_result, disks, pools, disk_temperatures, smart_test_results = await gathered
+                enclosure_result, disks, pools, disk_temperatures = await gathered
             except BaseException as exc:
                 primary = exc
                 raise
@@ -1257,7 +1258,7 @@ class TrueNASWebsocketClient:
                 pools=self._ensure_list(pools),
                 disk_temperatures=disk_temperatures,
                 disk_temperatures_at=started if self.config.platform == "core" and disk_temperatures else None,
-                smart_test_results=smart_test_results,
+                smart_test_results=[],
                 enclosure_query_failed=enclosure_query_failed,
             )
 

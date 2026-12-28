@@ -1,7 +1,7 @@
 """Old SMART readings are refreshed after the inventory read, not in competition with it.
 
 A CORE appliance gives the UI two request slots. The background inventory read
-asks for the state of every disk (``smart.test.results``, ``disk.temperatures``)
+asks for the temperature of every disk (``disk.temperatures``)
 and can hold both slots longer than one SMART call may take. Twelve SMART
 refreshes started beside it used up their time limit in the queue, asked again
 under names that CORE does not know (code 14), and then read over SSH.
@@ -76,6 +76,7 @@ class CoreAppliance(FakeMiddleware):
         if method in ("smart.test.results", "disk.temperatures"):
             await asyncio.sleep(self.whole_shelf_seconds)
             if self.fail_whole_shelf:
+                self.method_calls.append(method)
                 await self._reply(ws, message, jsonrpc, error={"error": 5, "reason": "synthetic"})
                 return
         await super()._call(ws, app, message, jsonrpc)
@@ -136,6 +137,84 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         while tasks := [*self.service._smart_refresh_tasks.values(), *self.service._snapshot_refresh_tasks.values()]:
             await asyncio.wait_for(asyncio.wait(tasks), 30)
             await asyncio.sleep(0)
+
+    async def test_overview_is_idle_only_dated_and_does_not_follow_a_reused_name(self) -> None:
+        from types import SimpleNamespace
+        from app.services.inventory_registry import read_due_overviews
+
+        service = self.service
+        registry = SimpleNamespace(_services={service.system.id: service})
+        status = {"collection_running": True}
+        history = SimpleNamespace(get_status=AsyncMock(return_value={"collector": status}))
+        rows = fake_truenas_middleware.RESULTS["disk.query"]
+
+        async def poll():
+            await read_due_overviews(lambda: registry, lambda: history)
+
+        async def label():
+            snapshot = await service.get_snapshot(force_refresh=True, selected_enclosure_id="shelf")
+            return snapshot.slots[0].smart_test_overview
+
+        self.assertEqual(await label(), "not read")
+        await poll()
+        self.assertNotIn("smart.test.results", self.appliance.method_calls)
+        status["collection_running"] = False
+        async with service._source_bundle_lock:
+            await poll()
+        self.assertNotIn("smart.test.results", self.appliance.method_calls)
+        with patch.dict(fake_truenas_middleware.RESULTS, {"smart.test.results": [
+            {"disk": "da0", "tests": [{"description": "Long", "status": "Success", "lifetime": 88}]},
+        ]}):
+            await asyncio.gather(poll(), poll())
+        first = await label()
+        self.assertIn("Long: Success", first)
+        self.assertIn("88h", first)
+        self.assertIn("Overview", first)
+        await poll()
+        self.assertEqual(self.appliance.method_calls.count("smart.test.results"), 1)
+        service.truenas_client.call_limiter.overview_due.clear()
+        self.appliance.fail_whole_shelf = True
+        await poll()
+        self.appliance.fail_whole_shelf = False
+        await poll()
+        self.assertEqual(self.appliance.method_calls.count("smart.test.results"), 2)
+        self.assertEqual(await label(), first)
+        with patch.dict(rows[0], serial="SANITIZED-REPLACEMENT"):
+            self.assertEqual(await label(), "not read")
+
+    async def test_a_drawer_uses_its_cache_or_waits_outside_the_smart_deadline(self):
+        from types import SimpleNamespace
+        from app.services.inventory_registry import read_due_overviews
+
+        service = self.service
+        registry = SimpleNamespace(_services={service.system.id: service})
+        history = SimpleNamespace(get_status=AsyncMock(return_value={"collector": {}}))
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.appliance._call
+
+        async def blocking(ws, app, message, jsonrpc):
+            if message["method"] == "smart.test.results":
+                entered.set()
+                await release.wait()
+            await original(ws, app, message, jsonrpc)
+
+        self.appliance._call = blocking
+        overview = asyncio.create_task(read_due_overviews(lambda: registry, lambda: history))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            for key in service._smart_cache_until:
+                service._smart_cache_until[key] -= timedelta(minutes=30)
+            cached = await asyncio.wait_for(service.get_slot_smart_summary(0, "shelf", allow_stale_cache=True), LIMIT)
+            self.assertEqual(cached.power_on_hours, 321)
+            fresh = asyncio.create_task(service.get_slot_smart_summary(1, "shelf"))
+            self.assertFalse((await asyncio.wait({fresh}, timeout=LIMIT * 1.2))[0])
+            self.assertEqual(self.appliance.asked, [])
+        finally:
+            release.set()
+            await overview
+        self.assertEqual((await asyncio.wait_for(fresh, 3)).power_on_hours, 321)
+        await self.background_work()
+        self.over_ssh.assert_not_awaited()
 
     async def test_a_long_inventory_read_costs_no_smart_reading(self) -> None:
         self.appliance.whole_shelf_seconds = 1.6 * LIMIT
