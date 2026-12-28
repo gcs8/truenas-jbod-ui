@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
@@ -316,6 +317,7 @@ class BmcNumberingTests(_ConfigMixin, unittest.TestCase):
             bmc = FakeBMC([[0, 2]])
             self.addCleanup(bmc.close)
             context, _pem = certificate(Path(self.config_path).parent, 1)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
             bmc.server.socket = context.wrap_socket(bmc.server.socket, server_side=True)
             host = bmc.config().host.replace("http:", "https:")
             status, text = check(bmc, host, verify=True)
