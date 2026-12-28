@@ -463,6 +463,23 @@ class AdminAuthenticationTests(unittest.TestCase):
         _, headers = asyncio.run(answer("/api/admin/own-policy", signed_in))
         self.assertEqual(headers.getlist("content-security-policy"), ["default-src 'self', frame-ancestors 'none'"])
 
+    @patch("admin_service.services.runtime_health._probe", return_value={"status_text": "Not reachable."})
+    def test_page_loads_scripts_and_styles_of_its_own_version(self, _: Any) -> None:
+        # Otherwise a browser can combine the page with script files from before an update (#2192).
+        from app import __version__
+        from scripts.build_ui_crawl_fixture import render_admin
+
+        with patch("admin_service.main.get_admin_settings", return_value=AdminSettings()):
+            app = create_app()
+        status, _headers, page = asyncio.run(invoke_asgi(app, "/"))
+        self.assertEqual(status, 200)
+        for name, html in (("app", page.decode()), ("crawl fixture", render_admin())):
+            assets = re.findall(r'(?:<script src|rel="stylesheet" href)="([^"]+)"', html)
+            self.assertEqual(len(assets), 7, name)
+            for address in assets:
+                with self.subTest(name, address=address):
+                    self.assertRegex(address, rf"/static/[\w.]+\?v={re.escape(__version__)}$")
+
     def test_clean_backup_targets_rejects_empty_list(self) -> None:
         with self.assertRaisesRegex(ValidationError, "clean_backup_targets"):
             AdminSettings(clean_backup_targets=[])

@@ -9,6 +9,7 @@ from markupsafe import Markup
 from starlette.datastructures import URLPath
 from starlette.requests import Request
 
+from app import __version__
 from app.config import Settings
 from app.route_support import build_index_context, templates
 from app.models.domain import (
@@ -235,6 +236,16 @@ class MainViewBootstrapTests(unittest.TestCase):
         bootstrap = extract_bootstrap_object(html, "window.APP_BOOTSTRAP =")
 
         self.assertEqual(bootstrap["readUiMutationAuthMode"], "basic")
+
+    def test_index_loads_scripts_and_styles_of_its_own_version(self) -> None:
+        html = templates.get_template("index.html").render(build_index_context(
+            request=build_request("/"), snapshot=build_hostile_snapshot(), settings=Settings(), history_configured=False,
+            storage_view_runtime=StorageViewRuntimePayload(system_id="system-a", views=[]),
+        ))
+        assets = re.findall(r'(?:<script src|rel="stylesheet" href)="([^"]+)"', html)
+        self.assertGreaterEqual(len(assets), 6)
+        for address in assets:
+            self.assertRegex(address, rf"/static/[\w.]+\?v={re.escape(__version__)}$")
 
     def test_index_bootstrap_survives_hostile_values(self) -> None:
         snapshot = build_hostile_snapshot()

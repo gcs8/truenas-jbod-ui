@@ -402,6 +402,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             "index.html",
             {
                 "request": request,
+                "app_version": bootstrap["app_version"],
                 "admin_bootstrap_json": json.dumps(bootstrap),
                 "config_managed": admin_settings.config_managed,
                 "unwritable_settings_folder": unwritable_settings_folder(bootstrap["paths"]["config_file"]),
@@ -1017,6 +1018,13 @@ def build_router(admin_settings: Any) -> APIRouter:
             raise HTTPException(400, "BMC sign-in failed. Check the username and password.")
         if failure in {"unreachable", "timeout"}:
             raise HTTPException(503, "The BMC is unreachable or timed out. Check the BMC address.")
+        if failure == "certificate_verification":
+            raise HTTPException(400, "The BMC's certificate isn't trusted, so its disk list was not read. "
+                                     "The box Verify BMC TLS certificate decides whether the certificate is checked.")
+        # A BMC that answers properly but lists no RAID controllers has not failed.
+        if failure and not inventory.any_disk_list_read and not (failure == "response_invalid" and inventory.redfish_alone):
+            raise HTTPException(503, "The BMC answered with an error or with something this app can't read, "
+                                     "so its disk list was not read. Look at the BMC's own web page, then check again.")
         return JSONResponse({"ok": True, "advice": bmc_number_advice(profile, inventory)})
 
     @router.post("/api/admin/system-setup")

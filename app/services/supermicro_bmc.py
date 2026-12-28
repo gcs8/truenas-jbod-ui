@@ -132,6 +132,12 @@ class BMCInventory:
         return self.source_details.get("web_xml_ok") is False and self.unread_controllers == []
 
     @property
+    def any_disk_list_read(self) -> bool:
+        """At least one disk list was read, even if it names no disk."""
+        return bool(self.source_details.get("simple_storage_read")) or any(
+            controller.controller_id not in (self.unread_controllers or []) for controller in self.controllers)
+
+    @property
     def controller_read_failed(self) -> bool:
         """A counted controller's read failed. One that answers without a drive list only leaves its bays unknown."""
         return bool(self.unread_controllers) and self.source_details.get("web_xml_ok") is False
@@ -539,6 +545,7 @@ class SupermicroBMCService:
                 continue
             read_any = True
             inventory.drives.extend(drives)
+        inventory.source_details["simple_storage_read"] = read_any
         inventory.source_details["simple_storage_ok"] = read_any and not failed
         inventory.source_details["simple_storage_absent"] = not read_any and not failed
 

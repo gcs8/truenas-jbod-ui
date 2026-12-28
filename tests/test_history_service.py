@@ -334,8 +334,8 @@ class HistoryDashboardRouteTests(unittest.TestCase):
 
         self.assertIn('id="history-refresh-fast"', markup)
         self.assertIn('id="history-refresh-full"', markup)
-        self.assertIn('src="http://testserver/static/dashboard.js"', markup)
-        self.assertIn('href="http://testserver/static/dashboard.css"', markup)
+        self.assertIn(f'src="http://testserver/static/dashboard.js?v={history_main.__version__}"', markup)
+        self.assertIn(f'href="http://testserver/static/dashboard.css?v={history_main.__version__}"', markup)
         self.assertIn('"/api/history/refresh"', script_source)
         self.assertIn('id="history-collector-freshness"', markup)
         self.assertIn("Last checked: page load. Collector status snapshot", markup)
@@ -499,8 +499,8 @@ class HistoryDashboardRouteTests(unittest.TestCase):
             root_path="/history",
         )
 
-        self.assertIn('href="http://testserver/history/static/dashboard.css"', markup)
-        self.assertIn('src="http://testserver/history/static/dashboard.js"', markup)
+        self.assertIn(f'href="http://testserver/history/static/dashboard.css?v={history_main.__version__}"', markup)
+        self.assertIn(f'src="http://testserver/history/static/dashboard.js?v={history_main.__version__}"', markup)
 
     def test_overview_marks_trigger_tracked_counts_as_exact(self) -> None:
         with (
