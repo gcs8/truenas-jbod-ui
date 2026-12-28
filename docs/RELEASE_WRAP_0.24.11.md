@@ -1,22 +1,23 @@
 # Release wrap: v0.24.11
 
-Prepared: December 27, 2026 (draft)
+Prepared: December 28, 2026 (draft)
 
 Release mode: full
 Previous release tag: `v0.24.10`
 
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
-**Draft source freeze only.** Branch `release/v0.24.11-prep` starts at `main` on `528788623dc1c6bc4d66a2470f0a646f6360e208`. No release commit, tag, image or deployment yet. First-install instructions stay on v0.24.10 until publication.
+**Draft source freeze only.** The first freeze, #2176, failed the read-only test on a real TrueNAS CORE system: History missed the temperatures and the hourly values of its NVMe disks. #2182 fixes that. The second freeze starts at `main` on `ec62d34b3e2c5cf478d6bc624f512d01ee6e2525`. No release commit, tag, image or deployment yet. First-install instructions stay on v0.24.10 until publication.
 
-Changelog coverage: pass (9 PRs)
+Changelog coverage: pass (10 PRs)
 
 ## Scope
 
-Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 11 pull requests reached `main`. Nine supplied entries for `## v0.24.11 - 2026-12-27`. The other two recorded v0.24.10 publication and deployment (#2163 and #2164, both `no-changelog`).
+Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 13 pull requests reached `main`. Ten supplied entries for `## v0.24.11 - 2026-12-28`. The other three are `no-changelog`: #2163 and #2164 recorded v0.24.10 publication and deployment, #2176 was the first freeze.
 
 - #2161 and #2162: bay colours follow reported health and dated SMART results on the main page, saved views, Storage Fabric and offline copies. An occupied bay with no health report still counts.
 - #2167 and #2168: a failed read no longer erases the last SMART result. CORE reads NVMe health through the API. The page shows the reason for a failed read and updates in place. Locate lights need not wait for a saved view's SMART reads.
+- #2182: the slow self-test list of TrueNAS no longer belongs to ordinary reads, History keeps CORE temperatures when SMART fails, and every shelf of a system stays current.
 - #2174: new BMC-only systems can use fixed bay numbers. Existing systems keep their numbering and warn when disks can shift on the drawing.
 - #2169: new encrypted Full backup schedules in Admin include keys and trust files. Existing schedules require an explicit choice to include them.
 - #2170: the scheduler checks the destination folder again for each operation and refuses a second spelling of the same folder.

@@ -23,6 +23,8 @@ For a normal update, change `JBOD_UI_IMAGE` in `.env`, run `docker compose pull`
 
 - A fresh SMART pass can turn a blue bay green. It cannot hide a fault reported by the enclosure, controller or pool. An online disk on ESXi has not necessarily passed SMART (#2161, #2162).
 - A timeout is not a failed health check. Open the bay to see when the last result was read and why the new read failed. A slow reply used to make NVMe health disappear on TrueNAS CORE. CORE can read it through its API. You do not need to change SSH permissions. History does not count the old reading as a new sample (#2167).
+- On TrueNAS, the list of self-test results is now read on its own, about four times a day, when nothing else runs. On a large CORE system it used to block every other request for many seconds with each read, and some disks lost their hourly values in History. Until the first list or the disk's own SMART result is read, **Last SMART test** says **not read**. If you refresh while the list is being read, that refresh can take that much longer (#2182).
+- History keeps recording the current temperature of TrueNAS CORE disks when their SMART read fails. On a system with several shelves, every shelf now stays current (#2182).
 - The main page, saved views and Storage Fabric show the last reading while they wait for a new one. An offline copy shows what was available when you saved it. A Locate light no longer waits behind the saved view's SMART requests. **More details** stays open in Disk Path when the result arrives (#2162, #2168).
 - Long addresses wrap in Admin notices. Red buttons on the main page stay red when you point at them (#2159).
 
