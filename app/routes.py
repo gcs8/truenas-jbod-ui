@@ -1505,7 +1505,11 @@ def build_router() -> APIRouter:
             fallback=before_change,
             change="Cleared the bay assignment." if cleared else "The bay assignment was already clear.",
         )
-        response: dict[str, Any] = {"ok": cleared, "snapshot": inventory_reply(service, snapshot).model_dump(mode="json")}
+        response: dict[str, Any] = {
+            "ok": True,
+            "cleared": cleared,
+            "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
+        }
         if readback_warning:
             response["warning"] = readback_warning
         return JSONResponse(response)
