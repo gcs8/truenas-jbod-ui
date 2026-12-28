@@ -191,6 +191,20 @@ class BackupPolicy:
         return None if days is None else timedelta(days=days)
 
 
+def may_share_folder(one: ArchiveTarget, other: ArchiveTarget, *, inspect: bool) -> bool:
+    """Whether two destinations can name one folder. With ``inspect``, one that can't be looked at counts as shared."""
+    a, b = one.settings, other.settings
+    if all(getattr(a, f) == getattr(b, f) for f in ("provider", "hostname", "share", "export_path", "bucket", "root")):
+        return True
+    if not inspect or a.provider != "filesystem" or b.provider != "filesystem":
+        return False
+    try:
+        anchors = [set(_directory_anchors(s.root, label="Filesystem archive target root")) for s in (a, b)]
+    except ArchiveConfigError:
+        return True
+    return bool(anchors[0] & anchors[1])
+
+
 def local_archive_root_from_environment(environ: Mapping[str, str]) -> str:
     return str(environ.get("BACKUP_ARCHIVE_DIR") or "").strip() or DEFAULT_LOCAL_ARCHIVE_ROOT
 

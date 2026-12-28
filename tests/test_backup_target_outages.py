@@ -267,6 +267,91 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         corrected = self.make({**classes, "targets": [first, {**second, "root": str(self.root / "new")}, other]})
         self.assertNotIn("target_degraded", [f.code for f in corrected.health_findings()])
 
+    def test_a_disabled_destination_keeps_protecting_its_copies_in_the_same_folder(self):
+        self.opener = self.open_target = transport.open_target
+        link = self.root / "link"
+        link.symlink_to(self.away, target_is_directory=True)
+        away = {**TARGET, "target_id": "away", "label": "Away", "root": str(self.away)}
+        third = {**TARGET, "target_id": "third", "label": "Third", "root": str(self.root / "third")}
+        full = {"enabled": True, "local_keep": 1, "remote_keep": 1}
+
+        def nights(scheduler, count: int) -> list[str]:
+            names = []
+            for _ in range(count):
+                self.now += timedelta(days=1)
+                names.append(scheduler.run_now("full").name)
+            return names
+
+        # The second entry marked its copy as kept while it had the folder for itself.
+        before = self.make({"full": full, "targets": [{**away, "target_id": "second"}]})
+        [kept] = nights(before, 1)
+        [record] = before.catalog.list(location="second")
+        before.preserve(record.artifact_id, reason="keep", actor="test")
+        before.close()
+
+        for name, root, enabled in (("same words", self.away, False), ("other spelling", f"{self.away}/./ ", False),
+                                    ("symlink", link, False), ("still refused", f"{self.away}/./ ", True)):
+            with self.subTest(name):
+                second = {**away, "target_id": "second", "label": "Second", "root": str(root), "enabled": enabled}
+                scheduler = self.make({"full": full, "targets": [away, second, third]})
+                names = nights(scheduler, 3)
+                for old in (kept, *names):
+                    self.assertTrue((self.away / old).is_file(), old)
+                self.assertEqual(self.folder_files(self.root / "third")(), names[-1:])  # The others still rotate.
+                self.assertTrue(scheduler.library()["grooming"]["ok"])
+                token, _, _ = scheduler.plan()
+                self.assertEqual(scheduler.apply(token).deleted, ())
+                scheduler.close()
+
+        # A folder that can't be looked at may be the same one.
+        second = {**away, "target_id": "second", "root": str(self.root / "elsewhere"), "enabled": False}
+        scheduler = self.make({"full": full, "targets": [away, second]})
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == second["root"]:
+                raise PermissionError(errno.EACCES, "synthetic")
+            return real(path, *args, **kwargs)
+
+        with mock.patch("history_service.backup_archive.settings.os.lstat", lstat):
+            nights(scheduler, 2)
+        self.assertTrue((self.away / kept).is_file())
+        # It can, and is another folder: the first one's copies rotate again.
+        [last] = nights(scheduler, 1)
+        self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last])
+
+    def test_a_folder_that_is_empty_for_a_moment_notes_no_removal(self) -> None:
+        """Between the check of the newer copy and the removal, the share is away. Afterwards it is back."""
+        delete = transport.LocalDirectoryTarget.delete
+        hidden = self.root / "hidden"
+
+        def emptied(target, name, **kwargs):
+            if target._root != self.away:
+                return delete(target, name, **kwargs)
+            self.away.rename(hidden)
+            (self.away / name).parent.mkdir(parents=True)
+            try:
+                return delete(target, name, **kwargs)
+            finally:
+                if back:
+                    shutil.rmtree(self.away)
+                    hidden.rename(self.away)
+
+        def bring_back() -> None:
+            failing.stop()
+            if hidden.exists():
+                shutil.rmtree(self.away)
+                hidden.rename(self.away)
+
+        for back in (True, False):
+            with self.subTest(back=back), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                self.away.mkdir()
+                self.opener = transport.open_target
+                failing = mock.patch.object(transport.LocalDirectoryTarget, "delete", emptied)
+                self.check({"provider": "filesystem", "root": str(self.away)}, failing.start, bring_back,
+                           lambda: self.folder_files(hidden if hidden.exists() else self.away)(), "Nothing was changed")
+
     def test_remount_while_the_next_destination_is_read(self):
         self.open_target = transport.open_target
         other = self.root / "other"
@@ -335,7 +420,7 @@ class DeleteAnswerTests(transport_fixtures._TempCase):
                 self.assertNotIsInstance(caught.exception, ConnectionError)
                 folder.refuse_delete = False
                 target.delete("a.bin")
-                target.delete("a.bin")  # already gone
+                self.assertIs(target.delete("a.bin"), False)  # already gone
 
     def test_smb_refusal(self) -> None:
         client = _SmbClient()
@@ -348,7 +433,7 @@ class DeleteAnswerTests(transport_fixtures._TempCase):
                 with self.assertRaises(SMBOSError):
                     target.delete("a.bin")
                 client.failure = None
-                target.delete("a.bin")  # already gone
+                self.assertIs(target.delete("a.bin"), False)  # already gone
 
     def test_ftp_signs_in_again_after_421(self) -> None:
         root = self.tmp / "away"

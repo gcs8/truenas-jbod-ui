@@ -19,6 +19,7 @@ import hashlib
 import os
 import stat
 from collections.abc import Callable, Collection, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -89,7 +90,7 @@ class GroomableTarget(Protocol):
 
     def list(self, prefix: str = "") -> list[Any]: ...
 
-    def delete(self, name: str) -> None: ...
+    def delete(self, name: str) -> bool | None: ...
 
 
 TargetResolver = Callable[[str], GroomableTarget]
@@ -561,11 +562,13 @@ class LifecycleManager:
         try:
             if not gone and isinstance(target, LocalDirectoryTarget):
                 matched = {w.name: (w.size, w.sha256) for w in item.witnesses if run.reads.get(w.artifact_id) == _MATCH}
-                target.delete(record.name, keepers=matched)
+                gone = not target.delete(record.name, keepers=matched)
             elif not gone:
-                target.delete(record.name)
-        except FileNotFoundError:
-            gone = True
+                with suppress(FileNotFoundError):
+                    gone = True
+                    gone = target.delete(record.name) is False
+            if gone:
+                self._confirm_gone(item, target, run)
         except Exception:
             self.catalog.release_deletion(record.artifact_id)
             raise
@@ -576,6 +579,17 @@ class LifecycleManager:
         reason = f"{item.kind}: {item.reason}" + ("; object was already missing" if gone else "")
         self.catalog.record_deletion(record.artifact_id, reason=reason, actor=actor, now=clock(), expected=record)
         (run.missing if gone else run.deleted).append(item)
+
+    @staticmethod
+    def _confirm_gone(item: PlanItem, target: GroomableTarget, run: _Run) -> None:
+        """An empty share looks like a removed copy: one listing must show a checked newer copy and not the old one."""
+        try:
+            sizes = {obj.name: obj.size for obj in target.list(item.record.name.rpartition("/")[0])}
+        except Exception as exc:  # noqa: BLE001 - no listing, no proof
+            raise ArchiveTransportError(f"A missing copy could not be confirmed: {describe_error(exc)}") from exc
+        kept = any(run.reads.get(w.artifact_id) == _MATCH and sizes.get(w.name) == w.size for w in item.witnesses)
+        if item.record.name in sizes or not kept:
+            raise ArchiveTransportError("A missing copy could not be confirmed. Nothing was changed.")
 
     @staticmethod
     def _object_still_present(target: GroomableTarget, name: str) -> bool:

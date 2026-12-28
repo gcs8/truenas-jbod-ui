@@ -11,6 +11,7 @@ import unittest
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from history_service.backup_archive.catalog import (
     CATALOG_SCHEMA_VERSION,
@@ -646,6 +647,64 @@ class LifecycleApplyTests(CatalogCase):
         tombstones = {t.record.artifact_id: t.reason for t in self.catalog.tombstones()}
         self.assertIn("already missing", tombstones[gone.artifact_id])
 
+    def test_a_missing_copy_counts_only_beside_a_checked_newer_one(self) -> None:
+        whole = dict(self.remote.objects)
+        oldest = self.remote_records[7]
+        newer = [r.name for r in self.remote_records[:5]]
+
+        def without(*names):
+            return {name: size for name, size in whole.items() if name not in names}
+
+        class Quiet(FakeTarget):  # Like SMB, SFTP and FTP: no error, but it says that nothing was there.
+            def delete(self, name: str) -> bool | None:
+                return super().delete(name) if name in self.objects else False
+
+        class NoList(Quiet):
+            def list(self, prefix: str = ""):
+                raise OSError("synthetic")
+
+        for kind, objects, noted in (
+            (FakeTarget, {}, False), (Quiet, {}, False), (NoList, without(oldest.name), False),
+            (Quiet, without(oldest.name, *newer), False),
+            (Quiet, {**without(oldest.name), **dict.fromkeys(newer, 1)}, False),  # Cut short since the check.
+            (Quiet, without(oldest.name), True), (FakeTarget, without(oldest.name), True),
+        ):
+            with self.subTest(kind=kind.__name__, left=len(objects), noted=noted):
+                target = kind(objects)
+                plan = self.manager.plan(NOW)
+                only = GroomingPlan(NOW, tuple(i for i in plan.items if i.record == oldest))
+                before = self.catalog.list(location="nas-1")
+                with contextlib.ExitStack() as undo:
+                    if noted:  # Look at the outcome without keeping it for the next case.
+                        record = mock.patch.object(self.catalog, "record_deletion")
+                        noted_ids = undo.enter_context(record)
+                        undo.callback(self.catalog.release_deletion, oldest.artifact_id)
+                    result = self.manager.apply(only, {"nas-1": target}.__getitem__)
+                    if noted:
+                        self.assertEqual(noted_ids.call_args.args[0], oldest.artifact_id)
+                self.assertEqual(result.complete, noted)
+                self.assertEqual(self.catalog.list(location="nas-1"), before)
+                self.assertEqual((self.catalog.claimed_deletions(), self.catalog.tombstones()), ([], []))
+                self.assertEqual(target.objects, objects)
+
+    def test_an_unverified_copy_that_is_back_again_is_kept(self) -> None:
+        old = self.remote_records[7]
+        self.catalog.mark_unverified(old.artifact_id)
+
+        def digest(record, _target):
+            if record.artifact_id == old.artifact_id:
+                raise FileNotFoundError(record.name)  # Away when it was read.
+            return record.size, record.sha256
+
+        self.manager.payload_digest = digest
+        result = self.manager.apply(self.manager.plan(NOW), self.resolver)
+        self.assertIn(old.name, self.remote.objects)
+        self.assertIsNotNone(self.catalog.get(old.artifact_id))
+        self.assertIn("could not be confirmed", result.failed_locations["nas-1"])
+        del self.remote.objects[old.name]
+        self.manager.apply(self.manager.plan(NOW), self.resolver)
+        self.assertIsNone(self.catalog.get(old.artifact_id))
+
     def test_apply_stops_on_first_unexpected_error(self) -> None:
         plan = self.manager.plan(NOW)
         failing = self.remote_records[6]
@@ -822,7 +881,7 @@ class LifecycleApplyTests(CatalogCase):
         plan = self.manager.plan(NOW)
         first = plan.items[0].record
         catalog = self.catalog
-        remote = self.remote
+        remote = FakeTarget({r.name: r.size for r in self.local_records})
 
         class PinningTarget:
             def list(self, prefix: str = ""):
@@ -850,7 +909,7 @@ class LifecycleApplyTests(CatalogCase):
         plan = self.manager.plan(NOW)
         first = plan.items[0].record
         catalog = self.catalog
-        remote = self.remote
+        remote = FakeTarget({r.name: r.size for r in self.local_records})
         self_test = self
 
         class RacingVerifyTarget:

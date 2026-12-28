@@ -609,7 +609,7 @@ class FilesystemTargetTests(_TempCase):
             self.assertTrue(all(isinstance(item, RemoteObject) and item.modified.tzinfo for item in listed))
             self.assertEqual([item.name for item in target.list("full/")], ["full/backup-1.tar.zst"])
             target.delete("full/backup-1.tar.zst")
-            target.delete("full/backup-1.tar.zst")  # idempotent
+            self.assertIs(target.delete("full/backup-1.tar.zst"), False)  # idempotent
             self.assertEqual([item.name for item in target.list()], ["config/c-1.tar"])
 
     def test_put_replaces_existing_atomically(self) -> None:
@@ -898,7 +898,7 @@ class FtpTargetTests(_TempCase):
             stored = target.put(self.source(data), "full/b1.tar.zst")
             listed = target.list()
             target.delete("full/b1.tar.zst")
-            target.delete("full/b1.tar.zst")
+            self.assertIs(target.delete("full/b1.tar.zst"), False)
         ftp = FakeFTP.instances[0]
         self.assertEqual(stored, StoredObject("full/b1.tar.zst", len(data), _sha(data), True, "size"))
         self.assertIn("rename /pub/jbod-ui/full/b1.tar.zst.partial -> /pub/jbod-ui/full/b1.tar.zst", ftp.log)
