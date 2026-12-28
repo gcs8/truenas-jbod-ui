@@ -77,6 +77,7 @@ def _inventory_service(runtime: StorageViewRuntimePayload) -> InventoryService:
     service.settings = Settings()
     service.system = SystemConfig(id="system-a", truenas=TrueNASConfig(platform="scale"))
     service._smart_operation_limit = 4
+    service._core_smart_calls = None  # SCALE
     service._smart_negative_cache = OrderedDict()
     service.get_storage_view_runtime = AsyncMock(return_value=runtime)  # type: ignore[method-assign]
     service.get_slot_smart_summaries = AsyncMock(  # type: ignore[method-assign]

@@ -18,7 +18,7 @@ from app.services.ssh_probe import SSHConnectionBudget, SSHProbe, ssh_connect_op
 from app.services.slot_detail_store import SlotDetailStore
 from app.services.storage_views import printed_bay_of_shelf
 from app.services.supermicro_bmc import SupermicroBMCService
-from app.services.truenas_ws import TrueNASWebsocketClient, build_websocket_url
+from app.services.truenas_ws import TrueNASWebsocketClient
 from app.services.truenas_ws import normalize_disk_inventory_rows
 
 
@@ -53,12 +53,6 @@ async def _collect_overview(service: InventoryService):
     service.test_overview = answers or service.test_overview
 
 
-def _same_account(one, other) -> bool:
-    """Certainly one appliance and one account. The TLS name can lead a shared address to another appliance."""
-    return other.platform in {"core", "scale"} and build_websocket_url(one.host) == build_websocket_url(other.host) and all(
-        getattr(one, field) == getattr(other, field) for field in ("api_key", "api_user", "api_password", "tls_server_name"))
-
-
 async def read_due_overviews(registry, history):
     for key, service in list(registry()._services.items()):
         if service.system.truenas.platform not in {"core", "scale"} or service._source_bundle is None:
@@ -75,7 +69,6 @@ async def read_due_overviews(registry, history):
                 or registry()._services.get(key) is not service or busy()):
             continue
         limiter.overview_due[key] = asyncio.get_running_loop().time() + 6 * 3600
-        before = service.test_overview
         limiter.overview = asyncio.create_task(_collect_overview(service))
         try:
             await limiter.overview
@@ -83,12 +76,6 @@ async def read_due_overviews(registry, history):
             limiter.overview = None
             if registry()._services.get(key) is not service:  # Settings reloaded meanwhile: ask again soon.
                 limiter.overview_due.pop(key, None)
-        if service.test_overview is before:
-            continue
-        for name, other in registry()._services.items():
-            if _same_account(service.system.truenas, other.system.truenas):
-                other.test_overview = service.test_overview.copy()
-                limiter.overview_due[name] = asyncio.get_running_loop().time() + 6 * 3600
 
 
 async def run_overviews(registry, history):

@@ -4236,6 +4236,7 @@ class InventoryService(
             batch = await self.get_slot_smart_summaries(
                 list(dict.fromkeys(snapshot_slot_by_index.values())),
                 selected_enclosure_id=next(iter(live_bays.values()))[1],  # One view, one enclosure.
+                overview_wait=8,
                 max_concurrency=max_concurrency,
                 allow_stale_cache=allow_stale_cache,
                 bypass_negative_cache=bypass_negative_cache,
@@ -4246,7 +4247,13 @@ class InventoryService(
                 if summary is not None:
                     summaries[slot_index] = summary
 
-        synthetic = [slot_index for slot_index in ordered if slot_index not in snapshot_slot_by_index]
+        outside = {
+            slot_index: self._build_slot_view_from_storage_view_runtime_slot(runtime_view, runtime_slots[slot_index])
+            for slot_index in ordered if slot_index not in snapshot_slot_by_index
+        }
+        if allow_stale_cache:
+            summaries.update(await self._unread_during_overview(outside, 0 if summaries else 8))
+        synthetic = [slot_index for slot_index in outside if slot_index not in summaries]
         if synthetic:
             limit = self._smart_operation_limit
             if max_concurrency is not None:
@@ -4254,17 +4261,13 @@ class InventoryService(
             semaphore = asyncio.Semaphore(max(1, limit))
 
             async def load(slot_index: int) -> tuple[int, SmartSummaryView]:
-                slot_view = self._build_slot_view_from_storage_view_runtime_slot(
-                    runtime_view,
-                    runtime_slots[slot_index],
-                )
+                slot_view = outside[slot_index]
                 async with semaphore:
                     try:
                         summary = await self._get_slot_smart_summary_for_slot_view(
                             slot_view,
                             allow_stale_cache=allow_stale_cache,
                             bypass_negative_cache=bypass_negative_cache,
-                            wait_for_overview=True,
                         )
                     except (TrueNASAPIError, SnapshotStateBusyError) as exc:
                         log_failure(logger, "Storage-view SMART collection", exc)
@@ -5571,6 +5574,25 @@ class InventoryService(
                     if batch is None and (await asyncio.wait({task}, timeout=8))[1]:
                         raise SnapshotStateBusyError(reason="overview")  # The page gives up after 15 s, but retries this.
                 await asyncio.wait({task}, timeout=60)
+
+    async def _unread_during_overview(self, slots: dict[int, SlotView], wait: float) -> dict[int, SmartSummaryView]:
+        """The bays an ordinary batch answers without: never read, and the self-test list is still running.
+
+        They must not hold up or fail the others. Only a batch without any reading waits for the list.
+        """
+        task = self.truenas_client.call_limiter.overview if (
+            self._core_smart_calls and isinstance(self.truenas_client, TrueNASWebsocketClient)) else None
+        if not isinstance(task, asyncio.Task):
+            return {}
+        entries = await SmartDetailBatch(self.slot_detail_store).entries()
+        unread = {n: self._fallback_smart_summary(slot, "Not available yet: TrueNAS is still sending its self-test list.")
+                  for n, slot in slots.items() if (key := self._smart_cache_key(slot))[4] and key not in self._smart_cache
+                  and not ((saved := self._build_persisted_smart_summary(slot, loaded_entries=entries)) and saved.available)}
+        if len(unread) == len(slots):
+            await asyncio.wait({task}, timeout=wait)
+        for summary in unread.values():
+            summary.unavailable_reason = "unavailable"
+        return {} if task.done() else unread
 
     async def _wait_for_core_inventory_read(self, deadline: float) -> None:
         while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
@@ -7167,7 +7189,6 @@ class InventoryService(
         core_cohort: list | None = None,
         request_semaphore: asyncio.Semaphore | None = None,
         admitted: asyncio.Event | None = None,
-        wait_for_overview: bool = False,
         _after_persisted_answer: bool = False,
     ) -> SmartSummaryView:
         # Admission has no suspension until the per-key owner is registered.
@@ -7254,9 +7275,9 @@ class InventoryService(
         try:
             result = await _await_retained(task)
         except SnapshotStateBusyError as exc:
-            if exc.reason != "overview" or (allow_stale_cache and not wait_for_overview):
+            if exc.reason != "overview" or allow_stale_cache:
                 raise
-            # The early answer is for a page that asks again. This caller waits, as a forced read does.
+            # Joined an ordinary read and got its early answer. A forced read waits.
             return await self._get_slot_smart_summary_for_slot_view(
                 slot_view,
                 bypass_negative_cache=bypass_negative_cache,
@@ -7316,7 +7337,7 @@ class InventoryService(
                 # path; only a programming error is allowed to fail the request.
                 payloads = None
         # Only single reads queue. Don't hold a shelf permit during their bounded wait.
-        if core_payload is None:
+        if core_payload is None and candidates:
             await self._wait_for_overview(slot_view if allow_stale_cache else None, detail_batch)
         gate = self._core_smart_calls if payloads is None else None
         queue = asyncio.timeout(self._smart_call_timeout_seconds() if gate else None)
@@ -7746,6 +7767,7 @@ class InventoryService(
         *,
         allow_stale_cache: bool = False,
         bypass_negative_cache: bool = False,
+        overview_wait: float = 60,
     ) -> list[SmartBatchItem]:
         with perf_stage("smart.batch.total", requested_slot_count=len(slots)):
             snapshot = await self.get_snapshot(
@@ -7761,8 +7783,12 @@ class InventoryService(
                 seen_slots.add(slot)
                 ordered_slots.append(slot)
 
+            unread = await self._unread_during_overview(
+                {slot: slot_lookup[slot] for slot in ordered_slots}, overview_wait) if allow_stale_cache else {}
+            skipped = [SmartBatchItem(slot=slot, summary=summary) for slot, summary in unread.items()]
+            ordered_slots = [slot for slot in ordered_slots if slot not in unread]
             if not ordered_slots:
-                return []
+                return skipped
 
             effective_concurrency = self._smart_operation_limit
             if max_concurrency is not None:
@@ -7842,7 +7868,7 @@ class InventoryService(
             # Recheck after resuming in case a replacement snapshot won the race.
             return [SmartBatchItem(slot=i, summary=(summaries[i] if self._smart_request_is_current(
                 identities[i], generations[i],
-            ) else self._replaced_disk_smart_summary())) for i in ordered_slots]
+            ) else self._replaced_disk_smart_summary())) for i in ordered_slots] + skipped
 
     def _smart_ssh_attempts(self, candidates: list[str], device_type: str | None):
         attempts: list[tuple[str, str, str, str, tuple[tuple[str, Any], ...]]] = []

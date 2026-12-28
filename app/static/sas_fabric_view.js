@@ -78,6 +78,7 @@
     smartSummaries: {},
     smartSummaryTimes: {},
     smartRequests: {},
+    smartRetry: null,
     aliasEditObjectId: null,
     aliasDraft: null,
     aliasEditGeneration: 0,
@@ -1389,7 +1390,7 @@
   function renderSmartSummaryCard(slotNumber, slot) {
     const summary = smartSummaryForSlot(slotNumber);
     const key = smartCacheKey(slotNumber);
-    const loading = Boolean(key && state.smartRequests[key]);
+    const loading = Boolean(key && (state.smartRequests[key] || state.smartRetry?.key === key));
     if (!summary && loading) {
       return '<div class="fabric-identity-card"><span>Loading selected-disk SMART...</span></div>';
     }
@@ -1438,27 +1439,30 @@
     `;
   }
 
-  // As many tries as the main page's retryBusyRead (#1144). A hidden tab waits until it is shown again.
-  async function readBusySmart(read, isCurrent) {
-    for (let retries = 3; ; retries -= 1) {
-      try {
-        return await read();
-      } catch (error) {
-        if (error?.status !== 503 || !Number.isFinite(error.retryAfterSeconds)) throw error;
-        const delayMs = Math.min(Math.max(error.retryAfterSeconds * 1000, 1000), 10000);
-        if (!retries) return { available: false, message: error.message, polledAt: Date.now() - 300000 + delayMs };
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-        while (document.hidden) {
-          await new Promise((resolve) => document.addEventListener("visibilitychange", resolve, { once: true }));
-        }
-        if (!isCurrent()) throw error;
-      }
-    }
+  // Only the selected bay of a visible page asks a busy read again, as often as the main page (#1144).
+  function retryBusySmart(key, delayMs) {
+    const tries = state.smartRetry?.key === key ? state.smartRetry.tries + 1 : 1;
+    if (tries > 3 || smartCacheKey(selectedSmartSlotNumber()) !== key) return false;
+    state.smartRetry = { key, tries, timer: window.setTimeout(resumeSmartRetry, delayMs) };
+    if (document.hidden || state.pageHidden) resumeSmartRetry();
+    return true;
+  }
+
+  // Ends the wait. A page that is hidden or left asks when it is shown again.
+  function resumeSmartRetry() {
+    if (!state.smartRetry) return;
+    window.clearTimeout(state.smartRetry.timer);
+    state.smartRetry.timer = null;
+    if (!document.hidden && !state.pageHidden) ensureSelectedSmartSummary();
   }
 
   function ensureSelectedSmartSummary() {
     if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
+    if (state.smartRetry && state.smartRetry.key !== smartCacheKey(slotNumber)) {
+      window.clearTimeout(state.smartRetry.timer);
+      state.smartRetry = null;
+    }
     if (!Number.isInteger(slotNumber) || state.fabric.available === false) {
       return;
     }
@@ -1467,18 +1471,25 @@
       return;
     }
     const key = smartCacheKey(slotNumber);
-    if (!key || state.smartRequests[key]
+    if (!key || state.smartRequests[key] || (state.smartRetry && (state.smartRetry.timer !== null || document.hidden || state.pageHidden))
       || (state.smartSummaries[key] && Date.now() - state.smartSummaryTimes[key] < 300000)) {
       return;
     }
     const owner = {};
     state.smartRequests[key] = owner;
     const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
-    const url = scopedUrl(`/api/slots/${slotNumber}/smart`);
-    readBusySmart(() => fetchJson(url, { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) }), stillCurrent)
-      .catch((error) => ({ available: false, message: error.message || String(error) }))
+    let again = false;
+    fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
+      .catch((error) => {
+        const failed = { available: false, message: error.message || String(error) };
+        if (error.status !== 503 || !Number.isFinite(error.retryAfterSeconds)) return failed;
+        const delayMs = Math.min(Math.max(error.retryAfterSeconds * 1000, 1000), 10000);
+        again = stillCurrent() && retryBusySmart(key, delayMs);
+        return { ...failed, polledAt: Date.now() - 300000 + delayMs };
+      })
       .then((summary) => {
-        if (!stillCurrent()) return;
+        if (!stillCurrent() || again) return;
+        if (state.smartRetry?.key === key) state.smartRetry = null;
         state.smartSummaryTimes[key] = summary?.polledAt ?? Date.now();
         const next = summary || { available: false, message: "SMART detail returned an empty payload." };
         const shown = state.smartSummaries[key] = globalThis.AppSmartFormatters?.mergeSmartReading?.(state.smartSummaries[key], next) || next;
@@ -4762,11 +4773,12 @@
   if (typeof window.addEventListener === "function") {
     const recheck = () => { if (state.expiry && !document.hidden && !state.aliasEditObjectId) render(true); };
     window.addEventListener("focus", recheck);
-    document.addEventListener?.("visibilitychange", recheck);
+    document.addEventListener?.("visibilitychange", () => { recheck(); resumeSmartRetry(); });
     window.addEventListener("pagehide", () => {
       state.pageHidden = true;
       cancelStaleRefetch();
       cancelStaleAgeCheck();
+      resumeSmartRetry();
     });
     window.addEventListener("pageshow", (event) => {
       if (!event.persisted) {
@@ -4776,6 +4788,7 @@
       // A bfcache restore keeps the old DOM and timestamps, but pagehide
       // retired its timers. Re-evaluate before the one optional network read.
       renderStatus();
+      resumeSmartRetry();
       if (!state.loading && fabricHasStaleHit(state.fabric)) {
         scheduleStaleRefetch(state.refreshRequestToken);
       }
