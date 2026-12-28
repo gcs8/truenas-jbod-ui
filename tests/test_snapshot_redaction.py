@@ -57,7 +57,7 @@ FIELDS_THAT_STAY = {
     ),
     "SlotView": (
         "slot_label device_name smart_device_names smart_device_type model size_human persistent_id_label pool_name vdev_name "
-        "vdev_class topology_label health last_smart_test_type last_smart_test_status transport_protocol sg_device scsi_hctl "
+        "vdev_class topology_label health smart_test_overview last_smart_test_type last_smart_test_status transport_protocol sg_device scsi_hctl "
         "phy_identifier target_port_protocol led_backend led_reason ssh_ses_device mapping_source mapping_reason "
         "mapping_revision mapping_clear_revision notes"
     ),
@@ -70,7 +70,7 @@ FIELDS_THAT_STAY = {
     "StorageViewRuntimePayload": "view_order default_selection",
     "StorageViewRuntimeSlot": (
         "slot_label state match_reasons placement_key device_name smart_device_names smart_device_type pool_name vdev_name "
-        "vdev_class model bus size_human persistent_id_label health last_smart_test_type last_smart_test_status description "
+        "vdev_class model bus size_human persistent_id_label health smart_test_overview last_smart_test_type last_smart_test_status description "
         "slot_size"
     ),
     "StorageViewRuntimeView": (

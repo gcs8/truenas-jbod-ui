@@ -4,7 +4,7 @@
   const {
     smartDiskId, mergeSmartReading, diskHealthView, collectSmart,
     ANNUALIZED_MIN_POWER_ON_HOURS, smartFieldNotRead, smartNotReadOr, formatTemperatureValue,
-    formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
+    formatSmartTestOverview, formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
     formatSectorSizeValue, formatRotationValue, formatFormFactorValue, formatBooleanFlagValue, formatCacheFlagValue,
     formatReadCacheValue, formatWritebackCacheValue, formatTrimSupportedValue, formatHexIdentifier,
     formatTransportValue, formatLogicalUnitIdValue, formatSasAddressValue, formatMetricBytes, formatOptionalCount,

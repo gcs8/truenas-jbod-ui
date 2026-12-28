@@ -31,12 +31,13 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
-## v0.24.11 - 2026-12-27
+## v0.24.11 - 2026-12-28
 
 ### Highlights
 
 - Green now means a source reported good disk health, not just that it found a disk.
 - A slow SMART reply no longer wipes out the last reading or its date.
+- TrueNAS is no longer asked for the slow self-test list with every read, so disks keep their hourly values in History.
 - New BMC-only systems can keep disks in the right bays even when there are gaps.
 - New encrypted Full backup schedules in Admin include local keys and trust files by default.
 - If a backup folder changes during a copy, the local backup stays put.
@@ -90,6 +91,16 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   add the server under a new ID in Admin, confirm the first BMC bay number and
   check a known bay with its Locate light. Notes and bay History stay with
   the old ID (#2174).
+- Moved the TrueNAS self-test list out of the ordinary reads. On a large
+  CORE system it blocked every other request for many seconds, and disks lost
+  their SMART readings. It is now read about four times a day, when nothing
+  else runs. The bay shows its date (#2182).
+- Kept recording current TrueNAS CORE disk temperatures in History when SMART
+  failed, without repeating old readings. Kept BMC bay number messages inside
+  the Admin form in narrow windows (#2182).
+- Kept every shelf's inventory current when one system has several shelves.
+  At times one shelf's background refresh was dropped because another shelf of
+  the same system finished first (#2182).
 
 ## v0.24.10 - 2026-12-27
 
