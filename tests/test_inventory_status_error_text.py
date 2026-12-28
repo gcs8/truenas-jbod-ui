@@ -230,7 +230,7 @@ class InventoryStatusErrorTextTests(_InventoryFixture):
 
         with patch.object(client, "_request_json", return_value={"error": {"detail": PRIVATE_MARKER}}):
             with self.assertRaises(TrueNASAPIError) as raised:
-                client._fetch_required_list("storageSystemEnum")
+                await client._fetch_required_list("storageSystemEnum")
             errors.append((raised.exception, "Quantastor API reported a collection error."))
 
         headers = Message()

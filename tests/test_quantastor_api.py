@@ -59,30 +59,16 @@ class SyntheticTransport:
         self.status = status
         self.responses = {}
         self.calls = []
-        self.lock = threading.Lock()
-        self.finished = threading.Event()
-        self.all_opened = threading.Event()
-        self.completed = 0
         self.read_entered = threading.Event()
         self.release_read = threading.Event()
-
-    def complete(self):
-        with self.lock:
-            self.completed += 1
-            if self.completed == len(ENDPOINT_FIELDS):
-                self.finished.set()
 
     def __call__(self, request, **kwargs):
         endpoint = urlsplit(request.full_url).path.rsplit("/", 1)[-1]
         if endpoint not in ENDPOINT_FIELDS:
             raise AssertionError(f"Unexpected endpoint: {endpoint}")
-        with self.lock:
-            self.calls.append(endpoint)
-            if len(self.calls) == len(ENDPOINT_FIELDS):
-                self.all_opened.set()
+        self.calls.append(endpoint)
         targeted = endpoint == self.endpoint
         if targeted and self.phase == "open":
-            self.complete()
             assert self.error is not None
             raise self.error
         transport = self
@@ -99,17 +85,11 @@ class SyntheticTransport:
                         raise transport.error
                 return super().read(*args)
 
-            def close(self):
-                if not self.closed:
-                    super().close()
-                    transport.complete()
-
         body = self.body if targeted and self.body is not None else json.dumps([{"endpoint": endpoint}]).encode()
         response = Response(body)
         response.headers = Message()
         response.headers["Content-Type"] = f"application/json; charset={self.charset if targeted else 'utf-8'}"
-        with self.lock:
-            self.responses[endpoint] = response
+        self.responses[endpoint] = response
         if targeted and self.status is not None:
             raise HTTPError(request.full_url, self.status, "synthetic HTTP failure", response.headers, response)
         return response
@@ -127,19 +107,15 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
     async def fetch_transport(self, transport):
         with patch("app.services.quantastor_api.urlopen_with_tls_config", side_effect=transport):
             try:
-                return await self.transport_client().fetch_all()
+                result = await self.transport_client().fetch_all()
+            except BaseException:
+                stop = list(ENDPOINT_FIELDS).index(transport.endpoint) + 1
+                self.assertEqual(transport.calls, list(ENDPOINT_FIELDS)[:stop])
+                raise
             finally:
-                # gather can raise before sibling threads finish; keep the patch
-                # alive and drain every synthetic response before the next case.
-                # HTTPError owns a separate response, including on the baseline
-                # where the client does not close it. Clean up the test fixture.
-                if transport.status is not None and transport.endpoint in transport.responses:
-                    transport.responses[transport.endpoint].close()
-                # Every read runs in its own worker thread; on a loaded host the
-                # cancelled read's thread may be scheduled late (#1177).
-                self.assertTrue(await asyncio.to_thread(transport.finished.wait, HANG_TIMEOUT_SECONDS))
-                self.assertCountEqual(transport.calls, ENDPOINT_FIELDS)
                 self.assertTrue(all(response.closed for response in transport.responses.values()))
+            self.assertEqual(transport.calls, list(ENDPOINT_FIELDS))
+            return result
 
     def assert_bundle(self, payload, missing=None):
         for endpoint, field in ENDPOINT_FIELDS.items():
@@ -248,11 +224,9 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(self.fetch_transport(transport))
         try:
             self.assertTrue(await asyncio.to_thread(transport.read_entered.wait, HANG_TIMEOUT_SECONDS))
-            # Cancel only once every read has started. A read still queued in a
-            # busy executor is dropped by the cancellation and never runs, so
-            # the fixture could not see all seven finish (#1177).
-            self.assertTrue(await asyncio.to_thread(transport.all_opened.wait, HANG_TIMEOUT_SECONDS))
             task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done(), "cancellation must drain the active read")
         finally:
             transport.release_read.set()
             with self.assertRaises(asyncio.CancelledError):
@@ -319,8 +293,171 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
 
                 with patch("app.services.quantastor_api.json.loads", new=fail_parse):
                     with self.assertRaises(error_type) as raised:
-                        await self.fetch_transport(SyntheticTransport())
+                        await self.fetch_transport(SyntheticTransport("hwDiskEnum"))
                 self.assertIs(raised.exception, error)
+
+    async def test_retry_only_the_refused_request_and_log_only_safe_words(self):
+        message = ("Resource busy\r\n\x1b[31m serial=SANITIZED-DRIVE-17 192.0.2.9 "
+                   "node.example.test id=private-id api_key=synthetic-secret " + "x" * 500)
+        disk = "physicalDiskEnum"
+        transport = SyntheticTransport(disk, body=json.dumps({"RestError": {"message": message}}).encode())
+        timeouts = []
+
+        def request(req, **kwargs):
+            if disk in req.full_url:
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) == 2:
+                    transport.body = None
+            return transport(req, **kwargs)
+
+        with patch("app.services.quantastor_api.urlopen_with_tls_config", new=request), \
+                self.assertLogs("app.services.quantastor_api", level="WARNING") as logs:
+            self.assert_bundle(await self.transport_client().fetch_all())
+        self.assertCountEqual(transport.calls, [*ENDPOINT_FIELDS, disk])
+        self.assertLessEqual(timeouts[1], timeouts[0] - 0.9)
+        self.assertEqual(len(logs.records), 1)
+        line = logs.records[0].getMessage()
+        self.assertIn("Resource busy", line)
+        self.assertTrue(line.isprintable())
+        self.assertLess(len(line), 200)
+        for private in ("SANITIZED", "192.0", "example", "private", "synthetic", "api_key", "31m"):
+            self.assertNotIn(private, line)
+
+    async def test_repeated_error_and_permanent_refusals_keep_the_fixed_failure(self):
+        for error, count in (({"RestError": "busy"}, 2), ({"error": {"code": 401}}, 1),
+                             ({"RestError": {"message": "Authentication failed"}}, 1),
+                             ({"status": "error", "message": "TLS certificate mismatch"}, 1),
+                             ({"RestError": "No method with name storageSystemEnum"}, 1),
+                             ({"RestError": "TypeNotFound(Type not found: authMode)", "code": 403}, 1),
+                             ({"error": {"code": -32601}}, 1)):
+            with self.subTest(error=error):
+                client = self.transport_client()
+                attempts = []
+
+                def request(endpoint, params, **kwargs):
+                    attempts.append(endpoint)
+                    if endpoint == "storageSystemEnum":
+                        return error
+                    return [{"endpoint": endpoint}]
+
+                client._request_json = request
+                with self.assertRaises(TrueNASAPIError) as raised:
+                    await client.fetch_all()
+                self.assertEqual(attempts, ["storageSystemEnum"] * count)
+                self.assertEqual(str(raised.exception), "Quantastor endpoint storageSystemEnum reported an API error.")
+                self.assertEqual(raised.exception.category, "remote_error")
+                self.assertIsNone(raised.exception.reason)
+
+    async def test_no_retry_when_first_answer_leaves_less_than_the_pause(self):
+        client = self.transport_client()
+        client.config.timeout_seconds = 1
+        attempts = []
+
+        def request(endpoint, params, **kwargs):
+            if endpoint == "storagePoolEnum":
+                attempts.append(endpoint)
+                time.sleep(0.05)
+                return {"error": "busy"}
+            return [{"endpoint": endpoint}]
+
+        client._request_json = request
+        with self.assertRaises(TrueNASAPIError):
+            await client.fetch_all()
+        self.assertEqual(attempts, ["storagePoolEnum"])
+
+    async def test_type_not_found_retries_required_only_and_never_logs_the_field(self):
+        client = self.transport_client()
+        calls = []
+
+        def request(endpoint, params, **kwargs):
+            calls.append(endpoint)
+            if endpoint in ("physicalDiskEnum", "hwDiskEnum") and calls.count(endpoint) == 1:
+                return {"RestError": "TypeNotFound(Type not found: authSessionField)"}
+            return [{"endpoint": endpoint}]
+
+        client._request_json = request
+        with self.assertLogs("app.services.quantastor_api", level="WARNING") as logs:
+            result = await client.fetch_all()
+        self.assert_bundle(result, missing="hwDiskEnum")
+        self.assertEqual(result.failed_requests, ("hwDiskEnum",))
+        self.assertEqual(calls, ["storageSystemEnum", "physicalDiskEnum", "physicalDiskEnum", "storagePoolEnum", *OPTIONAL_ENDPOINTS])
+        self.assertEqual(len(logs.records), 2)
+        for line in logs.output:
+            self.assertIn("TypeNotFound", line)
+            self.assertNotIn("authSessionField", line)
+
+    async def test_slow_required_reads_share_one_inventory_budget_with_optional_reads(self):
+        client = self.transport_client()
+        client.config.timeout_seconds = 10
+        transport = SyntheticTransport()
+        timeouts = []
+        now = 0
+
+        def slow(req, **kwargs):
+            nonlocal now
+            timeouts.append(kwargs["timeout"])
+            now += min(9, kwargs["timeout"])
+            if kwargs["timeout"] < 9:
+                raise socket.timeout()
+            return transport(req, **kwargs)
+
+        with patch("app.services.quantastor_api.time") as clock, \
+                patch("app.services.quantastor_api.urlopen_with_tls_config", new=slow):
+            clock.monotonic.side_effect = lambda: now
+            result = await client.fetch_all()
+        self.assertEqual(timeouts, [10, 10, 10, 10, 4])
+        self.assertEqual(result.disks, [{"endpoint": "physicalDiskEnum"}])
+        self.assertEqual(result.failed_requests, OPTIONAL_ENDPOINTS[1:])
+
+    async def test_cancel_between_requests_never_starts_the_next(self):
+        client = self.transport_client()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def request(endpoint, params, **kwargs):
+            calls.append(endpoint)
+            return [{"endpoint": endpoint}]
+
+        original = client._fetch_required_list
+
+        async def first(*args):
+            rows = await original(*args)
+            loop.call_soon(task.cancel)
+            return rows
+
+        client._request_json = request
+        client._fetch_required_list = first
+        task = asyncio.create_task(client.fetch_all())
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(calls, ["storageSystemEnum"])
+
+    async def test_cancel_during_retry_pause_sends_nothing_more(self):
+        client = self.transport_client()
+        waiting = asyncio.Event()
+        attempts = []
+
+        def request(endpoint, params, **kwargs):
+            if endpoint == "physicalDiskEnum":
+                attempts.append(endpoint)
+                return {"RestError": "busy"}
+            return [{"endpoint": endpoint}]
+
+        async def pause(delay):
+            if not delay:
+                return
+            waiting.set()
+            await asyncio.Event().wait()
+
+        client._request_json = request
+        with patch("app.services.quantastor_api.asyncio.sleep", new=pause):
+            task = asyncio.create_task(client.fetch_all())
+            task.add_done_callback(lambda _: waiting.set())
+            await asyncio.wait_for(waiting.wait(), HANG_TIMEOUT_SECONDS)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(attempts, ["physicalDiskEnum"])
 
     async def test_fetch_all_real_client_success_preserves_all_sources(self):
         self.assert_bundle(await self.fetch_transport(SyntheticTransport()))
@@ -332,43 +469,25 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.ha_groups, [{"name": "caf\u00e9"}])
         self.assertEqual(payload.disks, [{"endpoint": "physicalDiskEnum"}])
 
+    # Keep the existing test ID; it now names the regression this guards against.
     async def test_fetch_all_collects_endpoints_in_parallel(self) -> None:
-        class TrackingClient(QuantastorRESTClient):
-            def __init__(self) -> None:
-                super().__init__(TrueNASConfig(api_user="admin", api_password="secret", platform="quantastor"))
-                self.active_calls = 0
-                self.max_active_calls = 0
-                self.lock = threading.Lock()
+        """Regression #2188: overlapping enumerations must no longer be possible."""
+        client = self.transport_client()
+        calls = []
+        active = threading.Lock()
 
-            def _track(self, result):
-                with self.lock:
-                    self.active_calls += 1
-                    self.max_active_calls = max(self.max_active_calls, self.active_calls)
-                try:
-                    time.sleep(0.02)
-                    return result
-                finally:
-                    with self.lock:
-                        self.active_calls -= 1
+        def request(endpoint, params, **kwargs):
+            self.assertTrue(active.acquire(blocking=False), "overlapping requests")
+            try:
+                calls.append(endpoint)
+                time.sleep(0.01)
+                return [{"endpoint": endpoint}]
+            finally:
+                active.release()
 
-            def _fetch_required_list(self, endpoint: str):
-                return self._track([{"endpoint": endpoint}])
-
-            def _fetch_optional_list(self, endpoint: str):
-                return self._track([{"endpoint": endpoint}])
-
-        client = TrackingClient()
-
-        payload = await client.fetch_all()
-
-        self.assertGreater(client.max_active_calls, 1)
-        self.assertEqual(payload.enclosures[0]["endpoint"], "storageSystemEnum")
-        self.assertEqual(payload.disks[0]["endpoint"], "physicalDiskEnum")
-        self.assertEqual(payload.pools[0]["endpoint"], "storagePoolEnum")
-        self.assertEqual(payload.pool_devices[0]["endpoint"], "storagePoolDeviceEnum")
-        self.assertEqual(payload.ha_groups[0]["endpoint"], "haGroupEnum")
-        self.assertEqual(payload.hw_disks[0]["endpoint"], "hwDiskEnum")
-        self.assertEqual(payload.hw_enclosures[0]["endpoint"], "hwEnclosureEnum")
+        client._request_json = request
+        self.assert_bundle(await client.fetch_all())
+        self.assertEqual(calls, list(ENDPOINT_FIELDS))
 
     async def test_fetch_network_ports_reads_target_port_enum_as_optional(self) -> None:
         client = QuantastorRESTClient(TrueNASConfig(api_user="admin", api_password="secret", platform="quantastor"))
@@ -393,7 +512,7 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             QuantastorRESTClient,
             "_request_json",
-            lambda self, endpoint, params=None: responses[endpoint],
+            lambda self, endpoint, params=None, *, deadline=None: responses[endpoint],
         ):
             payload = await client.fetch_all()
 
@@ -415,12 +534,11 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
             TrueNASConfig(api_user="admin", api_password="secret", platform="quantastor")
         )
 
-        # Never undone: the other reads can still be starting when the required one has failed.
-        client._request_json = lambda endpoint, params=None: responses[endpoint]
+        client._request_json = lambda endpoint, params=None, *, deadline=None: responses[endpoint]
         with self.assertRaisesRegex(TrueNASAPIError, "physicalDiskEnum returned no usable rows"):
             await client.fetch_all()
 
-    def test_empty_pool_exemption_rejects_malformed_collection_payloads(self) -> None:
+    async def test_empty_pool_exemption_rejects_malformed_collection_payloads(self) -> None:
         client = QuantastorRESTClient(
             TrueNASConfig(api_user="admin", api_password="secret", platform="quantastor")
         )
@@ -441,9 +559,9 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(payload=payload):
                 with patch.object(client, "_request_json", return_value=payload):
                     with self.assertRaisesRegex(TrueNASAPIError, "storagePoolEnum returned no usable rows"):
-                        client._fetch_required_list("storagePoolEnum")
+                        await client._fetch_required_list("storagePoolEnum")
 
-    def test_pool_rows_accept_supported_collection_shapes(self) -> None:
+    async def test_pool_rows_accept_supported_collection_shapes(self) -> None:
         client = QuantastorRESTClient(
             TrueNASConfig(api_user="admin", api_password="secret", platform="quantastor")
         )
@@ -463,7 +581,7 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
         for payload, expected in supported_payloads:
             with self.subTest(payload=payload):
                 with patch.object(client, "_request_json", return_value=payload):
-                    self.assertEqual(client._fetch_required_list("storagePoolEnum"), expected)
+                    self.assertEqual(await client._fetch_required_list("storagePoolEnum"), expected)
 
     @patch("app.services.quantastor_api.build_tls_client_context")
     @patch("app.services.quantastor_api.urlopen_with_tls_config")
