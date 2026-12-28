@@ -26,7 +26,7 @@ never on a workstation.
 
 | Thing | Pin |
 |---|---|
-| Container image | `mcr.microsoft.com/playwright:v1.65.2-jammy@sha256:8f1abdf2c107803994031a9e15192ff02442ac4a37897712e8e88b7e35a4d6c3` |
+| Container image | `mcr.microsoft.com/playwright:v1.66.1-jammy@sha256:5998689d6e9096a1dcf8340e960a35fe4369b933bc0746d0e1ec83348e084673` |
 | Playwright package | `package-lock.json`, installed with `npm ci --ignore-scripts` |
 | Browser build | the Chromium inside that image |
 | Fonts | the font packages inside that image, listed in the run log |
@@ -42,7 +42,7 @@ log, and `tests/test_ci_contract.py` fails if the `container.image` pin loses it
 
 ```bash
 curl -sSI -H "Accept: application/vnd.oci.image.index.v1+json" \
-  https://mcr.microsoft.com/v2/playwright/manifests/v1.65.2-jammy |
+  https://mcr.microsoft.com/v2/playwright/manifests/v1.66.1-jammy |
   grep -i docker-content-digest
 ```
 
@@ -56,9 +56,9 @@ already in the image. When Dependabot raises `@playwright/test`, raise the tag i
 image pin in the same pull request. Resolve and verify the new digest from the
 official registry; changing the tag alone is insufficient.
 
-The SHA-256 of the 1.65.2 OCI index from [Microsoft's registry](https://mcr.microsoft.com/v2/playwright/manifests/v1.65.2-jammy)
+The SHA-256 of the 1.66.1 OCI index from [Microsoft's registry](https://mcr.microsoft.com/v2/playwright/manifests/v1.66.1-jammy)
 matches the registry's `Docker-Content-Digest` header. The package version is the upstream
-[`v1.65.2` release](https://github.com/microsoft/playwright/releases/tag/v1.65.2).
+[`v1.66.1` release](https://github.com/microsoft/playwright/releases/tag/v1.66.1).
 This is source compatibility only:
 the new image has not yet been runtime-qualified. Image execution, browser
 availability, rendered fonts, and two-capture repeatability remain required
