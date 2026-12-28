@@ -281,6 +281,25 @@ class SharedCopyTests(unittest.TestCase):
                         for shown in ("...3311", "...9887", "...UN88", "...K45Z", "SYN16000NM", " / DEGRADED / active da0 / failed da1"):
                             self.assertIn(shown, text)
 
+    def test_the_saved_device_name_of_an_assignment_is_masked_like_an_id(self) -> None:
+        digits, short, wwn = "704918265337", "Q7X31", "5000c500" + "a1b2c3d4"
+        for name, secret in (
+            (f"/dev/disk/by-id/ata-SYNDISK_{digits}", digits), (f"/dev/disk/by-id/usb-SYN_{short}-0:0", short),
+            (f"/dev/disk/by-id/wwn-0x{wwn}", wwn), (f"vml.0200000000{wwn}535432303030", wwn), (f"naa.{wwn}", wwn), (f"eui.{wwn}", wwn),
+        ):
+            for packaging in ("html", "zip"):
+                with self.subTest(name=name, packaging=packaging):
+                    snapshot = build_snapshot()
+                    snapshot.slots[0].raw_status = {
+                        "assignment_warning": f"Bay 00: saved assignment {name}. Showing SYNSHOWN1.",
+                        "saved_assignment": {"serial": None, "device_name": name, "gptid": None}}
+                    snapshot.warnings = [snapshot.slots[0].raw_status["assignment_warning"]]
+                    self.assertNotIn(secret.lower(), self.finish(snapshot, packaging).lower())
+                    self.assertIn(secret.lower(), self.finish(snapshot, packaging, redact=False).lower())
+        for name in ("sda", "nvme0n1", "da12"):  # These name no disk.
+            snapshot.slots[0].raw_status["saved_assignment"]["device_name"] = name
+            self.assertIn(f'"device_name": "{name}", "gptid": null', self.finish(snapshot, "html"))
+
     def test_a_storage_fabric_in_the_copy_is_masked_too(self) -> None:
         serial, wwn = "SYNFABRIC4417", f"{'5000c500'}{4417:08x}"
         fabric = SasFabricSnapshot(available=True, system_id="fabric-host-7", system_label="Fabric Host 7", nodes=[

@@ -66,6 +66,9 @@ def decide(bays: dict[int, Bay], disks: list[DiskRecord], manual_only: bool) -> 
                 bay.reason = "The disk has no serial to check against the assignment."
             elif not disk and not known[_plain(bay.mapping.serial)]:
                 bay.reason = "The saved serial was not found."
+        elif bay.mapping and slot in clear and (reason := reported_instead(clear[slot].disk.serial, disk)):
+            # Saved by ID or device name, which can name another disk after a restart. Both disks are read now, so both are certain.
+            bay.reported, bay.reason = (clear[slot].disk.serial,), reason
 
     # An unchanged occurrence of the very same record must survive, not just a similar serial.
     changes = {}
@@ -87,6 +90,18 @@ def decide(bays: dict[int, Bay], disks: list[DiskRecord], manual_only: bool) -> 
             bay.resolution = replace(bay.resolution, disk=reading.disk, source=reading.mapping_source)
 
 
+def reported_instead(reported: str | None, shown: DiskRecord | None) -> str:
+    """Name both disks if the bay reads one and the page shows another."""
+    if shown is None or not _other_serial(reported, shown.serial):
+        return ""
+    return f"Reported here: {reported}. This page shows {shown.serial}."
+
+
+def named_in_empty_bay(view: SlotView, mapping: ManualMapping | None, disk: DiskRecord | None) -> bool:
+    return bool(disk is None and view.non_identify_state == "empty" and mapping
+                and (mapping.serial or mapping.gptid or mapping.device_name))
+
+
 def warn(warnings: list[str], view: SlotView, mapping: ManualMapping | None, disk: DiskRecord | None,
          reason: str = "") -> None:
     if not mapping:
@@ -97,6 +112,8 @@ def warn(warnings: list[str], view: SlotView, mapping: ManualMapping | None, dis
     # Without StorCLI, ESXi can have a BMC serial on the view but no host record.
     different = (_other_serial(mapping.serial, view.serial) if mapping.serial else
                  disk and not disk.lookup_keys.intersection(normalize_lookup_keys(saved)))
+    if named_in_empty_bay(view, mapping, disk):
+        reason = f"This bay is shown as empty. {reason}".strip()
     if not reason and different:
         reason = f"Showing {view.serial or view.device_name or 'a different disk'}."
     if reason:

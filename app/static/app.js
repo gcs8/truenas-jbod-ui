@@ -9240,6 +9240,7 @@
     showBayHealth(slot, diskHealthView(slot, smartEntry?.data, state.snapshotExportMeta?.generated_at));
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
+        + kvRowIfMeaningful("Assignment warning", slot.raw_status?.assignment_warning)
       : [
         kvRow("Device", slot.device_name),
         kvRow("Serial", slot.serial, true),
