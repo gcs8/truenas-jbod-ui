@@ -594,7 +594,9 @@ owner-approved `workflow_dispatch`.
   reachable from external wiki `HEAD`), rejecting a supplied commit that does
   not match that tag or the wrap receipt. Once the first-install wiki pages
   advance for the new release, verify the newer external wiki `HEAD` against
-  `main` with `scripts/verify_wiki_drift.py`
+  `main` with `scripts/verify_wiki_drift.py`. Write its `main` commit, wiki
+  commit and result into the `Post-release reopen` row. Leave the receipt of
+  the tag as it is
 
   During the pre-tag phase, the `Docs/wiki/public-demo gate` must record `Pass`
   evidence for every applicable source review, source diff, privacy scan, and

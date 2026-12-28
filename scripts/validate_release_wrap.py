@@ -349,7 +349,7 @@ def validate_release_wrap_text(
                     f"{DOCS_PUBLICATION_GATE}: external wiki differs from repository wiki/"
                 )
             )
-        elif wiki_row is not None and wiki_verification.release_evidence() not in wiki_row[2]:
+        elif wiki_row is not None and not re.search(re.escape(wiki_verification.release_evidence()) + r"(?!\d)", wiki_row[2]):
             issues.append(
                 ValidationIssue(
                     f"{DOCS_PUBLICATION_GATE}: evidence does not contain the exact wiki "
