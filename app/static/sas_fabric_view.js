@@ -4097,19 +4097,6 @@
         retainedReasons.push("stale source evidence");
       }
     }
-    if (retainedReasons.length) {
-      const ageNote = ageSeconds === null ? "of unknown age" : `read ${formatEvidenceAge(ageSeconds)}`;
-      return {
-        chipTone: "partial",
-        suffix: "STALE",
-        statusTone: "error",
-        message: `Showing retained ${statusBase.toLowerCase()} evidence from ${retainedReasons.join(" and ")}, ${ageNote}. Loaded ${traceLabel} for ${selectionLabel}.`,
-      };
-    }
-
-    const refreshNote = revalidating
-      ? ` Evidence read ${formatEvidenceAge(ageSeconds)}; a background refresh was requested.`
-      : "";
     const failedSources = Object.entries(fabric?.sources || {})
       .filter(([, source]) => source?.enabled && source.ok === false)
       .map(([name]) => String(name).toUpperCase());
@@ -4119,22 +4106,43 @@
     // whole, never leaves the page OK.
     const unreadCounts = fabricCountsIncomplete(fabric);
     const unvouchedCounts = fabricCountsUnvouched(fabric);
-    if (failedSources.length || actionableWarnings.length || unvouchedCounts) {
-      const details = [];
-      if (failedSources.length) {
-        details.push(`Failed sources: ${failedSources.join(", ")}.`);
-      }
-      if (actionableWarnings.length) {
-        details.push(String(actionableWarnings[0]));
-      } else if (unreadCounts) {
-        details.push("Some controller data was not read.");
-      } else if (unvouchedCounts) {
-        details.push("Completeness of some controller data was not reported.");
-      }
+    const details = [];
+    if (failedSources.length) {
+      details.push(`Failed sources: ${failedSources.join(", ")}.`);
+    }
+    if (actionableWarnings.length) {
+      details.push(String(actionableWarnings[0]));
+    } else if (unreadCounts) {
+      details.push("Some controller data was not read.");
+    } else if (unvouchedCounts) {
+      details.push("Completeness of some controller data was not reported.");
+    }
+    if (retainedReasons.length) {
+      const ageNote = ageSeconds === null ? "of unknown age" : `read ${formatEvidenceAge(ageSeconds)}`;
+      return {
+        chipTone: "partial",
+        suffix: "STALE",
+        statusTone: "error",
+        message: `Showing retained ${statusBase.toLowerCase()} evidence from ${retainedReasons.join(" and ")}, ${ageNote}. Loaded ${traceLabel} for ${selectionLabel}.${details.map((detail) => ` ${detail}`).join("")}`,
+      };
+    }
+
+    const refreshNote = revalidating
+      ? ` Evidence read ${formatEvidenceAge(ageSeconds)}; a background refresh was requested.`
+      : "";
+    // Seconds until this young evidence leaves the window and must be
+    // re-evaluated (#1158), or null when nothing ages out.
+    // Use the absolute timestamp, not the age clamped for display: tolerated
+    // future clock skew must not cause an early check and a second timer.
+    const refreshingForSeconds = revalidating
+      ? windowSeconds - (evidence.now - new Date(evidence.lastUpdated).getTime()) / 1000
+      : null;
+    if (details.length) {
       return {
         chipTone: "partial",
         suffix: "PARTIAL",
         statusTone: "error",
+        refreshingForSeconds,
         message: `Loaded ${traceLabel} for ${selectionLabel} with partial evidence. ${details.join(" ")}${refreshNote}`,
       };
     }
@@ -4144,13 +4152,7 @@
       suffix: "DATA LOADED",
       statusTone: "info",
       refreshing: revalidating,
-      // Seconds until this young evidence leaves the window and must be
-      // re-evaluated (#1158), or null when nothing ages out.
-      // Use the absolute timestamp, not the age clamped for display: tolerated
-      // future clock skew must not cause an early check and a second timer.
-      refreshingForSeconds: revalidating
-        ? windowSeconds - (evidence.now - new Date(evidence.lastUpdated).getTime()) / 1000
-        : null,
+      refreshingForSeconds,
       message: `Loaded ${traceLabel} for ${selectionLabel}.${refreshNote}`,
     };
   }
@@ -4162,9 +4164,9 @@
     }
   }
 
-  // Young stale-hit evidence shows OK only while it is inside the refreshing
-  // window. Re-evaluate the status locally (no request) when it ages out, so
-  // an idle page cannot keep green OK on evidence that has become old.
+  // Young stale-hit evidence shows OK or PARTIAL only while it is inside the
+  // refreshing window. Re-evaluate the status locally (no request) when it ages
+  // out, so an idle page cannot pass off evidence that has become old as recent.
   function scheduleStaleAgeCheck(refreshingForSeconds) {
     cancelStaleAgeCheck();
     if (state.pageHidden || !Number.isFinite(refreshingForSeconds)) {
@@ -4207,9 +4209,7 @@
       text = `${copy.statusBase} ${trustStatus.suffix}`;
       elements.statusText.textContent = trustStatus.message;
       elements.statusText.dataset.tone = trustStatus.statusTone;
-      if (trustStatus.refreshing) {
-        scheduleStaleAgeCheck(trustStatus.refreshingForSeconds);
-      }
+      scheduleStaleAgeCheck(trustStatus.refreshingForSeconds);
     } else {
       elements.statusText.textContent = "Ready.";
       elements.statusText.dataset.tone = "info";
