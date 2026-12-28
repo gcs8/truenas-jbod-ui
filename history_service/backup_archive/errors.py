@@ -42,8 +42,9 @@ SMB_REPLY_SECURITY_DETAIL = (
     "Check the signing and encryption settings on the server and for this destination."
 )
 SMB_DISALLOWED_NAME_DETAIL = (
-    "This folder can't be listed, because a file in it has a character in its name that isn't allowed, such as a colon. "
-    "Rename the file on the server."
+    "This folder can't be listed, because the server sent a file name that is empty or has a character "
+    "that isn't allowed, such as a colon. "
+    "Look for such a file on the server and rename it."
 )
 
 

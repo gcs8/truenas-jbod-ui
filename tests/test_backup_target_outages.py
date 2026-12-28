@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import paramiko
-from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError
+from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError, SMBException
 from smbprotocol.transport import Tcp
 
 from history_service.backup_archive import transport
@@ -210,7 +210,13 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         def session_deleted(_client, path):
             return SMBOSError(0xC0000203, path)
 
-        for failure in (closed, signed_in_again_without_the_password, session_deleted):
+        def reply_not_signed(client, _path):
+            client.hang_up()  # smbprotocol closes the connection itself
+            return SMBException("Server message signature could not be verified: 00 != ff")
+
+        lost = "SMB archive connection was lost."
+        for failure, message in ((closed, lost), (signed_in_again_without_the_password, lost), (session_deleted, lost),
+                                 (reply_not_signed, "a reply that was not correctly signed or encrypted")):
             with self.subTest(failure=failure.__name__), tempfile.TemporaryDirectory(dir=self.root) as case:
                 self.reset(case)
                 client = _SmbClient()
@@ -220,7 +226,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                         {"provider": "smb", "hostname": "nas.example.test", "share": "s", "root": "b"},
                         lambda: setattr(client, "failure", failure), lambda: setattr(client, "failure", None),
                         lambda: [path.split("\\b\\")[1].replace("\\", "/") for path in client.files],
-                        "SMB archive connection was lost.",
+                        message,
                     )
 
     def test_s3_account(self) -> None:
@@ -349,40 +355,6 @@ class DeleteAnswerTests(transport_fixtures._TempCase):
                     target.delete("a.bin")
                 client.failure = None
                 target.delete("a.bin")  # already gone
-
-    def test_smb_reply_security_failure_during_delete_is_not_connection_lost(self) -> None:
-        from smbprotocol.exceptions import SMBException
-
-        from history_service.backup_archive.errors import describe_error
-
-        expected = (
-            "The SMB server sent a reply that was not correctly signed or encrypted. "
-            "Check the signing and encryption settings on the server and for this destination."
-        )
-        for message in (
-            "Server message signature could not be verified: 0000 != ffff",
-            "Received unencrypted response for encrypted request 9",
-        ):
-            with self.subTest(message=message):
-                client = _SmbClient()
-
-                def reply_rejected(smb_client, _path, text=message):
-                    # smbprotocol's receive thread disconnects the transport before re-raising _t_exc.
-                    smb_client.hang_up()
-                    return SMBException(text)
-
-                client.failure = reply_rejected
-                with mock.patch.dict(sys.modules, {"smbclient": client}):
-                    settings = ArchiveTargetSettings(
-                        target_id="away", provider="smb", root="b", hostname="nas.example.test", share="s"
-                    )
-                    with transport.open_target(settings) as target:
-                        with self.assertRaises(SMBException) as caught:
-                            target.delete("a.bin")
-                self.assertNotIsInstance(caught.exception, ConnectionError)
-                detail = describe_error(caught.exception)
-                self.assertEqual(detail, expected)
-                self.assertNotIn("connection was lost", detail.lower())
 
     def test_ftp_signs_in_again_after_421(self) -> None:
         root = self.tmp / "away"
