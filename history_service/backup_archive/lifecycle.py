@@ -19,7 +19,6 @@ import hashlib
 import os
 import stat
 from collections.abc import Callable, Collection, Iterable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -298,7 +297,6 @@ class _Run:
     failures: dict[tuple[str, str], str] = field(default_factory=dict)
     # Location -> why it is left alone for the rest of the run.
     blocked: dict[str, str] = field(default_factory=dict)
-    reopened: set[str] = field(default_factory=set)  # Locations where a newer copy opened again.
     deleted: list[PlanItem] = field(default_factory=list)
     missing: list[PlanItem] = field(default_factory=list)
     refused: list[tuple[PlanItem, str]] = field(default_factory=list)
@@ -561,21 +559,15 @@ class LifecycleManager:
         record = item.record
         target = run.targets[record.location]
         self.catalog.claim_deletion(record, actor=actor, now=clock(), witnesses=item.witnesses)
-        missing = run.reads.get(record.artifact_id) == _MISSING
-        matched = [w for w in item.witnesses if run.reads.get(w.artifact_id) == _MATCH]
-        checked = {"keepers": {w.name: (w.size, w.sha256) for w in matched}} if isinstance(target, LocalDirectoryTarget) else {}
-
-        def not_there() -> bool:
-            try:
-                return missing or target.delete(record.name, **checked) is False
-            except FileNotFoundError:
-                return True
-
+        gone = run.reads.get(record.artifact_id) == _MISSING
         try:
-            gone = not_there()
-            if gone:  # So does an empty share look. A newer copy must open before the second try.
-                self._confirm_keeper(matched[0], target, run)
-                gone = not_there()
+            if not gone and isinstance(target, LocalDirectoryTarget):
+                matched = {w.name: (w.size, w.sha256) for w in item.witnesses if run.reads.get(w.artifact_id) == _MATCH}
+                gone = target.delete(record.name, keepers=matched) is False
+            elif not gone:
+                gone = target.delete(record.name) is False
+        except FileNotFoundError:
+            gone = True
         except Exception:
             self.catalog.release_deletion(record.artifact_id)
             raise
@@ -583,18 +575,15 @@ class LifecycleManager:
             if self._object_still_present(target, record.name):
                 self.catalog.release_deletion(record.artifact_id)
             raise
+        if gone and record.verified:
+            # A share that is empty for a moment looks the same. The next clean-up reads this copy again, then decides.
+            self.catalog.release_deletion(record.artifact_id)
+            self.catalog.mark_unverified(record.artifact_id)
+            run.kept.append(item)
+            return
         reason = f"{item.kind}: {item.reason}" + ("; object was already missing" if gone else "")
         self.catalog.record_deletion(record.artifact_id, reason=reason, actor=actor, now=clock(), expected=record)
         (run.missing if gone else run.deleted).append(item)
-
-    def _confirm_keeper(self, keeper: ArtifactRecord, target: GroomableTarget, run: _Run) -> None:
-        """Read a checked newer copy again, once per location and run."""
-        with suppress(FileNotFoundError, KeeperCheckUnavailable):
-            read = self.payload_digest or local_payload_digest
-            if keeper.location in run.reopened or read(keeper, target) == (keeper.size, keeper.sha256):
-                run.reopened.add(keeper.location)
-                return
-        raise ArchiveTransportError("A missing copy could not be confirmed. Nothing was changed.")
 
     @staticmethod
     def _object_still_present(target: GroomableTarget, name: str) -> bool:

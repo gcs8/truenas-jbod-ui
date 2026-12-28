@@ -639,82 +639,41 @@ class LifecycleApplyTests(CatalogCase):
         gone = self.remote_records[7]
         del self.remote.objects[gone.name]
         (self.backup_dir / self.local_records[7].name).unlink()
-        self.digests = []
-        self.manager.payload_digest = self.remote_digest
+        both = {gone.artifact_id, self.local_records[7].artifact_id}
         result = self.manager.apply(plan, self.resolver)
+        # A share that is empty for a moment looks the same, so the first time nothing is noted as removed.
         self.assertTrue(result.complete)
-        self.assertEqual({i.record.artifact_id for i in result.already_missing},
-                         {gone.artifact_id, self.local_records[7].artifact_id})
+        self.assertEqual(result.already_missing, ())
+        self.assertLessEqual(both, {i.record.artifact_id for i in result.kept_after_replan})
+        self.assertEqual([self.catalog.get(i).verified for i in both], [False, False])
+        self.assertEqual(self.catalog.claimed_deletions(), [])
+
+        known = self.manager.payload_digest
+
+        def digest(record, target):
+            if record.artifact_id in both:
+                raise FileNotFoundError(record.name)
+            return known(record, target) if known else (record.size, record.sha256)
+
+        self.manager.payload_digest = digest
+        result = self.manager.apply(self.manager.plan(NOW), self.resolver)
+        self.assertTrue(result.complete)
+        self.assertEqual({i.record.artifact_id for i in result.already_missing}, both)
         tombstones = {t.record.artifact_id: t.reason for t in self.catalog.tombstones()}
         self.assertIn("already missing", tombstones[gone.artifact_id])
 
-    def remote_digest(self, record: ArtifactRecord, target) -> tuple[int, str]:
-        """What a readback of these stand-in objects gives: missing, cut short or as catalogued."""
-        self.digests.append(record.name)
-        if isinstance(target, LocalBackupDirectory):
-            if not (self.backup_dir / record.name).exists():
-                raise FileNotFoundError(record.name)
-            return record.size, record.sha256
-        if record.name not in target.objects:
-            raise FileNotFoundError(record.name)
-        return target.objects[record.name], record.sha256
-
-    def test_a_missing_copy_counts_only_if_the_checked_newer_one_opens(self) -> None:
-        whole = dict(self.remote.objects)
-        gone = [r.name for r in self.remote_records[5:]]
-        self.manager.payload_digest = self.remote_digest
-
-        class Quiet(FakeTarget):
-            """Like SMB, SFTP and FTP: no error, but it says that nothing was there. Listing is refused."""
-
-            view = None
-
-            def delete(self, name: str) -> bool | None:
-                if self.view is not None:  # What the target shows from the first deletion on.
-                    self.objects = dict(self.view)
-                return super().delete(name) if name in self.objects else False
-
-            def list(self, prefix: str = ""):
-                raise PermissionError("synthetic")
-
-        rest = {name: size for name, size in whole.items() if name not in gone}
-        for name, view, noted in (("empty", {}, False), ("cut short", dict.fromkeys(rest, 1), False), ("intact", rest, True)):
-            with self.subTest(name):
-                self.digests = []
-                target = Quiet(whole)
-                target.view = view
-                plan = self.manager.plan(NOW)
-                only = GroomingPlan(NOW, tuple(item for item in plan.items if item.record.name in gone))
-                result = self.manager.apply(only, {"nas-1": target}.__getitem__)
-                self.assertEqual(result.complete, noted)
-                self.assertEqual(len(result.already_missing), 3 if noted else 0)
-                self.assertEqual(self.catalog.claimed_deletions(), [])
-                self.assertEqual(len(self.catalog.list(location="nas-1")), 5 if noted else 8)
-                if noted:
-                    # The check before the deletions, and once more for all three.
-                    self.assertEqual(self.digests.count(self.remote_records[0].name), 2)
-
-    def test_an_old_copy_that_is_back_again_is_never_noted_as_missing(self) -> None:
-        self.digests = []
-
-        class Blinking(FakeTarget):
-            """Empty for the first look at the old copy only."""
-
-            seen = False
-
-            def delete(self, name: str) -> bool | None:
-                if not self.seen:
-                    self.seen = True
-                    return False
-                return super().delete(name)
-
-        old = self.remote_records[7]
-        plan = self.manager.plan(NOW)
-        target = Blinking(self.remote.objects)
-        self.manager.payload_digest = self.remote_digest
-        result = self.manager.apply(GroomingPlan(NOW, tuple(i for i in plan.items if i.record == old)), {"nas-1": target}.__getitem__)
-        self.assertEqual(([i.record for i in result.deleted], result.already_missing), ([old], ()))
-        self.assertNotIn(old.name, target.objects)
+    def test_keep_is_refused_while_the_same_backup_is_deleted_at_another_destination(self) -> None:
+        one = self.remote_records[7]
+        other = self.catalog.add(replace(one, artifact_id="d" * 32, location="nas-2"), now=NOW)
+        local = self.catalog.add(replace(one, artifact_id="c" * 32, location="local", name="config/elsewhere.tar"), now=NOW)
+        self.catalog.claim_deletion(one, actor="test", now=NOW)
+        with self.assertRaisesRegex(CatalogError, "being deleted at another destination"):
+            self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW)
+        self.catalog.set_preserve(local.artifact_id, reason="keep", actor="test", now=NOW)
+        self.catalog.release_deletion(one.artifact_id)
+        self.assertTrue(self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW).preserved)
+        with self.assertRaisesRegex(CatalogError, "marked keep at another destination"):
+            self.catalog.claim_deletion(one, actor="test", now=NOW)
 
     def test_apply_stops_on_first_unexpected_error(self) -> None:
         plan = self.manager.plan(NOW)

@@ -504,6 +504,11 @@ class ArtifactCatalog:
         stamp = _timestamp_text(now or datetime.now(timezone.utc))
         with self._write() as connection:
             self._require_unclaimed(connection, artifact_id, "preserved")
+            if connection.execute(  # The other side of the check in claim_deletion: the same backup is going elsewhere.
+                "SELECT 1 FROM artifacts a JOIN artifacts d ON d.name = a.name AND d.sha256 = a.sha256 WHERE a.artifact_id = ? "
+                "AND d.deletion_claimed_at IS NOT NULL AND ? NOT IN (a.location, d.location)", (artifact_id, LOCAL_LOCATION)
+            ).fetchone():
+                raise CatalogError("The same backup is being deleted at another destination right now. Try again in a minute.")
             if (
                 connection.execute(
                     "UPDATE artifacts SET preserved = 1, preserve_reason = ?, preserved_by = ?, "

@@ -874,19 +874,19 @@ class FtpTarget(_TargetBase):
                 raise
         return download.size, download.digest.hexdigest()
 
-    def delete(self, name: str) -> bool | None:
+    def delete(self, name: str) -> None:
         self._ensure_connected()
         parts = validate_object_name(name)
         path = self._path(*parts)
         try:
-            return self._delete(path)
+            self._delete(path)
         except (OSError, EOFError, ftplib.error_temp) as exc:
             if not _ftp_connection_lost(exc):
                 raise
             self._invalidate_connection()
             raise ConnectionError("FTP archive connection was lost.") from exc
 
-    def _delete(self, path: str) -> bool | None:
+    def _delete(self, path: str) -> None:
         try:
             self._ftp.delete(path)
         except ftplib.error_perm as exc:
@@ -901,7 +901,6 @@ class FtpTarget(_TargetBase):
                 raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from list_error
             if present:
                 raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
-            return False
 
 
 @contextmanager

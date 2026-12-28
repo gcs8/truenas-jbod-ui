@@ -308,8 +308,9 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                     self.assertEqual((row["created_at"], row["preserved"]), (service._iso(mark.created_at), False))
 
                     scheduler.unpreserve(mark.artifact_id, actor="test")  # Its destination may be off or gone.
-                    [last] = self.nights(scheduler, 1)
-                    self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last], scheduler.library()["grooming"])
+                    last = self.nights(scheduler, 2)[-1]
+                    self.assertNotIn(marked, [r.name for r in scheduler.catalog.list(location="away")])
+                    self.assertEqual({path.removeprefix(away) for path in client.files if path.startswith(away)}, {Path(last).name})
                     self.assertTrue(scheduler.library()["grooming"]["ok"])
                     scheduler.close()
 
@@ -386,7 +387,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         for port, name in ((445, last), (1445, before[0])):
             self.assertEqual([path.split("\\")[-1] for path in clients[port].files], [Path(name).name])
 
-    def test_sftp_without_a_listing_still_notes_a_missing_copy(self) -> None:
+    def test_sftp_without_a_listing_notes_a_missing_copy_the_night_after(self) -> None:
         folder = type("Folder", (_SftpFolder,), {
             "root": self.away, "list_folder": lambda self, path: paramiko.SFTP_PERMISSION_DENIED})
         server = self.enterContext(sftp_stall_server.StallingSftpServer(stall="request", interface=folder))
@@ -400,40 +401,45 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         (self.away / "b" / gone).unlink()
         [last] = self.nights(scheduler, 1)
         self.assertTrue(scheduler.library()["grooming"]["ok"])
+        self.assertEqual([(r.name, r.verified) for r in scheduler.catalog.list(location="away")], [(gone, False), (last, True)])
+        [last] = self.nights(scheduler, 1)
         self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last])
 
-    def test_a_share_that_is_empty_when_the_old_copy_goes_notes_no_removal(self) -> None:
-        """The newer copy was read. Then the share is empty, until the next night."""
-        delete = transport.LocalDirectoryTarget.delete
-        hidden = self.root / "hidden"
+    def test_a_share_that_is_empty_from_the_first_deletion_on_forgets_nothing(self) -> None:
+        """One old copy is really gone. The share empties after that is noticed, until the next night."""
+        self.opener = self.open_target = transport.open_target
+        delete, hidden = transport.LocalDirectoryTarget.delete, self.root / "hidden"
+        full = {"enabled": True, "local_keep": 1, "remote_keep": 5}
+        away = [{**TARGET, "target_id": "away", "root": str(self.away)}]
+        first = self.make({"full": full, "targets": away})
+        gone, old, _ = self.nights(first, 3)
+        first.close()
+        scheduler = self.make({"full": {**full, "remote_keep": 1}, "targets": away})
+        (self.away / gone).unlink()
 
         def emptied(target, name, **kwargs):
+            found = delete(target, name, **kwargs)
             if target._root == self.away and not hidden.exists():
                 self.away.rename(hidden)
                 (self.away / name).parent.mkdir(parents=True)
-            return delete(target, name, **kwargs)
+            return found
 
-        def bring_back() -> None:
-            failing.stop()
-            shutil.rmtree(self.away)
-            hidden.rename(self.away)
-
-        self.opener = transport.open_target
-        failing = mock.patch.object(transport.LocalDirectoryTarget, "delete", emptied)
-        self.check({"provider": "filesystem", "root": str(self.away)}, failing.start, bring_back,
-                   lambda: self.folder_files(hidden if hidden.exists() else self.away)(), "Nothing was changed")
-
-    def test_ftp_notes_a_missing_copy(self) -> None:
-        ftp = transport_fixtures.FakeFTP()
-        self.opener = self.open_target = lambda settings: contextlib.nullcontext(
-            transport.FtpTarget(ftp, "/b", encrypted=False))
-        scheduler = self.make({"full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
-                               "targets": [{**TARGET, "target_id": "away"}]})
-        [gone] = self.nights(scheduler, 1)
-        del ftp.files[f"/b/{gone}"]
+        with mock.patch.object(transport.LocalDirectoryTarget, "delete", emptied):
+            token, _, plan = scheduler.plan()
+            self.assertEqual({item.record.name for item in plan.items if item.record.location == "away"}, {gone, old})
+            self.assertEqual(scheduler.apply(token).already_missing, ())
+        self.assertEqual({r.name for r in scheduler.catalog.list(location="away")} & {gone, old}, {gone, old})
+        self.assertTrue((hidden / old).is_file())
+        shutil.rmtree(self.away)
+        hidden.rename(self.away)
         [last] = self.nights(scheduler, 1)
-        self.assertTrue(scheduler.library()["grooming"]["ok"], scheduler.library()["grooming"])
+        [last] = self.nights(scheduler, 1)
+        # Back again, the old copy passed its check and was really deleted. The other one was gone two nights in a row.
         self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last])
+        self.assertEqual(self.folder_files(self.away)(), [last])
+        reasons = {t.record.name: t.reason for t in scheduler.catalog.tombstones(location="away")}
+        self.assertIn("already missing", reasons[gone])
+        self.assertNotIn("already missing", reasons[old])
 
     def test_remount_while_the_next_destination_is_read(self):
         self.open_target = transport.open_target

@@ -898,7 +898,7 @@ class FtpTargetTests(_TempCase):
             stored = target.put(self.source(data), "full/b1.tar.zst")
             listed = target.list()
             target.delete("full/b1.tar.zst")
-            self.assertIs(target.delete("full/b1.tar.zst"), False)
+            target.delete("full/b1.tar.zst")
         ftp = FakeFTP.instances[0]
         self.assertEqual(stored, StoredObject("full/b1.tar.zst", len(data), _sha(data), True, "size"))
         self.assertIn("rename /pub/jbod-ui/full/b1.tar.zst.partial -> /pub/jbod-ui/full/b1.tar.zst", ftp.log)
