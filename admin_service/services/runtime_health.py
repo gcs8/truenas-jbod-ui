@@ -73,7 +73,8 @@ def _reported_problem(response: http.client.HTTPResponse, max_body: int) -> str 
     return None
 
 
-def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any]:
+def _probe(url: str, timeout: float, max_body: int = _MAX_BODY, explain: bool = False) -> dict[str, Any]:
+    """One health request. With ``explain`` it also waits for the reason in a 503, so only where one is shown."""
     started = time.monotonic()
     deadline = started + timeout
     try:
@@ -100,7 +101,7 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any
                 if status == 200 and (response.length or 0) > max_body:
                     return {"status_text": "Health response was too large."}
                 body = response.read(max_body + 1) if status == 200 else b""
-                problem = _reported_problem(response, max_body) if status == 503 else None
+                problem = _reported_problem(response, max_body) if explain and status == 503 else None
                 if status != 503:
                     _remaining(deadline)
                 if status == 200 and response.length:
@@ -163,7 +164,7 @@ def history_problem(livez_url: str, timeout: float) -> str | None:
     health_url = _history_health_url(livez_url)
     if health_url is None:
         return None
-    health = _probe(health_url, timeout, _MAX_HISTORY_BODY)
+    health = _probe(health_url, timeout, _MAX_HISTORY_BODY, explain=True)
     return health.get("problem") or (health.get("status_text") if health.get("http_status") == 503 else None)
 
 
@@ -204,7 +205,7 @@ def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
             return
         # Never show "Health check passed." before /healthz answers (#1914).
         result.update({**live, "status_text": _HISTORY_HEALTH_TIMEOUT})
-        health = _probe(health_url, _remaining(deadline), _MAX_HISTORY_BODY)
+        health = _probe(health_url, _remaining(deadline), _MAX_HISTORY_BODY, explain=True)
         problem = health.get("problem") or None
         if health.get("status") == "up":
             result["status_text"] = live.get("status_text", "Health check passed.")

@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import socket
 import threading
 import time
 import unittest
@@ -232,12 +233,12 @@ class RuntimeHealthTests(unittest.TestCase):
             "/healthz": {"status": "degraded", "detail": reason, "padding": "x" * 20_000},
         }
 
-        def probe(url, timeout, max_body=runtime_health._MAX_BODY):
+        def probe(url, timeout, max_body=runtime_health._MAX_BODY, explain=False):
             answers.append(url)
             with patch("socket.create_connection") as dial:
                 body = json.dumps(bodies[url[url.rindex("/"):]]).encode()
                 dial.return_value.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\n\r\n" + body)
-                return real_probe(url, timeout, max_body)
+                return real_probe(url, timeout, max_body, explain)
 
         real_probe = runtime_health._probe
         running = [{"Names": [f"/{name}"], "State": "running", "Status": "Up 2 hours (healthy)"}
@@ -275,17 +276,17 @@ class RuntimeHealthTests(unittest.TestCase):
         def run_socketless(health_raw: bytes | Exception):
             reads: list[int] = []
 
-            def probe(url, timeout, max_body=runtime_health._MAX_BODY):
+            def probe(url, timeout, max_body=runtime_health._MAX_BODY, explain=False):
                 if url.endswith("/healthz") and isinstance(health_raw, Exception):
                     with patch("socket.create_connection", side_effect=health_raw):
-                        return real_probe(url, timeout, max_body)
+                        return real_probe(url, timeout, max_body, explain)
                 raw = livez_raw if url.endswith("/livez") else health_raw
                 stream = io.BytesIO(raw)
                 stream.close = MagicMock()
                 sock = MagicMock()
                 sock.makefile.return_value = stream
                 with patch("socket.create_connection", return_value=sock):
-                    res = real_probe(url, timeout, max_body)
+                    res = real_probe(url, timeout, max_body, explain)
                 if url.endswith("/healthz"):
                     reads.append(stream.tell())
                 return res
@@ -379,7 +380,7 @@ class RuntimeHealthTests(unittest.TestCase):
 
         self.addCleanup(finish)
 
-        def probe(url, timeout, max_body=0):
+        def probe(url, timeout, max_body=0, explain=False):
             if url.endswith("/healthz"):
                 workers.append(threading.current_thread())
                 release.wait(3)
@@ -391,6 +392,23 @@ class RuntimeHealthTests(unittest.TestCase):
             finish()
         self.assertEqual(len(workers), 1)
         self.assertEqual((card["status"], card["status_text"]), ("up", "History responded, but its health check timed out."))
+
+    def test_a_503_counts_at_once_when_its_body_never_arrives(self) -> None:
+        service = self._runtime(container_version_probe_timeout_seconds=1.0)
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def answer() -> None:
+            peer = server.accept()[0]
+            self.addCleanup(peer.close)  # Open until the test ends.
+            peer.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 120\r\n\r\n")
+
+        threading.Thread(target=answer, daemon=True).start()
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/livez"
+        service.managed_containers = {"ui": {**service.managed_containers["ui"], "livez_url": url}}
+        with patch.dict(os.environ, {}, clear=True):
+            card = next(card for card in service.status_payload()["containers"] if card["key"] == "ui")
+        self.assertEqual((card["status"], card["status_text"]), ("down", "Health check failed (HTTP 503)."))
 
     def test_all_slots_busy_skips_new_connections(self) -> None:
         service = self._runtime(container_version_probe_timeout_seconds=0.1)
