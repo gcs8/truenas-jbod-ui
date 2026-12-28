@@ -670,6 +670,10 @@ class LifecycleApplyTests(CatalogCase):
         with self.assertRaisesRegex(CatalogError, "being deleted at another destination"):
             self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW)
         self.catalog.set_preserve(local.artifact_id, reason="keep", actor="test", now=NOW)
+        # Killed in the middle: that claim stays for good, but it must not refuse Keep for good.
+        later = NOW + timedelta(minutes=16)
+        self.assertTrue(self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=later).preserved)
+        self.catalog.clear_preserve(other.artifact_id, actor="test", now=later)
         self.catalog.release_deletion(one.artifact_id)
         self.assertTrue(self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW).preserved)
         with self.assertRaisesRegex(CatalogError, "marked keep at another destination"):

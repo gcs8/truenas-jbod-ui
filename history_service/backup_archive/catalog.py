@@ -32,13 +32,14 @@ import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
 CATALOG_SCHEMA_VERSION = 1
 BACKUP_CLASSES: tuple[str, ...] = ("config", "full")
 LOCAL_LOCATION = "local"
+LIVE_CLAIM = timedelta(minutes=15)  # No single deletion takes longer.
 APP_KEEP_ACTOR = "scheduler-recovery"  # Marks a copy keep by itself when its upload could not be confirmed.
 
 BackupClass = Literal["config", "full"]
@@ -504,9 +505,12 @@ class ArtifactCatalog:
         stamp = _timestamp_text(now or datetime.now(timezone.utc))
         with self._write() as connection:
             self._require_unclaimed(connection, artifact_id, "preserved")
-            if connection.execute(  # The other side of the check in claim_deletion: the same backup is going elsewhere.
+            # The other side of the check in claim_deletion: the same backup is being deleted elsewhere.
+            # An old claim is left over from a crash. It deletes nothing, so it must not refuse Keep for good.
+            if connection.execute(
                 "SELECT 1 FROM artifacts a JOIN artifacts d ON d.name = a.name AND d.sha256 = a.sha256 WHERE a.artifact_id = ? "
-                "AND d.deletion_claimed_at IS NOT NULL AND ? NOT IN (a.location, d.location)", (artifact_id, LOCAL_LOCATION)
+                "AND d.deletion_claimed_at > ? AND ? NOT IN (a.location, d.location)",
+                (artifact_id, _timestamp_text(utc(now or datetime.now(timezone.utc)) - LIVE_CLAIM), LOCAL_LOCATION),
             ).fetchone():
                 raise CatalogError("The same backup is being deleted at another destination right now. Try again in a minute.")
             if (
