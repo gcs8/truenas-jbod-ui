@@ -298,7 +298,7 @@ class _Run:
     failures: dict[tuple[str, str], str] = field(default_factory=dict)
     # Location -> why it is left alone for the rest of the run.
     blocked: dict[str, str] = field(default_factory=dict)
-    present: set[str] = field(default_factory=set)  # Locations where a newer copy opened again.
+    reopened: set[str] = field(default_factory=set)  # Locations where a newer copy opened again.
     deleted: list[PlanItem] = field(default_factory=list)
     missing: list[PlanItem] = field(default_factory=list)
     refused: list[tuple[PlanItem, str]] = field(default_factory=list)
@@ -591,8 +591,8 @@ class LifecycleManager:
         """Read a checked newer copy again, once per location and run."""
         with suppress(FileNotFoundError, KeeperCheckUnavailable):
             read = self.payload_digest or local_payload_digest
-            if keeper.location in run.present or read(keeper, target) == (keeper.size, keeper.sha256):
-                run.present.add(keeper.location)
+            if keeper.location in run.reopened or read(keeper, target) == (keeper.size, keeper.sha256):
+                run.reopened.add(keeper.location)
                 return
         raise ArchiveTransportError("A missing copy could not be confirmed. Nothing was changed.")
 
