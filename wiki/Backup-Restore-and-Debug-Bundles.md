@@ -680,10 +680,10 @@ the scheduler refuses the second. Before changing its folder or disabling it,
 save any copies marked **Keep** only there somewhere else. The first
 location's cleanup may otherwise remove them.
 
-Each connection checks the folder before copying, listing or removing a
-backup. If the folder changes during the run, that connection stops using it.
-The local copy stays in place and the other destinations still get their
-copies. A new connection can use the share again once it is back.
+The scheduler checks the folder before copying, listing or removing a backup.
+If the folder changes during that step, the step stops. The local copy stays
+in place and the other destinations still get their copies. The next step or
+run can use the share again once it is back.
 
 ### Retention and preserve
 

@@ -40,7 +40,7 @@ Inventory-bound storage views, including boot devices and internal NVMe carriers
 If the sidecar is unavailable, the `History` button is hidden. The main UI and snapshot export continue to work, but exports omit historical samples and events. The same happens when the sidecar is busy or answers with an error while the export is made: `About this copy` in the file says that history was unavailable. Wait a minute, then export again to include it.
 
 If a SMART read fails, the bay can still show a previous result and its
-original time. History does not record that old temperature as a new sample.
+original time. History does not record that old reading as a new sample.
 The reading stays due until the collector can read it again.
 
 ## History request limits

@@ -555,8 +555,10 @@ seconds, limited to 0.1 through 5 seconds for these checks.
 Open **Timing and Admin addresses** to change the cache and refresh times.
 **Admin service address** is the address the main UI checks. **Admin browser
 address** is where **System Setup** opens. Use HTTP or HTTPS with a host and
-no username or password, or leave the field blank. If a saved address cannot
-be used, the app starts without it. Admin names the setting to correct.
+no username or password, or clear the field to stop using a saved address.
+If a saved address cannot be used, the app starts without it, shows a blank
+field and names the setting. Enter a valid address or tick **Remove the
+saved** address, then choose **Save settings**.
 
 `ADMIN_SERVICE_URL` and `ADMIN_PUBLIC_URL` take precedence over saved values.
 The v0.24.11 Compose file sets `ADMIN_SERVICE_URL` for both services. If you

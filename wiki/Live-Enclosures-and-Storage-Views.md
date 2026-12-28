@@ -11,7 +11,8 @@ arrives. A pass cannot hide a controller or enclosure fault. A failed SMART
 health check turns the bay red.
 
 A timeout is different. Select the bay to see when the last result was read
-and why the new read failed. An old pass alone cannot keep a bay green.
+and why the new read failed. A SMART pass older than an hour cannot keep a bay
+green on its own.
 The same rules apply to saved views, Storage Fabric and offline copies. An
 offline copy shows the readings available when you saved it.
 

@@ -23,7 +23,9 @@ For [v0.24.11](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NO
 - **Scheduled Full backups:** existing schedules still leave out SSH keys,
   TLS trust and known hosts until you switch them on under **Backups**,
   **Edit settings** and restart the scheduler. New schedules in Admin
-  include them by default. Offsite copies can hold private keys too.
+  include them by default if there is no backup section yet. Offsite copies
+  can hold private keys too. Manual encrypted backups now select all three
+  from the start and stop if one can't be read; clear that group to go on.
 - **Backup folders:** if two destinations spell the same folder differently,
   the scheduler refuses the second until you change its folder or disable it.
   First save a separate copy of anything marked **Keep** only there.
