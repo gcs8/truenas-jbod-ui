@@ -32,7 +32,7 @@ from history_service.collector import HistoryCollector
 from history_service.config import HistorySettings
 from history_service.scope_enumeration import scope_skip_reason
 from history_service.store import HistoryStore
-from tests.bmc_fixtures import DRIVES, FakeBMC
+from tests.bmc_fixtures import DRIVES, FakeBMC, drive
 from tests.inventory_fixtures import build_inventory_service
 
 STORCLI = "/opt/lsi/storcli64/storcli64 /c0/eall/sall show all J"
@@ -137,6 +137,20 @@ class NumberedBmcBayTests(BmcHost):
         self.assertIn("carrier", snapshot.slots[1].search_text)
         self.assert_warns(snapshot, "SANITIZED-12", "BMC bay 12")
         self.assertNotIn("SANITIZED-12", SnapshotRedactor(snapshot, {}, {}).redact_snapshot(snapshot).model_dump_json())
+
+    async def test_a_saved_serial_beside_a_disk_that_reports_none_says_so(self) -> None:
+        bmc = FakeBMC([[0]])
+        service = self.build("ipmi", bmc, profile=GENERIC)
+        service.system.first_bmc_bay_number = 0
+        service.mapping_store.save_mapping(ManualMapping(system_id=service.system.id, enclosure_id=GENERIC, slot=0,
+                                                         serial="SANITIZED-0"))
+        text = "No serial read here."
+        self.assertFalse([line for line in (await self.read(service))[1].warnings if text in line])
+        bmc.fail = {DRIVES: "<IPMI><HDDInfo>" + drive(0, serial="0") + "</HDDInfo></IPMI>"}
+        bays, snapshot = await self.read(service)
+        self.assertEqual(bays[0], "D")
+        self.assertIsNone(snapshot.slots[0].serial)
+        self.assert_warns(snapshot, "saved assignment SANITIZED-0", text)
 
     async def test_unknown_duplicate_and_outside_bays_do_not_get_lights(self) -> None:
         bmc = FakeBMC([[1, 3], [3, 7]])

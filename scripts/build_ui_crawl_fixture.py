@@ -410,6 +410,7 @@ ADMIN_BOOTSTRAP_QUANTASTOR_HA = {
 def render_admin(bootstrap: dict = ADMIN_BOOTSTRAP) -> str:
     env = _script_json_env(ROOT / "admin_service" / "templates")
     return env.get_template("index.html").render(
+        app_version=__version__,
         admin_bootstrap_json=json.dumps(bootstrap),
         url_for=lambda name, path: "/static/" + path,
     )

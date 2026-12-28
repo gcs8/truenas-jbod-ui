@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
@@ -272,6 +274,65 @@ class BmcNumberingTests(_ConfigMixin, unittest.TestCase):
                 with self.assertRaises(HTTPException) as offline:
                     asyncio.run(route.endpoint(request))
             self.assertIn("unreachable", offline.exception.detail)
+
+    def test_bmc_check_names_an_untrusted_certificate_and_a_failed_answer(self) -> None:
+        from fastapi import HTTPException
+
+        from app.config import Settings
+        from tests.bmc_fixtures import FakeBMC
+        from tests.setup_builder_tls import certificate
+
+        def check(bmc, host, *, verify=False):
+            request = SystemSetupRequest(platform="ipmi", label="Synthetic", truenas_host="", bmc_enabled=True,
+                                         bmc_host=host, bmc_username="synthetic", bmc_password="synthetic-secret",
+                                         bmc_verify_ssl=verify, default_profile_id="generic-front-12-3x4")
+            with self.assertLogs("app.services.supermicro_bmc", "WARNING") as logs:
+                try:
+                    status, text = 200, json.loads(asyncio.run(route.endpoint(request)).body)["advice"]
+                except HTTPException as refused:
+                    status, text = refused.status_code, refused.detail
+            for private in ("synthetic-secret", "127.0.0.1", str(bmc.server.server_port)):
+                self.assertNotIn(private, text + "\n".join(logs.output))
+            return status, text
+
+        route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/bmc-bays")
+        login, count = "/cgi/login.cgi", "Get_BrcmStorCtrlAttr.XML"
+        with patch("admin_service.routes.reload_app_settings", return_value=Settings(config_file=str(self.config_path))):
+            for name, fail, expected in (
+                ("server error", {login: 503}, "error"), ("not found", {login: 404}, "error"),
+                ("no token", {"/cgi/url_redirect.cgi": "<html/>"}, "error"), ("cut reply", {count: "<IPMI>"}, "error"),
+                # An ordinary answer: this BMC lists no RAID controllers.
+                ("no controllers", {count: '<IPMI><BrcmStorCtrlAttr ctrl_found_num="0"/></IPMI>'}, "complete list"),
+                # One list was read, the other was not.
+                ("second controller", {"Get_BrcmStorCtrlPhyDrvInfo.XML (1,0)": 500}, "complete list"),
+                ("empty, then a failure", {"Get_BrcmStorCtrlPhyDrvInfo.XML (1,0)": 500}, "complete list"),
+                ("first controller", {"Get_BrcmStorCtrlPhyDrvInfo.XML (0,0)": 500}, "error"),
+                # No RAID controller list, so Redfish has the only one. It was read, and names no disk.
+                ("Redfish only, empty", {login: 404}, "complete list"),
+                ("Redfish only, second part fails", {login: 404, "/redfish/v1/Systems/1/SimpleStorage/2": 500}, "complete list"),
+            ):
+                with self.subTest(name):
+                    bmc = FakeBMC([[] if name.startswith("empty") else [0, 1], [2]],
+                                  redfish_devices=[] if name.startswith("Redfish") else None)
+                    self.addCleanup(bmc.close)
+                    bmc.fail = fail
+                    status, text = check(bmc, bmc.config().host)
+                    self.assertIn(expected, text)
+                    self.assertEqual(status, 503 if expected == "error" else 200)
+
+            bmc = FakeBMC([[0, 2]])
+            self.addCleanup(bmc.close)
+            context, _pem = certificate(Path(self.config_path).parent, 1)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            bmc.server.socket = context.wrap_socket(bmc.server.socket, server_side=True)
+            host = bmc.config().host.replace("http:", "https:")
+            status, text = check(bmc, host, verify=True)
+            self.assertEqual(status, 400)
+            self.assertIn("certificate", text)
+            box = re.search(r'id="setup-bmc-verify-ssl"[^>]*>\s*<span>([^<]+)</span>',
+                            Path("admin_service/templates/index.html").read_text(encoding="utf-8"))
+            self.assertIn(box.group(1), text)
+            self.assertIn("Only 0", check(bmc, host)[1])
 
     def test_only_new_systems_can_confirm_and_ordinary_edits_keep_the_choice(self) -> None:
         request = dict(platform="ipmi", label="Synthetic", truenas_host="", bmc_enabled=True,

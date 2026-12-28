@@ -9882,7 +9882,8 @@ class InventoryService(
                 slot_view.notes = mapping.notes  # The bay keeps its note, never the saved disk's identity.
                 slot_view.search_text += f" {mapping.notes.lower()}" if mapping.notes else ""
             _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
-            bay_assignments.warn(warnings, slot_view, mapping, disk)
+            no_serial = first is not None and mapping and mapping.serial and disk and not disk.serial
+            bay_assignments.warn(warnings, slot_view, mapping, disk, "No serial read here." if no_serial else "")
             slot_views.append(slot_view)
 
         drive_list.warn(slot_views, warnings, first=first)
