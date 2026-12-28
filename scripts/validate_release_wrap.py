@@ -825,6 +825,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 external_wiki_commit=args.external_wiki_commit,
                 repository_authority=repository_authority,
                 repository_authority_label=repository_authority_label,
+                require_external_head=args.phase != "final",
             )
         except (OSError, UnicodeError, WikiVerificationError) as exc:
             print(f"- {DOCS_PUBLICATION_GATE}: wiki verification failed: {exc}")
