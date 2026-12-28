@@ -148,6 +148,18 @@ with the **Also delete its history** checkbox when you really want a clean break
 instead of keeping the old sidecar rows around for later adoption or orphan
 cleanup.
 
+### BMC-only systems
+
+Choose **New system**, not a copy. Select the chassis layout. If Admin asks
+for **First BMC bay number**, use **Check BMC bay numbers**. It can suggest
+0 or 1 if only one fits. It does not fill in the field or save anything.
+If both fit, check the controller's numbering rather than guessing. Confirm
+the first number, save and check a known bay with its Locate light.
+
+You cannot switch an existing entry to fixed numbering in place. Use a new
+ID so the drawing does not put a different disk beside an old note. See
+[[Troubleshooting|Troubleshooting#bmc-bays-are-unknown]].
+
 ### Profile catalog and preview
 
 The right side of the page shows:
@@ -540,8 +552,16 @@ seconds, limited to 0.1 through 5 seconds for these checks.
 
 ### Runtime behavior
 
-The Admin service also exposes the supported runtime behavior knobs for cache
-and refresh timing.
+Open **Timing and Admin addresses** to change the cache and refresh times.
+**Admin service address** is the address the main UI checks. **Admin browser
+address** is where **System Setup** opens. Use HTTP or HTTPS with a host and
+no username or password, or leave the field blank. If a saved address cannot
+be used, the app starts without it. Admin names the setting to correct.
+
+`ADMIN_SERVICE_URL` and `ADMIN_PUBLIC_URL` take precedence over saved values.
+The v0.24.11 Compose file sets `ADMIN_SERVICE_URL` for both services. If you
+kept an older file, check the main UI's environment before relying on the
+service address shown in Admin.
 
 Fields owned by `.env` stay read-only and show their source. Fields owned by
 admin runtime overrides are editable and save to

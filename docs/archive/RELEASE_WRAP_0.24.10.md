@@ -5,7 +5,7 @@ Prepared: December 27, 2026
 Release mode: full
 Previous release tag: `v0.24.9`
 
-Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
+Checklist: [`docs/RELEASE_CHECKLIST.md`](../RELEASE_CHECKLIST.md)
 
 Published on December 27, 2026, at 9:34 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.10), tag `v0.24.10` on `6b10d9701ae60e99438532b67d96a72890118e6b`.
 
@@ -75,7 +75,7 @@ All 6 non-closeout PRs on `main` since `v0.24.9` (plus #2138, `no-changelog`, wh
 | Linux QA restore gate | yes | Two separate restores without outside network, each from a fresh encrypted FULL exported by the candidate: default `tar.zst` and explicit `7z`, both from version 0.24.10 with all ten groups, eight systems, 141,461 events and 5,169,755 readings, equal to the source. Both passed inspection, import, count reconciliation, restart, edit cleanup, health and browser checks. A live-read-only restore of an older `7z` from 0.22.2 passed the same and a full History pass. See [Restores and deviations](#restores-and-deviations). | Pass | |
 | Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v0249). | Pass | |
 | Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
-| Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.9 to the wiki, the changelog and the release notes. Demo rebuilt from the freeze commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.10 --public-demo-only` passed. | Pass | |
+| Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.9 to the wiki, the changelog and the release notes. Demo rebuilt from the freeze commit, [pixel review](../PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.10 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: 6b10d9701ae60e99438532b67d96a72890118e6b; External wiki commit: 6eaf3fb6731779f86a21dde2dcb50d776198b803; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52123788832) succeeded on the tagged commit and checked that the [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
 | GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52123648925) succeeded on the tagged commit. `v0.24.10`, `0.24.10` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:e3becfc7f1b87b8803a0264260a2ac70af06f01a260ada08dd96343a015845be`. Its `linux/amd64` image has OCI revision `6b10d9701ae60e99438532b67d96a72890118e6b` and version `0.24.10`. | Pass | |
 | Deployment refresh/sniff tests | yes | The QA installation ran the published image first, for eight minutes without a restart or warning. Then production was updated with one restart of about 34 seconds. All containers run the published digest and none has restarted. Bays, outside access and Admin match the state before. The previous digest and a checked, protected FULL are kept as the way back. See [Production update](#production-update). | Pass | |
@@ -120,7 +120,7 @@ On December 27, 2026, at 10:06 AM ET, from v0.24.9 to v0.24.10, with one restart
 - **Bays:** the same number on all eight systems, no bay in fault state.
 - **History passes over all systems:** 98 s and 145 s, without an error. With v0.24.9: 123 s and 143 s.
 - **Log of the first 70 minutes:** no error, no restart, no refused SSH channel. There is no matching count for v0.24.9 in production, so this alone doesn't prove #2139; #2134 stays open for the comparison on the appliance.
-- **As before the update:** no StorCLI on the ESXi host, QuantaStor refuses one group query, some SSH commands fail on UNVR and UNVR Pro, and SMART health of the NVMe disks of the CORE system can't be read.
+- **As before the update:** no StorCLI on the ESXi host, QuantaStor refuses one group query, and some SSH commands fail on UNVR and UNVR Pro. TrueNAS CORE can report SMART health for its NVMe disks, but the result sometimes disappeared after a slow reply (#2165). The change in #2167 keeps the last reading with its original time.
 
 Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
 

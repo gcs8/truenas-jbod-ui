@@ -82,8 +82,10 @@ kernel error panel for the disk's own link sits under the cards. A PHY error
 counter that was not read is named as `not read` beside the ones that were.
 
 The inspector shows the selected disk's model, serial, size, pool and vdev, the
-path members, and a SMART summary fetched over SSH when SMART is available for
-that platform.
+path members, and a SMART summary where the platform supplies one. TrueNAS
+CORE reads NVMe health through its API. Check the time on the last reading
+if the next read fails. **More details** stays open as the result updates.
+See [[Bay colours|Live-Enclosures-and-Storage-Views#bay-colours]].
 
 ## The focus strip
 

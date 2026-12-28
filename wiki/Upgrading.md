@@ -5,7 +5,44 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-For [v0.24.10](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.10.md):
+For [v0.24.11](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.11.md):
+
+- **Before updating**, make and verify an encrypted FULL backup in Admin.
+  Select History, SSH keys, TLS trust and known hosts. Keep the passphrase
+  off the server. Save `.env`, your Compose files and your image digest too.
+- **Bay colours:** a green bay may turn blue and say **Unknown** or **Health
+  not reported**. This is not a new fault. Green now requires a good health
+  report. A failed SMART health check turns the bay red. A timeout leaves
+  the last reading with its original time.
+- **BMC-only systems:** if you see **Bays can shift**, match the serial
+  number on the disk to the one on the page before pulling it. If you cannot
+  confirm the match, stop. For fixed bays choose **New system** in Admin.
+  Use an ID you have never used, select the layout and confirm the first BMC
+  bay number. Check a known bay with its Locate light. Notes, assignments,
+  saved views and bay History stay with the old ID.
+- **Scheduled Full backups:** existing schedules still leave out SSH keys,
+  TLS trust and known hosts until you switch them on under **Backups**,
+  **Edit settings** and restart the scheduler. New schedules in Admin
+  include them by default. Offsite copies can hold private keys too.
+- **Backup folders:** if two destinations spell the same folder differently,
+  the scheduler refuses the second until you change its folder or disable it.
+  First save a separate copy of anything marked **Keep** only there.
+- **Admin addresses:** the app ignores an unusable address and names the
+  setting to correct. Check **Timing and Admin addresses**. If you adopt
+  the new Compose file, it sets `ADMIN_SERVICE_URL` for Admin as well as
+  the main UI. Changing only the image does not change your Compose file.
+- **Going back to v0.24.10:** use the old image and restore the encrypted
+  FULL backup you made before updating. You lose later changes. v0.24.10
+  refuses backups from v0.24.11. If you keep the newer files instead, make
+  both changes before starting v0.24.10:
+  1. Remove `backups.full.include_keys` from `config.yaml`. Even `false`
+     prevents the old scheduler from starting.
+  2. Do not keep a BMC-only entry with a confirmed first bay number. Return
+     to the old entry. v0.24.10 warns and ignores `first_bmc_bay_number`.
+     Where the layout gives no number, it uses the sorted list of reported
+     bays. A gap can shift disks on the drawing.
+
+For [v0.24.10](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.10.md):
 
 - **If you shared files from v0.24.9 or earlier:** redacted snapshot exports
   (**Redact sensitive IDs**) made by v0.24.9 and earlier can still contain real
@@ -309,7 +346,9 @@ Either:
 
 - if you run the backup scheduler, open **Backups** in the admin UI, press
   **Back up now** on the full backup, then **Keep** on the new copy so cleanup
-  never deletes it; or
+  never deletes it. Check which groups it contains. A scheduled Full backup
+  from v0.24.10 omits SSH keys, TLS trust and known hosts. Use a manual
+  encrypted FULL export with those groups selected to include them; or
 - stop the stack with `COMPOSE_PROFILES='*' docker compose down` using your usual Compose files.
   Stop any other writers before copying `config`, `data` and `history`.
 

@@ -31,6 +31,66 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.11 - 2026-12-27
+
+### Highlights
+
+- Green now means a source reported good disk health, not just that it found a disk.
+- A slow SMART reply no longer wipes out the last reading or its date.
+- New BMC-only systems can keep disks in the right bays even when there are gaps.
+- New encrypted Full backup schedules in Admin include local keys and trust files by default.
+- If a backup folder changes during a copy, the local backup stays put.
+
+### Upgrade notes
+
+- **Before updating**, make and verify an encrypted FULL backup in Admin. Include History, SSH keys, TLS trust and known hosts. Keep it and your current image tag or digest so you can go back.
+- **Bay colours.** Some green bays may turn blue and say **Unknown** or **Health not reported**. That is not a new fault. Green needs a good health report. A failed SMART health check turns the bay red. If the disk did not answer, check the time on the last reading.
+- **BMC-only systems.** If you see **Bays can shift**, match the serial number on the disk to the one on the page before pulling it. Do not rely on the drawing. For fixed bays, choose **New system** in Admin, use an ID you have never used, select the layout and confirm the first BMC bay number. Check a known bay with its Locate light. Notes, bay assignments, saved views and bay History stay with the old ID.
+- **Scheduled Full backups.** Existing schedules still leave out SSH keys, TLS trust and known hosts. To include them, open **Backups**, choose **Edit settings** and switch them on, then restart the scheduler. New schedules in Admin include them by default. Offsite copies can contain private keys too. Keep the passphrase off the server.
+- **Backup folders.** If two destinations spell the same folder differently, the scheduler refuses the second until you change its folder or disable it. First save a separate copy of anything marked **Keep** only there.
+- **Admin addresses.** The app ignores unusable addresses and names the settings to correct. Look under **Timing and Admin addresses**. Environment settings take precedence. If you adopt the new Compose file, it sets `ADMIN_SERVICE_URL` for Admin as well as the main UI.
+- **Going back to v0.24.10.** Use the old image and restore the encrypted FULL backup made before updating. You lose later changes. v0.24.10 refuses backups made by v0.24.11. If you keep the newer files instead, do both checks before starting v0.24.10:
+  1. Remove `backups.full.include_keys` from `config.yaml`. Even `false` prevents the old scheduler from starting.
+  2. Do not keep a BMC-only system with a confirmed first bay number. Return to the old entry. v0.24.10 warns and ignores `first_bmc_bay_number`. Where the layout gives no number, it uses the sorted list of reported bays. A gap can move a disk on the drawing.
+
+### Added
+
+- Added SSH keys, TLS trust and known hosts to encrypted Full backups by default
+  for new schedules in Admin. Offsite copies can contain private keys too. Keep
+  the passphrase off the server. Existing schedules leave them out until you
+  select them under Backups, Edit settings, or set `backups.full.include_keys`
+  to `true` (#2169).
+
+### Fixed
+
+- Long addresses in Admin's notices wrap instead of making the page wider than a
+  narrow window. Red buttons on the main page stay red when you point at them (#2159).
+- Stopped showing disks as healthy without a reading. Plain Linux bays start
+  unknown until a source reports their health. Bay faults now include
+  controller alerts and enclosure warnings. ESXi no longer shows
+  an online controller disk as having passed SMART (#2161).
+- Restored green bays for disks with a fresh SMART pass and no other fault.
+  The main page and Storage Fabric kept the last clear result and its time
+  when a new read failed. Bays with no health report still counted as occupied.
+  A refused rename no longer blocked other Storage Fabric names (#2162).
+- Kept the last SMART reading and its date when a later read failed.
+  TrueNAS CORE now waits for a turn before timing each read. It reads NVMe
+  health through the API without retrying over SSH (#2167).
+- A bay shows its last SMART reading at once and updates it when the new one
+  arrives. A Locate light no longer waits for SMART reads in a saved view. If a SMART read fails, the page shows the reason. "More details"
+  in Disk Path stays open (#2168).
+- Kept the local copy when a backup folder changed during a run. The next run
+  can use the folder again once the share is back. Extra spaces and trailing
+  slashes no longer make one folder count as two destinations (#2170).
+- Kept the app running when it could not use a saved Admin address. Admin now
+  shows which address needs attention and lets you correct it under Timing
+  and Admin addresses (#2171).
+- Kept disks in their reported bays on new BMC-only systems. After updating,
+  check serials before pulling disks on existing systems. For fixed numbering,
+  add the server under a new ID in Admin, confirm the first BMC bay number and
+  check a known bay with its Locate light. Notes and bay History stay with
+  the old ID (#2174).
+
 ## v0.24.10 - 2026-12-27
 
 ### Highlights
