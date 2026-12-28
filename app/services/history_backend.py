@@ -584,7 +584,7 @@ class HistoryBackendClient:
         try:
             with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
                 return response.read(), dict(response.headers.items())
-        except http.client.HTTPException as exc:
+        except (http.client.HTTPException, ConnectionError) as exc:
             # Closed before or during the reply, for example by a restart. Handled like a refused connection.
             raise HistoryBackendUnavailableError(
                 "History backend request failed: the reply was cut off or invalid.", reason=type(exc).__name__

@@ -701,7 +701,7 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
 
         # RemoteDisconnected is what a restart looks like: closed before any reply.
         for failure in (http.client.IncompleteRead(b'{"partial":'), http.client.BadStatusLine("SECRET-BANNER"),
-                        http.client.RemoteDisconnected("SECRET-BANNER")):
+                        http.client.RemoteDisconnected("SECRET-BANNER"), ConnectionResetError("SECRET-BANNER")):
             with self.subTest(failure=type(failure).__name__):
                 with patch("app.services.history_backend.urllib.request.urlopen", side_effect=failure):
                     with self.assertRaises(HistoryBackendUnavailableError) as caught:
