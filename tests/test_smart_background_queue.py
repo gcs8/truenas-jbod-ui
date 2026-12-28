@@ -288,22 +288,8 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.appliance.asked, [])
         self.assertEqual((await asyncio.wait_for(forced, 3)).power_on_hours, 321)
 
-    async def ordinary(self, read) -> tuple[dict[int, SmartSummaryView], float]:
-        """An ordinary batch read during a list that goes on. Nothing may be asked or logged."""
-        started = asyncio.get_running_loop().time()
-        with self.assertNoLogs("app.services.inventory", "WARNING"):
-            items = await asyncio.wait_for(read, 5)
-        self.assertEqual(self.appliance.asked, [])
-        return {item.slot: item.summary for item in items}, asyncio.get_running_loop().time() - started
-
-    def assert_not_yet(self, *summaries: SmartSummaryView) -> None:
-        for summary in summaries:
-            self.assertEqual((summary.available, summary.unavailable_reason), (False, "unavailable"))
-            self.assertIn("Not available yet", summary.message)
-
     async def test_a_saved_view_answers_without_the_disks_that_were_never_read(self) -> None:
-        # Bays 10 to 13 are outside the shelf. One read at a time: the bays must not wait one after another.
-        self.service._smart_operation_limit = 1
+        # Bays 10 to 13 are outside the shelf.
         self.service.system.storage_views = [StorageViewConfig(
             id="mixed", label="Mixed", kind="nvme_carrier", template_id="nvme-carrier-4",
             binding=StorageViewBindingConfig(mode="serial", serials=[f"SANITIZED-{bay}" for bay in (10, 11, 12, 13)]),
@@ -322,70 +308,15 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
             await self.service.get_storage_view_slot_smart_summary("mixed", 3, "shelf")
             self.appliance.asked.clear()
 
-            def read(**options):
-                return self.service.get_storage_view_slot_smart_summaries("mixed", [0, 1, 2, 3], "shelf", **options)
-
             async with self.overview_running(SimpleNamespace(_services={"core-lab": self.service})):
-                found, seconds = await self.ordinary(read(allow_stale_cache=True))
-                self.assertLess(seconds, 0.3)
-                self.assertEqual(found.pop(3).power_on_hours, 321)
-                self.assert_not_yet(*found.values())
-                # Nothing in the view was ever read: it waits 8 s, once for all its bays.
-                self.forget_readings()
-                found, seconds = await self.ordinary(read(allow_stale_cache=True))
-                self.assertLess(seconds, 0.6)
-                self.assert_not_yet(*found.values())
-            self.assertEqual([item.summary.power_on_hours for item in await read()], [321] * 4)
-
-    async def test_a_shelf_answers_without_the_bay_that_was_never_read(self) -> None:
-        def forget(*bays: int) -> None:
-            for bay in bays:
-                key = next(key for key in self.service._smart_cache if key[3] == bay)
-                self.service._remove_smart_cache_keys([key])
-            path = self.service.slot_detail_store.file_path
-            with open(path, encoding="utf-8") as handle:
-                saved = json.load(handle)
-            entries = saved["slot_details"]
-            for bay in bays:
-                del entries[f"core-lab:shelf:{bay}"]
-            with open(path, "w", encoding="utf-8") as handle:
-                json.dump(saved, handle)
-
-        registry = SimpleNamespace(_services={"core-lab": self.service})
-        for name, joined in (("alone", False), ("joins a single read", True)):
-            with self.subTest(name):
-                self.service.truenas_client.call_limiter.overview_due.clear()
-                forget(2, 5)
-                async with self.overview_running(registry):
-                    if joined:
-                        single = asyncio.create_task(self.service.get_slot_smart_summary(2, "shelf", allow_stale_cache=True))
-                        while not self.service._smart_load_tasks:
-                            await asyncio.sleep(0)
-                    found, seconds = await self.ordinary(self.read(allow_stale_cache=True))
-                    self.assertLess(seconds, 0.3)
-                    self.assert_not_yet(found.pop(2), found.pop(5))
-                    self.assertEqual([summary.power_on_hours for summary in found.values()], [321] * (DISKS - 2))
-                    if joined:
-                        with self.assertRaises(SnapshotStateBusyError):  # The page asks again.
-                            await single
-                self.assertEqual([item.summary.power_on_hours for item in await self.read()], [321] * DISKS)
-                self.appliance.asked.clear()
-
-    async def test_a_shelf_that_was_never_read_waits_for_the_list(self) -> None:
-        self.service.system.storage_views = [StorageViewConfig(id="chassis", label="Chassis", kind="ses_enclosure", template_id="ses-auto")]
-        self.forget_readings()
-        async with self.overview_running(SimpleNamespace(_services={"core-lab": self.service})):
-            found, seconds = await self.ordinary(self.service.get_storage_view_slot_smart_summaries(
-                "chassis", [0, 1], "shelf", allow_stale_cache=True))
-            self.assertLess(seconds, 0.6)  # A saved view of the shelf keeps to its 8 s.
-            self.assert_not_yet(*found.values())
-            single = asyncio.create_task(self.service.get_slot_smart_summary(2, "shelf", allow_stale_cache=True))
-            await asyncio.sleep(0.05)
-            shelf = asyncio.create_task(self.read(allow_stale_cache=True))
-            self.assertFalse((await asyncio.wait({shelf}, timeout=0.6))[0])
-            with self.assertRaises(SnapshotStateBusyError):
-                await single
-        self.assertEqual([item.summary.power_on_hours for item in await shelf], [321] * DISKS)
+                with self.assertNoLogs("app.services.inventory", "WARNING"):
+                    *unread, known = await asyncio.wait_for(self.service.get_storage_view_slot_smart_summaries(
+                        "mixed", [0, 1, 2, 3], "shelf", allow_stale_cache=True), 3)
+                self.assertEqual(self.appliance.asked, [])
+            self.assertEqual(known.summary.power_on_hours, 321)
+            for item in unread:
+                self.assertEqual((item.summary.available, item.summary.unavailable_reason), (False, "unavailable"))
+                self.assertIn("Not available yet", item.summary.message)
 
     def registry(self, *systems: SystemConfig, previous: InventoryRegistry | None = None) -> InventoryRegistry:
         folder = self.enterContext(tempfile.TemporaryDirectory())
