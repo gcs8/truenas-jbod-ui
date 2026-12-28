@@ -11970,7 +11970,9 @@
       );
       succeeded = true;
       if (!applyMappingChangeSnapshot(mutation, result)) return;
-      setStatus(`Cleared mapping for slot ${slot.slot_label}.`);
+      setStatus(result.cleared === false
+        ? `Bay ${slot.slot_label} had no saved assignment.`
+        : `Cleared mapping for slot ${slot.slot_label}.`);
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
