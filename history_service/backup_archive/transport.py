@@ -57,7 +57,7 @@ from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import paramiko
 
-from history_service.backup_archive.errors import describe_error
+from history_service.backup_archive.errors import describe_error, is_smb_reply_security_error
 from history_service.backup_archive.settings import (
     ArchiveConfigError,
     ArchiveTargetSettings,
@@ -1321,6 +1321,8 @@ class SmbTarget(_TargetBase):
         smbclient then connects again by itself, but without the sign-in, so its
         error can be anything and says nothing about the file.
         """
+        if is_smb_reply_security_error(exc):
+            return False
         if getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
             return True
         transport = getattr(getattr(self._session, "connection", None), "transport", None)
