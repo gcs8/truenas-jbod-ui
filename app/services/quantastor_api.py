@@ -4,6 +4,8 @@ import asyncio
 import base64
 import json
 import logging
+import re
+import time
 from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -23,6 +25,7 @@ from app.services.truenas_ws import (
     LocalServiceError,
     TrueNASAPIError,
     TrueNASRawData,
+    bounded_remote_reason,
     classify_remote_failure,
     error_body_read_category,
 )
@@ -63,6 +66,28 @@ def quantastor_request_destination(config: TrueNASConfig) -> tuple[str, str | No
     )
 
 
+def _log_and_check_retry(endpoint: str, payload: dict[str, Any]) -> bool:
+    # Preserve diagnostic phrases, never arbitrary remote words (even a single
+    # word could be a hostname, serial, user or credential).
+    error = payload.get("RestError", payload.get("error"))
+    fields = error if isinstance(error, dict) else payload
+    reason = bounded_remote_reason(error if isinstance(error, str) else
+                                   fields.get("message") or fields.get("detail") or payload.get("message"))
+    phrase = re.match(
+        r"(?ai)(?:(?:server|resource|database|system|service|device|grid|request|connection) (?:is )?)?"
+        r"(?:busy|overloaded|unavailable|temporarily unavailable|locked|timed out|timeout|refused|failed|"
+        r"internal server error|too many requests|authentication failed|access denied|no method with name)(?=$|[ :,;]|\.$)",
+        reason or "",
+    )
+    logger.warning("Quantastor endpoint %s reported: %s", endpoint, phrase[0] if phrase else "API error (redacted)")
+    return not re.search(
+        r"auth|log[ _-]?(?:in|on)|sign[ _-]?in|password|credential|token|session|permission|denied|forbidden|privilege|"
+        r"tls|ssl|certificat|trust|fingerprint|pin mismatch|\b(?:401|403|32601)\b|"
+        r"(?:no(?: such)?|unknown|unsupported|invalid|missing)[ _-]*method|method.{0,80}(?:not|unknown|unsupported|invalid)",
+        f"{reason} {payload}", re.I,
+    )
+
+
 class QuantastorRESTClient:
     """
     Minimal REST client for Quantastor appliance inventory.
@@ -75,12 +100,15 @@ class QuantastorRESTClient:
         self.config = config
 
     async def fetch_all(self) -> TrueNASRawData:
-        systems, disks, pools, *optional = await asyncio.gather(
-            asyncio.to_thread(self._fetch_required_list, "storageSystemEnum"),
-            asyncio.to_thread(self._fetch_required_list, "physicalDiskEnum"),
-            asyncio.to_thread(self._fetch_required_list, "storagePoolEnum"),
-            *(asyncio.to_thread(self._fetch_optional_list, endpoint) for endpoint in OPTIONAL_ENDPOINTS),
-        )
+        required = [asyncio.create_task(self._fetch_required_list(endpoint))
+                    for endpoint in ("storageSystemEnum", "physicalDiskEnum", "storagePoolEnum")]
+        try:
+            systems, disks, pools, *optional = await asyncio.gather(
+                *required, *(asyncio.to_thread(self._fetch_optional_list, endpoint) for endpoint in OPTIONAL_ENDPOINTS),
+            )
+        finally:
+            for task in required:  # Don't leave a retry pending after a sibling failed.
+                task.cancel()
         pool_devices, ha_groups, hw_disks, hw_enclosures = (rows or [] for rows in optional)
         return TrueNASRawData(
             enclosures=systems,
@@ -100,8 +128,20 @@ class QuantastorRESTClient:
         # Every grid node's ports, with owner UUID and gateway, through any one endpoint.
         return await asyncio.to_thread(self._fetch_optional_list, "targetPortEnum") or []
 
-    def _fetch_required_list(self, endpoint: str) -> list[dict[str, Any]]:
-        payload = self._request_json(endpoint, {"flags": 0})
+    async def _fetch_required_list(self, endpoint: str) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + self.config.timeout_seconds
+        payload = await asyncio.to_thread(self._request_json, endpoint, {"flags": 0})
+        if (self._is_error_payload(payload) and _log_and_check_retry(endpoint, payload)
+                and deadline - time.monotonic() > 1):
+            try:
+                async with asyncio.timeout(deadline - time.monotonic()):
+                    await asyncio.sleep(1)
+                    payload = await asyncio.to_thread(self._request_json, endpoint, {"flags": 0}, deadline=deadline)
+            except TimeoutError:
+                pass  # Keep the original refusal when the retry ran out of time.
+            else:
+                if self._is_error_payload(payload):
+                    _log_and_check_retry(endpoint, payload)
         if self._is_error_payload(payload):
             raise TrueNASAPIError(
                 f"Quantastor endpoint {endpoint} reported an API error.",
@@ -199,7 +239,7 @@ class QuantastorRESTClient:
             value and key.lower().replace("_", "").endswith(owners) for key, value in row.items()
         )
 
-    def _request_json(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
+    def _request_json(self, endpoint: str, params: dict[str, Any] | None = None, *, deadline: float | None = None) -> Any:
         if not self.config.api_user or not self.config.api_password:
             raise LocalServiceError(
                 "Quantastor API access requires TRUENAS_API_USER and TRUENAS_API_PASSWORD."
@@ -224,10 +264,13 @@ class QuantastorRESTClient:
         if target.startswith("https://"):
             ssl_context = build_tls_client_context(self.config)
 
+        timeout = self.config.timeout_seconds if deadline is None else deadline - time.monotonic()
+        if deadline is not None and timeout <= 0:
+            raise TimeoutError
         try:
             with urlopen_with_tls_config(
                 request,
-                timeout=self.config.timeout_seconds,
+                timeout=timeout,
                 context=ssl_context,
                 server_hostname=server_name,
             ) as response:
