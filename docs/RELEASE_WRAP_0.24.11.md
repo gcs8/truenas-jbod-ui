@@ -11,7 +11,9 @@ Source freeze: `972695b99bddb19ad36386646f98b75c89a7ed3a` on `main`, [#2184](htt
 
 This is the second freeze. The first, [#2176](https://github.com/gcs8/truenas-jbod-ui/pull/2176), failed the read-only test on a real TrueNAS CORE system: History missed the temperatures and hourly values of its NVMe disks. [#2182](https://github.com/gcs8/truenas-jbod-ui/pull/2182) fixed that, and the test was repeated.
 
-No tag, image or deployment yet. First-install instructions stay on v0.24.10 until publication.
+Published on December 28, 2026, at 10:05 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.11), tag `v0.24.11` on `5238a4c5dc525e8594e329aa67bb7a36cef68578`.
+
+**Owner decision,** December 28, 2026: publish, and then update the production installation. That update follows this page.
 
 Changelog coverage: pass (10 PRs)
 
@@ -33,6 +35,7 @@ Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 14 pull requests 
 - **Simulated or test folders only:** fixed bay numbers on BMC-only systems, a changed or remounted backup folder, keys in scheduled backups, Admin addresses.
 - **As in v0.24.10,** the two recorders refuse SSH in the QA installation and the ESXi host has no StorCLI. Six occupied bays of the recorders are therefore still marked absent in that restored History. Ryoko (maintainer agent) accepted this again.
 - **The self-test list of TrueNAS** still blocks other requests for about 24 seconds on the tested CORE system, but only about four times a day. Rare cases during that time: [#2183](https://github.com/gcs8/truenas-jbod-ui/issues/2183).
+- **The QA stack is gone.** The checklist keeps it until the check after the publication. It was removed before the tag, as for v0.24.10. Ryoko (maintainer agent) accepted this: a test installation in Kubernetes checks the published image instead.
 - See [release notes](RELEASE_NOTES_0.24.11.md) for the rollback steps and known limits (#2172, #2173, #2175).
 - The final wiki check can fail after the first-install pages advance past the tagged version (#2166). Verify both versions separately and keep the final gate open until resolved.
 
@@ -52,10 +55,10 @@ Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 14 pull requests 
 | Restored Linux QA perf harnesses | yes | After the live History pass, nine app and four History workflows, three iterations each. See [Timing](#timing-against-v02410). | Pass | |
 | Snapshot/export/offline artifact gate | yes | On the restored live-read-only stack, Auto and forced ZIP estimates matched the downloaded bytes and both size headers. Both exports opened offline in Chromium without an outside request or a page error. | Pass | |
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.10 to the wiki, the changelog and the release notes; another model checked the statements against the code. Demo rebuilt from the freeze commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.11 --public-demo-only` passed. | Pass | |
-| Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Pending tag `v0.24.11`, GitHub release creation, and `Publish GHCR Image` digest convergence for `v0.24.11`, `0.24.11`, and `latest`. | Blocked | |
-| Deployment refresh/sniff tests | yes | Pending GHCR publication, deployment receipts, fresh verified encrypted FULL backup, rollback details and authorized health checks after rollout. | Blocked | |
-| Post-release reopen | yes | Pending post-publish closeout PR updating first-install pins to `v0.24.11` and completing final wrap validation. | Blocked | |
+| Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: 5238a4c5dc525e8594e329aa67bb7a36cef68578; External wiki commit: aa60a928ac73d5fb1359760b525fff74575d1793; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52322343811) succeeded on the tagged commit and checked that the [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
+| GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52321930493) succeeded on the tagged commit. `v0.24.11`, `0.24.11` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:d0f402af559469f06236dbd463b443db099a2b550ed1cd12fcbc9b5fddcf7d55`. Its `linux/amd64` image has OCI revision `5238a4c5dc525e8594e329aa67bb7a36cef68578` and version `0.24.11`. | Pass | |
+| Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
+| Post-release reopen | yes | Follows the deployments. | Blocked | |
 
 ## Version
 
