@@ -109,6 +109,56 @@ test("mapping health reports all matched and names the bay sources in plain word
   assert.doesNotMatch(mappingHealthSourceNote(slots), /evidence|snapshot:/i);
 });
 
+test("mapping health warns in yellow when a partial read still shows disks (#2070)", () => {
+  const twoDisks = [
+    { slot: 0, state: "healthy", present: true, mapping_source: "proxmox-api" },
+    { slot: 1, state: "healthy", present: true, mapping_source: "proxmox-api" },
+  ];
+  const oneDisk = [twoDisks[0]];
+  const summaryEl = { textContent: "", dataset: {} };
+  const state = { snapshot: null, snapshotMode: false, storageViewsOutdated: false, reportedHealth: null, heatmap: { enabled: false } };
+  const { summarizeMappingHealth, renderSummary } = loadFunctions(
+    APP_SOURCE,
+    ["slotOccupancy", "mappingHealthScope", "unreadDisksText", "summarizeMappingHealth", "renderSummary"],
+    {
+      state,
+      summaryDiskCount: {}, summaryPoolCount: {}, summaryEnclosureCount: {}, summaryEnclosureSource: null,
+      summaryMappedSlotCount: {}, summaryManualMappingCount: {}, summarySshSlotHintCount: {},
+      mappingHealthSummary: summaryEl, mappingHealthEvidence: null,
+      getSelectedStorageViewRuntime: () => null,
+      setTextIfChanged(el, text) { el.textContent = text; },
+      renderCapabilities() {},
+    },
+  );
+
+  // Full reads (including optional-only SSH gaps with required_ok: true) stay word for word and green.
+  for (const fullSnapshot of [
+    { sources: { api: { enabled: true, ok: true } }, platform_context: { topology_complete: true, disk_census: "observed" } },
+    { sources: { api: { enabled: true, ok: true }, ssh: { enabled: true, ok: false, required_ok: true } }, platform_context: {} },
+  ]) {
+    const two = summarizeMappingHealth(twoDisks, 2, null, null, fullSnapshot);
+    assert.deepEqual({ headline: two.headline, tone: two.tone }, { headline: "All 2 disks are in known bays.", tone: "ok" });
+    const one = summarizeMappingHealth(oneDisk, 1, null, null, fullSnapshot);
+    assert.deepEqual({ headline: one.headline, tone: one.tone }, { headline: "The only disk is in a known bay.", tone: "ok" });
+  }
+
+  // Partial reads from Proxmox, failed required sources, or QuantaStor unread bays warn in yellow.
+  for (const partialSnapshot of [
+    { sources: { api: { enabled: true, ok: false } }, platform_context: { topology_complete: false, disk_census: "partial" } },
+    { sources: { api: { enabled: true, ok: true }, ssh: { enabled: true, ok: false } }, platform_context: {} },
+    { sources: { api: { enabled: true, ok: false, required_ok: true } }, platform_context: { bays_unread: true, topology_complete: true } },
+    { sources: { api: { enabled: true, ok: true } }, platform_context: { topology_complete: false } },
+  ]) {
+    state.snapshot = { selected_enclosure_label: "Node A", slots: twoDisks, layout_slot_count: 2, summary: { disk_count: 2 }, ...partialSnapshot };
+    renderSummary();
+    assert.equal(summaryEl.dataset.tone, "warning");
+    assert.equal(summaryEl.textContent, "Node A: 2 disks are in known bays. This read was partial, so some disks may be missing.");
+    const one = summarizeMappingHealth(oneDisk, 1, null, null, partialSnapshot);
+    assert.equal(one.tone, "warning");
+    assert.equal(one.headline, "1 disk is in a known bay. This read was partial, so some disks may be missing.");
+  }
+});
+
 test("mapping source tokens are shown as plain labels in the bay details", () => {
   const { mappingSourceLabel } = loadFunctions(APP_SOURCE, ["mappingSourceLabel", "platformMappingSourceLabel"]);
   assert.equal(mappingSourceLabel("inventory_candidate"), "inventory match");

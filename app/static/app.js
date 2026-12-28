@@ -10027,8 +10027,15 @@
     return `The disks of this ${place} couldn't be read. Warnings below say why.`;
   }
 
-  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null) {
+  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null, partialRead = null) {
     let unreported = 0;
+    const partial = Boolean(
+      partialRead === true
+      || Object.values(partialRead?.sources || {}).some((source) => source.enabled && !source.ok && !source.required_ok)
+      || partialRead?.platform_context?.topology_complete === false
+      || partialRead?.platform_context?.bays_unread === true
+      || partialRead?.platform_context?.disk_census === "partial"
+    );
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
     (Array.isArray(slots) ? slots : []).forEach((slot) => {
       const slotState = String(slot?.state || "unknown").toLowerCase();
@@ -10068,12 +10075,17 @@
     } else if (counts.unknown > 0) {
       headline = `${counts.unknown} bay${counts.unknown === 1 ? " has" : "s have"} an unknown state.`;
     } else if (populated > 0) {
-      headline = populated === 1 ? "The only disk is in a known bay." : `All ${populated} disks are in known bays.`;
+      if (partial) {
+        headline = populated === 1 ? "1 disk is in a known bay." : `${populated} disks are in known bays.`;
+      } else {
+        headline = populated === 1 ? "The only disk is in a known bay." : `All ${populated} disks are in known bays.`;
+      }
     } else {
       headline = "No disks are reported in this view.";
     }
+    if (partial) headline += " This read was partial, so some disks may be missing.";
     if (unreported) headline += ` Disk health not reported for ${unreported}.`;
-    const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown + unreported > 0 ? "unknown" : "ok";
+    const tone = counts.unmatched > 0 || partial ? "warning" : counts.unverified + counts.unknown + unreported > 0 ? "unknown" : "ok";
     // Disks in other shelves or without a bay are normal. Only a disk that a bay here reports can be missing.
     const extra = summary?.duplicate_disk_view_count || 0;
     const plain = (serial) => String(serial || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -10267,7 +10279,10 @@
     const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
     const notRead = withheld ? withheldStorageViewText() : !selectedView && unreadText;
     const health = notRead ? { headline: notRead, tone: "unknown" }
-      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary, state.reportedHealth);
+      : summarizeMappingHealth(
+        healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary,
+        state.reportedHealth, selectedView ? null : state.snapshot,
+      );
     if (mappingHealthSummary) {
       const hint = !state.snapshotMode && selectedView && !state.heatmap.enabled && health.headline.includes("health not reported")
         ? " Select a disk or use Heat Map to read SMART." : "";
