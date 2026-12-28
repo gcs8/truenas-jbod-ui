@@ -80,11 +80,11 @@ The difference comes from the self-test list, which each read of the CORE system
 On December 28, 2026, at 10:34 AM ET, from v0.24.10 to v0.24.11, with one restart. Checked against readings from just before:
 
 - **Way back:** a fresh encrypted FULL, verified and protected in two places, and the digest of v0.24.10.
-- **Bays:** the same number on all eight systems, no bay in fault state.
-- **History passes over all systems:** 47 s and 73 s, without a collection error. With v0.24.10: 98 s and 145 s.
+- **Bays:** the same slot counts on all eight systems (default enclosure, storage views and 375 tracked slots in History). A reading 80 minutes after the update showed no bay in fault state.
+- **Full History passes:** 73 s with every readable system, and before that 47 s without the QuantaStor, which had refused a request. No collection error. With v0.24.10: 98 s and 145 s.
 - **NVMe disks of the CORE system:** every one has power-on hours, bytes read and bytes written from both hourly passes, and a temperature from each of the 15 passes after the first. The first pass right after the start had none. This is what the first freeze failed.
 - **Systems with several shelves:** no refresh was dropped in the first 75 minutes. v0.24.10 had counted about 250 in one day.
-- **QuantaStor:** four of the reads in the first 75 minutes failed because of one refused disk request; the next read was complete again. v0.24.10 also had incomplete reads of this system, in some hours four; its counter doesn't name the error. [#2188](https://github.com/gcs8/truenas-jbod-ui/issues/2188)
+- **QuantaStor:** four of the reads in the first 75 minutes failed because of one refused disk request; the next read was complete again. v0.24.10 also had 27 failed background reads of this system in one day; its counter doesn't name the error. [#2188](https://github.com/gcs8/truenas-jbod-ui/issues/2188)
 - **As before the update:** no StorCLI on the ESXi host, QuantaStor doesn't know one group query, and some SSH commands fail on UNVR and UNVR Pro.
 
 Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
