@@ -4264,6 +4264,7 @@ class InventoryService(
                             slot_view,
                             allow_stale_cache=allow_stale_cache,
                             bypass_negative_cache=bypass_negative_cache,
+                            wait_for_overview=True,
                         )
                     except (TrueNASAPIError, SnapshotStateBusyError) as exc:
                         log_failure(logger, "Storage-view SMART collection", exc)
@@ -7166,6 +7167,7 @@ class InventoryService(
         core_cohort: list | None = None,
         request_semaphore: asyncio.Semaphore | None = None,
         admitted: asyncio.Event | None = None,
+        wait_for_overview: bool = False,
         _after_persisted_answer: bool = False,
     ) -> SmartSummaryView:
         # Admission has no suspension until the per-key owner is registered.
@@ -7249,7 +7251,19 @@ class InventoryService(
             caller_batch = None
         if owner is not None and caller_batch is not None and owner is not caller_batch:
             caller_batch.dependencies.add(owner.saved)
-        result = await _await_retained(task)
+        try:
+            result = await _await_retained(task)
+        except SnapshotStateBusyError as exc:
+            if exc.reason != "overview" or (allow_stale_cache and not wait_for_overview):
+                raise
+            # The early answer is for a page that asks again. This caller waits, as a forced read does.
+            return await self._get_slot_smart_summary_for_slot_view(
+                slot_view,
+                bypass_negative_cache=bypass_negative_cache,
+                expected_generation=generation_token,
+                request_semaphore=request_semaphore,
+                _after_persisted_answer=True,
+            )
         if owner is not None and caller_batch is None:
             await _await_retained(owner.saved)
         if not self._smart_request_is_current(cache_key, generation_token):

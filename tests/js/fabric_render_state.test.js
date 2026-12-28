@@ -215,8 +215,8 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       if (controlled) {
         return new Promise((resolve, reject) => requests.push({
           url: String(url), options, reject,
-          resolve(payload, status = 200) {
-            resolve({ ok: status < 400, status, json: async () => payload });
+          resolve(payload, status = 200, headers = {}) {
+            resolve({ ok: status < 400, status, headers: { get: (name) => headers[name] ?? null }, json: async () => payload });
           },
         }));
       }
@@ -853,6 +853,74 @@ test("a dropped pickup leaves the bay due again on Storage Fabric, without a req
   page.document.hidden = false;
   page.render();
   assert.equal(smartReads(), 2, "the bay is read again once the page is used");
+});
+
+test("a busy SMART read is asked again as often as on the main page, never in a hidden tab, and is due soon after", async () => {
+  const limit = Number(fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8").match(/BUSY_READ_RETRY_LIMIT = (\d+);/)[1]);
+  const reads = (page) => page.requests.filter(({ url }) => url.includes("/smart"));
+  const busy = async (page) => {
+    reads(page).at(-1).resolve({ detail: "The server is busy. Try again in a moment." }, 503, { "Retry-After": "1" });
+    await drainFabricTasks();
+  };
+  const wait = async (page) => {
+    const due = page.timers.filter(({ delay }) => delay === 1000);
+    page.timers.length = 0;
+    due.forEach(({ callback }) => callback());
+    await drainFabricTasks();
+    return due.length;
+  };
+
+  let page = diskPage(0);
+  await busy(page);
+  assert.doesNotMatch(diskPanels(page).join(""), /server is busy/);
+  assert.equal(await wait(page), 1);
+  reads(page).at(-1).resolve({ serial: page.state.snapshot.slots[0].serial, available: true, smart_health_status: "PASSED", temperature_c: 31 });
+  await drainFabricTasks();
+  assert.equal(reads(page).length, 2);
+  assert.match(diskPanels(page).join(""), /31 C/);
+
+  // Busy without end: the same number of tries, then the message, and a new read once the page is used.
+  page = diskPage(0);
+  for (let attempt = 1; attempt <= limit; attempt += 1) {
+    await busy(page);
+    assert.equal(await wait(page), 1);
+    assert.equal(reads(page).length, 1 + attempt);
+  }
+  await busy(page);
+  assert.equal(await wait(page), 0);
+  page.render();
+  assert.equal(reads(page).length, 1 + limit);
+  assert.match(diskPanels(page).join(""), /server is busy/);
+  const [key] = Object.keys(page.state.smartSummaryTimes);
+  const left = page.state.smartSummaryTimes[key] + 300000 - Date.now();
+  assert.ok(left > 0 && left <= 1000, `due after Retry-After, not in five minutes: ${left}`);
+  page.state.smartSummaryTimes[key] -= 1000;
+  page.render();
+  assert.equal(reads(page).length, 2 + limit);
+
+  // Hidden: nothing is sent until the tab is shown again.
+  page = diskPage(0);
+  await busy(page);
+  page.document.hidden = true;
+  await wait(page);
+  page.handlers.get("visibilitychange")();
+  await drainFabricTasks();
+  assert.equal(reads(page).length, 1);
+  page.document.hidden = false;
+  page.handlers.get("visibilitychange")();
+  await drainFabricTasks();
+  assert.equal(reads(page).length, 2);
+
+  // An answer without Retry-After, or a disk that was replaced meanwhile, is not asked again.
+  page = diskPage(0);
+  reads(page).at(-1).resolve({ detail: "Failed." }, 503);
+  await drainFabricTasks();
+  assert.equal(await wait(page), 0);
+  page = diskPage(0);
+  await busy(page);
+  page.state.snapshot.slots[0].serial = "SANITIZED-REPLACEMENT";
+  await wait(page);
+  assert.equal(reads(page).length, 1);
 });
 
 function diskPage(bay, options = {}) {

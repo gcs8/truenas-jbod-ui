@@ -1438,6 +1438,24 @@
     `;
   }
 
+  // As many tries as the main page's retryBusyRead (#1144). A hidden tab waits until it is shown again.
+  async function readBusySmart(read, isCurrent) {
+    for (let retries = 3; ; retries -= 1) {
+      try {
+        return await read();
+      } catch (error) {
+        if (error?.status !== 503 || !Number.isFinite(error.retryAfterSeconds)) throw error;
+        const delayMs = Math.min(Math.max(error.retryAfterSeconds * 1000, 1000), 10000);
+        if (!retries) return { available: false, message: error.message, polledAt: Date.now() - 300000 + delayMs };
+        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        while (document.hidden) {
+          await new Promise((resolve) => document.addEventListener("visibilitychange", resolve, { once: true }));
+        }
+        if (!isCurrent()) throw error;
+      }
+    }
+  }
+
   function ensureSelectedSmartSummary() {
     if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
@@ -1456,7 +1474,8 @@
     const owner = {};
     state.smartRequests[key] = owner;
     const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
-    fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
+    const url = scopedUrl(`/api/slots/${slotNumber}/smart`);
+    readBusySmart(() => fetchJson(url, { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) }), stillCurrent)
       .catch((error) => ({ available: false, message: error.message || String(error) }))
       .then((summary) => {
         if (!stillCurrent()) return;
