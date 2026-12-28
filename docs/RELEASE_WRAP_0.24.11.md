@@ -13,7 +13,7 @@ This is the second freeze. The first, [#2176](https://github.com/gcs8/truenas-jb
 
 Published on December 28, 2026, at 10:05 AM ET: [release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.11), tag `v0.24.11` on `5238a4c5dc525e8594e329aa67bb7a36cef68578`.
 
-**Owner decision,** December 28, 2026: publish, and then update the production installation. That update follows this page.
+**Owner decision,** December 28, 2026: publish, and then update the production installation. Both are done.
 
 Changelog coverage: pass (10 PRs)
 
@@ -57,8 +57,8 @@ Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 14 pull requests 
 | Docs/wiki/public-demo gate | yes | Reviewed the changes since v0.24.10 to the wiki, the changelog and the release notes; another model checked the statements against the code. Demo rebuilt from the freeze commit, [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) passed, `validate_release_wrap.py 0.24.11 --public-demo-only` passed. | Pass | |
 | Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: 5238a4c5dc525e8594e329aa67bb7a36cef68578; External wiki commit: aa60a928ac73d5fb1359760b525fff74575d1793; Compared files: 28. The [manual publication run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52322343811) succeeded on the tagged commit and checked that the [live demo](https://gcs8.github.io/truenas-jbod-ui/) has the same bytes as the tagged file. | Pass | |
 | GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/52321930493) succeeded on the tagged commit. `v0.24.11`, `0.24.11` and `latest` resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:d0f402af559469f06236dbd463b443db099a2b550ed1cd12fcbc9b5fddcf7d55`. Its `linux/amd64` image has OCI revision `5238a4c5dc525e8594e329aa67bb7a36cef68578` and version `0.24.11`. | Pass | |
-| Deployment refresh/sniff tests | yes | Follows the image. Take and check a fresh encrypted FULL and keep the previous digest before production. Compare the time of the History passes. | Blocked | |
-| Post-release reopen | yes | Follows the deployments. | Blocked | |
+| Deployment refresh/sniff tests | yes | The QA installation ran the published image first, for eight minutes without a restart or warning. Then production was updated with one restart of about 34 seconds. All containers run the published digest and none has restarted. Bays, outside access and Admin match the state before. The previous digest and a checked, protected FULL are kept as the way back. See [Production update](#production-update). | Pass | |
+| Post-release reopen | yes | Development continues on `main` after `v0.24.11` on `5238a4c5dc525e8594e329aa67bb7a36cef68578`. The application version remains `0.24.11` until the next release. Follow-ups that need release notes use `changelog.d/` fragments, not a new `Unreleased` section. | Pass | |
 
 ## Version
 
@@ -74,3 +74,25 @@ On the same restored data with real systems. These systems also served the produ
 | Forced refresh of a TrueNAS CORE system, average of three | 26.2 s | 32.9 s | 1.5 s |
 
 The difference comes from the self-test list, which each read of the CORE system used to wait for.
+
+## Production update
+
+On December 28, 2026, at 10:34 AM ET, from v0.24.10 to v0.24.11, with one restart. Checked against readings from just before:
+
+- **Way back:** a fresh encrypted FULL, verified and protected in two places, and the digest of v0.24.10.
+- **Bays:** the same number on all eight systems, no bay in fault state.
+- **History passes over all systems:** 47 s and 73 s, without a collection error. With v0.24.10: 98 s and 145 s.
+- **NVMe disks of the CORE system:** every one has power-on hours, bytes read and bytes written from both hourly passes, and a temperature from each of the 15 passes after the first. The first pass right after the start had none. This is what the first freeze failed.
+- **Systems with several shelves:** no refresh was dropped in the first 75 minutes. v0.24.10 had counted about 250 in one day.
+- **QuantaStor:** four of the reads in the first 75 minutes failed because of one refused disk request; the next read was complete again. v0.24.10 also had incomplete reads of this system, in some hours four; its counter doesn't name the error. [#2188](https://github.com/gcs8/truenas-jbod-ui/issues/2188)
+- **As before the update:** no StorCLI on the ESXi host, QuantaStor doesn't know one group query, and some SSH commands fail on UNVR and UNVR Pro.
+
+Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
+
+| Item | Value |
+| --- | --- |
+| Deployment contract | Kubernetes, not Compose: one StatefulSet with one pod, containers `ui`, `history`, `admin` and `backup-scheduler`, image pinned by digest, changed through a reviewed GitOps pull request, sync without pruning |
+| Image in all four containers | `sha256:d0f402af559469f06236dbd463b443db099a2b550ed1cd12fcbc9b5fddcf7d55`, read back from the running pod, 0 restarts, all ready |
+| Digest before the update, for going back | `sha256:e3becfc7f1b87b8803a0264260a2ac70af06f01a260ada08dd96343a015845be` |
+| Backup receipt | Encrypted FULL in two places, 231,324,172 bytes, same SHA-256, both verified and protected |
+| Rollback | Not needed and not carried out. Way back: revert the GitOps change and recreate the pod. Restore the FULL if the data has to go back too |
