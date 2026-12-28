@@ -231,6 +231,7 @@ class HistoryCollector:
         self.started_at = isoformat_utc()
         self.last_inventory_at: str | None = None
         self.last_fast_metrics_at: str | None = None
+        self._core_temperatures_at: dict[tuple[str, str | None], datetime] = {}
         self.last_slow_metrics_at: str | None = None
         self.last_success_at: str | None = None
         self._startup_collection_attempted = False
@@ -679,9 +680,10 @@ class HistoryCollector:
             temperatures: dict[int, int] = {}
             if scope.snapshot.get("selected_system_platform") == "core" and not scope.snapshot.get("stale_notice"):
                 at = history_utc_instant(scope.snapshot.get("disk_temperatures_at"))
-                last = history_utc_instant(self.last_fast_metrics_at)
-                if (at and at <= utcnow() and (run_started - at).total_seconds() < self.settings.fast_interval_seconds
-                        and (not last or at > last)):
+                # An ordinary pass gets the inventory that the pass before it had refreshed. So one read counts
+                # once per scope, up to two intervals old, and after a restart only a read from after the start.
+                if (at and at != self._core_temperatures_at.get(scope_key) and at > history_utc_instant(self.started_at)
+                        and -60 < (run_started - at).total_seconds() < 2 * self.settings.fast_interval_seconds):
                     temperatures = {bay.get("slot"): bay["temperature_c"] for bay in scope.snapshot["slots"]
                                     if type(bay.get("temperature_c")) is int and -(2**63) <= bay["temperature_c"] < 2**63}
             read_slots: set[int] = set()
@@ -722,6 +724,8 @@ class HistoryCollector:
                 metrics_started = time.perf_counter()
                 self._raise_if_stopping()
                 self.store.insert_metric_samples(metric_samples, observation_updates=observation_updates)
+                if temperatures and scope_collect_fast:
+                    self._core_temperatures_at[scope_key] = at
                 self._record_collection_stage(
                     "db.metrics",
                     time.perf_counter() - metrics_started,
