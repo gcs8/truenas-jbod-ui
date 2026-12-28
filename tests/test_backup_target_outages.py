@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 import paramiko
-from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError
+from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError, SMBException
 from smbprotocol.transport import Tcp
 
 from history_service.backup_archive import transport
@@ -211,7 +211,13 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         def session_deleted(_client, path):
             return SMBOSError(0xC0000203, path)
 
-        for failure in (closed, signed_in_again_without_the_password, session_deleted):
+        def reply_not_signed(client, _path):
+            client.hang_up()  # smbprotocol closes the connection itself
+            return SMBException("Server message signature could not be verified: 00 != ff")
+
+        lost = "SMB archive connection was lost."
+        for failure, message in ((closed, lost), (signed_in_again_without_the_password, lost), (session_deleted, lost),
+                                 (reply_not_signed, "a reply that was not correctly signed or encrypted")):
             with self.subTest(failure=failure.__name__), tempfile.TemporaryDirectory(dir=self.root) as case:
                 self.reset(case)
                 client = _SmbClient()
@@ -221,7 +227,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                         {"provider": "smb", "hostname": "nas.example.test", "share": "s", "root": "b"},
                         lambda: setattr(client, "failure", failure), lambda: setattr(client, "failure", None),
                         lambda: [path.split("\\b\\")[1].replace("\\", "/") for path in client.files],
-                        "SMB archive connection was lost.",
+                        message,
                     )
 
     def test_s3_account(self) -> None:
