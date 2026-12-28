@@ -1012,16 +1012,12 @@ class SmartMetricFailureTests(unittest.TestCase):
         for tick, (summary, temp) in enumerate((
             ({0: {"available": False, "unavailable_reason": "unavailable"}}, 31), (kept, 32),
             (kept, None), (kept, 33), (kept, 34),
-            ({0: {"available": True, "temperature_c": 35}}, 35),
         )):
             now = start + timedelta(minutes=5 * tick)
             slot["temperature_c"] = temp
             snapshot["disk_temperatures_at"] = isoformat_utc(now if tick != 3 else start)
             if tick == 4:
                 snapshot["stale_notice"] = "Last known inventory"
-            if tick == 5:
-                # SMART reported no temperature, so the UI merged the retained bay value.
-                summary[0]["health_read_at"] = int(now.timestamp() * 1000)
             with patch("history_service.collector.utcnow", return_value=now):
                 self._collect_summary(summary)
             bundle = self.store.get_slot_history_bundle(
@@ -1031,11 +1027,25 @@ class SmartMetricFailureTests(unittest.TestCase):
             self.assertEqual(bundle["sample_counts"]["temperature_c"], min(tick + 1, 2))
             self.assertEqual(bundle["latest_values"]["temperature_c"], temp if tick < 2 else None)
             self.assertEqual(bundle["sample_counts"]["power_on_hours"], 0)
-            self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"],
-                             "absent" if tick == 5 else "unavailable")
+            self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], "unavailable")
             self.assertEqual(self.collector.last_max_temperature_celsius, 31 if tick == 0 else 32)
             self.assertEqual(self.collector.last_temperature_evidence_at, isoformat_utc(min(now, start + timedelta(minutes=5))))
             self.assertIsNone(self.collector.last_smart_failure_evidence_at)
+
+    def test_core_counts_a_current_temperature_beside_a_failed_ssh_read_and_smart_only_disks_as_before(self) -> None:
+        snapshot = self.healthy.snapshot
+        snapshot.update(selected_system_platform="core", sources={"api": {"enabled": True, "ok": True}, "ssh": {"enabled": True, "ok": False}})
+        slot, start = snapshot["slots"][0], utcnow()
+        # Six passes without SMART, then six in which only the cached SMART answer has a temperature.
+        for tick in range(12):
+            now = start + timedelta(minutes=5 * tick)
+            slot["temperature_c"] = 40 + tick if tick < 6 else None
+            snapshot["disk_temperatures_at"] = isoformat_utc(now - timedelta(seconds=40))
+            summary = {0: {"available": False, "unavailable_reason": "unavailable"}} if tick < 6 else {0: {"available": True, "temperature_c": 60 + tick}}
+            with patch("history_service.collector.utcnow", return_value=now):
+                self._collect_summary(summary)
+        bundle = self.store.get_slot_history_bundle(self.healthy.system_id, self.healthy.enclosure_id, 0, metric_limits={"temperature_c": 20})
+        self.assertEqual([row["value"] for row in reversed(bundle["metrics"]["temperature_c"])], [40, 41, 42, 43, 44, 45, 66, 67, 68, 69, 70, 71])
 
     def test_healthy_default_intervals_over_one_hour_collect_every_temperature_sample(self) -> None:
         from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig

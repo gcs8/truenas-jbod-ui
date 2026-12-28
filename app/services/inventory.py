@@ -4083,7 +4083,7 @@ class InventoryService(
         return StorageViewRuntimePayload(
             disk_temperatures_at=(active_snapshot.disk_temperatures_at if active_snapshot.disk_temperatures_at
                                   and active_snapshot.disk_temperatures_at == source_bundle.raw_data.disk_temperatures_at
-                                  and not active_snapshot.stale_notice and not self._inventory_note(active_snapshot) else None),
+                                  and not active_snapshot.stale_notice and not self._read_failure(active_snapshot) else None),
             system_id=self.system.id,
             system_label=self.system.label or self.system.id,
             views=runtime_views,
@@ -7209,10 +7209,8 @@ class InventoryService(
     def _kept_smart_summary(self, cache_key: SmartCacheKey) -> SmartSummaryView | None:
         cached = self._smart_cache.get(cache_key)
         since = getattr(self, "_smart_cache_failed", {}).get(cache_key) if cached is not None else None
-        if cached and cache_key[1] == "core" and (
-            since or cached.unavailable_since or self._smart_cache_until.get(cache_key, utcnow()) <= utcnow()
-        ):
-            # Let the heat map, Fabric and exports use their own bay. Older History trusts this field.
+        if cached and cache_key[1] == "core" and (since or cached.unavailable_since):
+            # The bay's own temperature is newer than this one. Pages and exports then use the bay.
             return cached.model_copy(update={"unavailable_since": cached.unavailable_since or since, "temperature_c": None})
         return cached.model_copy(update={"unavailable_since": since}) if since and not cached.unavailable_since else cached
 
@@ -8827,8 +8825,7 @@ class InventoryService(
             selected_system_id=self.system.id,
             selected_system_label=self.system.label,
             selected_system_platform=self.system.truenas.platform,
-            disk_temperatures_at=(raw_data.disk_temperatures_at if self.system.truenas.platform == "core"
-                                  and all(not src.enabled or src.ok for src in sources.values()) else None),
+            disk_temperatures_at=raw_data.disk_temperatures_at if (api := sources.get("api")) and api.ok else None,
             warnings=warnings,
             last_updated=utcnow(),
             generated_at=utcnow(),

@@ -198,7 +198,7 @@ class CoreNvmeTests(unittest.IsolatedAsyncioTestCase):
         with unittest.mock.patch.object(self.service, "_schedule_background_smart_refresh"):
             healthy_stale = await read(0, allow_stale_cache=True)
         self.assertIsNone(healthy_stale.unavailable_since)
-        self.assertIsNone(healthy_stale.temperature_c)  # An older History cannot tell that the cache expired.
+        self.assertEqual(healthy_stale.temperature_c, 31)  # No read failed: as on every other platform.
         self.assertIsNone(self.service.get_cached_slot_smart_summary_without_layout(0, "fixture").unavailable_since)
         # After a failed attempt leaves the reading in place, stale replies carry unavailable_since only.
         await read(0, bypass_negative_cache=True)

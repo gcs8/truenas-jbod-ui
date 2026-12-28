@@ -674,20 +674,16 @@ class HistoryCollector:
             fields = (FAST_METRIC_FIELDS if scope_collect_fast else ()) + (SLOW_METRIC_FIELDS if scope_collect_slow else ())
             # Only a bay whose own summary came back usable was read. A present
             # bay the batch omitted or marked unavailable keeps its debt (#1401).
-            # CORE reads disk.temperatures separately. Use the bay in this inventory,
-            # never a temperature merged into a previous SMART reply or a rebuilt view's date.
-            core = scope.snapshot.get("selected_system_platform") == "core"
-            temperatures = {bay.get("slot"): bay["temperature_c"] for bay in scope.snapshot["slots"]
-                            if type(bay.get("temperature_c")) is int and -(2**63) <= bay["temperature_c"] < 2**63} if core else {}
-            current_temperatures = False
-            if temperatures and (at := history_utc_instant(scope.snapshot.get("disk_temperatures_at"))):
-                sources = scope.snapshot.get("sources") or {}
-                current_temperatures = (not scope.snapshot.get("stale_notice") and isinstance(sources, dict)
-                    and isinstance(sources.get("api"), dict) and sources["api"].get("enabled") is True
-                    and all(isinstance(src, dict) and (not src.get("enabled") or src.get("ok") is True)
-                            for src in sources.values())
-                    and at <= utcnow() and (run_started - at).total_seconds() < self.settings.fast_interval_seconds
-                    and (not (last := history_utc_instant(self.last_fast_metrics_at)) or at > last))
+            # CORE reads disk.temperatures apart from SMART. A current one counts even if SMART
+            # failed; without one the SMART answer decides, as on every other platform.
+            temperatures: dict[int, int] = {}
+            if scope.snapshot.get("selected_system_platform") == "core" and not scope.snapshot.get("stale_notice"):
+                at = history_utc_instant(scope.snapshot.get("disk_temperatures_at"))
+                last = history_utc_instant(self.last_fast_metrics_at)
+                if (at and at <= utcnow() and (run_started - at).total_seconds() < self.settings.fast_interval_seconds
+                        and (not last or at > last)):
+                    temperatures = {bay.get("slot"): bay["temperature_c"] for bay in scope.snapshot["slots"]
+                                    if type(bay.get("temperature_c")) is int and -(2**63) <= bay["temperature_c"] < 2**63}
             read_slots: set[int] = set()
             for record in records_by_slot.values():
                 summary = summaries.get(record.slot)
@@ -698,13 +694,9 @@ class HistoryCollector:
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.
                     summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}
-                inventory_temp = temperatures.get(record.slot) if current_temperatures else None
-                if core:
-                    read_at = summary.get("health_read_at")
-                    if (inventory_temp is not None or record.slot not in read_slots or type(read_at) is not int
-                            or summary.get("temperature_c") == temperatures.get(record.slot)
-                            or not int(run_started.timestamp() * 1000) <= read_at <= int(utcnow().timestamp() * 1000)):
-                        summary = {**summary, "temperature_c": inventory_temp}
+                inventory_temp = temperatures.get(record.slot)
+                if inventory_temp is not None:
+                    summary = {**summary, "temperature_c": inventory_temp}
                 reading.add_smart(record, summary)
                 evidence_key = self._smart_evidence_disk_key(record)
                 if self._smart_summary_has_failure_health_evidence(summary):
