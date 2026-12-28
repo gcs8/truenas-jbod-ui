@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import socket
@@ -583,8 +584,9 @@ class HistoryBackendClient:
         try:
             with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
                 return response.read(), dict(response.headers.items())
-        except ValueError as exc:
-            # urlopen propagates getresponse()'s integer digit-limit error.
+        except (ValueError, http.client.HTTPException) as exc:
+            # urlopen propagates getresponse()'s integer digit-limit error and
+            # http.client framing failures such as IncompleteRead and BadStatusLine.
             raise HistoryBackendResponseError(502, "History backend returned an invalid response.") from exc
         except urllib.error.HTTPError as exc:
             if exc.code == 503:

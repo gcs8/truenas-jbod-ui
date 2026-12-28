@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import unittest
@@ -697,3 +698,11 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
                 client._request_bytes_sync("/healthz")
         self.assertIn("HTTP 503", str(raised.exception))
         self.assertNotIsInstance(raised.exception, HistoryBackendUnavailableError)
+
+        for failure in (http.client.IncompleteRead(b'{"partial":'), http.client.BadStatusLine("SECRET-BANNER")):
+            with self.subTest(failure=type(failure).__name__):
+                with patch("app.services.history_backend.urllib.request.urlopen", side_effect=failure):
+                    with self.assertRaises(HistoryBackendResponseError) as caught:
+                        client._request_bytes_sync("/healthz")
+                self.assertEqual(caught.exception.status_code, 502)
+                self.assertNotIn("SECRET-BANNER", str(caught.exception))
