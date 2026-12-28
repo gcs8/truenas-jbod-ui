@@ -404,6 +404,7 @@ class SupermicroBMCService:
             _log_bmc_failure("BMC web inventory", exc)
             inventory.warnings.append(_bmc_warning(exc, "BMC web inventory", "BMC web inventory unavailable."))
             inventory.source_details["web_xml_ok"] = False
+            inventory.source_details["web_failure"] = classify_remote_failure(exc)[0]
             if exc.code in BMC_NOT_THERE and inventory.unread_controllers is None:
                 inventory.unread_controllers = []
             if not inventory.drives:

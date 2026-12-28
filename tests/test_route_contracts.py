@@ -105,6 +105,7 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/tls/trust-remote", ("POST",), "trust_remote_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/saved-status", ("GET",), "saved_tls_bundle_status", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/system-setup/quantastor-nodes", ("POST",), "discover_quantastor_nodes", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/system-setup/bmc-bays", ("POST",), "check_bmc_bays", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/system-setup", ("POST",), "create_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/system-setup/demo", ("POST",), "create_demo_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/system-setup/{system_id}", ("DELETE",), "delete_system", "starlette.responses.JSONResponse", None, "admin-write"),
@@ -1671,7 +1672,7 @@ class RouteContractTests(unittest.TestCase):
         # A new action must say whether it changes the settings (#1863). These do not.
         independent = {
             "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
-            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes",
+            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes", "check_bmc_bays",
             "purge_orphaned_history", "adopt_removed_system_history", "start_over_with_new_history",
             "preflight_service_account",
             "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",

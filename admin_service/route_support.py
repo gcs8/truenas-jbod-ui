@@ -54,6 +54,7 @@ from app.models.domain import (
 )
 from app.services.combined_shelf_ids import combined_history_scope_warnings
 from app.services.inventory import InventoryService
+from app.services.bmc_bays import needs_bmc_number
 from app.services.profile_builder import collect_profile_references
 from app.services.profile_registry import ProfileRegistry, build_profile_reference_warnings, profile_is_system_layout
 from app.services.quantastor_cli import build_quantastor_cli_invocation
@@ -999,6 +1000,7 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "bmc_password": "",
             "bmc_password_configured": bool(system.bmc.password),
             "bmc_verify_ssl": bool(system.bmc.verify_ssl),
+            "first_bmc_bay_number": system.first_bmc_bay_number,
             "bmc_timeout_seconds": system.bmc.timeout_seconds,
             "storage_views": serialize_storage_views(system, profile_registry),
             "auto_storage_views": bool(system.auto_storage_views),
@@ -1095,6 +1097,7 @@ def serialize_profiles(settings: Settings) -> list[dict[str, Any]]:
                 "is_custom": is_custom,
                 "source": "custom" if is_custom else "built-in",
                 "reference_count": int(references.get("count", 0) or 0),
+                "needs_bmc_number": needs_bmc_number(profile),
                 "system_layout": profile_is_system_layout(profile),
             }
         )

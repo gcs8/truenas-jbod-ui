@@ -453,6 +453,16 @@
                   <input id="setup-bmc-timeout-seconds" data-bmc-field type="number" min="1" max="300" value="15">
                 </label>
               </div>
+              <div id="setup-bmc-numbering" hidden>
+                <label class="field">
+                  <span>First BMC bay number</span>
+                  <input id="setup-first-bmc-bay" type="number" min="0" max="65535" required disabled
+                         aria-describedby="setup-bmc-advice setup-bmc-check-note" placeholder="Enter the number to confirm">
+                </label>
+                <button id="setup-check-bmc-bays" class="button secondary" type="button">Check BMC bay numbers</button>
+                <p class="subtle action-note" id="setup-bmc-check-note"></p>
+                <p class="subtle action-note" id="setup-bmc-advice" role="status"></p>
+              </div>
               <p id="setup-bmc-help" class="subtle action-note"></p>
             </div>
             <div class="key-mode-panel">

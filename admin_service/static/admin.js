@@ -1789,6 +1789,7 @@
     if (!elements.setupCreateButton) {
       return;
     }
+    elements.bmcBays?.sync();
     elements.setupCreateButton.textContent = isEditingLoadedSystem()
       ? "Save changes"
       : "Save system";
@@ -2139,6 +2140,7 @@
       elements.setupProfile.value = "";
       state.selectedProfileId = "";
     }
+    elements.bmcBays?.sync();
   }
 
   function currentPinnedProfileId() {
@@ -4472,15 +4474,7 @@
     document.querySelectorAll("[data-bmc-field]").forEach((field) => {
       field.disabled = !enabled;
     });
-    if (elements.setupBmcHelp) {
-      if (ipmiOnly) {
-        elements.setupBmcHelp.textContent = "This system is read through its management controller. Pick a chassis layout in step 1 so empty bays can be drawn.";
-      } else if (enabled) {
-        elements.setupBmcHelp.textContent = "The app will use the management controller for drive and chassis lights.";
-      } else {
-        elements.setupBmcHelp.textContent = "";
-      }
-    }
+    elements.bmcBays?.sync(ipmiOnly, enabled);
     if (elements.setupSshHostBmcWarning) {
       syncSshHostBmcWarning();
     }
@@ -5871,6 +5865,7 @@
         preserve: preserveRedactedSecrets,
       }),
       bmc_verify_ssl: Boolean(elements.setupBmcVerifySsl?.checked),
+      ...elements.bmcBays?.choice(),
       bmc_timeout_seconds: Number(elements.setupBmcTimeoutSeconds?.value) || 15,
       default_profile_id: elements.setupProfile?.value || null,
       // Generated views stay out of the saved config until the user changes them (#953).
@@ -6002,6 +5997,7 @@
     // Retire loading synchronously on navigation/edit, never from a stale
     // finalizer. A later operation can then acquire these controls itself.
     if (!builderOnly) {
+      elements.bmcBays?.retire();
       state.haNodesLoading = false;
       if (elements.setupDiscoverHaNodesButton) {
         elements.setupDiscoverHaNodesButton.disabled = Boolean(state.sessionStopped)
@@ -6634,8 +6630,8 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const { acceptPartialResult = null, validateResult = null, ...requestOptions } = options;
-    const mutating = isMutatingRequest(options);
+    const { acceptPartialResult = null, validateResult = null, readOnly = false, ...requestOptions } = options;
+    const mutating = !readOnly && isMutatingRequest(options);
     // An offline hint must not veto a request to a reachable local sidecar.
     const offlineHint = browserIsOffline();
     try {
@@ -8559,6 +8555,11 @@
   }
 
   async function createSystem() {
+    elements.bmcBays?.sync();
+    if (elements.bmcBays && !elements.bmcBays.field.reportValidity()) {
+      setBanner("Confirm the first BMC bay number in the management controller settings.", "error");
+      return;
+    }
     const payload = collectSetupPayload({ preserveRedactedSecrets: true });
     if (!payload.label || !payload.truenas_host) {
       setBanner("System label and host are required before saving.", "error");
@@ -9734,6 +9735,10 @@
   }) || null;
   backupLibrary?.bind();
 
+  elements.bmcBays = window.setupBmcBays?.({
+    elements, state, isEditingLoadedSystem, getSystemById, currentPinnedProfile,
+    collectSetupPayload, captureAdminEditorOperation, fetchJson,
+  });
   bindEvents();
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });

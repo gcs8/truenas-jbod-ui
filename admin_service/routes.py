@@ -94,7 +94,11 @@ from admin_service.services.tls_trust import TLSTrustStoreService  # noqa: F401 
 from admin_service.transport_routes import add_transport_routes
 from app import __version__
 from history_service.lost_history import can_start_over, describe, known_loss, start_over
+from app.services.bmc_bays import bmc_number_advice, needs_bmc_number
+from app.services.profile_registry import ProfileRegistry
+from app.services.supermicro_bmc import SupermicroBMCService
 from app.config import (
+    BMCConfig,
     Settings,
     TrueNASConfig,
     restart_only_changes,
@@ -131,7 +135,7 @@ from app.services.parsers import fixed_device_sg_ses_note, fixed_device_sg_ses_r
 from app.services.profile_builder import ProfileBuilderService
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
-from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService, new_system_known_hosts_path
+from app.services.system_setup import _CONFIG_WRITE_LOCK, PRESERVE_SECRET_SENTINEL, SystemSetupService, new_system_known_hosts_path
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
@@ -995,9 +999,32 @@ def build_router(admin_settings: Any) -> APIRouter:
         )
         return JSONResponse({"ok": True, "nodes": nodes, "host_discovery": host_discovery})
 
+    @router.post("/api/admin/system-setup/bmc-bays")
+    async def check_bmc_bays(payload: SystemSetupRequest) -> JSONResponse:
+        # Only credentials entered for this check. Never resolve a saved password for a draft host.
+        profile = ProfileRegistry(reload_app_settings()).get(payload.default_profile_id)
+        if (payload.platform != "ipmi" or payload.replace_existing or not needs_bmc_number(profile)
+                or payload.bmc_password == PRESERVE_SECRET_SENTINEL):
+            raise HTTPException(400, "Choose a new BMC-only system, enter its password and select a layout without fixed bay numbers.")
+        config = BMCConfig(enabled=True, host=payload.bmc_host, username=payload.bmc_username,
+                           password=payload.bmc_password, verify_ssl=payload.bmc_verify_ssl, timeout_seconds=payload.bmc_timeout_seconds)
+        try:
+            inventory = await asyncio.to_thread(SupermicroBMCService(config).fetch_inventory)
+        except Exception as exc:
+            raise HTTPException(503, "The BMC disk list could not be read. Check the connection settings.") from exc
+        failure = inventory.source_details.get("web_failure")
+        if failure == "authentication_failed":
+            raise HTTPException(400, "BMC sign-in failed. Check the username and password.")
+        if failure in {"unreachable", "timeout"}:
+            raise HTTPException(503, "The BMC is unreachable or timed out. Check the BMC address.")
+        return JSONResponse({"ok": True, "advice": bmc_number_advice(profile, inventory)})
+
     @router.post("/api/admin/system-setup")
     async def create_system(payload: SystemSetupRequest) -> JSONResponse:
         settings = reload_app_settings()
+        if (payload.platform == "ipmi" and not payload.replace_existing and payload.first_bmc_bay_number is None
+                and needs_bmc_number(ProfileRegistry(settings).get(payload.default_profile_id))):
+            raise HTTPException(400, "Confirm the first BMC bay number for this new system.")
         await _check_admin_key(settings, payload.ssh_key_path, saving=True)
         setup_service = SystemSetupService(settings.config_file)
         try:

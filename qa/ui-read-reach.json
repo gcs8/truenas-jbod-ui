@@ -83,7 +83,7 @@
   "admin": {
    "service": "admin",
    "template": "admin_service/templates/index.html",
-   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin.js"],
+   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin.js"],
    "scopes": {
     "page": [
      {"method":"GET","path":"/api/admin/backups","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},
@@ -130,6 +130,7 @@
     {"method":"POST","path":"/api/admin/ssh-keys/generate","class":"forbidden","sites":["admin_service/static/admin.js#generateSshKey"]},
     {"method":"POST","path":"/api/admin/ssh-keys/trust-host","class":"forbidden","sites":["admin_service/static/admin.js#offerHostKeyReview"]},
     {"method":"POST","path":"/api/admin/system-setup","class":"forbidden","sites":["admin_service/static/admin.js#createSystem"]},
+    {"method":"POST","path":"/api/admin/system-setup/bmc-bays","class":"appliance-load","sites":["admin_service/static/admin_bmc_bays.js#checkNumbers"]},
     {"method":"POST","path":"/api/admin/system-setup/bootstrap","class":"forbidden","sites":["admin_service/static/admin.js#fetchBootstrapResult"]},
     {"method":"POST","path":"/api/admin/system-setup/demo","class":"forbidden","sites":["admin_service/static/admin.js#createDemoSystem"]},
     {"method":"POST","path":"/api/admin/system-setup/preflight","class":"forbidden","sites":["admin_service/static/admin.js#bootstrapServiceAccount"]},

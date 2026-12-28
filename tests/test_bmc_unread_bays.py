@@ -82,6 +82,74 @@ class BmcHost(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(all(part in warning for part in parts) for warning in snapshot.warnings), snapshot.warnings)
 
 
+class NumberedBmcBayTests(BmcHost):
+    async def test_new_numbered_system_never_adopts_or_clears_the_previous_systems_notes(self) -> None:
+        from app.services.inventory_registry import InventoryRegistry
+        from app.config import PathConfig
+
+        bmc = FakeBMC([[0, 1]])
+        self.addCleanup(bmc.close)
+        old = SystemConfig(id="old", truenas=TrueNASConfig(platform="ipmi"), bmc=bmc.config(),
+                           default_profile_id="generic-front-12-3x4")
+        new = old.model_copy(update={"id": "replacement", "first_bmc_bay_number": 0})
+        paths = PathConfig(**{name: str(self.root / name) for name in PathConfig.model_fields})
+        registry = InventoryRegistry(Settings(systems=[old, new], paths=paths))
+        store = registry.mapping_store
+        for slot, system, shelf in ((0, "old", old.default_profile_id), (1, None, None), (2, None, old.default_profile_id)):
+            store.save_mapping(ManualMapping(system_id=system, enclosure_id=shelf, slot=slot,
+                                             serial=f"SANITIZED-{slot}", notes="Original"))
+        for systems in ([old, new], [new]):
+            registry = InventoryRegistry(Settings(systems=systems, paths=paths), previous=registry)
+            service = registry.get_service(new.id)
+            snapshot = await service.get_snapshot(force_refresh=True)
+            self.assertFalse(any(bay.notes for bay in snapshot.slots))
+            self.assertFalse((await service.export_mapping_bundle()).mappings)
+        service.mapping_store.save_mapping(ManualMapping(system_id=new.id, enclosure_id=new.default_profile_id,
+                                                        slot=1, notes="New"))
+        service.mapping_store.clear_mapping(new.id, new.default_profile_id, 1)
+        self.assertEqual(store.get_mapping(old.id, old.default_profile_id, 1, allow_legacy_fallback=True).notes, "Original")
+
+    async def test_bay_and_light_follow_the_number_not_the_list_index(self) -> None:
+        from app.models.domain import LedAction
+        for first in (0, 1):
+            with self.subTest(first=first):
+                bmc = FakeBMC([[first, first + 2, first + 5]])
+                service = self.build("ipmi", bmc, profile=GENERIC)
+                service.system.first_bmc_bay_number = first
+                bays, snapshot = await self.read(service)
+                self.assertEqual(bays, "D-D--D")
+                self.assertEqual(snapshot.slots[2].serial, f"SANITIZED-{first + 2}")
+                bmc.controllers = [[first + 2, first + 5]]
+                await service.set_slot_led(2, LedAction.identify, GENERIC)
+                self.assertEqual(bmc.lights, [("(0,0)", "1")])
+                self.assertEqual((await self.read(service))[0], "--D--D")
+
+    async def test_saved_assignment_does_not_put_an_outside_disk_in_a_hole(self) -> None:
+        from app.services.snapshot_redaction import SnapshotRedactor
+        service = self.build("ipmi", FakeBMC([[0, 2, 12]]), profile=GENERIC)
+        service.system.first_bmc_bay_number = 0
+        service.mapping_store.save_mapping(ManualMapping(system_id="synthetic", enclosure_id=GENERIC,
+                                                         slot=1, serial="SANITIZED-12", notes="Carrier"))
+        bays, snapshot = await self.read(service)
+        self.assertEqual(bays, "D-D---")
+        self.assertIsNone(snapshot.slots[1].serial)
+        self.assertEqual(snapshot.slots[1].notes, "Carrier")
+        self.assertIn("carrier", snapshot.slots[1].search_text)
+        self.assert_warns(snapshot, "SANITIZED-12", "BMC bay 12")
+        self.assertNotIn("SANITIZED-12", SnapshotRedactor(snapshot, {}, {}).redact_snapshot(snapshot).model_dump_json())
+
+    async def test_unknown_duplicate_and_outside_bays_do_not_get_lights(self) -> None:
+        bmc = FakeBMC([[1, 3], [3, 7]])
+        service = self.build("ipmi", bmc, profile=GENERIC)
+        service.system.first_bmc_bay_number = 1
+        bays, snapshot = await self.read(service)
+        self.assertEqual(bays, "D-?---")
+        self.assertEqual([bay.slot for bay in snapshot.slots if bay.led_supported], [0])
+        self.assert_warns(snapshot, "SANITIZED-7", "First BMC bay number")
+        bmc.controllers = [[1, 3], None]
+        self.assertEqual((await self.read(service))[0], "D?D???")
+
+
 class UnreadBmcBayTests(BmcHost):
     async def test_a_complete_list_still_shows_disks_and_empty_bays_without_new_warnings(self) -> None:
         for name, service, expected in (

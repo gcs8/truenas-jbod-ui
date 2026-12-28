@@ -187,7 +187,7 @@ test("loading a saved system paints the storage-view panel once, not four times"
     ],
     {
       state,
-      elements: sparseElements(),
+      elements: sparseElements({ bmcBays: { retire: stub("retireBmcCheck") } }),
       requestAnimationFrame: frames.requestAnimationFrame,
       cancelAnimationFrame: frames.cancelAnimationFrame,
       normalizeStorageViews: (views) => views,
