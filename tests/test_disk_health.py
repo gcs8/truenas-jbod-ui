@@ -98,6 +98,15 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(_grade("OK (0x51 0x00 0x00 0x40)", state=SlotState.unknown), "critical")
         self.assertEqual(_grade("OK", state=SlotState.unknown, ses_predicted_failure=True), "warning")
 
+    def test_unknown_ses_status_code_keeps_its_code_instead_of_reading_ok(self) -> None:
+        self.assertEqual(assess_disk("OK (0x01 0x00 0x00 0x00)", {}), (SlotState.healthy, "good", "ok"))
+        self.assertEqual(assess_disk("OK (0x07 0x00 0x00 0x00)", {}), (SlotState.unknown, "unknown", "ok (0x07 0x00 0x00 0x00)"))
+        self.assertEqual(assess_disk("Normal (0x07 0x00 0x00 0x00)", {}), (SlotState.unknown, "unknown", "normal (0x07 0x00 0x00 0x00)"))
+        self.assertEqual(assess_disk("(0x07 0x00 0x00 0x00)", {}), (SlotState.unknown, "unknown", "(0x07 0x00 0x00 0x00)"))
+        self.assertEqual(assess_disk("Noncritical (0x03 0x00 0x00 0x40)", {}), (SlotState.unknown, "not_read", ""))
+        slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True, state=SlotState.healthy, health="OK (0x07 0x00 0x00 0x00)", raw_status={})
+        self.assertEqual(disk_health(slot, "quantastor"), {"health_grade": "unknown", "health_text": "ok (0x07 0x00 0x00 0x00)"})
+
 
 if __name__ == "__main__":
     unittest.main()
