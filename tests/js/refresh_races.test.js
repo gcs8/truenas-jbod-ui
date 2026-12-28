@@ -510,6 +510,44 @@ test("mapping clear final fetch URL carries separate revision and selection para
   assert.ok([...parsed.searchParams.values()].every((value) => !value.includes("?")));
 });
 
+for (const cleared of [true, false]) {
+  test(`mapping clear says that the bay ${cleared ? "was cleared" : "had no saved assignment"}`, async () => {
+    const statuses = [];
+    let applied = null;
+    const context = loadFunctions(APP_SOURCE, ["buildSelectionParams", "buildScopedUrl", "fetchJson", "sendScopedRequest", "clearMapping"], {
+      state: { snapshotMode: false, selectedSlot: 7 },
+      URL,
+      URLSearchParams,
+      currentLiveEnclosureId: () => "synthetic-shelf-a",
+      window: { location: { origin: "https://synthetic.example" } },
+      clearMappingButton: null,
+      confirmActionDialog: async () => true,
+      getSlotById: () => ({ slot: 7, slot_label: "08", mapping_clear_revision: "b".repeat(64) }),
+      readUiAuthenticatedHeaders: (_url, headers) => headers,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, cleared, snapshot: { marker: "after" } }),
+      }),
+      setStatus(message, tone) { statuses.push([message, tone || "info"]); },
+      writeBlockedByPolicy: () => false,
+      handleWriteRejection: () => false,
+      applySnapshot(snapshot) { applied = snapshot.marker; },
+      invalidateHistoryCaches() {},
+      renderAll() {},
+      scheduleSmartPrefetch() {},
+    });
+
+    await context.clearMapping();
+
+    assert.equal(applied, "after");
+    assert.deepEqual(statuses.at(-1), [
+      cleared ? "Cleared mapping for slot 08." : "Bay 08 had no saved assignment.",
+      "info",
+    ]);
+  });
+}
+
 function mappingConflictHarness(conflict) {
   const statuses = [];
   const refreshes = [];

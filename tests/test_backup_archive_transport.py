@@ -1730,7 +1730,7 @@ class _SmbEntry:
         return not self._dir
 
     def stat(self, follow_symlinks=True):
-        raise AssertionError("SMBDirEntry.stat() leaks port 445; call smbclient.lstat(entry.path, **kwargs)")
+        raise AssertionError("SMBDirEntry.stat() lost the port before smbprotocol 1.18; call smbclient.lstat(entry.path, **kwargs)")
 
 
 class SmbTargetTests(_TempCase):
@@ -1941,7 +1941,7 @@ class SmbTargetTests(_TempCase):
         symlink = f"{sub}\\link.tar"
         payload = b"custom-port-backup-bytes"
 
-        def real_entry(full_path: str, attributes: int, *, ea_size: int = 0, size: int = 0, cache=None):
+        def real_entry(full_path: str, attributes: int, *, ea_size: int = 0, size: int = 0, **session):
             stamp = datetime(2026, 9, 24, 10, 15, tzinfo=timezone.utc)
             info = smb_os.SMBDirEntryInformation(
                 creation_time=stamp,
@@ -1955,28 +1955,31 @@ class SmbTargetTests(_TempCase):
                 file_id=1,
                 file_name=full_path.rsplit("\\", 1)[-1],
             )
-            return smb_os.SMBDirEntry(types.SimpleNamespace(name=full_path), info, connection_cache=cache)
+            # Since smbprotocol 1.18 an entry takes the session arguments from its file object. Only the connection is made up.
+            with mock.patch("smbclient._io.get_smb_tree", return_value=(mock.MagicMock(), "")):
+                return smb_os.SMBDirEntry(smb_os.SMBRawIO(full_path, **session), info)
 
         def real_scandir(path, *, connection_cache=None, port=445):
             fake._record_and_check("scandir", path, connection_cache=connection_cache, port=port)
+            session = {"connection_cache": connection_cache, "port": port}
             if path == root:
-                return iter([real_entry(sub, FileAttributes.FILE_ATTRIBUTE_DIRECTORY, cache=connection_cache)])
+                return iter([real_entry(sub, FileAttributes.FILE_ATTRIBUTE_DIRECTORY, **session)])
             if path == sub:
                 return iter(
                     [
-                        real_entry(regular, FileAttributes.FILE_ATTRIBUTE_NORMAL, size=len(payload), cache=connection_cache),
+                        real_entry(regular, FileAttributes.FILE_ATTRIBUTE_NORMAL, size=len(payload), **session),
                         real_entry(
                             symlink,
                             FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT,
                             ea_size=ReparseTags.IO_REPARSE_TAG_SYMLINK,
-                            cache=connection_cache,
+                            **session,
                         ),
                     ]
                 )
             return iter([])
 
         def forbid_default_port_fallback(*_args, **_kwargs):
-            raise AssertionError("SMBDirEntry fell back to smbclient._os.stat/lstat without custom port")
+            raise AssertionError("The listing relied on SMBDirEntry.stat() instead of its own lstat")
 
         fake.dirs.update({root, sub})
         fake.files[regular] = payload
@@ -2001,6 +2004,11 @@ class SmbTargetTests(_TempCase):
         self.assertTrue(all(port == 1445 for op, _cache, port in fake.seen_caches if op != "reset_connection_cache"))
         self.assertTrue(all(cache is not None for _op, cache, _port in fake.seen_caches))
         self.assertEqual(fake.global_cache, {})
+
+        # The library's own stat() keeps the port and the private cache too. Before 1.18 it lost the port.
+        with mock.patch.object(smb_os, "lstat") as real_lstat:
+            real_entry(regular, FileAttributes.FILE_ATTRIBUTE_NORMAL, **target._smb_kwargs()).stat()
+        real_lstat.assert_called_once_with(regular, connection_cache=cache_ref, port=1445)
 
 
 # --------------------------------------------------------------------------
