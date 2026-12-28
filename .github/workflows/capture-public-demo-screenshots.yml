@@ -36,17 +36,17 @@ jobs:
     name: Capture candidate public demo screenshots
     runs-on: ubuntu-latest
     container:
-      # Human-readable tag: mcr.microsoft.com/playwright:v1.65.2-jammy
+      # Human-readable tag: mcr.microsoft.com/playwright:v1.66.1-jammy
       # The OCI index digest prevents a registry retag from changing the fonts
       # or the Chromium build used for capture. Re-record the digest with:
       #   curl -sSI -H "Accept: application/vnd.oci.image.index.v1+json" \
-      #     https://mcr.microsoft.com/v2/playwright/manifests/v1.65.2-jammy
-      image: mcr.microsoft.com/playwright:v1.65.2-jammy@sha256:8f1abdf2c107803994031a9e15192ff02442ac4a37897712e8e88b7e35a4d6c3
+      #     https://mcr.microsoft.com/v2/playwright/manifests/v1.66.1-jammy
+      image: mcr.microsoft.com/playwright:v1.66.1-jammy@sha256:5998689d6e9096a1dcf8340e960a35fe4369b933bc0746d0e1ec83348e084673
     env:
       CAPTURE_REF: ${{ inputs.ref }}
-      CONTAINER_IMAGE: mcr.microsoft.com/playwright:v1.65.2-jammy@sha256:8f1abdf2c107803994031a9e15192ff02442ac4a37897712e8e88b7e35a4d6c3
-      CONTAINER_TAG: mcr.microsoft.com/playwright:v1.65.2-jammy
-      PLAYWRIGHT_VERSION: "1.65.2"
+      CONTAINER_IMAGE: mcr.microsoft.com/playwright:v1.66.1-jammy@sha256:5998689d6e9096a1dcf8340e960a35fe4369b933bc0746d0e1ec83348e084673
+      CONTAINER_TAG: mcr.microsoft.com/playwright:v1.66.1-jammy
+      PLAYWRIGHT_VERSION: "1.66.1"
       QUALIFICATION_ONLY: ${{ inputs.qualification_only }}
       # The families Chromium reported through CSS.getPlatformFontsForNode, not
       # the families fc-match resolves. Recorded by qualification run 34734456858
