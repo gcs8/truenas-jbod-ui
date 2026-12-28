@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig, proxmox_token_secret_path
 from app.models.domain import SmartSummaryView
+from app.services.inventory_refresh_waits import SnapshotStateBusyError
 from app.services.truenas_ws import TrueNASWebsocketClient
 from tests import fake_truenas_middleware
 from tests.fake_truenas_middleware import API_KEY, DDP_BUSY_ERROR, FakeMiddleware
@@ -206,6 +207,17 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
                 service._smart_cache_until[key] -= timedelta(minutes=30)
             cached = await asyncio.wait_for(service.get_slot_smart_summary(0, "shelf", allow_stale_cache=True), LIMIT)
             self.assertEqual(cached.power_on_hours, 321)
+            # A bay without any reading: the page's own limit is 15 s, so it gets a retryable answer before.
+            real_wait = asyncio.wait
+
+            async def short_wait(tasks, *, timeout=None, **kwargs):
+                return await real_wait(tasks, timeout=0.01 if timeout == 8 else timeout, **kwargs)
+
+            service._remove_smart_cache_keys(list(service._smart_cache))
+            with (patch.object(service, "_build_persisted_smart_summary", return_value=None),
+                  patch("app.services.inventory.asyncio.wait", new=short_wait),
+                  self.assertRaises(SnapshotStateBusyError)):
+                await service.get_slot_smart_summary(2, "shelf", allow_stale_cache=True)
             fresh = asyncio.create_task(service.get_slot_smart_summary(1, "shelf"))
             self.assertFalse((await asyncio.wait({fresh}, timeout=LIMIT * 1.2))[0])
             self.assertEqual(self.appliance.asked, [])

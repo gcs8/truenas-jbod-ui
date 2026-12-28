@@ -4455,7 +4455,7 @@ class InventoryService(
                             allow_stale_cache=allow_stale_cache,
                             bypass_negative_cache=bypass_negative_cache,
                         )
-                    except TrueNASAPIError as exc:
+                    except (TrueNASAPIError, SnapshotStateBusyError) as exc:
                         log_failure(logger, "Storage-view SMART collection", exc)
                         summary = self._fallback_smart_summary(
                             slot_view,
@@ -5664,12 +5664,17 @@ class InventoryService(
                 logger.debug("Background snapshot refresh reused a newer publication.")
                 self._observe_background_snapshot_refresh("reused", "newer-publication")
                 return SnapshotRefreshOutcome.COMPLETED
-            result = await self._get_snapshot_result(
+            build = partial(
+                self._get_snapshot_result,
                 force_refresh=True,
                 selected_enclosure_id=None if default_selection or cache_key == SNAPSHOT_NO_ENCLOSURE_KEY else cache_key,
                 force_source_refresh=False,
                 minimum_source_publication=minimum_source_publication,
             )
+            try:
+                result = await build()
+            except SupersededSnapshotRefreshError:
+                result = await build()  # Another shelf of this read came first. Else this one stays old for a whole pass.
             cache_state = str(getattr(result, "cache_state", "unknown"))
             if cache_state == "trusted-fallback":
                 self._observe_background_snapshot_refresh("failed", cache_state)
@@ -5752,6 +5757,8 @@ class InventoryService(
                     entries = await (batch or SmartDetailBatch(self.slot_detail_store)).entries()
                     if (saved := self._build_persisted_smart_summary(stale_slot, loaded_entries=entries)) and saved.available:
                         return
+                    if batch is None and (await asyncio.wait({task}, timeout=8))[1]:
+                        raise SnapshotStateBusyError(reason="overview")  # The page gives up after 15 s, but retries this.
                 await asyncio.wait({task}, timeout=60)
 
     async def _wait_for_core_inventory_read(self, deadline: float) -> None:
