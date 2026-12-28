@@ -587,6 +587,7 @@ class InventorySnapshot(BaseModel):
     selected_system_id: str | None = None
     selected_system_label: str | None = None
     selected_system_platform: str | None = None
+    disk_temperatures_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     # CORE only: a successful gmultipath listing, even when it returned no providers.
     geom_provider_read: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     selected_enclosure_id: str | None = None
@@ -1239,6 +1240,7 @@ class StorageViewRuntimeView(BaseModel):
 
 
 class StorageViewRuntimePayload(BaseModel):
+    disk_temperatures_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     system_id: str | None = None
     system_label: str | None = None
     views: list[StorageViewRuntimeView] = Field(default_factory=list)

@@ -450,7 +450,9 @@ class FleetAlertEvidenceTests(unittest.TestCase):
             }
 
         async def smart(scope, _slots, **_kwargs):
-            return stage[0][scope.enclosure_id][1]
+            # These are fresh SMART-only temperatures, not an undated cache replay.
+            return {slot: {**summary, "health_read_at": int(now.timestamp() * 1000)}
+                    for slot, summary in stage[0][scope.enclosure_id][1].items()}
 
         collector._fetch_json = fetch  # type: ignore[method-assign]
         collector._fetch_smart_summaries = smart  # type: ignore[method-assign]
@@ -458,7 +460,8 @@ class FleetAlertEvidenceTests(unittest.TestCase):
         statuses = []
         for index, enclosures in enumerate(stages):
             stage[0] = enclosures
-            with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
+            now = start + timedelta(minutes=5 * index)
+            with patch("history_service.collector.utcnow", return_value=now):
                 asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
             scopes = asyncio.run(collector._enumerate_scopes(force_inventory=True))
             statuses.append({**collector.status(), "scopes": [scope.enclosure_id for scope in scopes]})

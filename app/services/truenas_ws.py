@@ -19,6 +19,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Iterator, Mapping
 from urllib.error import HTTPError, URLError
@@ -1076,6 +1077,7 @@ class TrueNASRawData:
     cli_network_ports: list[dict[str, Any]] = field(default_factory=list)
     # QuantaStor requests that failed. Their lists above are unread, not empty (#1962).
     failed_requests: tuple[str, ...] = ()
+    disk_temperatures_at: datetime | None = None
 
 
 # #1072: a connection that closes while its login is still running leaves an
@@ -1206,6 +1208,7 @@ class TrueNASWebsocketClient:
                     )
                     return [], True
 
+            started = datetime.now(timezone.utc)
             fetch_tasks = [
                 asyncio.create_task(fetch_enclosures()),
                 asyncio.create_task(self._fetch_disks(dispatcher.call)),
@@ -1253,6 +1256,7 @@ class TrueNASWebsocketClient:
                 disks=self._ensure_list(disks),
                 pools=self._ensure_list(pools),
                 disk_temperatures=disk_temperatures,
+                disk_temperatures_at=started if self.config.platform == "core" and disk_temperatures else None,
                 smart_test_results=smart_test_results,
                 enclosure_query_failed=enclosure_query_failed,
             )
@@ -1648,7 +1652,7 @@ class TrueNASWebsocketClient:
             return {
                 str(key): value
                 for key, value in temperatures.items()
-                if isinstance(value, int)
+                if isinstance(value, int) and not (self.config.platform == "core" and isinstance(value, bool))
             }
         return {}
 

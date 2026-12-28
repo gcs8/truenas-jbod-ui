@@ -1001,6 +1001,42 @@ class SmartMetricFailureTests(unittest.TestCase):
         self.assertNotEqual(self.collector.last_fast_metrics_at, stale)
         self.assertNotEqual(self.collector.last_slow_metrics_at, stale)
 
+    def test_core_inventory_temperature_survives_smart_failure_but_not_a_stale_inventory(self) -> None:
+        snapshot = self.healthy.snapshot
+        snapshot.update(selected_system_platform="core", sources={"api": {"enabled": True, "ok": True}})
+        slot = snapshot["slots"][0]
+        slot["device_name"] = "nvd7"
+        kept = _summary(69)
+        kept[0].update(unavailable_since=isoformat_utc(utcnow() - timedelta(hours=1)), smart_health_status="PASSED")
+        start = utcnow()
+        for tick, (summary, temp) in enumerate((
+            ({0: {"available": False, "unavailable_reason": "unavailable"}}, 31), (kept, 32),
+            (kept, None), (kept, 33), (kept, 34),
+            ({0: {"available": True, "temperature_c": 35}}, 35),
+        )):
+            now = start + timedelta(minutes=5 * tick)
+            slot["temperature_c"] = temp
+            snapshot["disk_temperatures_at"] = isoformat_utc(now if tick != 3 else start)
+            if tick == 4:
+                snapshot["stale_notice"] = "Last known inventory"
+            if tick == 5:
+                # SMART reported no temperature, so the UI merged the retained bay value.
+                summary[0]["health_read_at"] = int(now.timestamp() * 1000)
+            with patch("history_service.collector.utcnow", return_value=now):
+                self._collect_summary(summary)
+            bundle = self.store.get_slot_history_bundle(
+                self.healthy.system_id, self.healthy.enclosure_id, 0,
+                metric_limits={"temperature_c": 10, "power_on_hours": 10},
+            )
+            self.assertEqual(bundle["sample_counts"]["temperature_c"], min(tick + 1, 2))
+            self.assertEqual(bundle["latest_values"]["temperature_c"], temp if tick < 2 else None)
+            self.assertEqual(bundle["sample_counts"]["power_on_hours"], 0)
+            self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"],
+                             "absent" if tick == 5 else "unavailable")
+            self.assertEqual(self.collector.last_max_temperature_celsius, 31 if tick == 0 else 32)
+            self.assertEqual(self.collector.last_temperature_evidence_at, isoformat_utc(min(now, start + timedelta(minutes=5))))
+            self.assertIsNone(self.collector.last_smart_failure_evidence_at)
+
     def test_healthy_default_intervals_over_one_hour_collect_every_temperature_sample(self) -> None:
         from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
         from app.models.domain import InventorySnapshot, SlotView
@@ -1070,6 +1106,11 @@ class SmartMetricFailureTests(unittest.TestCase):
                     for tick in range(13):
                         now["t"] = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc) + timedelta(minutes=5 * tick)
                         temp["value"] = 40 + (tick % 4)
+                        if platform == "core":
+                            # The fast pass reads the current inventory, even while SMART refreshes.
+                            slot.temperature_c = temp["value"]
+                            scope.snapshot.update(selected_system_platform=platform, disk_temperatures_at=isoformat_utc(now["t"]),
+                                                  sources={"api": {"enabled": True, "ok": True}}, slots=[slot.model_dump(mode="json")])
                         await collector.run_once(include_due_intervals=True)
                         # Let any healthy background SMART refresh finish 1 s after the tick.
                         now["t"] += timedelta(seconds=1)
@@ -1091,6 +1132,9 @@ class SmartMetricFailureTests(unittest.TestCase):
                     metric_limits={"temperature_c": 32, "power_on_hours": 8},
                 )
                 self.assertEqual(bundle["sample_counts"]["temperature_c"], 13)
+                if platform == "core":
+                    self.assertEqual([row["value"] for row in bundle["metrics"]["temperature_c"]],
+                                     [40 + tick % 4 for tick in reversed(range(13))])
                 self.assertIsNotNone(bundle["latest_values"]["temperature_c"])
                 self.assertNotIn("temperature_c", bundle.get("metric_observations") or {})
 

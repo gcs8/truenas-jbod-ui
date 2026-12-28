@@ -1924,6 +1924,12 @@ h3 {
     grid-template-columns: 1fr;
   }
 
+  .setup-layout:has(#setup-bmc-numbering:not([hidden])),
+  .setup-form-column:has(#setup-bmc-numbering:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
+  }
+
   .builder-form-card .compact-button-row {
     grid-template-columns: 1fr;
   }

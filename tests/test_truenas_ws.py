@@ -190,6 +190,7 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.disks[0]["name"], "da0")
         self.assertEqual(payload.pools[0]["name"], "tank")
         self.assertEqual(payload.disk_temperatures["da0"], 30)
+        self.assertIsNotNone(payload.disk_temperatures_at)
         self.assertEqual(payload.smart_test_results[0]["status"], "SUCCESS")
 
     async def test_fetch_all_retains_other_payloads_when_only_enclosures_fail(self) -> None:

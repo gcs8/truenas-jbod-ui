@@ -206,6 +206,7 @@ class InventorySnapshotReadMixin:
             "sources": sources,
             # A slow refresh has not failed: it stays a warning (#1125).
             "stale_notice": notice if failure else None,
+            "disk_temperatures_at": None,
             "warnings": list(dict.fromkeys([notice, *extra, *snapshot.warnings])),
         })
 

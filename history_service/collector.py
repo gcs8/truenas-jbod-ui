@@ -72,6 +72,7 @@ from history_service.domain import (
     MetricSample,
     SlotStateRecord,
     build_slot_events,
+    history_utc_instant,
     isoformat_utc,
     normalize_text,
     utcnow,
@@ -673,6 +674,20 @@ class HistoryCollector:
             fields = (FAST_METRIC_FIELDS if scope_collect_fast else ()) + (SLOW_METRIC_FIELDS if scope_collect_slow else ())
             # Only a bay whose own summary came back usable was read. A present
             # bay the batch omitted or marked unavailable keeps its debt (#1401).
+            # CORE reads disk.temperatures separately. Use the bay in this inventory,
+            # never a temperature merged into a previous SMART reply or a rebuilt view's date.
+            core = scope.snapshot.get("selected_system_platform") == "core"
+            temperatures = {bay.get("slot"): bay["temperature_c"] for bay in scope.snapshot["slots"]
+                            if type(bay.get("temperature_c")) is int and -(2**63) <= bay["temperature_c"] < 2**63} if core else {}
+            current_temperatures = False
+            if temperatures and (at := history_utc_instant(scope.snapshot.get("disk_temperatures_at"))):
+                sources = scope.snapshot.get("sources") or {}
+                current_temperatures = (not scope.snapshot.get("stale_notice") and isinstance(sources, dict)
+                    and isinstance(sources.get("api"), dict) and sources["api"].get("enabled") is True
+                    and all(isinstance(src, dict) and (not src.get("enabled") or src.get("ok") is True)
+                            for src in sources.values())
+                    and at <= utcnow() and (run_started - at).total_seconds() < self.settings.fast_interval_seconds
+                    and (not (last := history_utc_instant(self.last_fast_metrics_at)) or at > last))
             read_slots: set[int] = set()
             for record in records_by_slot.values():
                 summary = summaries.get(record.slot)
@@ -683,6 +698,13 @@ class HistoryCollector:
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.
                     summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}
+                inventory_temp = temperatures.get(record.slot) if current_temperatures else None
+                if core:
+                    read_at = summary.get("health_read_at")
+                    if (inventory_temp is not None or record.slot not in read_slots or type(read_at) is not int
+                            or summary.get("temperature_c") == temperatures.get(record.slot)
+                            or not int(run_started.timestamp() * 1000) <= read_at <= int(utcnow().timestamp() * 1000)):
+                        summary = {**summary, "temperature_c": inventory_temp}
                 reading.add_smart(record, summary)
                 evidence_key = self._smart_evidence_disk_key(record)
                 if self._smart_summary_has_failure_health_evidence(summary):
@@ -694,7 +716,12 @@ class HistoryCollector:
                     if previous_temperature is None or temperature > previous_temperature:
                         smart_temperatures[evidence_key] = temperature
                 states = {}
-                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, fields,
+                smart_fields = fields
+                if inventory_temp is not None and scope_collect_fast:
+                    metric_samples.extend(self._build_metric_samples(
+                        record, {"temperature_c": inventory_temp}, observed_at, FAST_METRIC_FIELDS, states=states))
+                    smart_fields = SLOW_METRIC_FIELDS if scope_collect_slow else ()
+                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, smart_fields,
                                                                  states=states, reason_code=batch_failure_reason))
                 if (states.get("power_on_hours") or {}).get("state") == "invalid":
                     self.invalid_power_on_hours_count += 1
