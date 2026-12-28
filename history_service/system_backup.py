@@ -2457,6 +2457,20 @@ class SystemBackupService:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
             if HISTORY_DB_KEY in selected_groups:
+                key_groups = [key for key in selected_groups if key in SENSITIVE_GROUP_KEYS]
+                if key_groups and not scheduled:
+                    # Copying History can take minutes, so read the key groups once before it.
+                    checked_groups, _ = self._collect_backup_bundle(
+                        app_settings,
+                        None,
+                        selected_groups=key_groups,
+                        source_snapshot=_ExportSourceSnapshot(
+                            workspace / "key-check",
+                            file_backed_full=stream_encrypted or normalized_packaging == "7z",
+                        ),
+                    )
+                    shutil.rmtree(workspace / "key-check", ignore_errors=True)
+                    self._refuse_unreadable_groups(checked_groups)
                 if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
@@ -2478,9 +2492,8 @@ class SystemBackupService:
                     ),
                 ),
             )
-            for group in bundle_groups:
-                if group.unreadable and not scheduled:
-                    raise ValueError(f"Could not read all of {group.label}. Check file access or clear that selection.")
+            if not scheduled:
+                self._refuse_unreadable_groups(bundle_groups)
             if segmented_snapshot is not None:
                 for segment_path in segmented_snapshot.segment_paths:
                     segment_id = segment_path.stem
@@ -2584,6 +2597,15 @@ class SystemBackupService:
         except Exception:
             shutil.rmtree(workspace, ignore_errors=True)
             raise
+
+    @staticmethod
+    def _refuse_unreadable_groups(groups: list[BundleGroup]) -> None:
+        labels = [group.label for group in groups if group.unreadable]
+        if labels:
+            raise ValueError(
+                f"Could not read all of {', '.join(labels)}. "
+                f"Check file access or clear {'that selection' if len(labels) == 1 else 'those selections'}."
+            )
 
     def export_scheduled_bundle_to_file(
         self,

@@ -159,6 +159,23 @@ class FullKeysTests(unittest.TestCase):
                                         included_paths=["config_file", "history_db"])
         self.assertFalse(any(group["sensitive"] and group["present"] for group in archive.manifest["groups"]))
 
+    def test_manual_export_names_every_unreadable_group_before_copying_history(self):
+        service = self.scheduler().backup_service
+        for path in self.files:
+            saved = path.with_suffix(".original")
+            path.rename(saved)
+            path.symlink_to(saved)
+        keys = ["ssh_keys", "tls_trust", "known_hosts"]
+        every = "SSH Keys, TLS Trust, Known Hosts.*access.*clear those selections"
+        with patch.object(service, "_build_history_snapshot_to_directory", side_effect=AssertionError("copied")) as hot, \
+                patch.object(service, "_build_segmented_history_snapshot_to_directory", side_effect=AssertionError("copied")) as segmented, \
+                self.assertRaisesRegex(ValueError, every):
+            service.export_bundle(encrypt=True, passphrase=self.password, included_paths=["history_db", *keys])
+        hot.assert_not_called()
+        segmented.assert_not_called()
+        with self.assertRaisesRegex(ValueError, every):
+            service.export_bundle(encrypt=True, passphrase=self.password, included_paths=keys)
+
     def test_read_only_settings_folder_is_kept_and_reported(self):
         self.archive()
         self.config.write_text("systems: []\n")
