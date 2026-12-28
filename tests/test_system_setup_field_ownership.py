@@ -305,9 +305,15 @@ class BmcNumberingTests(_ConfigMixin, unittest.TestCase):
                 ("no controllers", {count: '<IPMI><BrcmStorCtrlAttr ctrl_found_num="0"/></IPMI>'}, "complete list"),
                 # One list was read, the other was not.
                 ("second controller", {"Get_BrcmStorCtrlPhyDrvInfo.XML (1,0)": 500}, "complete list"),
+                ("empty, then a failure", {"Get_BrcmStorCtrlPhyDrvInfo.XML (1,0)": 500}, "complete list"),
+                ("first controller", {"Get_BrcmStorCtrlPhyDrvInfo.XML (0,0)": 500}, "error"),
+                # No RAID controller list, so Redfish has the only one. It was read, and names no disk.
+                ("Redfish only, empty", {login: 404}, "complete list"),
+                ("Redfish only, second part fails", {login: 404, "/redfish/v1/Systems/1/SimpleStorage/2": 500}, "complete list"),
             ):
                 with self.subTest(name):
-                    bmc = FakeBMC([[0, 1], [2]])
+                    bmc = FakeBMC([[] if name.startswith("empty") else [0, 1], [2]],
+                                  redfish_devices=[] if name.startswith("Redfish") else None)
                     self.addCleanup(bmc.close)
                     bmc.fail = fail
                     status, text = check(bmc, bmc.config().host)
