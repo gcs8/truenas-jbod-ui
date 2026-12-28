@@ -1170,6 +1170,7 @@ class _ManualOnlyStorageViewSlots:
             persistent_id_label=live.persistent_id_label,
             health=live.health,
             temperature_c=live.temperature_c,
+            smart_test_overview=live.smart_test_overview,
             last_smart_test_type=live.last_smart_test_type,
             last_smart_test_status=live.last_smart_test_status,
             last_smart_test_lifetime_hours=live.last_smart_test_lifetime_hours,
@@ -1926,6 +1927,7 @@ class InventoryService(
         self.settings = settings
         self.system = system
         self.truenas_client = truenas_client
+        self.test_overview: dict[tuple[str, str], str] = {}
         self.ssh_probe = ssh_probe
         self.bmc_service = bmc_service
         # A newly numbered system must not adopt (or clear) legacy rows when it becomes the only system.
@@ -2122,6 +2124,7 @@ class InventoryService(
         # successor after the old service takes the lock but before the remote
         # start returns its job id.
         self._disk_inventory_sync_state = previous._disk_inventory_sync_state
+        self.test_overview = previous.test_overview.copy()
         if previous.settings.layout != self.settings.layout or previous.settings.profiles != self.settings.profiles:
             # The raw answers were parsed against the old layout (slot count
             # filters bays), so they must be collected again.
@@ -4081,6 +4084,9 @@ class InventoryService(
             else []
         )
         return StorageViewRuntimePayload(
+            disk_temperatures_at=(active_snapshot.disk_temperatures_at if active_snapshot.disk_temperatures_at
+                                  and active_snapshot.disk_temperatures_at == source_bundle.raw_data.disk_temperatures_at
+                                  and not active_snapshot.stale_notice and not self._read_failure(active_snapshot) else None),
             system_id=self.system.id,
             system_label=self.system.label or self.system.id,
             views=runtime_views,
@@ -4449,7 +4455,7 @@ class InventoryService(
                             allow_stale_cache=allow_stale_cache,
                             bypass_negative_cache=bypass_negative_cache,
                         )
-                    except TrueNASAPIError as exc:
+                    except (TrueNASAPIError, SnapshotStateBusyError) as exc:
                         log_failure(logger, "Storage-view SMART collection", exc)
                         summary = self._fallback_smart_summary(
                             slot_view,
@@ -4716,6 +4722,7 @@ class InventoryService(
                     persistent_id_label=slot.persistent_id_label if slot else None,
                     health=slot.health if slot else None,
                     temperature_c=slot.temperature_c if slot else None,
+                    smart_test_overview=slot.smart_test_overview if slot else None,
                     last_smart_test_type=slot.last_smart_test_type if slot else None,
                     last_smart_test_status=slot.last_smart_test_status if slot else None,
                     last_smart_test_lifetime_hours=slot.last_smart_test_lifetime_hours if slot else None,
@@ -4924,6 +4931,7 @@ class InventoryService(
             persistent_id_label=candidate.get("persistent_id_label"),
             health=candidate.get("health"),
             temperature_c=candidate.get("temperature_c"),
+            smart_test_overview=candidate.get("smart_test_overview"),
             last_smart_test_type=candidate.get("last_smart_test_type"),
             last_smart_test_status=candidate.get("last_smart_test_status"),
             last_smart_test_lifetime_hours=candidate.get("last_smart_test_lifetime_hours"),
@@ -5656,12 +5664,17 @@ class InventoryService(
                 logger.debug("Background snapshot refresh reused a newer publication.")
                 self._observe_background_snapshot_refresh("reused", "newer-publication")
                 return SnapshotRefreshOutcome.COMPLETED
-            result = await self._get_snapshot_result(
+            build = partial(
+                self._get_snapshot_result,
                 force_refresh=True,
                 selected_enclosure_id=None if default_selection or cache_key == SNAPSHOT_NO_ENCLOSURE_KEY else cache_key,
                 force_source_refresh=False,
                 minimum_source_publication=minimum_source_publication,
             )
+            try:
+                result = await build()
+            except SupersededSnapshotRefreshError:
+                result = await build()  # Another shelf of this read came first. Else this one stays old for a whole pass.
             cache_state = str(getattr(result, "cache_state", "unknown"))
             if cache_state == "trusted-fallback":
                 self._observe_background_snapshot_refresh("failed", cache_state)
@@ -5736,6 +5749,17 @@ class InventoryService(
                 log_failure(logger, "Background SMART refresh", exc)
 
         task.add_done_callback(_cleanup)
+
+    async def _wait_for_overview(self, stale_slot=None, batch=None) -> None:
+        if self._core_smart_calls and isinstance(self.truenas_client, TrueNASWebsocketClient):
+            if isinstance(task := self.truenas_client.call_limiter.overview, asyncio.Task):
+                if stale_slot:
+                    entries = await (batch or SmartDetailBatch(self.slot_detail_store)).entries()
+                    if (saved := self._build_persisted_smart_summary(stale_slot, loaded_entries=entries)) and saved.available:
+                        return
+                    if batch is None and (await asyncio.wait({task}, timeout=8))[1]:
+                        raise SnapshotStateBusyError(reason="overview")  # The page gives up after 15 s, but retries this.
+                await asyncio.wait({task}, timeout=60)
 
     async def _wait_for_core_inventory_read(self, deadline: float) -> None:
         while (remaining := deadline - asyncio.get_running_loop().time()) > 0:
@@ -7206,6 +7230,9 @@ class InventoryService(
     def _kept_smart_summary(self, cache_key: SmartCacheKey) -> SmartSummaryView | None:
         cached = self._smart_cache.get(cache_key)
         since = getattr(self, "_smart_cache_failed", {}).get(cache_key) if cached is not None else None
+        if cached and cache_key[1] == "core" and (since or cached.unavailable_since):
+            # The bay's own temperature is newer than this one. Pages and exports then use the bay.
+            return cached.model_copy(update={"unavailable_since": cached.unavailable_since or since, "temperature_c": None})
         return cached.model_copy(update={"unavailable_since": since}) if since and not cached.unavailable_since else cached
 
     def _remove_smart_cache_keys(self, cache_keys: Iterable[SmartCacheKey]) -> bool:
@@ -7465,6 +7492,8 @@ class InventoryService(
                 # path; only a programming error is allowed to fail the request.
                 payloads = None
         # Only single reads queue. Don't hold a shelf permit during their bounded wait.
+        if core_payload is None:
+            await self._wait_for_overview(slot_view if allow_stale_cache else None, detail_batch)
         gate = self._core_smart_calls if payloads is None else None
         queue = asyncio.timeout(self._smart_call_timeout_seconds() if gate else None)
         try:
@@ -7788,6 +7817,7 @@ class InventoryService(
                 allow_stale_cache and self._build_persisted_smart_summary(item[0], loaded_entries=entries) is not None
             )]
             if selected:
+                await self._wait_for_overview()
                 # Serialize multi-permit reservations. Drawers use the same service
                 # budget, while two grids cannot deadlock holding partial budgets.
                 async with self._core_grid_reservation_lock:
@@ -8819,6 +8849,7 @@ class InventoryService(
             selected_system_id=self.system.id,
             selected_system_label=self.system.label,
             selected_system_platform=self.system.truenas.platform,
+            disk_temperatures_at=raw_data.disk_temperatures_at if (api := sources.get("api")) and api.ok else None,
             warnings=warnings,
             last_updated=utcnow(),
             generated_at=utcnow(),
@@ -9391,6 +9422,11 @@ class InventoryService(
                 return value
         return member_health or disk_health
 
+    def _overview_label(self, disk: DiskRecord | None) -> str | None:
+        if self.system.truenas.platform in {"core", "scale"}:
+            key = ((disk.path_device_name or disk.device_name or "").lower(), disk.serial) if disk else None
+            return getattr(self, "test_overview", {}).get(key, "not read")
+
     def _serialize_storage_view_candidate(
         self,
         disk: DiskRecord,
@@ -9476,6 +9512,7 @@ class InventoryService(
             "vdev_name": pool_member.vdev_name if pool_member else None,
             "health": self._storage_view_health(disk.health, pool_member.health if pool_member else None),
             "temperature_c": disk.temperature_c,
+            **({"smart_test_overview": overview} if (overview := self._overview_label(disk)) else {}),
             "last_smart_test_type": disk.last_smart_test_type,
             "last_smart_test_status": disk.last_smart_test_status,
             "last_smart_test_lifetime_hours": disk.last_smart_test_lifetime_hours,
@@ -16393,6 +16430,7 @@ class InventoryService(
             health=health,
             multipath=multipath,
             temperature_c=disk.temperature_c if disk else None,
+            smart_test_overview=self._overview_label(disk) if present else None,
             last_smart_test_type=disk.last_smart_test_type if disk else None,
             last_smart_test_status=disk.last_smart_test_status if disk else None,
             last_smart_test_lifetime_hours=disk.last_smart_test_lifetime_hours if disk else None,

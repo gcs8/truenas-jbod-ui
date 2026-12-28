@@ -72,6 +72,7 @@ from history_service.domain import (
     MetricSample,
     SlotStateRecord,
     build_slot_events,
+    history_utc_instant,
     isoformat_utc,
     normalize_text,
     utcnow,
@@ -230,6 +231,7 @@ class HistoryCollector:
         self.started_at = isoformat_utc()
         self.last_inventory_at: str | None = None
         self.last_fast_metrics_at: str | None = None
+        self._core_temperatures_at: dict[tuple[str, str | None], datetime] = {}
         self.last_slow_metrics_at: str | None = None
         self.last_success_at: str | None = None
         self._startup_collection_attempted = False
@@ -673,6 +675,19 @@ class HistoryCollector:
             fields = (FAST_METRIC_FIELDS if scope_collect_fast else ()) + (SLOW_METRIC_FIELDS if scope_collect_slow else ())
             # Only a bay whose own summary came back usable was read. A present
             # bay the batch omitted or marked unavailable keeps its debt (#1401).
+            # CORE reads disk.temperatures apart from SMART. A current one counts even if SMART
+            # failed; without one the SMART answer decides, as on every other platform.
+            temperatures: dict[int, int] = {}
+            if scope.snapshot.get("selected_system_platform") == "core" and not scope.snapshot.get("stale_notice"):
+                at = history_utc_instant(scope.snapshot.get("disk_temperatures_at"))
+                # An ordinary pass gets the inventory that the pass before it had refreshed. So one read counts
+                # once per scope, up to two intervals old, and after a restart only a read from after the start.
+                if (at and at != self._core_temperatures_at.get(scope_key) and at > history_utc_instant(self.started_at)
+                        # A later system is read minutes into the pass: only a time after now is in the future.
+                        and at < utcnow() + timedelta(seconds=60)
+                        and (run_started - at).total_seconds() < 2 * self.settings.fast_interval_seconds):
+                    temperatures = {bay.get("slot"): bay["temperature_c"] for bay in scope.snapshot["slots"]
+                                    if type(bay.get("temperature_c")) is int and -(2**63) <= bay["temperature_c"] < 2**63}
             read_slots: set[int] = set()
             for record in records_by_slot.values():
                 summary = summaries.get(record.slot)
@@ -683,6 +698,9 @@ class HistoryCollector:
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.
                     summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}
+                inventory_temp = temperatures.get(record.slot)
+                if inventory_temp is not None:
+                    summary = {**summary, "temperature_c": inventory_temp}
                 reading.add_smart(record, summary)
                 evidence_key = self._smart_evidence_disk_key(record)
                 if self._smart_summary_has_failure_health_evidence(summary):
@@ -694,7 +712,12 @@ class HistoryCollector:
                     if previous_temperature is None or temperature > previous_temperature:
                         smart_temperatures[evidence_key] = temperature
                 states = {}
-                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, fields,
+                smart_fields = fields
+                if inventory_temp is not None and scope_collect_fast:
+                    metric_samples.extend(self._build_metric_samples(
+                        record, {"temperature_c": inventory_temp}, observed_at, FAST_METRIC_FIELDS, states=states))
+                    smart_fields = SLOW_METRIC_FIELDS if scope_collect_slow else ()
+                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, smart_fields,
                                                                  states=states, reason_code=batch_failure_reason))
                 if (states.get("power_on_hours") or {}).get("state") == "invalid":
                     self.invalid_power_on_hours_count += 1
@@ -703,6 +726,8 @@ class HistoryCollector:
                 metrics_started = time.perf_counter()
                 self._raise_if_stopping()
                 self.store.insert_metric_samples(metric_samples, observation_updates=observation_updates)
+                if temperatures and scope_collect_fast:
+                    self._core_temperatures_at[scope_key] = at
                 self._record_collection_stage(
                     "db.metrics",
                     time.perf_counter() - metrics_started,
@@ -741,6 +766,7 @@ class HistoryCollector:
             for pending_key in list(self._pending_smart_metric_bays):
                 if pending_key not in census_keys:
                     del self._pending_smart_metric_bays[pending_key]
+            self._core_temperatures_at = {key: at for key, at in self._core_temperatures_at.items() if key in census_keys}
         if smart_scopes_failed and not smart_scopes_succeeded:
             # Every SMART read this pass attempted failed, whether a due cadence
             # or only a retry debt asked for it: nothing was collected, so the

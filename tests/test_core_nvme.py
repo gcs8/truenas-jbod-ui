@@ -198,10 +198,17 @@ class CoreNvmeTests(unittest.IsolatedAsyncioTestCase):
         with unittest.mock.patch.object(self.service, "_schedule_background_smart_refresh"):
             healthy_stale = await read(0, allow_stale_cache=True)
         self.assertIsNone(healthy_stale.unavailable_since)
+        self.assertEqual(healthy_stale.temperature_c, 31)  # No read failed: as on every other platform.
         self.assertIsNone(self.service.get_cached_slot_smart_summary_without_layout(0, "fixture").unavailable_since)
         # After a failed attempt leaves the reading in place, stale replies carry unavailable_since only.
         await read(0, bypass_negative_cache=True)
+        self.slots[0].temperature_c = 37
         marked = await read(0, allow_stale_cache=True)
+        exported = (await self.service.cached_export_smart({0: self.slots[0]}))["0"]
+        # The heat map and Storage Fabric use the bay when SMART has no temperature.
+        self.assertIsNone(marked.temperature_c)
+        self.assertIsNone(exported["temperature_c"])
+        self.assertEqual(first.temperature_c, 31)
         self.assertIsNotNone(marked.unavailable_since)
         self.assertIsNone(marked.unavailable_reason)
         self.assertEqual(marked.health_read_at, first.health_read_at)

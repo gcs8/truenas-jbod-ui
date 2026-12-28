@@ -1736,6 +1736,7 @@
         "da11"
       ],
       "smart_device_type": null,
+      "smart_test_overview": "not read",
       "ssh_ses_device": "/dev/ses0",
       "ssh_ses_element_id": 7,
       "ssh_ses_targets": [

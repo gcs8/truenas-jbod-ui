@@ -15319,8 +15319,10 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(background_task, timeout=0.5)
 
             error_log.assert_not_called()
-            self.assertIs(service._cache["enc-a"], stale_a)
+            # Shelf A builds once more from the same sources instead of staying old until the next request.
+            self.assertIs(service._cache["enc-a"], refreshed_a)
             self.assertIs(service._cache["enc-b"], refreshed_b)
+            service._collect_inventory_source_bundle.assert_awaited_once()
 
     async def test_foreground_refresh_superseded_by_other_key_never_returns_an_expired_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -24166,34 +24168,36 @@ class BackgroundSnapshotRefreshSupersessionTests(unittest.IsolatedAsyncioTestCas
         await service.get_snapshot(selected_enclosure_id="shelf-b", allow_stale_cache=True)
         await asyncio.wait_for(service._snapshot_refresh_tasks["shelf-b"], 5)
 
-    async def test_overtaken_detail_save_is_a_quiet_supersession_and_the_next_tick_publishes(self):
+    async def test_overtaken_detail_save_builds_once_more_and_publishes(self):
         for follow_name in ("forced_history_read_of_b", "next_background_tick_for_b"):
             with self.subTest(follow=follow_name):
                 service = self.service()
                 follow = getattr(self, follow_name)
-                with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False), \
-                        self.assertLogs(inventory_module.logger, level="DEBUG") as logs:
-                    before = self.background_refresh_outcomes(service)
+                with self.assertNoLogs(inventory_module.logger, level="ERROR"):
                     stale_a = await self.overtake_during_detail_save(service, lambda: follow(service))
-                    after = self.background_refresh_outcomes(service)
-
-                self.assertFalse(any(record.levelno >= logging.ERROR for record in logs.records), logs.output)
-                self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records
-                                  if "Background snapshot refresh was superseded" in record.getMessage()], [
-                    ("DEBUG", "Background snapshot refresh was superseded (reason=newer-topology).")])
-                key = ("superseded", "newer-topology")
-                self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
-                # The overtaken candidate was not published; the public value stays.
-                self.assertTrue(service._cache["shelf-a"] is stale_a)
-                self.assertNotIn("shelf-a", service._snapshot_refresh_tasks)
-                # No work is lost: the next poll serves the stale value and
-                # schedules a refresh, which builds from the newer sources and
-                # publishes.
-                self.assertIs(await service.get_snapshot(selected_enclosure_id="shelf-a", allow_stale_cache=True),
-                              stale_a)
-                await asyncio.wait_for(service._snapshot_refresh_tasks["shelf-a"], 5)
+                # The overtaken candidate was not published. A second build from the newer
+                # sources was, so nobody has to wait for the next request (#2182).
                 self.assertFalse(service._cache["shelf-a"] is stale_a)
                 self.assertGreater(service._cache_until["shelf-a"], datetime.now(timezone.utc))
+                self.assertNotIn("shelf-a", service._snapshot_refresh_tasks)
+
+    async def test_a_refresh_overtaken_twice_stays_quiet_and_is_counted(self):
+        service = self.service()
+        stale = await self.published_and_expired(service)
+        service._get_snapshot_result = AsyncMock(side_effect=inventory_module.SupersededSnapshotRefreshError())
+        with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False), \
+                self.assertLogs(inventory_module.logger, level="DEBUG") as logs:
+            before = self.background_refresh_outcomes(service)
+            await service._background_snapshot_refresh("shelf-a")
+            after = self.background_refresh_outcomes(service)
+        self.assertEqual(service._get_snapshot_result.await_count, 2)
+        self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records
+                          if "superseded" in record.getMessage()], [
+            ("DEBUG", "Background snapshot refresh was superseded (reason=newer-topology).")])
+        self.assertFalse(any(record.levelno >= logging.ERROR for record in logs.records), logs.output)
+        key = ("superseded", "newer-topology")
+        self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
+        self.assertTrue(service._cache["shelf-a"] is stale["shelf-a"])
 
     async def test_two_background_ticks_sharing_one_source_flight_stay_quiet(self):
         # The small-install shape: a cached history pass serves the default
@@ -24223,10 +24227,11 @@ class BackgroundSnapshotRefreshSupersessionTests(unittest.IsolatedAsyncioTestCas
             after = self.background_refresh_outcomes(service)
         error_log.assert_not_called()
         self.assertEqual(service.truenas_client.fetch_all.call_count - reads_before, 1)
-        self.assertTrue(service._cache["shelf-a"] is stale["shelf-a"])
+        # One source read, and both shelves are current afterwards.
+        self.assertFalse(service._cache["shelf-a"] is stale["shelf-a"])
         self.assertFalse(service._cache["shelf-b"] is stale["shelf-b"])
         key = ("superseded", "newer-topology")
-        self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
+        self.assertEqual(after.get(key, 0) - before.get(key, 0), 0)
 
     async def test_genuine_busy_background_refresh_logs_its_reason_and_is_counted(self):
         service = self.service()

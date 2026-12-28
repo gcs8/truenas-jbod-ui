@@ -199,6 +199,7 @@ def build_storage_view_scopes(
             slot_payloads.append(
                 {
                     "slot": slot_index,
+                    **({"temperature_c": slot_payload.get("temperature_c")} if platform == "core" else {}),
                     "slot_label": normalize_text(slot_payload.get("slot_label")) or f"{slot_index:02d}",
                     "enclosure_id": f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",
                     "enclosure_label": view_label,
@@ -235,6 +236,8 @@ def build_storage_view_scopes(
                     "selected_enclosure_id": f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",
                     "selected_enclosure_label": view_label,
                     "storage_view_id": view_id,
+                    **({"disk_temperatures_at": payload.get("disk_temperatures_at"),
+                        "stale_notice": system_snapshot.get("stale_notice")} if platform == "core" else {}),
                     "storage_view_backing_enclosure_id": normalize_text(view_payload.get("backing_enclosure_id")),
                     "sources": sources,
                     "platform_context": system_snapshot.get("platform_context"),

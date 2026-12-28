@@ -71,7 +71,7 @@ FIELDS_WITHOUT_AN_IDENTIFIER = {
     "SlotView": (
         "slot_label enclosure_id enclosure_label enclosure_name smart_device_type model size_human "
         "persistent_id_label pool_name vdev_name vdev_class topology_label health last_smart_test_type "
-        "last_smart_test_status transport_protocol scsi_hctl phy_identifier target_port_protocol "
+        "last_smart_test_status smart_test_overview transport_protocol scsi_hctl phy_identifier target_port_protocol "
         "enclosure_identifier led_backend led_reason led_notices ssh_ses_device ssh_ses_targets mapping_source "
         "mapping_reason mapping_revision mapping_clear_revision notes search_text operator_context raw_status"
     ),
