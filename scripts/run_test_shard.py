@@ -271,6 +271,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_ipmi_duplicate_bays",
         "test_json_state_file_budget",
         "test_linux_sas_transport",
+        "test_mapping_clear_result",
         "test_mapping_export_preview_off_loop",
         "test_mapping_routes",
         "test_mapping_write_admission",
