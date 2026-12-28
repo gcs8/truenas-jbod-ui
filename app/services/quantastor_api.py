@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import re
+import threading
 import time
 from http.client import HTTPException
 from typing import Any
@@ -100,15 +101,16 @@ class QuantastorRESTClient:
         self.config = config
 
     async def fetch_all(self) -> TrueNASRawData:
-        required = [asyncio.create_task(self._fetch_required_list(endpoint))
-                    for endpoint in ("storageSystemEnum", "physicalDiskEnum", "storagePoolEnum")]
+        finished = threading.Event()
+        required = (self._fetch_required_list(endpoint, finished)
+                    for endpoint in ("storageSystemEnum", "physicalDiskEnum", "storagePoolEnum"))
         try:
             systems, disks, pools, *optional = await asyncio.gather(
                 *required, *(asyncio.to_thread(self._fetch_optional_list, endpoint) for endpoint in OPTIONAL_ENDPOINTS),
             )
         finally:
-            for task in required:  # Don't leave a retry pending after a sibling failed.
-                task.cancel()
+            # A sibling failure stops retries, not first reads still queued in the executor.
+            finished.set()
         pool_devices, ha_groups, hw_disks, hw_enclosures = (rows or [] for rows in optional)
         return TrueNASRawData(
             enclosures=systems,
@@ -128,20 +130,28 @@ class QuantastorRESTClient:
         # Every grid node's ports, with owner UUID and gateway, through any one endpoint.
         return await asyncio.to_thread(self._fetch_optional_list, "targetPortEnum") or []
 
-    async def _fetch_required_list(self, endpoint: str) -> list[dict[str, Any]]:
+    async def _fetch_required_list(
+        self, endpoint: str, finished: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
         deadline = time.monotonic() + self.config.timeout_seconds
         payload = await asyncio.to_thread(self._request_json, endpoint, {"flags": 0})
         if (self._is_error_payload(payload) and _log_and_check_retry(endpoint, payload)
-                and deadline - time.monotonic() > 1):
+                and deadline - time.monotonic() > 1 and not (finished and finished.is_set())):
+            def retry():
+                # Check in the worker: the read may have ended during the pause or in the queue.
+                if finished and finished.is_set():
+                    return payload
+                answer = self._request_json(endpoint, {"flags": 0}, deadline=deadline)
+                if self._is_error_payload(answer):
+                    _log_and_check_retry(endpoint, answer)
+                return answer
+
             try:
                 async with asyncio.timeout(deadline - time.monotonic()):
                     await asyncio.sleep(1)
-                    payload = await asyncio.to_thread(self._request_json, endpoint, {"flags": 0}, deadline=deadline)
+                    payload = await asyncio.to_thread(retry)
             except TimeoutError:
                 pass  # Keep the original refusal when the retry ran out of time.
-            else:
-                if self._is_error_payload(payload):
-                    _log_and_check_retry(endpoint, payload)
         if self._is_error_payload(payload):
             raise TrueNASAPIError(
                 f"Quantastor endpoint {endpoint} reported an API error.",

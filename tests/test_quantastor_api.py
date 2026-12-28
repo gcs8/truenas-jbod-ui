@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import socket
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from urllib.error import HTTPError, URLError
@@ -18,7 +20,7 @@ from unittest.mock import MagicMock, patch
 from app.config import TrueNASConfig
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.truenas_ws import TrueNASAPIError
-from tests.wait_bounds import HANG_TIMEOUT_SECONDS
+from tests.wait_bounds import HANG_TIMEOUT_SECONDS, wait_until
 
 
 ENDPOINT_FIELDS = {
@@ -390,6 +392,78 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
             await client.fetch_all()
         self.assertEqual(attempts, ["storagePoolEnum"])
 
+    async def test_sibling_failure_preserves_queued_first_requests(self):
+        release = threading.Event()
+
+        class GatedPool(ThreadPoolExecutor):
+            # Hold the sole worker between the first failure and all other reads.
+            gate = None
+
+            def submit(self, *args, **kwargs):
+                future = super().submit(*args, **kwargs)
+                if self.gate is None:
+                    self.gate = super().submit(release.wait, HANG_TIMEOUT_SECONDS)
+                return future
+
+        pool = GatedPool(max_workers=1)
+        asyncio.get_running_loop().set_default_executor(pool)
+        client = self.transport_client()
+        calls = []
+
+        def request(endpoint, params, **kwargs):
+            calls.append(endpoint)
+            if endpoint in REQUIRED_ENDPOINTS:
+                raise TrueNASAPIError(endpoint)
+            return []
+
+        client._request_json = request
+        before = asyncio.all_tasks()
+        with self.assertNoLogs("asyncio", level="ERROR"):
+            try:
+                with self.assertRaisesRegex(TrueNASAPIError, "storageSystemEnum"):
+                    await client.fetch_all()
+                await asyncio.sleep(0)  # Deliver cancellation to any queued futures.
+            finally:
+                release.set()
+            await asyncio.to_thread(lambda: None)  # Drain the worker before checking dispatch.
+            self.assertTrue(pool.gate.result())
+            await wait_until(lambda: asyncio.all_tasks() <= before)
+            await asyncio.sleep(0)  # Run gather's callbacks without retrieving errors ourselves.
+            gc.collect()
+        self.assertCountEqual(calls, ENDPOINT_FIELDS)
+
+    async def test_sibling_failure_stops_a_waiting_retry_and_observes_its_error(self):
+        client = self.transport_client()
+        paused, resume = threading.Event(), asyncio.Event()
+        calls = []
+
+        def request(endpoint, params, **kwargs):
+            calls.append(endpoint)
+            if endpoint == "physicalDiskEnum":
+                return {"RestError": "busy"}
+            if endpoint == "storageSystemEnum":
+                self.assertTrue(paused.wait(HANG_TIMEOUT_SECONDS))
+                raise TrueNASAPIError("system failed")
+            return [{"endpoint": endpoint}]
+
+        async def pause(delay):
+            paused.set()
+            await resume.wait()
+
+        client._request_json = request
+        before = asyncio.all_tasks()
+        with self.assertNoLogs("asyncio", level="ERROR"):
+            with patch("app.services.quantastor_api.asyncio.sleep", new=pause):
+                try:
+                    with self.assertRaisesRegex(TrueNASAPIError, "system failed"):
+                        await client.fetch_all()
+                finally:
+                    resume.set()
+            await wait_until(lambda: asyncio.all_tasks() <= before)
+            await asyncio.sleep(0)
+            gc.collect()
+        self.assertCountEqual(calls, ENDPOINT_FIELDS)
+
     async def test_cancel_during_retry_pause_sends_nothing_more(self):
         client = self.transport_client()
         waiting = asyncio.Event()
@@ -444,7 +518,7 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
                     with self.lock:
                         self.active_calls -= 1
 
-            async def _fetch_required_list(self, endpoint: str):
+            async def _fetch_required_list(self, endpoint: str, finished=None):
                 return await asyncio.to_thread(self._track, [{"endpoint": endpoint}])
 
             def _fetch_optional_list(self, endpoint: str):
