@@ -38,12 +38,12 @@ _SMB_REPLY_SECURITY_PREFIXES = (
 _SMB_STATUS_OBJECT_NAME_INVALID = 0xC0000033
 
 SMB_REPLY_SECURITY_DETAIL = (
-    "The SMB server did not sign or encrypt its reply as agreed; "
-    "check the SMB signing and encryption settings on the server and this destination."
+    "The SMB server sent a reply that was not correctly signed or encrypted. "
+    "Check the signing and encryption settings on the server and for this destination."
 )
 SMB_DISALLOWED_NAME_DETAIL = (
-    "A file on the SMB share has a disallowed name, so the folder cannot be listed; "
-    "rename or remove that file on the server, or enable SMB name mangling."
+    "This folder can't be listed, because a file in it has a character in its name that isn't allowed, such as a colon. "
+    "Rename the file on the server."
 )
 
 

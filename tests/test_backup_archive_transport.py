@@ -2014,8 +2014,8 @@ class SmbTargetTests(_TempCase):
         from history_service.backup_archive.errors import describe_error
 
         expected = (
-            "The SMB server did not sign or encrypt its reply as agreed; "
-            "check the SMB signing and encryption settings on the server and this destination."
+            "The SMB server sent a reply that was not correctly signed or encrypted. "
+            "Check the signing and encryption settings on the server and for this destination."
         )
         for message in (
             f"Server message signature could not be verified: {'00' * 16} != {'ff' * 16}",
@@ -2068,8 +2068,8 @@ class SmbTargetTests(_TempCase):
         from history_service.backup_archive.errors import describe_error
 
         expected = (
-            "A file on the SMB share has a disallowed name, so the folder cannot be listed; "
-            "rename or remove that file on the server, or enable SMB name mangling."
+            "This folder can't be listed, because a file in it has a character in its name that isn't allowed, such as a colon. "
+            "Rename the file on the server."
         )
         share_dir = "\\\\nas.example.test\\backups\\backup-user\\archive"
         directory = object.__new__(smb_io.SMBDirectoryIO)

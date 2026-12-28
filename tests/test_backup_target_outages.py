@@ -356,8 +356,8 @@ class DeleteAnswerTests(transport_fixtures._TempCase):
         from history_service.backup_archive.errors import describe_error
 
         expected = (
-            "The SMB server did not sign or encrypt its reply as agreed; "
-            "check the SMB signing and encryption settings on the server and this destination."
+            "The SMB server sent a reply that was not correctly signed or encrypted. "
+            "Check the signing and encryption settings on the server and for this destination."
         )
         for message in (
             "Server message signature could not be verified: 0000 != ffff",
