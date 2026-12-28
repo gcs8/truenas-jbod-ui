@@ -44,4 +44,4 @@ Nothing in v0.24.11 has been tried by hand on real hardware. The checks for bay 
 - A manual encrypted backup names only the first unreadable key group. [#2172](https://github.com/gcs8/truenas-jbod-ui/issues/2172)
 - If only the second destination marked a copy **Keep**, disabling that destination can let the first one delete it. If a share comes back empty during cleanup, the list can say a copy was removed when it is still on the original share. [#2173](https://github.com/gcs8/truenas-jbod-ui/issues/2173)
 
-See the [changelog](../CHANGELOG.md), [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading) and the [v0.24.10 notes](archive/RELEASE_NOTES_0.24.10.md).
+See the [changelog](../CHANGELOG.md), [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading) and the [v0.24.10 notes](RELEASE_NOTES_0.24.10.md).

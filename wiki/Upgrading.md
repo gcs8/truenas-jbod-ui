@@ -42,7 +42,7 @@ For [v0.24.11](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NO
      Where the layout gives no number, it uses the sorted list of reported
      bays. A gap can shift disks on the drawing.
 
-For [v0.24.10](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.10.md):
+For [v0.24.10](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.10.md):
 
 - **If you shared files from v0.24.9 or earlier:** redacted snapshot exports
   (**Redact sensitive IDs**) made by v0.24.9 and earlier can still contain real

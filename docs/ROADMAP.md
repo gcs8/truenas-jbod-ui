@@ -4,7 +4,7 @@ See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for th
 latest published release. The [v0.24.11 release notes](./RELEASE_NOTES_0.24.11.md)
 explain the new bay colours, fixed numbering on BMC-only systems and which
 Full backups include keys. Check the rollback steps before updating. The
-[v0.24.10 release notes](./archive/RELEASE_NOTES_0.24.10.md),
+[v0.24.10 release notes](./RELEASE_NOTES_0.24.10.md),
 [v0.24.9 release notes](./RELEASE_NOTES_0.24.9.md),
 [v0.24.8 release notes](./RELEASE_NOTES_0.24.8.md),
 [v0.24.7 release notes](./RELEASE_NOTES_0.24.7.md),
