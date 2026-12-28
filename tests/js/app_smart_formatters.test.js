@@ -17,7 +17,7 @@ const BASE_TEMPLATE = fs.readFileSync(path.join(ROOT, "app/templates/base.html")
 
 const NAMES = [
   "ANNUALIZED_MIN_POWER_ON_HOURS", "smartDiskId", "mergeSmartReading", "diskHealthView", "collectSmart",
-  "smartFieldNotRead", "smartNotReadOr", "formatTemperatureValue", "formatLastSmartTestValue", "formatPowerOnValue",
+  "smartFieldNotRead", "smartNotReadOr", "formatTemperatureValue", "formatSmartTestOverview", "formatLastSmartTestValue", "formatPowerOnValue",
   "formatPowerCycleValue", "formatPowerOnResetsValue", "formatSectorSizeValue", "formatRotationValue",
   "formatFormFactorValue", "formatBooleanFlagValue", "formatCacheFlagValue", "formatReadCacheValue",
   "formatWritebackCacheValue", "formatTrimSupportedValue", "formatHexIdentifier", "formatTransportValue",
@@ -366,4 +366,13 @@ test("the latest hovered or selected bay is picked up first and old ones are dro
   assert.deepEqual(started, [0, 5, 4, 3]);
   assert.equal(await bays[1].pickup, undefined, "dropped, so the page asks again later");
   assert.equal((await bays[5].pickup).bay, 5);
+});
+
+test("the self-test list shows the result first and its date in local time", () => {
+  const api = require("../../app/static/app_smart_formatters.js");
+  const slot = { smart_test_overview: "Overview 2026-01-15T12:00+00:00: Extended offline: Completed (@ 88h)" };
+  assert.equal(api.formatLastSmartTestValue(slot, null),
+    `Extended offline: Completed (@ 88h) (list read ${new Date("2026-01-15T12:00:00Z").toLocaleString()})`);
+  assert.equal(api.formatLastSmartTestValue({ smart_test_overview: "not read" }, null), "not read");
+  assert.equal(api.formatLastSmartTestValue(slot, { data: { last_test_type: "Short", last_test_status: "Passed" } }), "Short: Passed");
 });

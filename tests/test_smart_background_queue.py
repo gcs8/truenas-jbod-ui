@@ -303,7 +303,8 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service._smart_background_semaphore._value, limiter.limit)
 
     async def test_stuck_inventory_read_stops_waiting_at_deadline(self) -> None:
-        self.service.system.truenas.timeout_seconds = 0.1
+        # A reply takes about 0.05 s here. Leave room for a garbage collection in between.
+        self.service.system.truenas.timeout_seconds = 0.3
         endless = asyncio.create_task(asyncio.Event().wait())
         self.service._source_bundle_refresh_task = endless
         try:

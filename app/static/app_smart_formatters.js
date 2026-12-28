@@ -42,12 +42,19 @@
     return "n/a";
   }
 
+  // The server dates the self-test list in UTC. People read their own time, after the result.
+  function formatSmartTestOverview(text) {
+    const match = /^Overview (\S+): ([^]*)$/.exec(text || "");
+    const read = match ? new Date(match[1]) : null;
+    return read && Number.isFinite(read.getTime()) ? `${match[2]} (list read ${read.toLocaleString()})` : text;
+  }
+
   function formatLastSmartTestValue(slot, smartEntry) {
     const data = smartEntry?.data;
     if (smartFieldNotRead(smartEntry, "last_test_type", "last_test_status")) {
       return "not read";
     }
-    if (slot.smart_test_overview && !(data?.last_test_type && data?.last_test_status)) return data?.last_test_status || data?.last_test_type || slot.smart_test_overview;
+    if (slot.smart_test_overview && !(data?.last_test_type && data?.last_test_status)) return data?.last_test_status || data?.last_test_type || formatSmartTestOverview(slot.smart_test_overview);
     const testType = data?.last_test_type || slot.last_smart_test_type;
     const testStatus = data?.last_test_status || slot.last_smart_test_status;
     const ageHours = data?.last_test_age_hours;
@@ -742,7 +749,7 @@
   return {
     smartDiskId, mergeSmartReading, diskHealthView, collectSmart,
     ANNUALIZED_MIN_POWER_ON_HOURS, smartFieldNotRead, smartNotReadOr, formatTemperatureValue,
-    formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
+    formatSmartTestOverview, formatLastSmartTestValue, formatPowerOnValue, formatPowerCycleValue, formatPowerOnResetsValue,
     formatSectorSizeValue, formatRotationValue, formatFormFactorValue, formatBooleanFlagValue, formatCacheFlagValue,
     formatReadCacheValue, formatWritebackCacheValue, formatTrimSupportedValue, formatHexIdentifier,
     formatTransportValue, formatLogicalUnitIdValue, formatSasAddressValue, formatMetricBytes, formatOptionalCount,
