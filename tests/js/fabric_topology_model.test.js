@@ -524,6 +524,7 @@ test("the Storage Fabric page registers Topology as a fifth mode and hands it th
   });
   const end = FABRIC_SOURCE.indexOf("  elements.modeButtons.forEach((button) => {", FABRIC_SOURCE.indexOf("  function render()"));
   assert.ok(end > 0);
+  H.loadViewCopy(sandbox);
   vm.runInContext(`${FABRIC_SOURCE.slice(0, end)}
     window.renderTest = { renderMap, renderModeChrome, state };
   })();`, sandbox, { filename: path.join(ROOT, "app/static/sas_fabric_view.js") });

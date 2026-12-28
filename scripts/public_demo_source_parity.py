@@ -50,6 +50,7 @@ INLINE_SOURCE_WRAPPERS: dict[Path, tuple[str, str]] = {
     Path("app/static/sas_fabric_topology_ui.js"): ('<script data-inline-source="sas_fabric_topology_ui.js">\n', "\n</script>"),
     Path("app/static/sas_fabric_topology_evidence.js"): ('<script data-inline-source="sas_fabric_topology_evidence.js">\n', "\n</script>"),
     Path("app/static/sas_fabric_topology.js"): ('<script data-inline-source="sas_fabric_topology.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_view_copy.js"): ('<script data-inline-source="sas_fabric_view_copy.js">\n', "\n</script>"),
     Path("app/static/sas_fabric_view.js"): ('<script data-inline-source="sas_fabric_view.js">\n', "\n</script>"),
 }
 # This module as it existed at a recorded revision. Like the input

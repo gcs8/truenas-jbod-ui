@@ -816,6 +816,7 @@ DEMO_FABRIC_ASSETS = (
     "sas_fabric_topology_ui.js",
     "sas_fabric_topology_evidence.js",
     "sas_fabric_topology.js",
+    "sas_fabric_view_copy.js",
     "sas_fabric_view.js",
 )
 _DEMO_FABRIC_OPEN_LINK = '<a class="button secondary small hidden" id="demo-open-fabric" href="#demo-storage-fabric">Open full page</a>'

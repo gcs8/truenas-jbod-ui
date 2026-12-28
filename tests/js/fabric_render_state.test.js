@@ -244,6 +244,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     .replace(/\}\)\(\);\s*$/, `
     window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(source, sandbox);
   return {
     ...sandbox.window.__fabricTest,

@@ -120,6 +120,11 @@ class ProfileBuilderService:
 
             registry = ProfileRegistry(settings)
             source_profile = registry.get(payload.source_profile_id) if payload.source_profile_id else None
+            if payload.source_profile_id and source_profile is None:
+                raise ValueError(
+                    f"The layout '{payload.source_profile_id}' this copy was made from is gone. Nothing was saved. "
+                    "Press Refresh, pick another layout and press Load selected."
+                )
 
             if "slot_number_base" in payload.model_fields_set:
                 slot_number_base = payload.slot_number_base

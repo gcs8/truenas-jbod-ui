@@ -15,7 +15,7 @@ const NOW = Date.parse("2026-11-11T12:00:00Z");
 
 // Real production functions and lifecycle listeners. Only DOM, wall clock,
 // timers and the network entry point are synthetic; no real sleeps or I/O.
-function lifecycle({ ageSeconds = 180 } = {}) {
+function lifecycle({ ageSeconds = 180, fabric = {} } = {}) {
   let now = NOW;
   let serial = 0;
   let fired = 0;
@@ -31,7 +31,7 @@ function lifecycle({ ageSeconds = 180 } = {}) {
     location: { search: "" },
     SAS_FABRIC_BOOTSTRAP: {
       snapshot: { last_updated: new Date(NOW - ageSeconds * 1000).toISOString(), refresh_interval_seconds: 30 },
-      fabric: { available: true, traces: [], snapshot_cache_state: "stale-hit", source_cache_state: "stale-hit" },
+      fabric: { available: true, traces: [], snapshot_cache_state: "stale-hit", source_cache_state: "stale-hit", ...fabric },
     },
     setTimeout(callback, delay) { const id = ++serial; timers.set(id, { callback, at: now + delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -51,6 +51,11 @@ function lifecycle({ ageSeconds = 180 } = {}) {
   const listenersStart = source.indexOf('  if (typeof window.addEventListener === "function")');
   const listenersEnd = source.indexOf("  ensureSelectionForMode(state.fabric);", listenersStart);
   assert.ok(functionsEnd > 0 && listenersStart > functionsEnd && listenersEnd > listenersStart);
+  if (revision && source.includes("globalThis.SasFabricViewCopy")) {
+    vm.runInContext(execFileSync("git", ["show", `${revision}:app/static/sas_fabric_view_copy.js`], { cwd: root, encoding: "utf8" }), sandbox);
+  } else if (!revision) {
+    require("./helpers/fabric_topology").loadViewCopy(sandbox);
+  }
   vm.runInContext(`${source.slice(0, functionsEnd)}
     refreshFabric = (...args) => window.recordRead(...args);
     ${source.slice(listenersStart, listenersEnd)}
@@ -94,6 +99,41 @@ test("a second young stale-hit ages out with one local timer at the evidence dea
   assert.equal(ui.status.dataset.tone, "error");
   assert.equal(ui.fired(), 1);
   assert.equal(ui.timers.size, 0);
+  assert.equal(ui.reads.length, 0);
+});
+
+for (const [label, fabric, evidence] of [
+  ["a warning", { warnings: ["SES pages were not read."] }, /SES pages were not read\./],
+  ["a failed source", { sources: { ssh: { enabled: true, ok: false } } }, /Failed sources: SSH\./],
+]) {
+  test(`a partial map with ${label} ages out like a full one and keeps saying why (#2000)`, () => {
+    const ui = lifecycle({ fabric });
+    ui.renderStatus();
+    ui.tick(15_000);
+    ui.renderStatus();
+    assert.equal(ui.timers.size, 1);
+    ui.tick(105_000);
+    assert.match(ui.chip.textContent, /PARTIAL$/);
+    assert.match(ui.status.textContent, evidence);
+    ui.tick(1);
+    assert.match(ui.chip.textContent, /STALE$/);
+    assert.match(ui.status.textContent, evidence);
+    assert.equal(ui.status.dataset.tone, "error");
+    assert.equal(ui.fired(), 1);
+    assert.equal(ui.timers.size, 0);
+    assert.equal(ui.reads.length, 0);
+  });
+}
+
+test("a failed refetch of a partial map shows its error and leaves no age check behind", () => {
+  const ui = lifecycle({ fabric: { warnings: ["SES pages were not read."] } });
+  ui.renderStatus();
+  ui.state.loadError = "HTTP 500";
+  ui.renderStatus();
+  assert.equal(ui.timers.size, 0);
+  ui.tick(600_000);
+  assert.match(ui.chip.textContent, /ERR$/);
+  assert.equal(ui.status.textContent, "HTTP 500");
   assert.equal(ui.reads.length, 0);
 });
 

@@ -30,6 +30,7 @@ function page(mode, data = payload) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_transport.js"), "utf8"), sandbox);
   const end = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));
   assert.ok(end > 0);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${source.slice(0, end)}
     window.directPathTest = { renderMap, state, branchSeedsForDiskTrace, branchMprDevice, renderDiskPathBranch, diskPathBranchEvidence };
   })();`, sandbox);

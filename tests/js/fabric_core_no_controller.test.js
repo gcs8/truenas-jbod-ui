@@ -58,6 +58,7 @@ function loadPage(fabric, mode = "lanes", slots = []) {
   });
   const end = FABRIC_SOURCE.indexOf("  elements.modeButtons.forEach((button) => {", FABRIC_SOURCE.indexOf("  function render()"));
   assert.ok(end > 0);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${FABRIC_SOURCE.slice(0, end)}
     window.renderTest = { renderMap, renderStatus, renderWarnings, renderSummary, metricRows, nodeMeta, state, phyFact: typeof phyFact === "function" ? phyFact : undefined };
   })();`, sandbox);
@@ -453,6 +454,7 @@ test("Storage Fabric page node inspector labels presence and health like its oth
   });
   const end = FABRIC_SOURCE.indexOf("  elements.modeButtons.forEach((button) => {", FABRIC_SOURCE.indexOf("  function render()"));
   assert.ok(end > 0);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${FABRIC_SOURCE.slice(0, end)}
     window.renderTest = { renderInspector, state };
   })();`, sandbox);

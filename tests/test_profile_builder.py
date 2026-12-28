@@ -97,6 +97,32 @@ class ProfileBuilderServiceTests(unittest.TestCase):
         assert validated is not None
         self.assertFalse(validated.manual_mapping_only)
 
+    def test_copy_of_a_missing_source_is_refused_and_nothing_is_saved(self) -> None:
+        # #2093: another tab still lists a layout that was deleted. A copy of it
+        # was saved without its bay order, first bay number, hints and manual-only rule.
+        source = EnclosureProfileConfig(
+            id="top-down", label="Top down", rows=2, columns=1, slot_layout=[[0], [1]],
+            slot_hints={0: ["synthetic-hint"]}, slot_number_base=1, manual_mapping_only=True,
+        )
+        kept = EnclosureProfileConfig(id="kept", label="Kept", rows=2, columns=1, slot_layout=[[1], [0]])
+        for source_id, copy_id in (("never-existed", "copy"), ("top-down", "copy"), ("top-down", "kept"), ("top-down", "top-down")):
+            with self.subTest(source=source_id, copy=copy_id), tempfile.TemporaryDirectory() as temp_dir:
+                service = ProfileBuilderService(str(Path(temp_dir) / "config.yaml"), str(Path(temp_dir) / "profiles.yaml"))
+
+                def current_settings(config_path: Path = service.config_path) -> Settings:
+                    with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}, clear=True):
+                        return load_settings()
+
+                service._write_profiles([source, kept])
+                copy = EnclosureProfileRequest(
+                    source_profile_id=source_id, id=copy_id, label="Copy", rows=2, columns=1, slot_count=2,
+                )
+                service.delete_profile(source.id, current_settings())
+                before = service.profile_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, f"'{source_id}'.*Nothing was saved.*Load selected"):
+                    service.save_profile(copy, current_settings())
+                self.assertEqual(service.profile_path.read_bytes(), before)
+
     def test_label_edit_preserves_existing_base_instead_of_clone_source(self) -> None:
         for base in (None, 0, 1, -2, 7):
             with self.subTest(base=base), tempfile.TemporaryDirectory() as temp_dir:

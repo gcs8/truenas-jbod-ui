@@ -45,6 +45,7 @@ function load(data = fixture(2), instrument = false) {
   }});
   const end = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));
   assert.ok(end > 0);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${source.slice(0, end)}
     window.api = { state, diskLocation, slotByNumber, traceMap, renderPathButton, renderLanesMode, renderImpactMode, renderTraceMode, renderBayChips, renderSlotList, renderInspector, renderDiskPathMode, branchSeedsForDiskTrace, renderDiskPathBranch };
   })();`, sandbox);
