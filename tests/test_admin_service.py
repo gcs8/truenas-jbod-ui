@@ -2275,6 +2275,20 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertIn("smartCacheTtlSeconds", template_text)
         self.assertIn("sgSesDeviceCacheTtlSeconds", template_text)
 
+    def test_every_page_loads_scripts_and_styles_of_its_own_version(self) -> None:
+        # Otherwise a browser can combine a page with script files from before an update (#2192).
+        root = Path(__file__).resolve().parents[1]
+        for folder in ("app/templates", "admin_service/templates"):
+            assets = [
+                (template.name, address)
+                for template in sorted((root / folder).glob("*.html"))
+                for address in re.findall(r"""(?:<script src|rel="stylesheet" href)="([^"]+)\"""", template.read_text(encoding="utf-8"))
+            ]
+            self.assertGreaterEqual(len(assets), 6, folder)
+            for name, address in assets:
+                with self.subTest(folder=folder, template=name, address=address):
+                    self.assertRegex(address, r"^\{\{ url_for\('static', path='[\w.]+'\) \}\}\?v=\{\{ app_version \}\}$")
+
     def test_admin_ui_template_includes_version_stat(self) -> None:
         template_path = Path(__file__).resolve().parents[1] / "admin_service" / "templates" / "index.html"
         template_text = template_path.read_text(encoding="utf-8")

@@ -65,7 +65,7 @@ test("admin.js defines none of the moved names and binds every one from the mode
 test("base.html loads the profile model before admin.js", () => {
   const modelAt = BASE.indexOf("path='admin_profile_model.js'");
   assert.ok(modelAt > 0 && modelAt < BASE.indexOf("path='admin.js'"));
-  assert.match(BASE, /<script src="\{\{ url_for\('static', path='admin_profile_model\.js'\) \}\}" defer><\/script>/);
+  assert.match(BASE, /<script src="\{\{ url_for\('static', path='admin_profile_model\.js'\) \}\}\?v=\{\{ app_version \}\}" defer><\/script>/);
 });
 
 test("layout text keeps its padding, gaps, limits and error wording", () => {
