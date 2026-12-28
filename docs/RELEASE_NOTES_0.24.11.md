@@ -39,7 +39,9 @@ If you keep the newer files instead, do both checks **before starting v0.24.10**
 
 ## What has not been checked on hardware
 
-Nothing in v0.24.11 has been tried by hand on real hardware. The checks for bay colours, slow CORE replies, the separate self-test list, temperatures in History, removing and replacing disks, Locate lights, backup and restore with keys, changing backup folders and correcting Admin addresses used simulated systems or test folders.
+Nobody tried v0.24.11 by hand on real hardware. A restored test installation read real systems for more than an hour without changing them: bay colours, SMART results, the self-test list and temperatures in History. On a TrueNAS CORE system with NVMe disks no temperature and no hourly value was missing, and a refresh took about 1.5 seconds instead of 26.
+
+Removing and replacing disks, Locate lights, fixed bay numbers on BMC-only systems, backup and restore with keys, changing backup folders and correcting Admin addresses used simulated systems or test folders.
 
 ## Known limits
 
