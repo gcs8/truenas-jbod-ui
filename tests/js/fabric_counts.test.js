@@ -47,6 +47,7 @@ function page(fabric, slots = []) {
     document: { getElementById: element, querySelectorAll: () => [] },
   });
   const end = VIEW.indexOf("  elements.modeButtons.forEach((button) => {", VIEW.indexOf("  function render()"));
+  H.loadViewCopy(sandbox);
   vm.runInContext(`${VIEW.slice(0, end)}
     window.pageTest = { state, expanderPhyErrorText, renderDiskPathMode, renderFocusStrip, bestDiagnosticNode };
   })();`, sandbox);

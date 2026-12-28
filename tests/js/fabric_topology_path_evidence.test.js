@@ -39,7 +39,7 @@ function page(fabric, snapshot = { slots: [] }, offline = false) {
     window: { location: { search: "" }, clearTimeout: () => {}, setTimeout: () => 0, SAS_FABRIC_BOOTSTRAP: { snapshot, fabric, offline } },
     document: { getElementById: (id) => elements.get(id) || elements.set(id, element()).get(id), querySelectorAll: () => [] },
   });
-  for (const name of ["sas_fabric_transport.js", "sas_fabric_topology_layout.js", "sas_fabric_topology_ui.js", "sas_fabric_topology_evidence.js", "sas_fabric_topology.js"]) {
+  for (const name of ["sas_fabric_transport.js", "sas_fabric_topology_layout.js", "sas_fabric_topology_ui.js", "sas_fabric_topology_evidence.js", "sas_fabric_topology.js", "sas_fabric_view_copy.js"]) {
     const file = path.join(H.ROOT, "app/static", name);
     vm.runInContext(fs.readFileSync(file, "utf8"), sandbox, { filename: file });
   }

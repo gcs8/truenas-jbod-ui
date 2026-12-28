@@ -164,6 +164,7 @@ function transportRenderers(fabric, transportApi = transport()) {
     document: { getElementById(id) { if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "" }); return elements.get(id); }, querySelectorAll: () => [] },
   });
   const end = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));
+  require("./helpers/fabric_topology").loadViewCopy(context);
   vm.runInContext(source.slice(0, end) + "\nwindow.testApi = { branchSeedsForDiskTrace, renderDiskPathBranch, renderLanesMode };\n})();", context, { filename: path.join(root, "app/static/sas_fabric_view.js") });
   return context.window.testApi;
 }
@@ -291,12 +292,10 @@ test("dropped port ids still say not read in all transport consumers", () => {
 });
 
 test("transport copy does not claim that reported expander detail is unexposed", () => {
-  const source = fs.readFileSync(path.join(root, "app/static/sas_fabric_view.js"), "utf8");
-  const start = source.indexOf("  function buildFabricViewCopy(");
-  const end = source.indexOf("\n  function ", start + 10);
-  assert.ok(start >= 0 && end > start);
-  const context = vm.createContext({ fabricKind: (fabric) => fabric.raw.fabric_kind, modeCopy: {} });
-  vm.runInContext(source.slice(start, end) + "\nthis.copy = buildFabricViewCopy;", context, { filename: path.join(root, "app/static/sas_fabric_view.js") });
+  const context = vm.createContext({});
+  require("./helpers/fabric_topology").loadViewCopy(context);
+  const build = context.SasFabricViewCopy.buildFabricViewCopy;
+  context.copy = (fabric, label) => build(fabric, label, (value) => value.raw.fabric_kind, {}, {});
   const copy = context.copy(syntheticFabric(), "TrueNAS SCALE");
   assert.equal(copy.summary.controllers[0], "HBAs");
   assert.equal(copy.summary.expanders[0], "Expanders");

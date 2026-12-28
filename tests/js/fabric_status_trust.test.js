@@ -200,6 +200,7 @@ function loadDiskRenderers({ metrics = {}, slot = null, label = "Disk 1" } = {})
   // Load all production renderer functions, but not DOM event wiring or startup I/O.
   const end = FABRIC_SOURCE.indexOf("  elements.modeButtons.forEach((button) => {", FABRIC_SOURCE.indexOf("  function render()"));
   assert.ok(end > 0);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${FABRIC_SOURCE.slice(0, end)}
     state.selectedTraceId = "bay:0";
     state.selectedDiskTraceId = "bay:0";

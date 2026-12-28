@@ -112,6 +112,7 @@ function loadRenderers(fabric) {
   });
   const end = FABRIC_SOURCE.indexOf("  elements.modeButtons.forEach((button) => {", FABRIC_SOURCE.indexOf("  function render()"));
   assert.ok(end > 0);
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${FABRIC_SOURCE.slice(0, end)}
     window.renderTest = { renderDiskPathBranch, renderInspector, state };
   })();`, sandbox);

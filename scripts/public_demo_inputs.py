@@ -53,6 +53,7 @@ PUBLIC_DEMO_INPUT_PATHS: tuple[Path, ...] = tuple(
             Path("app/static/sas_fabric_topology_ui.js"),
             Path("app/static/sas_fabric_topology_evidence.js"),
             Path("app/static/sas_fabric_topology.js"),
+            Path("app/static/sas_fabric_view_copy.js"),
             Path("app/static/sas_fabric_view.js"),
             Path("history_service/operation_bounds.py"),
             Path("history_service/backup_capacity.py"),

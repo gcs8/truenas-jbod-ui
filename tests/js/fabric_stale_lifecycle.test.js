@@ -51,6 +51,11 @@ function lifecycle({ ageSeconds = 180, fabric = {} } = {}) {
   const listenersStart = source.indexOf('  if (typeof window.addEventListener === "function")');
   const listenersEnd = source.indexOf("  ensureSelectionForMode(state.fabric);", listenersStart);
   assert.ok(functionsEnd > 0 && listenersStart > functionsEnd && listenersEnd > listenersStart);
+  if (revision && source.includes("globalThis.SasFabricViewCopy")) {
+    vm.runInContext(execFileSync("git", ["show", `${revision}:app/static/sas_fabric_view_copy.js`], { cwd: root, encoding: "utf8" }), sandbox);
+  } else if (!revision) {
+    require("./helpers/fabric_topology").loadViewCopy(sandbox);
+  }
   vm.runInContext(`${source.slice(0, functionsEnd)}
     refreshFabric = (...args) => window.recordRead(...args);
     ${source.slice(listenersStart, listenersEnd)}

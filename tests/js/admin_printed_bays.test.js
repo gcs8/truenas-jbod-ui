@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
-const source = ["admin_profile_model.js", "admin.js"].map((file) => fs.readFileSync(path.resolve(__dirname, "../../admin_service/static", file), "utf8")).join("\n");
+const source = ["admin_profile_model.js", "admin_elements.js", "admin.js"].map((file) => fs.readFileSync(path.resolve(__dirname, "../../admin_service/static", file), "utf8")).join("\n");
 const declarations = `${source.slice(0, source.indexOf("\n  if (elements.backupExportStopToggle)"))}
   globalThis.api = { state, bindEvents, renderStorageViews, flushStorageViewRender }; })();`;
 

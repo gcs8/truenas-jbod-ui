@@ -468,6 +468,7 @@ test("public demo loaded at ?mode=topology defers Topology init until #demo-stor
   });
 
   vm.runInContext(PUBLIC_DEMO_FABRIC_SOURCE, sandbox, { filename: "public_demo_fabric.js" });
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(SAS_FABRIC_VIEW_SOURCE, sandbox, { filename: "sas_fabric_view.js" });
 
   // 1. Immediately after load while #demo-storage-fabric is hidden: deferred.

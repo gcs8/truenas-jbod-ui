@@ -54,7 +54,7 @@
   "fabric": {
    "service": "ui",
    "template": "app/templates/sas_fabric.html",
-   "scripts": ["app/static/app_smart_formatters.js","app/static/sas_fabric_transport.js","app/static/sas_fabric_topology_layout.js","app/static/sas_fabric_topology_ui.js","app/static/sas_fabric_topology_evidence.js","app/static/sas_fabric_topology.js","app/static/sas_fabric_view.js"],
+   "scripts": ["app/static/app_smart_formatters.js","app/static/sas_fabric_transport.js","app/static/sas_fabric_topology_layout.js","app/static/sas_fabric_topology_ui.js","app/static/sas_fabric_topology_evidence.js","app/static/sas_fabric_topology.js","app/static/sas_fabric_view_copy.js","app/static/sas_fabric_view.js"],
    "scopes": {
     "enclosure": [
      {"method":"GET","path":"/api/inventory","class":"read","query":["enclosure_id","force","mode","system_id"],"bind":["system_id","enclosure_id"],"sites":["app/static/sas_fabric_view.js#refreshFabric"]},
@@ -83,7 +83,7 @@
   "admin": {
    "service": "admin",
    "template": "admin_service/templates/index.html",
-   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin.js"],
+   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin_elements.js","admin_service/static/admin.js"],
    "scopes": {
     "page": [
      {"method":"GET","path":"/api/admin/backups","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},

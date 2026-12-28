@@ -709,7 +709,7 @@ test("TLS, host, platform, and API credential edits refresh the re-entry marker"
   );
   assert.match(functionSource("loadSystemIntoForm"), /syncApiSecretReentry\(\);/);
   assert.match(TEMPLATE, /id="setup-api-secret-reentry-note"[^>]*class="[^"]*hidden/);
-  assert.match(SOURCE, /setupApiSecretReentryNote: document\.getElementById\("setup-api-secret-reentry-note"\)/);
+  assert.match(fs.readFileSync(path.resolve(__dirname, "../../admin_service/static/admin_elements.js"), "utf8"), /setupApiSecretReentryNote: document\.getElementById\("setup-api-secret-reentry-note"\)/);
 });
 
 test("pin buttons switch between Pin, Replace, and Add for other controller", () => {

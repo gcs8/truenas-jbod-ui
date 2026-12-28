@@ -2330,6 +2330,7 @@ class MainAppBoundaryTests(unittest.TestCase):
     def test_dedicated_sas_fabric_script_wires_map_modes(self) -> None:
         script_path = Path(__file__).resolve().parents[1] / "app" / "static" / "sas_fabric_view.js"
         script_text = script_path.read_text(encoding="utf-8")
+        script_text += script_path.with_name("sas_fabric_view_copy.js").read_text(encoding="utf-8")
 
         self.assertIn("/api/inventory", script_text)
         self.assertIn("/api/sas-fabric", script_text)
@@ -2438,7 +2439,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertIn("platformSupportsEsxiHostPrep", script_text)
         self.assertIn("/api/admin/esxi-host-prep/upload", script_text)
         self.assertIn("/api/admin/esxi-host-prep/install", script_text)
-        self.assertIn("runtime-behavior-save-button", script_text)
+        self.assertIn("runtime-behavior-save-button", script_path.with_name("admin_elements.js").read_text(encoding="utf-8"))
         self.assertIn("/api/admin/runtime-behavior", script_text)
         self.assertIn("is-env-owned", script_text)
 
