@@ -1,1 +1,0 @@
-Replaced generic SMB backup destination errors with plain explanations when the server does not sign or encrypt its reply as agreed (including during backup deletion instead of reporting a lost connection) or when a file on the share has a disallowed name that prevents listing the folder.
