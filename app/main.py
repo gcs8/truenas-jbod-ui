@@ -156,7 +156,6 @@ def create_app() -> FastAPI:
         finally:
             stopping.set()
             overview.cancel()
-            await asyncio.gather(overview, return_exceptions=True)
             if release_task is not None and not release_task.done():
                 release_task.cancel()
                 try:
@@ -169,6 +168,7 @@ def create_app() -> FastAPI:
                     await warm_task
                 except asyncio.CancelledError:
                     pass
+            await asyncio.gather(overview, return_exceptions=True)
 
     app = FastAPI(
         title="TrueNAS JBOD Enclosure UI",
