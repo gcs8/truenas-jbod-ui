@@ -190,7 +190,7 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.fail_endpoint = "storageSystemEnum"
         self.reads = 0
 
-        def rows(client, endpoint, params):
+        def rows(client, endpoint, params, *, deadline=None):
             if endpoint == "storageSystemEnum":
                 self.reads += 1
                 if endpoint != self.fail_endpoint:

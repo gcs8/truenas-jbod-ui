@@ -145,7 +145,7 @@ class Pair:
         self.service._ssh_probe_for_host = lambda _host: probe  # type: ignore[method-assign]
         self.service.require_bootstrap_writes = lambda: None  # type: ignore[method-assign]
 
-    def _rest(self, endpoint: str, _params: Any = None) -> Any:
+    def _rest(self, endpoint: str, _params: Any = None, *, deadline=None) -> Any:
         failure = self.failing.get(endpoint)
         if isinstance(failure, Exception):
             raise failure
