@@ -10027,15 +10027,14 @@
     return `The disks of this ${place} couldn't be read. Warnings below say why.`;
   }
 
-  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null, partialRead = null) {
+  // Only the source that lists the disks counts: SSH down on TrueNAS hides none, and a grid may have no pool yet.
+  function diskListPartial(snapshot) {
+    const source = snapshot?.sources?.[{ linux: "ssh", esxi: "ssh", ipmi: "bmc" }[snapshot.selected_system_platform] || "api"];
+    return Boolean(source?.enabled && !source.ok && !source.required_ok) || snapshot?.platform_context?.bays_unread === true;
+  }
+
+  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null, partial = false) {
     let unreported = 0;
-    const partial = Boolean(
-      partialRead === true
-      || Object.values(partialRead?.sources || {}).some((source) => source.enabled && !source.ok && !source.required_ok)
-      || partialRead?.platform_context?.topology_complete === false
-      || partialRead?.platform_context?.bays_unread === true
-      || partialRead?.platform_context?.disk_census === "partial"
-    );
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
     (Array.isArray(slots) ? slots : []).forEach((slot) => {
       const slotState = String(slot?.state || "unknown").toLowerCase();
@@ -10281,7 +10280,7 @@
     const health = notRead ? { headline: notRead, tone: "unknown" }
       : summarizeMappingHealth(
         healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary,
-        state.reportedHealth, selectedView ? null : state.snapshot,
+        state.reportedHealth, !selectedView && diskListPartial(state.snapshot),
       );
     if (mappingHealthSummary) {
       const hint = !state.snapshotMode && selectedView && !state.heatmap.enabled && health.headline.includes("health not reported")

@@ -117,9 +117,9 @@ test("mapping health warns in yellow when a partial read still shows disks (#207
   const oneDisk = [twoDisks[0]];
   const summaryEl = { textContent: "", dataset: {} };
   const state = { snapshot: null, snapshotMode: false, storageViewsOutdated: false, reportedHealth: null, heatmap: { enabled: false } };
-  const { summarizeMappingHealth, renderSummary } = loadFunctions(
+  const { renderSummary } = loadFunctions(
     APP_SOURCE,
-    ["slotOccupancy", "mappingHealthScope", "unreadDisksText", "summarizeMappingHealth", "renderSummary"],
+    ["slotOccupancy", "mappingHealthScope", "unreadDisksText", "diskListPartial", "summarizeMappingHealth", "renderSummary"],
     {
       state,
       summaryDiskCount: {}, summaryPoolCount: {}, summaryEnclosureCount: {}, summaryEnclosureSource: null,
@@ -131,31 +131,33 @@ test("mapping health warns in yellow when a partial read still shows disks (#207
     },
   );
 
-  // Full reads (including optional-only SSH gaps with required_ok: true) stay word for word and green.
-  for (const fullSnapshot of [
-    { sources: { api: { enabled: true, ok: true } }, platform_context: { topology_complete: true, disk_census: "observed" } },
-    { sources: { api: { enabled: true, ok: true }, ssh: { enabled: true, ok: false, required_ok: true } }, platform_context: {} },
-  ]) {
-    const two = summarizeMappingHealth(twoDisks, 2, null, null, fullSnapshot);
-    assert.deepEqual({ headline: two.headline, tone: two.tone }, { headline: "All 2 disks are in known bays.", tone: "ok" });
-    const one = summarizeMappingHealth(oneDisk, 1, null, null, fullSnapshot);
-    assert.deepEqual({ headline: one.headline, tone: one.tone }, { headline: "The only disk is in a known bay.", tone: "ok" });
-  }
-
-  // Partial reads from Proxmox, failed required sources, or QuantaStor unread bays warn in yellow.
-  for (const partialSnapshot of [
-    { sources: { api: { enabled: true, ok: false } }, platform_context: { topology_complete: false, disk_census: "partial" } },
-    { sources: { api: { enabled: true, ok: true }, ssh: { enabled: true, ok: false } }, platform_context: {} },
-    { sources: { api: { enabled: true, ok: false, required_ok: true } }, platform_context: { bays_unread: true, topology_complete: true } },
-    { sources: { api: { enabled: true, ok: true } }, platform_context: { topology_complete: false } },
-  ]) {
-    state.snapshot = { selected_enclosure_label: "Node A", slots: twoDisks, layout_slot_count: 2, summary: { disk_count: 2 }, ...partialSnapshot };
+  const ok = { enabled: true, ok: true };
+  const failed = { enabled: true, ok: false };
+  const show = (snapshot, slots) => {
+    state.snapshot = { selected_enclosure_label: "Node A", slots, layout_slot_count: slots.length, summary: {}, ...snapshot };
     renderSummary();
-    assert.equal(summaryEl.dataset.tone, "warning");
-    assert.equal(summaryEl.textContent, "Node A: 2 disks are in known bays. This read was partial, so some disks may be missing.");
-    const one = summarizeMappingHealth(oneDisk, 1, null, null, partialSnapshot);
-    assert.equal(one.tone, "warning");
-    assert.equal(one.headline, "1 disk is in a known bay. This read was partial, so some disks may be missing.");
+    return [summaryEl.dataset.tone, summaryEl.textContent];
+  };
+  // Every disk is listed here, so the headline stays green, word for word.
+  for (const snapshot of [
+    { selected_system_platform: "proxmox", sources: { api: ok }, platform_context: { topology_complete: true } },
+    { selected_system_platform: "scale", sources: { api: ok, ssh: { ...failed, required_ok: false } } },
+    { selected_system_platform: "core", sources: { api: ok, ssh: { ...failed, required_ok: true } } },
+    { selected_system_platform: "quantastor", sources: { api: ok }, platform_context: { topology_complete: false } }, // no pool yet
+    { selected_system_platform: "linux", sources: { ssh: { ...failed, required_ok: true } } },
+  ]) {
+    assert.deepEqual(show(snapshot, twoDisks), ["ok", "Node A: All 2 disks are in known bays."]);
+    assert.deepEqual(show(snapshot, oneDisk), ["ok", "Node A: The only disk is in a known bay."]);
+  }
+  for (const snapshot of [
+    { selected_system_platform: "proxmox", sources: { api: failed }, platform_context: { topology_complete: false, disk_census: "partial" } },
+    { selected_system_platform: "scale", sources: { api: failed, ssh: ok } },
+    { selected_system_platform: "quantastor", sources: { api: { ...failed, required_ok: true } }, platform_context: { bays_unread: true } },
+    { selected_system_platform: "esxi", sources: { ssh: { ...failed, required_ok: false } } },
+    { selected_system_platform: "ipmi", sources: { bmc: failed } },
+  ]) {
+    assert.deepEqual(show(snapshot, twoDisks), ["warning", "Node A: 2 disks are in known bays. This read was partial, so some disks may be missing."]);
+    assert.deepEqual(show(snapshot, oneDisk), ["warning", "Node A: 1 disk is in a known bay. This read was partial, so some disks may be missing."]);
   }
 });
 
