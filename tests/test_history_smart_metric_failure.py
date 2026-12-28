@@ -120,7 +120,8 @@ class SmartMetricFailureTests(unittest.TestCase):
 
     def _collect_summary(self, summary: dict[int, dict[str, Any]]) -> None:
         self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
-        self.collector._fetch_smart_summaries = AsyncMock(return_value=summary)
+        failure = {"side_effect": summary} if isinstance(summary, Exception) else {}
+        self.collector._fetch_smart_summaries = AsyncMock(return_value=summary, **failure)
         asyncio.run(
             self.collector.run_once(
                 force_fast=True,
@@ -1032,10 +1033,48 @@ class SmartMetricFailureTests(unittest.TestCase):
             self.assertEqual(self.collector.last_temperature_evidence_at, isoformat_utc(min(now, start + timedelta(minutes=5))))
             self.assertIsNone(self.collector.last_smart_failure_evidence_at)
 
+    def test_core_counts_each_inventory_temperature_read_once(self) -> None:
+        snapshot, failed = self.healthy.snapshot, {0: {"available": False, "unavailable_reason": "unavailable"}}
+        snapshot.update(selected_system_platform="core", sources={"api": {"enabled": True, "ok": True}})
+        slot, start = snapshot["slots"][0], utcnow() + timedelta(minutes=1)
+
+        def collect(now: datetime, at: datetime, value: int, summary: Any = failed) -> None:
+            slot["temperature_c"], snapshot["disk_temperatures_at"] = value, isoformat_utc(at)
+            with patch("history_service.collector.utcnow", return_value=now):
+                self._collect_summary(summary)
+
+        def recorded() -> list[int]:
+            bundle = self.store.get_slot_history_bundle(self.healthy.system_id, self.healthy.enclosure_id, 0, metric_limits={"temperature_c": 60})
+            return [row["value"] for row in reversed(bundle["metrics"]["temperature_c"])]
+
+        # An ordinary pass gets what the pass before it had refreshed, just under or just over five minutes old.
+        collect(start, start, 40)
+        for tick in range(1, 13):
+            now = start + timedelta(seconds=302 * tick)
+            collect(now, now - timedelta(seconds=301 if tick % 2 else 299), 40 + tick)
+        self.assertEqual(recorded(), [40 + tick for tick in range(13)])
+        read = now - timedelta(seconds=299)
+        for seconds in (30, 240):  # Asked again at once, or a refresh that never finished: the same read.
+            collect(now + timedelta(seconds=seconds), read, 52)
+        collect(now + timedelta(minutes=5), now - timedelta(minutes=5, seconds=2), 99)  # Too old to be this pass's.
+        self.assertEqual(recorded()[-2:], [51, 52])
+        # A pass in which every SMART request fails keeps the temperature, and its retry doesn't add it again.
+        later = now + timedelta(minutes=10)
+        for seconds in (0, 30):
+            with self.assertRaises(HistorySourceError):
+                collect(later + timedelta(seconds=seconds), later, 53, HistorySourceError.error_reply("smart"))
+        self.assertEqual(recorded()[-2:], [52, 53])
+        # History restarts while the main UI still serves a read from before.
+        self.collector._core_temperatures_at.clear()
+        self.collector.started_at = isoformat_utc(later + timedelta(minutes=1))
+        collect(later + timedelta(minutes=2), later, 53)
+        collect(later + timedelta(minutes=7), later + timedelta(minutes=2, seconds=1), 54)
+        self.assertEqual(recorded()[-3:], [52, 53, 54])
+
     def test_core_counts_a_current_temperature_beside_a_failed_ssh_read_and_smart_only_disks_as_before(self) -> None:
         snapshot = self.healthy.snapshot
         snapshot.update(selected_system_platform="core", sources={"api": {"enabled": True, "ok": True}, "ssh": {"enabled": True, "ok": False}})
-        slot, start = snapshot["slots"][0], utcnow()
+        slot, start = snapshot["slots"][0], utcnow() + timedelta(minutes=1)
         # Six passes without SMART, then six in which only the cached SMART answer has a temperature.
         for tick in range(12):
             now = start + timedelta(minutes=5 * tick)
