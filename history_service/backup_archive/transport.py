@@ -57,7 +57,7 @@ from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import paramiko
 
-from history_service.backup_archive.errors import describe_error
+from history_service.backup_archive.errors import SMB_REPLY_SECURITY_DETAIL, describe_error, is_smb_reply_security_error
 from history_service.backup_archive.settings import (
     ArchiveConfigError,
     ArchiveTargetSettings,
@@ -1310,6 +1310,8 @@ class SmbTarget(_TargetBase):
         try:
             self._client.remove(self._path(*parts), **self._smb_kwargs())
         except Exception as exc:
+            if is_smb_reply_security_error(exc):
+                raise ArchiveTransportError(SMB_REPLY_SECURITY_DETAIL) from exc
             if self._connection_lost(exc):
                 raise ConnectionError("SMB archive connection was lost.") from exc
             if not isinstance(exc, OSError) or not _is_missing(exc):
