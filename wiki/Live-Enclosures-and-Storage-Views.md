@@ -2,6 +2,20 @@
 
 The runtime selector groups physical hardware and saved layouts by type. Check the type before treating an entry as a discovered chassis.
 
+## Bay colours
+
+A disk can be present even when its bay is blue and says **Unknown** or
+**Health not reported**. Green means a source reported good health. For
+example, a Linux disk may start blue and turn green when its SMART result
+arrives. A pass cannot hide a controller or enclosure fault. A failed SMART
+health check turns the bay red.
+
+A timeout is different. Select the bay to see when the last result was read
+and why the new read failed. A SMART pass older than an hour cannot keep a bay
+green on its own.
+The same rules apply to saved views, Storage Fabric and offline copies. An
+offline copy shows the readings available when you saved it.
+
 ## Runtime categories
 
 ### Live Enclosure

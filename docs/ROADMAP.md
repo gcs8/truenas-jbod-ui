@@ -1,8 +1,10 @@
 # Roadmap
 
 See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for the
-latest published release. The [v0.24.10 release notes](./RELEASE_NOTES_0.24.10.md)
-and `CHANGELOG.md` explain what changed and what to check before upgrading. The
+latest published release. The [v0.24.11 release notes](./RELEASE_NOTES_0.24.11.md)
+explain the new bay colours, fixed numbering on BMC-only systems and which
+Full backups include keys. Check the rollback steps before updating. The
+[v0.24.10 release notes](./RELEASE_NOTES_0.24.10.md),
 [v0.24.9 release notes](./RELEASE_NOTES_0.24.9.md),
 [v0.24.8 release notes](./RELEASE_NOTES_0.24.8.md),
 [v0.24.7 release notes](./RELEASE_NOTES_0.24.7.md),
@@ -21,7 +23,7 @@ are historical records, not active scope.
 
 ## Next lane
 
-After the `v0.24.10` tag, development continues on `main`. Work stays practical
+After the `v0.24.11` tag, development continues on `main`. Work stays practical
 and incremental:
 
 - keep richer platform-native Storage Fabric enrichment in small validated

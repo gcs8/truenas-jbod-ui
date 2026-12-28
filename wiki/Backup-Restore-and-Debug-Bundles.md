@@ -674,8 +674,16 @@ mount or a permission error), the scheduler logs a warning and still runs local
 backups. It will not use that target until the check passes. A target path
 that does not exist yet is compared by name and is not an error at startup.
 
-Each backup is copied to every enabled target. If one target fails, the other
-targets still get their copy and the local copy is kept.
+Give each `filesystem` destination its own folder. If existing destinations
+spell one folder two ways, for example with and without a trailing slash,
+the scheduler refuses the second. Before changing its folder or disabling it,
+save any copies marked **Keep** only there somewhere else. The first
+location's cleanup may otherwise remove them.
+
+The scheduler checks the folder before copying, listing or removing a backup.
+If the folder changes during that step, the step stops. The local copy stays
+in place and the other destinations still get their copies. The next step or
+run can use the share again once it is back.
 
 ### Retention and preserve
 

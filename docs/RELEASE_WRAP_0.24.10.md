@@ -120,7 +120,7 @@ On December 27, 2026, at 10:06 AM ET, from v0.24.9 to v0.24.10, with one restart
 - **Bays:** the same number on all eight systems, no bay in fault state.
 - **History passes over all systems:** 98 s and 145 s, without an error. With v0.24.9: 123 s and 143 s.
 - **Log of the first 70 minutes:** no error, no restart, no refused SSH channel. There is no matching count for v0.24.9 in production, so this alone doesn't prove #2139; #2134 stays open for the comparison on the appliance.
-- **As before the update:** no StorCLI on the ESXi host, QuantaStor refuses one group query, some SSH commands fail on UNVR and UNVR Pro, and SMART health of the NVMe disks of the CORE system can't be read.
+- **As before the update:** no StorCLI on the ESXi host, QuantaStor refuses one group query, and some SSH commands fail on UNVR and UNVR Pro. TrueNAS CORE can report SMART health for its NVMe disks, but the result sometimes disappeared after a slow reply (#2165). The change in #2167 keeps the last reading with its original time.
 
 Evidence the checklist asks for. The private receipts were checked by Ryoko (maintainer agent) and stay private.
 
