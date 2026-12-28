@@ -11,7 +11,6 @@ import unittest
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest import mock
 
 from history_service.backup_archive.catalog import (
     CATALOG_SCHEMA_VERSION,
@@ -640,6 +639,8 @@ class LifecycleApplyTests(CatalogCase):
         gone = self.remote_records[7]
         del self.remote.objects[gone.name]
         (self.backup_dir / self.local_records[7].name).unlink()
+        self.digests = []
+        self.manager.payload_digest = self.remote_digest
         result = self.manager.apply(plan, self.resolver)
         self.assertTrue(result.complete)
         self.assertEqual({i.record.artifact_id for i in result.already_missing},
@@ -647,63 +648,73 @@ class LifecycleApplyTests(CatalogCase):
         tombstones = {t.record.artifact_id: t.reason for t in self.catalog.tombstones()}
         self.assertIn("already missing", tombstones[gone.artifact_id])
 
-    def test_a_missing_copy_counts_only_beside_a_checked_newer_one(self) -> None:
+    def remote_digest(self, record: ArtifactRecord, target) -> tuple[int, str]:
+        """What a readback of these stand-in objects gives: missing, cut short or as catalogued."""
+        self.digests.append(record.name)
+        if isinstance(target, LocalBackupDirectory):
+            if not (self.backup_dir / record.name).exists():
+                raise FileNotFoundError(record.name)
+            return record.size, record.sha256
+        if record.name not in target.objects:
+            raise FileNotFoundError(record.name)
+        return target.objects[record.name], record.sha256
+
+    def test_a_missing_copy_counts_only_if_the_checked_newer_one_opens(self) -> None:
         whole = dict(self.remote.objects)
-        oldest = self.remote_records[7]
-        newer = [r.name for r in self.remote_records[:5]]
+        gone = [r.name for r in self.remote_records[5:]]
+        self.manager.payload_digest = self.remote_digest
 
-        def without(*names):
-            return {name: size for name, size in whole.items() if name not in names}
+        class Quiet(FakeTarget):
+            """Like SMB, SFTP and FTP: no error, but it says that nothing was there. Listing is refused."""
 
-        class Quiet(FakeTarget):  # Like SMB, SFTP and FTP: no error, but it says that nothing was there.
+            view = None
+
             def delete(self, name: str) -> bool | None:
+                if self.view is not None:  # What the target shows from the first deletion on.
+                    self.objects = dict(self.view)
                 return super().delete(name) if name in self.objects else False
 
-        class NoList(Quiet):
             def list(self, prefix: str = ""):
-                raise OSError("synthetic")
+                raise PermissionError("synthetic")
 
-        for kind, objects, noted in (
-            (FakeTarget, {}, False), (Quiet, {}, False), (NoList, without(oldest.name), False),
-            (Quiet, without(oldest.name, *newer), False),
-            (Quiet, {**without(oldest.name), **dict.fromkeys(newer, 1)}, False),  # Cut short since the check.
-            (Quiet, without(oldest.name), True), (FakeTarget, without(oldest.name), True),
-        ):
-            with self.subTest(kind=kind.__name__, left=len(objects), noted=noted):
-                target = kind(objects)
+        rest = {name: size for name, size in whole.items() if name not in gone}
+        for name, view, noted in (("empty", {}, False), ("cut short", dict.fromkeys(rest, 1), False), ("intact", rest, True)):
+            with self.subTest(name):
+                self.digests = []
+                target = Quiet(whole)
+                target.view = view
                 plan = self.manager.plan(NOW)
-                only = GroomingPlan(NOW, tuple(i for i in plan.items if i.record == oldest))
-                before = self.catalog.list(location="nas-1")
-                with contextlib.ExitStack() as undo:
-                    if noted:  # Look at the outcome without keeping it for the next case.
-                        record = mock.patch.object(self.catalog, "record_deletion")
-                        noted_ids = undo.enter_context(record)
-                        undo.callback(self.catalog.release_deletion, oldest.artifact_id)
-                    result = self.manager.apply(only, {"nas-1": target}.__getitem__)
-                    if noted:
-                        self.assertEqual(noted_ids.call_args.args[0], oldest.artifact_id)
+                only = GroomingPlan(NOW, tuple(item for item in plan.items if item.record.name in gone))
+                result = self.manager.apply(only, {"nas-1": target}.__getitem__)
                 self.assertEqual(result.complete, noted)
-                self.assertEqual(self.catalog.list(location="nas-1"), before)
-                self.assertEqual((self.catalog.claimed_deletions(), self.catalog.tombstones()), ([], []))
-                self.assertEqual(target.objects, objects)
+                self.assertEqual(len(result.already_missing), 3 if noted else 0)
+                self.assertEqual(self.catalog.claimed_deletions(), [])
+                self.assertEqual(len(self.catalog.list(location="nas-1")), 5 if noted else 8)
+                if noted:
+                    # The check before the deletions, and once more for all three.
+                    self.assertEqual(self.digests.count(self.remote_records[0].name), 2)
 
-    def test_an_unverified_copy_that_is_back_again_is_kept(self) -> None:
+    def test_an_old_copy_that_is_back_again_is_never_noted_as_missing(self) -> None:
+        self.digests = []
+
+        class Blinking(FakeTarget):
+            """Empty for the first look at the old copy only."""
+
+            seen = False
+
+            def delete(self, name: str) -> bool | None:
+                if not self.seen:
+                    self.seen = True
+                    return False
+                return super().delete(name)
+
         old = self.remote_records[7]
-        self.catalog.mark_unverified(old.artifact_id)
-
-        def digest(record, _target):
-            if record.artifact_id == old.artifact_id:
-                raise FileNotFoundError(record.name)  # Away when it was read.
-            return record.size, record.sha256
-
-        self.manager.payload_digest = digest
-        result = self.manager.apply(self.manager.plan(NOW), self.resolver)
-        self.assertIn(old.name, self.remote.objects)
-        self.assertIsNotNone(self.catalog.get(old.artifact_id))
-        self.assertIn("could not be confirmed", result.failed_locations["nas-1"])
-        del self.remote.objects[old.name]
-        self.manager.apply(self.manager.plan(NOW), self.resolver)
-        self.assertIsNone(self.catalog.get(old.artifact_id))
+        plan = self.manager.plan(NOW)
+        target = Blinking(self.remote.objects)
+        self.manager.payload_digest = self.remote_digest
+        result = self.manager.apply(GroomingPlan(NOW, tuple(i for i in plan.items if i.record == old)), {"nas-1": target}.__getitem__)
+        self.assertEqual(([i.record for i in result.deleted], result.already_missing), ([old], ()))
+        self.assertNotIn(old.name, target.objects)
 
     def test_apply_stops_on_first_unexpected_error(self) -> None:
         plan = self.manager.plan(NOW)

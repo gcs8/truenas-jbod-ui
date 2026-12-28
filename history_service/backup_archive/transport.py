@@ -693,7 +693,6 @@ class LocalDirectoryTarget(_TargetBase):
         return False
 
     def delete(self, name: str, *, keepers: dict[str, tuple[int, str]] | None = None) -> bool:
-        """False if the copy wasn't there. SFTP, SMB and FTP say so too; S3 doesn't tell."""
         try:
             return self._delete(name, keepers or {})
         except OSError as exc:

@@ -80,7 +80,6 @@ from history_service.backup_archive.lifecycle import (
 from history_service.backup_archive.policy import (
     ArchiveTarget,
     BackupPolicy,
-    may_share_folder,
     validate_filesystem_target_roots,
 )
 from history_service.backup_archive.settings import PROVIDERS
@@ -1580,13 +1579,9 @@ class BackupScheduler:
 
     # -- grooming ----------------------------------------------------------------------
 
-    def retention_rules(self, *, inspect: bool = False) -> list[RetentionRule]:
-        """Only a clean-up inspects folders of disabled targets: a dead mount must not hold up the Backups page."""
+    def retention_rules(self) -> list[RetentionRule]:
         rules: list[RetentionRule] = []
-        listed = self.catalog.locations()
-        idle = [t for t in self.policy.targets if t.target_id in listed and (t.duplicate_of or not t.enabled)]
-        shared = {t.target_id for t in self.policy.enabled_targets() for other in idle
-                  if other.duplicate_of == t.target_id or may_share_folder(t, other, inspect=inspect)}
+        shared = {t.duplicate_of for t in self.policy.targets if t.duplicate_of and t.target_id in self.catalog.locations()}
         for backup_class in BACKUP_CLASSES:
             class_policy = self.policy.class_policy(backup_class)
             rules.append(RetentionRule(backup_class, LOCAL_LOCATION, keep_count=class_policy.local_keep))
@@ -1662,9 +1657,9 @@ class BackupScheduler:
             )
         return notices
 
-    def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True, inspect: bool = False) -> LifecycleManager:
+    def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
         return LifecycleManager(
-            self.catalog, self.retention_rules(inspect=inspect), payload_digest=self._keeper_digest(local_digests),
+            self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
             legacy_contents=self._legacy_contents(), retry_fulls=retry_fulls,
         )
 
@@ -1748,7 +1743,7 @@ class BackupScheduler:
             yield local_target_resolver(self.paths.local_dir, remote)
 
     def _groom_locked(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> Any:
-        manager = self._manager(local_digests, retry_fulls=retry_fulls, inspect=True)
+        manager = self._manager(local_digests, retry_fulls=retry_fulls)
         plan = manager.plan(self._clock())
         if not plan.items:
             self._record_grooming_result(ApplyResult((), ()), retry_fulls=retry_fulls)
@@ -1843,7 +1838,7 @@ class BackupScheduler:
         if entry is None or entry.expires_at < self._monotonic():
             raise LookupError("The grooming plan expired or was already used; preview it again.")
         with self._job("lifecycle"), self._resolver() as resolver:
-            result = self._manager(inspect=True).apply(entry.plan, resolver, actor="admin", now=self._clock)
+            result = self._manager().apply(entry.plan, resolver, actor="admin", now=self._clock)
             self._record_grooming_result(result)
         return result
 
@@ -1972,6 +1967,7 @@ class BackupScheduler:
                 {item.record.artifact_id for item in self.catalog.tombstones(location=LOCAL_LOCATION)}
                 if any(meta.get("publication") is not None for meta in metadata.values()) else set()
             )
+            kept = self.catalog.kept_elsewhere()
         known = {record.artifact_id for record in records}
         pending_publications = self._pending_publications(metadata)
         if pending_publications:
@@ -2044,7 +2040,7 @@ class BackupScheduler:
                 for target in self.policy.targets
             ],
             "artifacts": [
-                self._serialize(record, metadata.get(record.artifact_id) or {})
+                {"kept_elsewhere": record.artifact_id in kept, **self._serialize(record, metadata.get(record.artifact_id) or {})}
                 for record in reversed(records)
             ],
             "storage": storage,

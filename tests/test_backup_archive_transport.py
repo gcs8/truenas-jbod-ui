@@ -1691,6 +1691,8 @@ class FakeSmbClient(types.ModuleType):
             data = buffer.getvalue()
             self.files[path] = data[:-1] + b"?" if self.corrupt and data else data
         else:
+            if path not in self.files:
+                raise FileNotFoundError(errno_enoent(), "missing")
             yield io.BytesIO(self.files[path])
 
     def replace(self, src, dst, *, connection_cache=None, port=445):

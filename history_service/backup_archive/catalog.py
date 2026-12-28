@@ -658,6 +658,8 @@ class ArtifactCatalog:
                 raise CatalogError("Artifact changed since the plan was made.")
             if current.preserved:
                 raise CatalogError("Artifact is preserved.")
+            if current.artifact_id in self.kept_elsewhere():
+                raise CatalogError("The same backup is marked keep at another destination.")
             # Same write transaction as the claim: a concurrent pin, failed
             # Verify or pending deletion cannot silently consume a keep slot.
             for witness in witnesses:
@@ -691,6 +693,14 @@ class ArtifactCatalog:
                 "WHERE artifact_id = ?",
                 (artifact_id,),
             )
+
+    def kept_elsewhere(self) -> set[str]:
+        """Copies at a destination whose backup is marked keep at any other one, in use or not. Local marks stay local."""
+        with self._lock:
+            return {row[0] for row in self._connection.execute(
+                "SELECT a.artifact_id FROM artifacts a JOIN artifacts k ON k.name = a.name AND k.sha256 = a.sha256 "
+                "WHERE k.preserved = 1 AND k.location <> a.location AND ? NOT IN (a.location, k.location)", (LOCAL_LOCATION,)
+            )}
 
     def claimed_deletions(self) -> list[tuple[ArtifactRecord, datetime, str]]:
         """Records whose deletion was claimed but not finished (e.g. after a crash)."""
