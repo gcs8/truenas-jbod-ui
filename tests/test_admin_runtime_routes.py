@@ -267,6 +267,96 @@ class RuntimeHealthTests(unittest.TestCase):
                     self.assertEqual(texts["ui"], lead)
                     self.assertEqual([url for url in answers if url.endswith("/healthz")], ["http://enclosure-history:8001/healthz"])
 
+    def test_the_history_card_reports_503_unreadable_healthz_and_renamed_container(self) -> None:
+        """Without Docker control, 503 or unreadable /healthz must not say passed (#1914)."""
+        real_probe = runtime_health._probe
+        livez_raw = b'HTTP/1.1 200 OK\r\n\r\n{"status":"ok","version":"1.2.3"}'
+
+        def run_socketless(health_raw: bytes | Exception):
+            reads: list[int] = []
+
+            def probe(url, timeout, max_body=runtime_health._MAX_BODY):
+                if url.endswith("/healthz") and isinstance(health_raw, Exception):
+                    with patch("socket.create_connection", side_effect=health_raw):
+                        return real_probe(url, timeout, max_body)
+                raw = livez_raw if url.endswith("/livez") else health_raw
+                stream = io.BytesIO(raw)
+                stream.close = MagicMock()
+                sock = MagicMock()
+                sock.makefile.return_value = stream
+                with patch("socket.create_connection", return_value=sock):
+                    res = real_probe(url, timeout, max_body)
+                if url.endswith("/healthz"):
+                    reads.append(stream.tell())
+                return res
+
+            service = self._runtime()
+            service.managed_containers = {"history": service.managed_containers["history"]}
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(runtime_health, "_probe", side_effect=probe),
+                patch.object(runtime_health.threading, "Thread", side_effect=self._inline_thread),
+            ):
+                cards = project_runtime_observation(service.status_payload())["containers"]
+            return next(card for card in cards if card["key"] == "history"), reads
+
+        reason = "History storage is unavailable; see the service logs."
+        body = json.dumps({"status": "down", "detail": f"  {reason}  ", "reason": "startup"}).encode()
+        card, _ = run_socketless(b"HTTP/1.1 503 Service Unavailable\r\n\r\n" + body)
+        self.assertEqual((card["status"], card["lifecycle_label"]), ("down", "Down"))
+        self.assertEqual(card["status_text"], f"History reports a problem: {reason}")
+        self.assertNotIn("passed", card["status_text"].lower())
+
+        # Bounded 503 body: an oversized or empty/incomplete 503 never says passed and never reads past the cap.
+        oversized = b'HTTP/1.1 503 Service Unavailable\r\n\r\n{"status":"down","detail":"' + b"x" * 300_000 + b'"}'
+        card, reads = run_socketless(oversized)
+        self.assertEqual(card["status"], "down")
+        self.assertNotIn("passed", card["status_text"].lower())
+        self.assertLessEqual(reads[0], runtime_health._MAX_HISTORY_BODY + 3 * io.DEFAULT_BUFFER_SIZE)
+
+        for raw in (
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\n",
+            b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 500000\r\n\r\n{"detail":"ignored"}',
+            b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{"detail":"cut"}',
+            b'HTTP/1.1 503 Service Unavailable\r\n\r\n{"status":"down","detail":"   "}',
+        ):
+            with self.subTest(raw=raw[:50]):
+                card, _ = run_socketless(raw)
+                self.assertEqual(card["status"], "down")
+                self.assertEqual(card["status_text"], "Health check failed (HTTP 503).")
+
+        # Unreadable /healthz or degraded without a reason never says passed for History as a whole.
+        for bad in (
+            OSError("refused"),
+            b"HTTP/1.1 404 Not Found\r\n\r\n",
+            b'HTTP/1.1 200 OK\r\n\r\n{"status":"degraded","detail":" "}',
+            b"HTTP/1.1 200 OK\r\n\r\nnot json",
+        ):
+            with self.subTest(bad=bad):
+                card, _ = run_socketless(bad)
+                self.assertNotIn("passed", card["status_text"].lower())
+
+        # Docker mode: when History runs under another container name, still report its own problem.
+        service = self._runtime()
+        ui_only = [{"Names": [f"/{service.settings.container_ui_name}"], "State": "running", "Status": "Up 1 hour (healthy)"}]
+        for response, expected in (
+            (b"HTTP/1.1 503 Service Unavailable\r\n\r\n" + body, f"Docker did not find this container. History reports a problem: {reason}"),
+            (OSError("refused"), "Docker did not find this container."),
+        ):
+            with (
+                self.subTest(renamed=isinstance(response, bytes)),
+                patch.dict(os.environ, {}, clear=True),
+                patch("pathlib.Path.exists", return_value=True),
+                patch.object(service, "_request_json", return_value=ui_only),
+                patch.object(service, "_probe_running_version", return_value="1.2.3"),
+                patch("socket.create_connection", side_effect=response if isinstance(response, Exception) else None) as dial,
+            ):
+                if isinstance(response, bytes):
+                    dial.return_value.makefile.return_value = io.BytesIO(response)
+                cards = project_runtime_observation(service.status_payload())["containers"]
+                history_card = next(item for item in cards if item["key"] == "history")
+                self.assertEqual(history_card["status_text"], expected)
+
     @staticmethod
     def _inline_thread(target, args, daemon):
         thread = MagicMock()
@@ -296,7 +386,7 @@ class RuntimeHealthTests(unittest.TestCase):
             card = next(card for card in service.status_payload()["containers"] if card["key"] == "history")
             finish()
         self.assertEqual(len(workers), 1)
-        self.assertEqual((card["status"], card["status_text"]), ("up", "Health check passed."))
+        self.assertEqual((card["status"], card["status_text"]), ("up", "History responded, but its health check timed out."))
 
     def test_all_slots_busy_skips_new_connections(self) -> None:
         service = self._runtime(container_version_probe_timeout_seconds=0.1)
