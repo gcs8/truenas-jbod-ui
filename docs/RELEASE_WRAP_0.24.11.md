@@ -25,7 +25,7 @@ Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 13 pull requests 
 
 ## Open points
 
-- Nothing in v0.24.11 has been tried by hand on real hardware. The checks described in the merged pull requests used simulated systems, browser fixtures and test folders. They do not qualify this release.
+- This second freeze (including #2182) has not been verified on real hardware yet. The checks described in the merged pull requests used simulated systems, browser fixtures and test folders. They do not qualify this release.
 - See [release notes](RELEASE_NOTES_0.24.11.md) for the rollback steps and known limits (#2172, #2173, #2175). Confirm the CORE NVMe result through an hourly History pass (#2165).
 - The final wiki check can fail after the first-install pages advance past the tagged version (#2166). Verify both versions separately and keep the final gate open until resolved.
 
@@ -33,7 +33,7 @@ Since `v0.24.10` (`6b10d9701ae60e99438532b67d96a72890118e6b`), 13 pull requests 
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | Draft freeze on `release/v0.24.11-prep` from `main` at `528788623dc1c6bc4d66a2470f0a646f6360e208` with version bumped to 0.24.11 and fragments collected; pending final CI, peer review, and merge into `main`. | Blocked | |
+| Scope and branch | yes | Second draft freeze on `release/v0.24.11-refreeze` from `main` at `ec62d34b3e2c5cf478d6bc624f512d01ee6e2525` with version at 0.24.11 and #2182 fragments collected; pending final CI, peer review, and merge into `main`. | Blocked | |
 | Python unit and syntax gates | yes | Pending `scripts/dev_check.py --full`, targeted tests, full CI preflight (3.12 and 3.14), CodeQL, and Windows portable run on the merged freeze commit. | Blocked | |
 | JavaScript syntax gates | yes | Pending full CI JS syntax, npm lock, Node unit tests, and topology mutation checks on the merged freeze commit. | Blocked | |
 | Docker build and health gates | yes | Pending Linux QA build from the freeze commit, OCI revision check, package minimum checks, `/livez`/`/healthz`, and CI upgrade smokes. | Blocked | |
