@@ -350,7 +350,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                 for target in ("away", "nas"):
                     self.assertTrue((self.away / target / old).is_file())
 
-    def test_a_mark_in_the_local_folder_or_for_other_bytes_does_not_count(self) -> None:
+    def test_marks_that_do_not_count_at_a_destination(self) -> None:
         self.opener = self.open_target
         full = {"enabled": True, "local_keep": 5, "remote_keep": 1}
         scheduler = self.make({"full": full, "targets": [TARGET]})
@@ -360,6 +360,9 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         # The same name at a destination that is gone, but other bytes.
         scheduler.catalog.add(replace(local, artifact_id="f" * 32, location="gone", sha256="0" * 64, preserved=True,
                                       preserve_reason="keep", preserved_by="test"))
+        # The app's own mark after an upload it could not confirm. A flaky destination must not fill a good one.
+        scheduler.catalog.add(replace(local, artifact_id="e" * 32, location="flaky", preserved=True,
+                                      preserve_reason="uncertain", preserved_by=service.APP_KEEP_ACTOR))
         [last] = self.nights(scheduler, 1)
         self.assertEqual([r.name for r in scheduler.catalog.list(location="nas")], [last])
 

@@ -39,6 +39,7 @@ from typing import Literal
 CATALOG_SCHEMA_VERSION = 1
 BACKUP_CLASSES: tuple[str, ...] = ("config", "full")
 LOCAL_LOCATION = "local"
+APP_KEEP_ACTOR = "scheduler-recovery"  # Marks a copy keep by itself when its upload could not be confirmed.
 
 BackupClass = Literal["config", "full"]
 
@@ -695,11 +696,12 @@ class ArtifactCatalog:
             )
 
     def kept_elsewhere(self) -> set[str]:
-        """Copies at a destination whose backup is marked keep at any other one, in use or not. Local marks stay local."""
+        """Copies at a destination whose backup a person marked keep at any other one, in use or not. Local marks stay local."""
         with self._lock:
             return {row[0] for row in self._connection.execute(
                 "SELECT a.artifact_id FROM artifacts a JOIN artifacts k ON k.name = a.name AND k.sha256 = a.sha256 "
-                "WHERE k.preserved = 1 AND k.location <> a.location AND ? NOT IN (a.location, k.location)", (LOCAL_LOCATION,)
+                "WHERE k.preserved = 1 AND k.preserved_by <> ? AND k.location <> a.location AND ? NOT IN (a.location, k.location)",
+                (APP_KEEP_ACTOR, LOCAL_LOCATION),
             )}
 
     def claimed_deletions(self) -> list[tuple[ArtifactRecord, datetime, str]]:

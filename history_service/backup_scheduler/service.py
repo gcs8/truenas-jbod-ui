@@ -47,6 +47,7 @@ from typing import Any, BinaryIO
 import yaml
 
 from history_service.backup_archive.catalog import (
+    APP_KEEP_ACTOR,
     LOCAL_LOCATION,
     ArtifactCatalog,
     ArtifactRecord,
@@ -447,7 +448,7 @@ class BackupScheduler:
                     size=intent["size"], sha256=intent["sha256"], verified=False,
                     change_ids=tuple(intent["change_ids"]), preserved=True,
                     preserve_reason="Interrupted publication; verify before releasing preservation.",
-                    preserved_by="scheduler-recovery",
+                    preserved_by=APP_KEEP_ACTOR,
                 ))
                 if record.name.split("/")[:1] != [record.backup_class] or len(record.name.split("/")) != 2:
                     raise ValueError("Invalid publication path")
@@ -1489,7 +1490,7 @@ class BackupScheduler:
                 if preserved
                 else ""
             ),
-            preserved_by="scheduler-recovery" if preserved else "",
+            preserved_by=APP_KEEP_ACTOR if preserved else "",
         )
 
     def _catalog_remote(
