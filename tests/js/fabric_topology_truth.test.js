@@ -415,6 +415,7 @@ function loadPage(T, fabric, snapshot) {
   });
   const end = source.indexOf("  elements.modeButtons.forEach((button) => {", source.indexOf("  function render()"));
   assert.ok(end > 0);
+  H.loadViewCopy(sandbox);
   vm.runInContext(`${source.slice(0, end)}
     window.renderTest = { renderMap, renderInspector, ensureSelectionForMode, setSelectionRef, state };
   })();`, sandbox, { filename: path.join(H.ROOT, "app/static/sas_fabric_view.js") });
@@ -779,6 +780,7 @@ function loadFullPage(T, sharedDocument, fabric, snapshot, customize = () => {},
     },
     document: sharedDocument,
   });
+  H.loadViewCopy(sandbox);
   page?.bind(sandbox.window);
   vm.runInContext(source.replace(/\}\)\(\);\s*$/, "  window.__page = { state, render };\n})();"), sandbox, { filename: path.join(H.ROOT, "app/static/sas_fabric_view.js") });
   const click = (mode) => buttons.find((button) => button.dataset.fabricMode === mode).handlers.get("click")();

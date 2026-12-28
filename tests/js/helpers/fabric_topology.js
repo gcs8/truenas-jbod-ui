@@ -20,6 +20,11 @@ function topologySource() { return TOPOLOGY_PATHS.map((file) => fs.readFileSync(
 const TOPOLOGY_JOINED = path.join(ROOT, "app/static/sas_fabric_topology.joined.js");
 const FIXTURE_PATH = path.join(ROOT, "tests/fixtures/sas_fabric/topology_fabric.json");
 
+function loadViewCopy(sandbox) {
+  const filename = path.join(ROOT, "app/static/sas_fabric_view_copy.js");
+  vm.runInContext(fs.readFileSync(filename, "utf8"), sandbox, { filename });
+}
+
 function loadTopology(context = {}) {
   const sandbox = vm.createContext({ window: {}, ...context });
   // Each script by its own path, as the page loads them, so an exception
@@ -295,6 +300,7 @@ module.exports = {
   fourShelves,
   ROOT,
   loadTopology,
+  loadViewCopy,
   topologySource,
   TOPOLOGY_JOINED,
   producerCases,

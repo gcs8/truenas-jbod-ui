@@ -40,6 +40,7 @@ function loadRenderers(fabric) {
   });
   const end = FABRIC_SOURCE.indexOf("  elements.modeButtons.forEach((button) => {", FABRIC_SOURCE.indexOf("  function render()"));
   assert.ok(end > 0, "the renderers end where the page wiring starts");
+  require("./helpers/fabric_topology").loadViewCopy(sandbox);
   vm.runInContext(`${FABRIC_SOURCE.slice(0, end)}
     window.renderTest = { renderDiskPathMode, state };
   })();`, sandbox);
