@@ -405,6 +405,29 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         [last] = self.nights(scheduler, 1)
         self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last])
 
+    def test_a_missing_old_copy_raises_no_alarm_after_a_settings_backup(self) -> None:
+        """Settings backups don't read fulls again, so they must not call this one damaged."""
+        for hours in (1, 24):  # Between the fulls: the missing one is under or over the day of grace.
+            with self.subTest(hours=hours), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                self.opener = self.open_target = transport.open_target
+                scheduler = self.make({"config": {"enabled": True}, "full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
+                                       "targets": [{**TARGET, "target_id": "away", "root": str(self.away)}]})
+                old = scheduler.run_now("full").name
+                (self.away / old).unlink()
+                self.now += timedelta(hours=hours)
+                last = scheduler.run_now("full").name
+                self.assertEqual([(r.name, r.verified) for r in scheduler.catalog.list(backup_class="full", location="away")],
+                                 [(old, False), (last, True)])
+                for _ in range(3):
+                    self.now += timedelta(hours=10)
+                    scheduler.run_now("config")
+                    grooming = scheduler.library()["grooming"]
+                    self.assertEqual((grooming["ok"], grooming["detail"], grooming["failed_locations"]), (True, None, {}))
+                last = scheduler.run_now("full").name
+                self.assertEqual([r.name for r in scheduler.catalog.list(backup_class="full", location="away")], [last])
+                scheduler.close()
+
     def test_a_share_that_is_empty_from_the_first_deletion_on_forgets_nothing(self) -> None:
         """One old copy is really gone. The share empties after that is noticed, until the next night."""
         self.opener = self.open_target = transport.open_target

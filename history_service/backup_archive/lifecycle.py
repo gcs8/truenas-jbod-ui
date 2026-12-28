@@ -577,8 +577,7 @@ class LifecycleManager:
             raise
         if gone and record.verified:
             # A share that is empty for a moment looks the same. The next clean-up reads this copy again, then decides.
-            self.catalog.release_deletion(record.artifact_id)
-            self.catalog.mark_unverified(record.artifact_id)
+            self.catalog.defer_deletion(record.artifact_id)
             run.kept.append(item)
             return
         reason = f"{item.kind}: {item.reason}" + ("; object was already missing" if gone else "")

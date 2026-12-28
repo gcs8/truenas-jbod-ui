@@ -664,7 +664,11 @@ class ArtifactCatalog:
                 raise CatalogError("Artifact changed since the plan was made.")
             if current.preserved:
                 raise CatalogError("Artifact is preserved.")
-            if current.artifact_id in self.kept_elsewhere():
+            if connection.execute(
+                "SELECT 1 FROM artifacts WHERE name = ? AND sha256 = ? AND preserved = 1 AND preserved_by <> ? "
+                "AND location <> ? AND ? NOT IN (location, ?)",
+                (current.name, current.sha256, APP_KEEP_ACTOR, current.location, LOCAL_LOCATION, current.location),
+            ).fetchone():
                 raise CatalogError("The same backup is marked keep at another destination.")
             # Same write transaction as the claim: a concurrent pin, failed
             # Verify or pending deletion cannot silently consume a keep slot.
@@ -698,6 +702,14 @@ class ArtifactCatalog:
                 "UPDATE artifacts SET deletion_claimed_at = NULL, deletion_claimed_by = '' "
                 "WHERE artifact_id = ?",
                 (artifact_id,),
+            )
+
+    def defer_deletion(self, artifact_id: str) -> None:
+        """Give up a claim on a copy that wasn't found. It counts as unverified, but no check of it has failed."""
+        with self._write() as connection:
+            connection.execute(
+                "UPDATE artifacts SET deletion_claimed_at = NULL, deletion_claimed_by = '', verified = 0, verified_at = NULL, "
+                "check_failed = NULL, probe_order = NULL WHERE artifact_id = ?", (artifact_id,)
             )
 
     def kept_elsewhere(self) -> set[str]:

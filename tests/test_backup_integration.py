@@ -682,6 +682,8 @@ class SchedulerPreservationTests(SchedulerTestBase):
     def test_remote_alias_rechecked_at_each_delete_in_cached_target(self):
         from dataclasses import replace
 
+        from history_service.backup_archive.catalog import APP_KEEP_ACTOR
+
         first, second, alias, targets = self.remote_pair()
         scheduler = self.real_scheduler(targets).service
         scheduler.policy = replace(scheduler.policy, full=scheduler.policy.full.model_copy(update={"remote_keep": 3}))
@@ -690,8 +692,10 @@ class SchedulerPreservationTests(SchedulerTestBase):
             records.append(scheduler.run_now("full"))
             self.now += timedelta(hours=1)
         for record in scheduler.catalog.list(location="second"):
-            scheduler.preserve(record.artifact_id, reason="retain physical copy", actor="test")
+            # The app's own marks don't protect other destinations, so here the check of the folder has to.
+            scheduler.preserve(record.artifact_id, reason="retain physical copy", actor=APP_KEEP_ACTOR)
         scheduler.policy = replace(scheduler.policy, full=scheduler.policy.full.model_copy(update={"remote_keep": 1}))
+        token, _, _ = scheduler.plan()
         original = scheduler.catalog.record_deletion
 
         def tombstone(*args, **kwargs):
@@ -702,10 +706,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
             alias.symlink_to(first, target_is_directory=True)
             return result
 
-        # The marks alone would stop this. Here the check of the folder has to.
-        with patch.object(scheduler.catalog, "record_deletion", side_effect=tombstone), \
-                patch.object(scheduler.catalog, "kept_elsewhere", return_value=set()):
-            token, _, _ = scheduler.plan()
+        with patch.object(scheduler.catalog, "record_deletion", side_effect=tombstone):
             result = scheduler.apply(token)
         self.assertFalse(result.complete)
         self.assertIn("same physical root", result.error)
