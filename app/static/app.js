@@ -10027,12 +10027,6 @@
     return `The disks of this ${place} couldn't be read. Warnings below say why.`;
   }
 
-  // Only the source that lists the disks counts: SSH down on TrueNAS hides none, and a grid may have no pool yet.
-  function diskListPartial(snapshot) {
-    const source = snapshot?.sources?.[{ linux: "ssh", esxi: "ssh", ipmi: "bmc" }[snapshot.selected_system_platform] || "api"];
-    return Boolean(source?.enabled && !source.ok && !source.required_ok) || snapshot?.platform_context?.bays_unread === true;
-  }
-
   function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null, partial = false) {
     let unreported = 0;
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
@@ -10273,6 +10267,7 @@
     summaryManualMappingCount.textContent = String(summary.manual_mapping_count ?? 0);
     summarySshSlotHintCount.textContent = String(summary.ssh_slot_hint_count ?? 0);
     const selectedView = getSelectedStorageViewRuntime();
+    const read = state.snapshot.platform_context || {};
     const withheld = Boolean(selectedView && state.storageViewsOutdated
       && !(selectedView.slots?.length && selectedView.slots.every((slot) => getLiveBackedStorageViewSlot(selectedView, slot))));
     const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
@@ -10280,7 +10275,8 @@
     const health = notRead ? { headline: notRead, tone: "unknown" }
       : summarizeMappingHealth(
         healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary,
-        state.reportedHealth, !selectedView && diskListPartial(state.snapshot),
+        // Only what the server itself calls partial. A failed source hides no disk if another one lists them all.
+        state.reportedHealth, !selectedView && (read.disk_census === "partial" || read.bays_unread === true),
       );
     if (mappingHealthSummary) {
       const hint = !state.snapshotMode && selectedView && !state.heatmap.enabled && health.headline.includes("health not reported")

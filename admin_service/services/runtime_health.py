@@ -10,7 +10,7 @@ import re
 import socket
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -63,6 +63,16 @@ class _DeadlineResponse(http.client.HTTPResponse):
         self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, deadline))
 
 
+def _reported_problem(response: http.client.HTTPResponse, max_body: int) -> str | None:
+    """Why the service itself says that it is down. The 503 stands if that can't be read."""
+    with suppress(http.client.HTTPException, OSError, ValueError, RecursionError):
+        if (response.length or 0) <= max_body:
+            payload = json.loads(response.read(max_body + 1))
+            if not response.length and isinstance(payload, dict) and payload.get("status") == "down":
+                return str(payload.get("detail") or "").strip() or None
+    return None
+
+
 def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any]:
     started = time.monotonic()
     deadline = started + timeout
@@ -87,15 +97,14 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any
             connection.request("GET", path, headers={"Accept": "application/json"})
             with connection.getresponse() as response:
                 status = response.status
-                bounded = status in (200, 503) and (response.length or 0) <= max_body
-                if status == 200 and not bounded:
+                if status == 200 and (response.length or 0) > max_body:
                     return {"status_text": "Health response was too large."}
-                body = response.read(max_body + 1) if bounded else b""
-                _remaining(deadline)
-                if bounded and response.length:
-                    if status == 200:
-                        return {"status_text": "Health response was incomplete."}
-                    body = b""
+                body = response.read(max_body + 1) if status == 200 else b""
+                problem = _reported_problem(response, max_body) if status == 503 else None
+                if status != 503:
+                    _remaining(deadline)
+                if status == 200 and response.length:
+                    return {"status_text": "Health response was incomplete."}
     except TimeoutError:
         return {"status_text": _TIMEOUT}
     except (ValueError, OverflowError):
@@ -104,16 +113,9 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any
         return {"status_text": "Could not reach the health endpoint or read its response."}
 
     result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
-    payload = None
-    if status in (200, 503) and body and len(body) <= max_body:
-        try:
-            parsed = json.loads(body)
-            payload = parsed if isinstance(parsed, dict) else None
-        except (ValueError, RecursionError):
-            pass
     if 500 <= status < 600:
-        result.update(status="down", status_text=f"Health check failed (HTTP {status}).")
-        if status == 503 and payload and (problem := str(payload.get("detail") or "").strip()):
+        result.update(status="down", status_text=f"Health check failed (HTTP {status}).", http_status=status)
+        if problem:
             result["problem"] = problem
     elif 300 <= status < 400:
         result["status_text"] = "Health check redirected. Configure a direct URL."
@@ -123,12 +125,16 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any
         result["status_text"] = "Health response was too large."
     else:
         result["status_text"] = "Health response did not confirm the service is up."
-        if payload and payload.get("status") == "ok":
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            return result
+        if isinstance(payload, dict) and payload.get("status") == "ok":
             result.update(status="up", status_text="Health check passed.")
             version = payload.get("version")
             if isinstance(version, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,79}", version):
                 result["running_version"] = version
-        elif payload and payload.get("status") == "degraded":
+        elif isinstance(payload, dict) and payload.get("status") == "degraded":
             result["problem"] = str(payload.get("detail") or "").strip()
     return result
 
@@ -158,7 +164,7 @@ def history_problem(livez_url: str, timeout: float) -> str | None:
     if health_url is None:
         return None
     health = _probe(health_url, timeout, _MAX_HISTORY_BODY)
-    return health.get("problem") or (health.get("status_text") if health.get("status") == "down" else None)
+    return health.get("problem") or (health.get("status_text") if health.get("http_status") == 503 else None)
 
 
 def with_history_problem(status_text: str, livez_url: str, timeout: float) -> str:
@@ -202,7 +208,7 @@ def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
         problem = health.get("problem") or None
         if health.get("status") == "up":
             result["status_text"] = live.get("status_text", "Health check passed.")
-        elif health.get("status") == "down":
+        elif health.get("http_status") == 503:  # Only this one is History's own word. A gateway sends the others.
             detail = f"History reports a problem: {problem}" if problem else health.get("status_text") or "Health check failed."
             result.update(status="down", status_text=detail)
         elif problem:
@@ -249,8 +255,9 @@ def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[s
     for key, meta in services.items():
         if worker := probes.get(key):
             worker.join(max(0, deadline - time.monotonic()))
+        late = bool(worker and worker.is_alive())  # Before the copy: a worker that is done has written everything.
         observation = dict(observations[key])
-        if worker and worker.is_alive() and "status" not in observation:
+        if late and "status" not in observation:
             observation = {"status_text": _TIMEOUT}
         status = observation.get("status", "unknown")
         cards.append({

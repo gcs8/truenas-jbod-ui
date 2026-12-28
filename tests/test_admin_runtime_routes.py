@@ -317,7 +317,9 @@ class RuntimeHealthTests(unittest.TestCase):
         for raw in (
             b"HTTP/1.1 503 Service Unavailable\r\n\r\n",
             b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 500000\r\n\r\n{"detail":"ignored"}',
-            b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{"detail":"cut"}',
+            b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{"status":"down","detail":"cut"}',
+            b'HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n{"status":"down","detail":"cut',
+            b'HTTP/1.1 503 Service Unavailable\r\n\r\n{"detail":"from a gateway, http://gw.example.test/?token=dummy"}',
             b'HTTP/1.1 503 Service Unavailable\r\n\r\n{"status":"down","detail":"   "}',
         ):
             with self.subTest(raw=raw[:50]):
@@ -328,13 +330,15 @@ class RuntimeHealthTests(unittest.TestCase):
         # Unreadable /healthz or degraded without a reason never says passed for History as a whole.
         for bad in (
             OSError("refused"),
+            b"HTTP/1.1 504 Gateway Timeout\r\n\r\n",
             b"HTTP/1.1 404 Not Found\r\n\r\n",
             b'HTTP/1.1 200 OK\r\n\r\n{"status":"degraded","detail":" "}',
             b"HTTP/1.1 200 OK\r\n\r\nnot json",
         ):
             with self.subTest(bad=bad):
                 card, _ = run_socketless(bad)
-                self.assertNotIn("passed", card["status_text"].lower())
+                self.assertEqual(card["status"], "up")
+                self.assertEqual(card["status_text"], "History responded, but did not confirm it is healthy.")
 
         # Docker mode: when History runs under another container name, still report its own problem.
         service = self._runtime()

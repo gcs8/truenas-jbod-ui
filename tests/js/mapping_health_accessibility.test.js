@@ -119,7 +119,7 @@ test("mapping health warns in yellow when a partial read still shows disks (#207
   const state = { snapshot: null, snapshotMode: false, storageViewsOutdated: false, reportedHealth: null, heatmap: { enabled: false } };
   const { renderSummary } = loadFunctions(
     APP_SOURCE,
-    ["slotOccupancy", "mappingHealthScope", "unreadDisksText", "diskListPartial", "summarizeMappingHealth", "renderSummary"],
+    ["slotOccupancy", "mappingHealthScope", "unreadDisksText", "summarizeMappingHealth", "renderSummary"],
     {
       state,
       summaryDiskCount: {}, summaryPoolCount: {}, summaryEnclosureCount: {}, summaryEnclosureSource: null,
@@ -138,23 +138,22 @@ test("mapping health warns in yellow when a partial read still shows disks (#207
     renderSummary();
     return [summaryEl.dataset.tone, summaryEl.textContent];
   };
-  // Every disk is listed here, so the headline stays green, word for word.
+  // A failed source alone doesn't say that a disk is missing here: another one may list every bay,
+  // or the page still shows an earlier complete read. The sources and the stale notice say what failed.
   for (const snapshot of [
-    { selected_system_platform: "proxmox", sources: { api: ok }, platform_context: { topology_complete: true } },
+    { selected_system_platform: "proxmox", sources: { api: ok }, platform_context: { topology_complete: true, disk_census: "observed" } },
+    { selected_system_platform: "proxmox", sources: { api: failed }, platform_context: { disk_census: "observed" }, stale_notice: "x" },
     { selected_system_platform: "scale", sources: { api: ok, ssh: { ...failed, required_ok: false } } },
-    { selected_system_platform: "core", sources: { api: ok, ssh: { ...failed, required_ok: true } } },
+    { selected_system_platform: "core", sources: { api: failed, ssh: ok } },
+    { selected_system_platform: "esxi", sources: { ssh: failed, bmc: ok } },
     { selected_system_platform: "quantastor", sources: { api: ok }, platform_context: { topology_complete: false } }, // no pool yet
-    { selected_system_platform: "linux", sources: { ssh: { ...failed, required_ok: true } } },
   ]) {
     assert.deepEqual(show(snapshot, twoDisks), ["ok", "Node A: All 2 disks are in known bays."]);
     assert.deepEqual(show(snapshot, oneDisk), ["ok", "Node A: The only disk is in a known bay."]);
   }
   for (const snapshot of [
     { selected_system_platform: "proxmox", sources: { api: failed }, platform_context: { topology_complete: false, disk_census: "partial" } },
-    { selected_system_platform: "scale", sources: { api: failed, ssh: ok } },
     { selected_system_platform: "quantastor", sources: { api: { ...failed, required_ok: true } }, platform_context: { bays_unread: true } },
-    { selected_system_platform: "esxi", sources: { ssh: { ...failed, required_ok: false } } },
-    { selected_system_platform: "ipmi", sources: { bmc: failed } },
   ]) {
     assert.deepEqual(show(snapshot, twoDisks), ["warning", "Node A: 2 disks are in known bays. This read was partial, so some disks may be missing."]);
     assert.deepEqual(show(snapshot, oneDisk), ["warning", "Node A: 1 disk is in a known bay. This read was partial, so some disks may be missing."]);
