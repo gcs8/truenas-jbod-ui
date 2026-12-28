@@ -1071,6 +1071,27 @@ class SmartMetricFailureTests(unittest.TestCase):
         collect(later + timedelta(minutes=7), later + timedelta(minutes=2, seconds=1), 54)
         self.assertEqual(recorded()[-3:], [52, 53, 54])
 
+    def test_core_counts_a_temperature_read_late_in_a_long_pass_but_not_one_from_the_future(self) -> None:
+        self.healthy.snapshot.update(selected_system_platform="core", sources={"api": {"enabled": True, "ok": True}})
+        self.healthy.snapshot["slots"][0]["temperature_c"] = 41
+        failed = {0: {"available": False, "unavailable_reason": "unavailable"}}
+        start = utcnow() + timedelta(minutes=1)
+        for index, (late, ahead, count) in enumerate(((150, 0, 1), (0, 150, 1), (150, 30, 2))):
+            begin = start + timedelta(minutes=5 * index)
+            now = {"t": begin}
+
+            async def enumerate_scopes(*_args: Any, late: int = late, ahead: int = ahead, **_kwargs: Any) -> list:
+                now["t"] += timedelta(seconds=late)  # Other systems came first.
+                self.healthy.snapshot["disk_temperatures_at"] = isoformat_utc(now["t"] + timedelta(seconds=ahead))
+                return [self.healthy]
+
+            self.collector._enumerate_scopes = enumerate_scopes  # type: ignore[method-assign]
+            self.collector._fetch_smart_summaries = AsyncMock(return_value=failed)
+            with patch("history_service.collector.utcnow", side_effect=lambda: now["t"]):
+                asyncio.run(self.collector.run_once(force_fast=True, include_due_intervals=False))
+            bundle = self.store.get_slot_history_bundle(self.healthy.system_id, self.healthy.enclosure_id, 0, metric_limits={"temperature_c": 9})
+            self.assertEqual(bundle["sample_counts"].get("temperature_c", 0), count, (late, ahead))
+
     def test_core_counts_a_current_temperature_beside_a_failed_ssh_read_and_smart_only_disks_as_before(self) -> None:
         snapshot = self.healthy.snapshot
         snapshot.update(selected_system_platform="core", sources={"api": {"enabled": True, "ok": True}, "ssh": {"enabled": True, "ok": False}})

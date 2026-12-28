@@ -683,7 +683,9 @@ class HistoryCollector:
                 # An ordinary pass gets the inventory that the pass before it had refreshed. So one read counts
                 # once per scope, up to two intervals old, and after a restart only a read from after the start.
                 if (at and at != self._core_temperatures_at.get(scope_key) and at > history_utc_instant(self.started_at)
-                        and -60 < (run_started - at).total_seconds() < 2 * self.settings.fast_interval_seconds):
+                        # A later system is read minutes into the pass: only a time after now is in the future.
+                        and at < utcnow() + timedelta(seconds=60)
+                        and (run_started - at).total_seconds() < 2 * self.settings.fast_interval_seconds):
                     temperatures = {bay.get("slot"): bay["temperature_c"] for bay in scope.snapshot["slots"]
                                     if type(bay.get("temperature_c")) is int and -(2**63) <= bay["temperature_c"] < 2**63}
             read_slots: set[int] = set()
@@ -764,6 +766,7 @@ class HistoryCollector:
             for pending_key in list(self._pending_smart_metric_bays):
                 if pending_key not in census_keys:
                     del self._pending_smart_metric_bays[pending_key]
+            self._core_temperatures_at = {key: at for key, at in self._core_temperatures_at.items() if key in census_keys}
         if smart_scopes_failed and not smart_scopes_succeeded:
             # Every SMART read this pass attempted failed, whether a due cadence
             # or only a retry debt asked for it: nothing was collected, so the
