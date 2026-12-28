@@ -1457,7 +1457,13 @@
     state.smartRequests[key] = owner;
     const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
     fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
-      .catch((error) => ({ available: false, message: error.message || String(error) }))
+      .catch((error) => ({
+        available: false,
+        message: error.message || String(error),
+        // A busy bay is due again after Retry-After, at least a second, so that the render below doesn't ask at once.
+        ...(error.status === 503 && Number.isFinite(error.retryAfterSeconds)
+          ? { polledAt: Date.now() - 300000 + Math.min(Math.max(error.retryAfterSeconds, 1), 300) * 1000 } : {}),
+      }))
       .then((summary) => {
         if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = summary?.polledAt ?? Date.now();

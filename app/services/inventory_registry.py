@@ -74,6 +74,8 @@ async def read_due_overviews(registry, history):
             await limiter.overview
         finally:
             limiter.overview = None
+            if registry()._services.get(key) is not service:  # Settings reloaded meanwhile: ask again soon.
+                limiter.overview_due.pop(key, None)
 
 
 async def run_overviews(registry, history):

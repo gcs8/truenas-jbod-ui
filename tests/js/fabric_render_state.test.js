@@ -215,8 +215,8 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       if (controlled) {
         return new Promise((resolve, reject) => requests.push({
           url: String(url), options, reject,
-          resolve(payload, status = 200) {
-            resolve({ ok: status < 400, status, json: async () => payload });
+          resolve(payload, status = 200, headers = {}) {
+            resolve({ ok: status < 400, status, headers: { get: (name) => headers[name] ?? null }, json: async () => payload });
           },
         }));
       }
@@ -853,6 +853,26 @@ test("a dropped pickup leaves the bay due again on Storage Fabric, without a req
   page.document.hidden = false;
   page.render();
   assert.equal(smartReads(), 2, "the bay is read again once the page is used");
+});
+
+test("a busy SMART read is due again after Retry-After, and nothing asks by itself", async () => {
+  for (const [retryAfter, seconds] of [["0", 1], ["7", 7], [null, 300]]) {
+    const page = diskPage(0);
+    const reads = () => page.requests.filter(({ url }) => url.includes("/smart"));
+    const timers = page.timers.length;
+    reads()[0].resolve({ detail: "The server is busy. Try again in a moment." }, 503, { "Retry-After": retryAfter });
+    await drainFabricTasks();
+    page.render();
+    assert.equal(reads().length, 1, "neither the answer nor a repaint asks at once");
+    assert.equal(page.timers.length, timers);
+    assert.match(diskPanels(page).join(""), /server is busy/);
+    const [key] = Object.keys(page.state.smartSummaryTimes);
+    const left = page.state.smartSummaryTimes[key] + 300000 - Date.now();
+    assert.ok(left > seconds * 1000 - 900 && left <= seconds * 1000, `${left} ms left`);
+    page.state.smartSummaryTimes[key] -= seconds * 1000;
+    page.render();
+    assert.equal(reads().length, 2, "the next use of the page asks again");
+  }
 });
 
 function diskPage(bay, options = {}) {

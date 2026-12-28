@@ -15,12 +15,18 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app.config import EnclosureProfileConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig, proxmox_token_secret_path
+from app.config import (
+    EnclosureProfileConfig, PathConfig, Settings, SSHConfig, StorageViewBindingConfig, StorageViewConfig, SystemConfig,
+    TrueNASConfig, proxmox_token_secret_path,
+)
 from app.models.domain import SmartSummaryView
 from app.services.inventory_refresh_waits import SnapshotStateBusyError
+from app.services.inventory_registry import InventoryRegistry, read_due_overviews
 from app.services.truenas_ws import TrueNASWebsocketClient
 from tests import fake_truenas_middleware
 from tests.fake_truenas_middleware import API_KEY, DDP_BUSY_ERROR, FakeMiddleware
@@ -227,6 +233,120 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await asyncio.wait_for(fresh, 3)).power_on_hours, 321)
         await self.background_work()
         self.over_ssh.assert_not_awaited()
+
+    @asynccontextmanager
+    async def overview_running(self, registry):
+        """The self-test list is being read. Leaving the block lets TrueNAS answer."""
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.appliance._call
+
+        async def blocking(ws, app, message, jsonrpc):
+            if message["method"] == "smart.test.results":
+                entered.set()
+                await release.wait()
+            await original(ws, app, message, jsonrpc)
+
+        real_wait = asyncio.wait
+
+        async def short_wait(tasks, *, timeout=None, **kwargs):  # 0.3 s instead of the 8 s before the early answer.
+            return await real_wait(tasks, timeout=0.3 if timeout == 8 else timeout, **kwargs)
+
+        self.appliance._call = blocking
+        poll = asyncio.create_task(self.poll(registry))
+        with patch("app.services.inventory.asyncio.wait", new=short_wait), patch.dict(
+            fake_truenas_middleware.RESULTS, {"smart.test.results": [
+                {"disk": "da0", "tests": [{"description": "Long", "status": "Success", "lifetime": 88}]}]},
+        ):
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                yield
+            finally:
+                release.set()
+                await poll
+                self.appliance._call = original
+
+    async def poll(self, registry) -> None:
+        history = SimpleNamespace(get_status=AsyncMock(return_value={"collector": {}}))
+        await read_due_overviews(lambda: getattr(registry, "current", registry), lambda: history)
+
+    def forget_readings(self) -> None:
+        self.service._remove_smart_cache_keys(list(self.service._smart_cache))
+        store = self.service.slot_detail_store
+        os.unlink(store.file_path)
+        self.assertEqual(store.load_all(), {})
+
+    async def test_a_forced_read_that_joins_an_ordinary_one_keeps_waiting(self) -> None:
+        self.forget_readings()
+        async with self.overview_running(SimpleNamespace(_services={"core-lab": self.service})):
+            ordinary = asyncio.create_task(self.service.get_slot_smart_summary(2, "shelf", allow_stale_cache=True))
+            while not self.service._smart_load_tasks:
+                await asyncio.sleep(0)
+            forced = asyncio.create_task(self.service.get_slot_smart_summary(2, "shelf", bypass_negative_cache=True))
+            with self.assertRaises(SnapshotStateBusyError):
+                await ordinary
+            self.assertFalse((await asyncio.wait({forced}, timeout=0.3))[0])
+            self.assertEqual(self.appliance.asked, [])
+        self.assertEqual((await asyncio.wait_for(forced, 3)).power_on_hours, 321)
+
+    async def test_a_saved_view_answers_without_the_disks_that_were_never_read(self) -> None:
+        # Bays 10 to 13 are outside the shelf.
+        self.service.system.storage_views = [StorageViewConfig(
+            id="mixed", label="Mixed", kind="nvme_carrier", template_id="nvme-carrier-4",
+            binding=StorageViewBindingConfig(mode="serial", serials=[f"SANITIZED-{bay}" for bay in (10, 11, 12, 13)]),
+        )]
+        shelf = fake_truenas_middleware.RESULTS["enclosure.query"][0]
+        rows = [{**row, "enclosure": None} if int(row["name"][2:]) > 9 else row
+                for row in fake_truenas_middleware.RESULTS["disk.query"]]
+        with patch.dict(fake_truenas_middleware.RESULTS, {
+            "enclosure.query": [{**shelf, "elements": shelf["elements"][:10]}], "disk.query": rows,
+        }):
+            await self.service.get_snapshot(force_refresh=True, selected_enclosure_id="shelf")
+            bays = (await self.service.get_storage_view_runtime()).views[0].slots
+            self.assertEqual([(bay.serial, bay.snapshot_slot) for bay in bays],
+                             [(f"SANITIZED-{bay}", None) for bay in (10, 11, 12, 13)])
+            self.forget_readings()
+            await self.service.get_storage_view_slot_smart_summary("mixed", 3, "shelf")
+            self.appliance.asked.clear()
+
+            async with self.overview_running(SimpleNamespace(_services={"core-lab": self.service})):
+                with self.assertNoLogs("app.services.inventory", "WARNING"):
+                    *unread, known = await asyncio.wait_for(self.service.get_storage_view_slot_smart_summaries(
+                        "mixed", [0, 1, 2, 3], "shelf", allow_stale_cache=True), 3)
+                self.assertEqual(self.appliance.asked, [])
+            self.assertEqual(known.summary.power_on_hours, 321)
+            for item in unread:
+                self.assertEqual((item.summary.available, item.summary.unavailable_reason), (False, "unavailable"))
+                self.assertIn("Not available yet", item.summary.message)
+
+    def registry(self, *systems: SystemConfig, previous: InventoryRegistry | None = None) -> InventoryRegistry:
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        paths = previous.settings.paths if previous else PathConfig(
+            **{name: os.path.join(folder, name) for name in PathConfig.model_fields})
+        return InventoryRegistry(Settings(systems=list(systems), profiles=self.service.settings.profiles, paths=paths),
+                                 previous=previous)
+
+    async def start(self, registry: InventoryRegistry) -> None:
+        for system in registry.settings.systems:
+            await registry.get_service(system.id).get_snapshot(force_refresh=True, selected_enclosure_id="shelf")
+
+    async def test_settings_reloaded_during_the_read_do_not_lose_the_list_for_six_hours(self) -> None:
+        system = self.service.system.model_copy(update={"ssh": SSHConfig()})
+        changed = system.model_copy(update={"truenas": system.truenas.model_copy(update={"timeout_seconds": 2})})
+        for name, after, opened in (("renamed", system.model_copy(update={"label": "New"}), True),
+                                    ("other connection settings", changed, False)):
+            with self.subTest(name):
+                self.service.truenas_client.call_limiter.overview_due.clear()
+                holder = SimpleNamespace(current=self.registry(system))
+                await self.start(holder.current)
+                async with self.overview_running(holder):
+                    holder.current = self.registry(after, previous=holder.current)
+                    if opened:
+                        holder.current.get_service("core-lab")
+                await self.start(holder.current)
+                with patch.dict(fake_truenas_middleware.RESULTS, {"smart.test.results": [
+                    {"disk": "da0", "tests": [{"description": "Long", "status": "Success", "lifetime": 88}]}]}):
+                    await self.poll(holder)
+                self.assertIn("Long: Success", holder.current.get_service("core-lab").test_overview["da0", "SANITIZED-00"])
 
     async def test_a_long_inventory_read_costs_no_smart_reading(self) -> None:
         self.appliance.whole_shelf_seconds = 1.6 * LIMIT

@@ -4266,6 +4266,11 @@ class InventoryService(
                             bypass_negative_cache=bypass_negative_cache,
                         )
                     except (TrueNASAPIError, SnapshotStateBusyError) as exc:
+                        if getattr(exc, "reason", None) == "overview":
+                            summary = self._fallback_smart_summary(
+                                slot_view, "Not available yet: TrueNAS is still sending its self-test list.")
+                            summary.unavailable_reason = "unavailable"
+                            return slot_index, summary
                         log_failure(logger, "Storage-view SMART collection", exc)
                         summary = self._fallback_smart_summary(
                             slot_view,
@@ -7249,7 +7254,19 @@ class InventoryService(
             caller_batch = None
         if owner is not None and caller_batch is not None and owner is not caller_batch:
             caller_batch.dependencies.add(owner.saved)
-        result = await _await_retained(task)
+        try:
+            result = await _await_retained(task)
+        except SnapshotStateBusyError as exc:
+            if exc.reason != "overview" or allow_stale_cache:
+                raise
+            # Joined an ordinary read and got its early answer. A forced read waits.
+            return await self._get_slot_smart_summary_for_slot_view(
+                slot_view,
+                bypass_negative_cache=bypass_negative_cache,
+                expected_generation=generation_token,
+                request_semaphore=request_semaphore,
+                _after_persisted_answer=True,
+            )
         if owner is not None and caller_batch is None:
             await _await_retained(owner.saved)
         if not self._smart_request_is_current(cache_key, generation_token):
