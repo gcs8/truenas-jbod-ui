@@ -212,9 +212,10 @@ class KilledRestoreTests(unittest.TestCase):
         return target.service().import_bundle_from_file(self.archives[kind], passphrase=PASSPHRASE)
 
     def killed(
-        self, target: Deployment, kind: str, step: int | str, *, calls: tuple[str, ...] = CHANGES, fail: bool = False,
+        self, target: Deployment, kind: str, step: int | str | Path, *, calls: tuple[str, ...] = CHANGES, fail: bool = False,
+        recover: bool = False,
     ) -> str | None:
-        """Restore in a child and kill it before change ``step``, a number or a part of its file name.
+        """Restore in a child and kill it before change ``step``, a count, name fragment or exact path.
 
         Returns that change, or None if the restore got to the end.
         """
@@ -224,7 +225,7 @@ class KilledRestoreTests(unittest.TestCase):
             code = REFUSED
             try:
                 seen = 0
-                started = False
+                started = recover
 
                 def wrap(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
                     def call(*args: Any, **kwargs: Any) -> Any:
@@ -234,7 +235,8 @@ class KilledRestoreTests(unittest.TestCase):
                         ):
                             seen += 1
                             change = f"{name} {args[0]}"
-                            if seen == step or (isinstance(step, str) and step in change):
+                            if (seen == step or (isinstance(step, str) and step in change)
+                                    or (isinstance(step, Path) and step == args[0])):
                                 os.write(write_end, change[-300:].encode())
                                 os.kill(os.getpid(), signal.SIGKILL)
                         return original(*args, **kwargs)
@@ -256,7 +258,10 @@ class KilledRestoreTests(unittest.TestCase):
                         _ImportActivationTransaction, "commit", side_effect=RuntimeError("made-up failure")))
                 for active in patches:
                     active.start()
-                self.restore(target, kind)
+                if recover:
+                    self.recover_prior(target)
+                else:
+                    self.restore(target, kind)
                 code = FINISHED
             except Exception:
                 if not fail:
@@ -788,7 +793,11 @@ os._exit(0)
                     # The journal is all that an older version leaves. Then a settings restore is interrupted too.
                     for path in markers:
                         path.unlink()
+                    # Recreate the mix left by those releases, before the journal blocked settings too.
+                    journal = activation_pending_path(target.database)
+                    parked = journal.rename(target.root / "saved-journal")
                     self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                    parked.rename(journal)
                 for path in markers:
                     content = path.read_bytes()
                     if marker == "cannot be read":
@@ -832,7 +841,7 @@ os._exit(0)
         for how in (b"", b'{"attempts": [{"id"', b'{"version": 99}', b'{"attempts": []}', 0, None):
             for step in range(1, 10):
                 target = self.install("segmented")
-                self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-", calls=("replace",)))
                 overrides = target.config / "runtime-overrides.yaml"
                 kept, = target.config.glob(".runtime-overrides.yaml.previous-*")
                 self.assertTrue(kept.samefile(overrides))
@@ -853,11 +862,144 @@ os._exit(0)
                 if name is None:
                     break
 
+    def test_late_hard_link_refusal_preserves_earlier_links_and_markers(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented settings", ".config.yaml.restore-", calls=("replace",)))
+        config = target.config / "config.yaml"
+        kept, = target.config.glob(".config.yaml.previous-*")
+        self.assertTrue(kept.samefile(config))
+        os.link(target.config / "runtime-overrides.yaml", target.temp / "other")
+        marker = target.config / restore_marker.NAME
+        before = marker.stat()
+        with self.assertRaisesRegex(ValueError, "hard link.*Nothing was changed"):
+            self.restore(target, "segmented")
+        self.assertTrue(kept.samefile(config))
+        self.assertTrue(os.path.samestat(before, marker.stat()))
+
+    def test_settings_cannot_replace_files_under_a_legacy_journal(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented history", "/history/segments"))
+        self.spoil_markers(target, None)  # v0.24.7 left only the activation journal.
+        before = contents(target.config)
+        with self.assertRaisesRegex(ValueError, "on the server"):
+            self.restore(target, "segmented settings")
+        self.assertEqual(contents(target.config), before)
+        # A nightly rotation that stopped touches no settings, so it doesn't stand in their way.
+        journal = activation_pending_path(target.database)
+        journal.write_text(json.dumps({**json.loads(journal.read_text()), "operation": "rotate", "journal_version": 1}), encoding="utf-8")
+        self.restore(target, "segmented settings")
+        self.assertNotEqual(contents(target.config), before)
+        self.assertTrue(journal.exists())
+
+    def recover_prior(self, target: Deployment) -> None:
+        from history_service.segment_rotation import recover_pending_rotation
+
+        result = recover_pending_rotation(source=target.database, segments_directory=target.segments, apply=True)
+        self.assertEqual(result["recovery_state"], "prior-generation-restored")
+
+    def test_killed_recovery_does_not_block_the_next_one(self) -> None:
+        for damaged in (False, True):
+            for step in range(1, 200):
+                target = self.install("segmented")
+                self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+                seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+                change = self.killed(target, "segmented", step, calls=CHANGES, recover=True)
+                if change is None:
+                    break
+                with self.subTest(step=step, change=change, damaged=damaged):
+                    if damaged:
+                        self.spoil_markers(target, b"")
+                    if activation_pending_path(target.database).exists():
+                        self.assertTrue(seal.exists())
+                        self.recover_prior(target)
+                    self.restore(target, "segmented")
+                    self.assertFalse(seal.exists())
+                    self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+                    self.recover_prior(target)
+            else:
+                self.fail("Recovery never finished")
+
+    def test_settings_retry_after_marker_damage_does_not_block_recovery(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+        self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",), recover=True))
+        self.assertFalse(activation_pending_path(target.database).exists())
+        seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+        self.spoil_markers(target, b"")
+        self.restore(target, "segmented settings")
+        with self.subTest(after="settings"):
+            self.assertFalse(seal.exists())
+        self.restore(target, "segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+        self.recover_prior(target)
+
+    def test_retry_with_populated_known_hosts_does_not_block_recovery(self) -> None:
+        target = self.install("segmented")
+        hosts = target.data / "sub" / "known_hosts"
+        hosts.parent.mkdir()
+        hosts.write_bytes(b"# synthetic")
+        with (target.config / "config.yaml").open("a") as config:
+            config.write(f"ssh:\n  known_hosts_path: {hosts}\n")
+        artifact = target.service().export_bundle_to_file(
+            packaging="tar.zst", encrypt=True, passphrase=PASSPHRASE,
+            included_paths=["config_file", "known_hosts", HISTORY_DB_KEY],
+        )
+        self.addCleanup(artifact.cleanup)
+        hosts.unlink()
+        with patch.dict(self.archives, {"pins": artifact.path}):
+            self.assertIsNotNone(self.killed(target, "pins", "-import-seal-", calls=("unlink",)))
+            seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+            self.assertEqual(len(json.loads(seal.read_bytes())["folders"]), 2)
+            self.assertFalse(list(hosts.parent.glob(".truenas-jbod-ui-import-seal-*")))
+            before = hosts.stat()
+            self.restore(target, "pins")  # Now occupied, the file stays out of the retry's targets.
+            self.assertTrue(os.path.samestat(before, hosts.stat()))
+            self.assertIsNotNone(self.killed(target, "pins", "/history/segments", calls=("replace",)))
+            self.recover_prior(target)
+            self.assertFalse(seal.exists())
+
+    def test_unnamed_first_seal_stays_recoverable_by_v02411(self) -> None:
+        target = self.install("segmented")
+        journal = activation_pending_path(target.database)
+        self.assertIsNotNone(self.killed(target, "segmented", journal.name + ".next-", calls=("replace",)))
+        seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+        self.assertEqual(json.loads(journal.read_bytes())["journal_version"], 1)
+        self.assertIsNotNone(self.killed(target, "segmented", journal, calls=("replace",), recover=True))
+        self.assertTrue(journal.exists())
+        self.assertEqual(json.loads(seal.read_bytes())["decision"], "pending")
+        self.recover_prior(target)
+
+    def test_finished_does_not_sweep_seals_needed_by_a_journal(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+        seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+        marker = restore_marker.RestoreMarker(
+            config_folder=target.config, history=target.database, segments=target.segments, groups=(),
+            targets=(target.database, target.config / "config.yaml"), labels={},
+        )
+        marker.interrupted = True
+        marker.finished()
+        self.assertTrue(seal.exists())
+        self.recover_prior(target)
+
+    def test_interrupted_retries_do_not_hide_a_seal_after_marker_damage(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",)))
+        self.spoil_markers(target, b"")
+        for _ in range(2):  # Kill between the two markers, before the old seal goes.
+            self.assertIsNotNone(self.killed(target, "segmented", 2))
+        seals = list(target.config.glob(".truenas-jbod-ui-import-seal-*"))
+        self.assertTrue(seals)
+        self.restore(target, "segmented")
+        self.assertFalse(any(path.exists() for path in seals))
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+        self.recover_prior(target)
+
     def test_a_foreign_hard_link_is_named_and_left_alone(self) -> None:
         for place in ("config/.runtime-overrides.yaml.previous-mine", "work/mine.yaml"):
             with self.subTest(place=place):
                 target = self.install("segmented")
-                self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-", calls=("replace",)))
                 overrides, foreign = target.config / "runtime-overrides.yaml", target.root / place
                 os.link(overrides, foreign)
                 self.spoil_markers(target, b"")
@@ -866,7 +1008,7 @@ os._exit(0)
                 with self.assertRaisesRegex(ValueError, f"{re.escape(said)}.*Nothing was changed"):
                     self.restore(target, "segmented")
                 self.assertTrue(foreign.samefile(overrides))
-                self.assertEqual(overrides.stat().st_nlink, 2)
+                self.assertEqual(overrides.stat().st_nlink, 3)  # The kept link was not split either.
                 self.assertIn("A restore was interrupted", self.notices(target)["admin"] or "")
                 foreign.unlink()
                 self.restore(target, "segmented")
@@ -993,7 +1135,10 @@ os._exit(0)
         target = self.install("segmented")
         self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",)))
         self.spoil_markers(target, b"")
+        unrelated = target.config / ".truenas-jbod-ui-import-seal-00000000000000000000000000000001"
+        unrelated.write_bytes(b"not a restore record")
         self.restore(target, "segmented")
+        self.assertFalse(unrelated.exists())  # A damaged marker leaves only the reserved name to go by.
         # The one that was just being deleted lies in a folder that only the recovery command reports.
         left = [name for name in target.leftovers() if "import-seal" in name and "-retired-" not in name]
         self.assertEqual(left, [])

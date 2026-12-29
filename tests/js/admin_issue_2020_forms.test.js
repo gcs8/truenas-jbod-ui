@@ -263,3 +263,212 @@ test("the unload comparison reads current timing fields and keeps credentials ou
   typed = [["a field with the focus", "text"]];
   assert.equal(warns(), true);
 });
+
+test("2020 follow-up: saving a layout picks it without marking an untouched system form unsaved", async () => {
+  const elements = {
+    setupProfile: { value: "" },
+    setupSystemLabel: { value: "" },
+    profileBuilderSaveButton: { disabled: false },
+    profileBuilderResult: { textContent: "" },
+    profileBuilderId: { value: "custom-new" },
+    profileBuilderLabel: { value: "Custom New" },
+  };
+  const state = {
+    profiles: [{ id: "source", label: "Source" }],
+    loadedBuilderProfileId: "",
+    selectedProfileId: "",
+    setupDirty: false,
+    setupDraftRevision: 0,
+    setupEditorGeneration: 1,
+    profileBuilderGeneration: 1,
+    profileBuilderRevision: 0,
+    sessionStopped: false,
+  };
+  const api = loadAdmin([
+    "layoutProblem", "setupValues", "builderValues", "setupDraftSnapshot",
+    "recordSetupDraftChange", "handleBeforeUnload", "validProfileSaveResult",
+    "isNonEmptyString", "requireMutationResult", "saveCustomProfile",
+  ], {
+    elements, state,
+    secretFields: () => [],
+    storageViewEdits: () => [],
+    hasUnsavedRuntimeBehaviorChanges: () => false,
+    backupLibrary: null,
+    collectSetupPayload: () => ({ label: elements.setupSystemLabel.value, default_profile_id: elements.setupProfile.value }),
+    captureAdminEditorOperation: () => ({ owns: () => true, advance() {} }),
+    recordAdminEditorOutcome() {},
+    retireAdminEditorControls() {},
+    currentBuilderSourceProfile: () => ({ id: "source" }),
+    inheritedFirstBay: () => 0,
+    readProfileBuilderDraft: () => ({ id: elements.profileBuilderId.value, label: elements.profileBuilderLabel.value, source_profile_id: "source", rows: 1, columns: 2, slot_count: 2 }),
+    resolveBuilderDraftLayout: () => ({ slotLayoutForSave: [[0, 1]] }),
+    fetchJson: async () => ({ ok: true, profile: { id: elements.profileBuilderId.value, label: elements.profileBuilderLabel.value }, profiles: [] }),
+    refreshState: async () => true,
+    renderProfileOptions() {},
+    getProfileById: () => null,
+    loadProfileIntoBuilder() {},
+    renderProfileBuilder() {},
+    renderProfilePreview() {},
+    renderProfileCatalog() {},
+    renderStorageViews() {},
+    renderSaveResult() {},
+    setBanner() {},
+    describeMutationFailure: (a) => a,
+    showFieldError() {},
+    clearFieldError() {},
+  });
+  state.setupBaseline = api.setupValues();
+  state.builderBaseline = api.builderValues();
+  const warns = () => {
+    const event = new Event("beforeunload", { cancelable: true });
+    api.handleBeforeUnload(event);
+    return event.defaultPrevented;
+  };
+
+  await api.saveCustomProfile();
+  assert.equal(elements.setupProfile.value, "custom-new");
+  assert.equal(state.setupDirty, false);
+  assert.equal(warns(), false);
+
+  elements.setupSystemLabel.value = "Edited System";
+  state.setupDirty = true;
+  elements.profileBuilderId.value = "custom-two";
+  elements.profileBuilderLabel.value = "Custom Two";
+  await api.saveCustomProfile();
+  assert.equal(elements.setupProfile.value, "custom-two");
+  assert.equal(state.setupDirty, true);
+  assert.equal(warns(), true);
+});
+
+test("2020 follow-up: syncApiSecretReentry keeps aria-invalid on a field with an active fieldError", () => {
+  const mkField = () => {
+    const attrs = new Map();
+    const cls = classList();
+    return {
+      value: "", placeholder: "", classList: cls,
+      setAttribute: (k, v) => attrs.set(k, v),
+      removeAttribute: (k) => attrs.delete(k),
+      getAttribute: (k) => attrs.get(k) ?? null,
+    };
+  };
+  const bmcPassword = mkField();
+  const apiKey = mkField();
+  bmcPassword.setAttribute("aria-invalid", "true");
+  const elements = {
+    setupPlatform: { value: "core" },
+    setupTruenasHost: { value: "nas2.example.test" },
+    setupApiUser: { value: "" },
+    setupVerifySsl: { checked: false },
+    setupTlsCaBundlePath: { value: "" },
+    setupApiKey: apiKey,
+    setupBmcPassword: bmcPassword,
+    setupResult: { fieldError: { field: bmcPassword, message: "Enter a BMC password." } },
+    setupApiSecretReentryNote: { textContent: "", classList: classList() },
+  };
+  const system = {
+    id: "sys-1", platform: "core", truenas_host: "nas1.example.test",
+    api_key_configured: true, bmc_password_configured: false,
+  };
+  const state = { loadedSystemId: "sys-1", systems: [system] };
+  const api = loadAdmin(["apiEndpointIdentity", "apiCredentialSettingsChanged", "syncApiSecretReentry"], {
+    elements, state,
+    getSystemById: (id) => state.systems.find((s) => s.id === id) || null,
+    isEditingLoadedSystem: () => true,
+    collectTlsServerName: () => "",
+    savedSecretConfigured: (s, key) => Boolean(s?.[key]),
+    savedSecretPlaceholder: () => "Leave blank to keep saved value",
+    secretFields: () => [
+      [apiKey, "api_key_configured", "api_key", "API key", true],
+      [bmcPassword, "bmc_password_configured", "bmc_password", "BMC password", true],
+    ],
+  });
+
+  api.syncApiSecretReentry();
+  assert.equal(apiKey.getAttribute("aria-invalid"), "true");
+  assert.equal(bmcPassword.getAttribute("aria-invalid"), "true");
+});
+
+test("2020 follow-up: switching from a targeted storage view to zero views clears stale editor edits", () => {
+  const targetSelect = { type: "select-one", value: "node-a" };
+  const elements = {
+    setupStorageViewEditor: { classList: classList(), querySelectorAll: () => [targetSelect] },
+    setupStorageViewEmpty: { classList: classList() },
+    setupStorageViewTemplateBadge: { textContent: "" },
+    setupStorageViewHelp: { textContent: "" },
+  };
+  const state = {
+    selectedStorageViewId: "",
+    setupEditorGeneration: 2,
+    storageViewEditorId: "",
+    storageViewEditorGeneration: 2,
+    storageViewEditorValues: new Map([[targetSelect, "node-a"]]),
+  };
+  const api = loadAdmin(["storageViewEditorValues", "syncStorageViewEditorFromState", "storageViewEdits"], {
+    elements, state,
+    ensureStorageViewSelection: () => null,
+    storageViewAddHelpText: () => "",
+  });
+
+  targetSelect.value = "";
+  api.syncStorageViewEditorFromState();
+  assert.equal(state.storageViewEditorValues, null);
+  assert.equal(api.storageViewEdits().length, 0);
+});
+
+test("2020 follow-up: toggling SSH on then off on a loaded system with empty commands clears auto-filled defaults", () => {
+  const commandsField = {
+    value: "",
+    dataset: { sshCommandsLoaded: "true", sshCommandsRedacted: "false", sshCommandsPreview: "", sshCommandsSourceSystemId: "" },
+  };
+  const sshHost = { value: "" };
+  const elements = {
+    setupSshEnabled: { checked: false },
+    setupPlatform: { value: "core" },
+    setupSshHost: sshHost,
+    setupSshCommands: commandsField,
+  };
+  const state = { sshCommandsAutoPlatform: null, sshHostAutoFilled: "" };
+  const api = loadAdmin([
+    "normalizeCommandText", "commandsTextForPlatform", "setRecommendedCommands",
+    "maybeLoadRecommendedCommands", "syncSshCommandsForToggle", "syncSshFields",
+  ], {
+    elements, state,
+    sshFieldNodes: null,
+    sshBodyNodes: null,
+    document: { querySelectorAll: () => [] },
+    defaultCommands: () => ["synthetic-read-only-command"],
+    suggestedConnectionHost: () => "core2.example.test",
+    maybeLoadRecommendedSshUser() {},
+    syncPlatformSpecificSetupFields() {},
+    syncBootstrapFields() {},
+    syncEsxiHostPrepFields() {},
+    syncKeyMode() {},
+    scheduleSudoersPreviewRefresh() {},
+  });
+
+  elements.setupSshEnabled.checked = true;
+  api.syncSshCommandsForToggle();
+  api.syncSshFields();
+  assert.equal(commandsField.value, "synthetic-read-only-command");
+  assert.equal(sshHost.value, "core2.example.test");
+
+  elements.setupSshEnabled.checked = false;
+  api.syncSshCommandsForToggle();
+  api.syncSshFields();
+  assert.equal(commandsField.value, "");
+  assert.equal(sshHost.value, "");
+  assert.equal(state.sshCommandsAutoPlatform, null);
+
+  // User-edited commands and host are preserved when SSH is toggled back off.
+  elements.setupSshEnabled.checked = true;
+  api.syncSshCommandsForToggle();
+  api.syncSshFields();
+  commandsField.value = "custom-cmd";
+  sshHost.value = "custom-ssh.example.test";
+  state.sshCommandsAutoPlatform = null;
+  elements.setupSshEnabled.checked = false;
+  api.syncSshCommandsForToggle();
+  api.syncSshFields();
+  assert.equal(commandsField.value, "custom-cmd");
+  assert.equal(sshHost.value, "custom-ssh.example.test");
+});
