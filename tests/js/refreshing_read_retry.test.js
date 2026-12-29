@@ -802,6 +802,17 @@ test("a failed extra read after a light leaves the result of the light on screen
   assert.equal(statuses.length, 1);
   await refreshSnapshot(false, "startup-led-verify");
   assert.match(statuses.at(-1), /^Refresh failed/, "other reads still say so");
+  // A read that succeeds, but a person began to type a note while it ran.
+  for (const [reason, count] of [["locate-led-verify", 1], ["check-change", 1], ["auto-refresh", 2]]) {
+    const state = refreshState(), lines = ["The light's result"];
+    const { refreshSnapshot: read } = load(["refreshSnapshot"], refreshContext(state, async () => {
+      state.mappingFormDirty = true;
+      return { slots: [] };
+    }, lines));
+    await read(false, reason);
+    assert.equal(lines.length, count, reason);
+    assert.equal(state.applied, undefined, "the draft is protected");
+  }
 });
 
 test("a forced Refresh is never sent twice", async () => {

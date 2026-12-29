@@ -11314,6 +11314,8 @@
     const mappingDraftAtStart = Boolean(state.mappingFormDirty);
     // Background refreshes keep quiet: progress shows in the countdown strip
     // and an earlier error stays on the status line until the user acts.
+    // The status line holds the result of the action before this read, and nothing the read has to say takes its place.
+    const followsAction = reason === "check-change" || reason === "locate-led-verify";
     const background = reason === "auto-refresh" || String(reason).endsWith("-led-verify") || reason === "check-change";
     const perfRun = beginUiPerfRun(reason, {
       systemId: state.selectedSystemId,
@@ -11350,7 +11352,7 @@
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
           archiveUiPerfRun(perfRun, "mapping-draft");
         }
-        setStatus("Refresh result set aside because you started editing a bay while it ran.");
+        if (!followsAction) setStatus("Refresh result set aside because you started editing a bay while it ran.");
         // A system or enclosure switch left the storage views loading; finish
         // that reload so the selector does not stay on "(previous)".
         if (state.storageViewsRuntimeLoading) {
@@ -11420,8 +11422,7 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
-        // The status line holds the result of an action. A failed extra read must not take its place.
-        if (reason === "check-change" || reason === "locate-led-verify") return;
+        if (followsAction) return;
         setStatus(`Refresh failed: ${error.message || error}`, "error");
         state.refreshErrorShown = true;
         // The bays are still hidden after a write: go on waiting for the server.
