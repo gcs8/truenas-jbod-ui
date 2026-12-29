@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -28,6 +28,7 @@ from history_service.hot_summary_counts import (
     sqlite_max,
     sqlite_order,
 )
+from history_service.disk_history import add_previous
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -2491,7 +2492,7 @@ class HistoryStore:
             return broken_path, quarantined_at
         raise FileExistsError("Could not allocate a unique history quarantine evidence name.")
 
-    def _publish_quarantine_intent(self, intent_path: Path) -> None:
+    def _publish_quarantine_intent(self, intent_path: Path, content: bytes = QUARANTINE_INTENT_BYTES) -> None:
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -2501,8 +2502,8 @@ class HistoryStore:
         )
         descriptor = os.open(intent_path, flags, 0o600)
         try:
-            written = os.write(descriptor, QUARANTINE_INTENT_BYTES)
-            if written != len(QUARANTINE_INTENT_BYTES):
+            written = os.write(descriptor, content)
+            if written != len(content):
                 raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
             os.fsync(descriptor)
         finally:
@@ -4209,13 +4210,16 @@ class HistoryStore:
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
 
-        return apply_observations({
+        bundle = {
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }, current.metric_observations_json if current else None)
+        }
+        if current and current.disk_identity_key:
+            add_previous(bundle, asdict(current), metric_limits, since, (nullcontext(connection),))
+        return apply_observations(bundle, current.metric_observations_json if current else None)
 
     @staticmethod
     def _metric_rows_to_payload(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -4939,6 +4943,7 @@ class HistoryStore:
         *,
         temp_descriptor: int | None = None,
         expected_content: tuple[int, str] | None = None,
+        keep_mode: bool = False,
     ) -> None:
         with ExitStack() as descriptor_stack:
             if temp_descriptor is None:
@@ -4979,7 +4984,7 @@ class HistoryStore:
                 ):
                     raise ValueError(f"History replacement refuses changed target path {target_path}.")
 
-            target_mode = self.shared_file_mode if self.permission_repair_enabled else None
+            target_mode = self.shared_file_mode if self.permission_repair_enabled and not keep_mode else None
             if target_metadata is not None and not self.permission_repair_enabled:
                 target_mode = stat.S_IMODE(target_metadata.st_mode)
             if target_mode is not None and stat.S_IMODE(temp_metadata.st_mode) != target_mode:

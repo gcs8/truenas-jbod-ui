@@ -15,7 +15,9 @@ and the traceback under `restart: unless-stopped`.
 from __future__ import annotations
 
 import logging
+import signal
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -96,8 +98,34 @@ def _resolve_directory(directory: Path | str | Callable[[], Path | str]) -> Path
 
 
 def _call_when_unlocked(factory: Callable[[], T], sleep: Callable[[float], None]) -> T:
+    # PID 1 ignores default SIGTERM. Check between attempts rather than interrupt a migration.
+    stopped = False
+
+    def stop(_signum: int, _frame: object) -> None:
+        nonlocal stopped
+        stopped = True
+
+    def check_stop() -> None:
+        if stopped:
+            raise SystemExit(128 + signal.SIGTERM)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    handle = threading.current_thread() is threading.main_thread() and previous in (signal.SIG_DFL, signal.SIG_IGN)
+    try:
+        if handle:
+            signal.signal(signal.SIGTERM, stop)
+        store = _retry_locked_store(factory, sleep, check_stop)
+    finally:
+        if handle:
+            signal.signal(signal.SIGTERM, previous)
+        check_stop()  # Also instead of an error that would be retried.
+    return store
+
+
+def _retry_locked_store(factory: Callable[[], T], sleep: Callable[[float], None], check_stop: Callable[[], None]) -> T:
     waited = 0.0
     while True:
+        check_stop()
         try:
             return factory()
         except sqlite3.OperationalError as exc:

@@ -106,14 +106,24 @@ body.fabric-topology-mode .fabric-page-shell {
   border-color: var(--healthy);
 }
 
-.fabric-topology-part:is(.tone-failed, .tone-not-read) {
+.fabric-topology-part.tone-failed {
   border-color: var(--fault);
   color: var(--text);
 }
 
-.fabric-topology-part:is(.tone-stale, .tone-partial, .tone-fallback, .tone-disabled, .tone-not-reported) {
-  border-color: var(--unmapped);
+.fabric-topology-part:is(.tone-not-read, .tone-not-reported) {
+  border-color: var(--history-write);
   color: var(--text);
+}
+
+.fabric-topology-part:is(.tone-stale, .tone-partial, .tone-fallback) {
+  border-color: var(--identify);
+  color: var(--text);
+}
+
+.fabric-topology-part.tone-disabled {
+  border-color: var(--empty);
+  color: var(--muted);
 }
 
 .fabric-topology-legend-item {

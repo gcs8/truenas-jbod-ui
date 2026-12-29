@@ -1268,6 +1268,7 @@
       && enclosureAliasInput.value === draft;
     try {
       await fetchJson(`/api/sas-fabric/aliases?${params.toString()}`, {
+        waitStatus: () => ownsCompletion() && statusText,
         method: "POST",
         readUiAuth: true,
         headers: { "Content-Type": "application/json" },
@@ -1294,6 +1295,7 @@
       await refreshSnapshot(true, "enclosure-alias", ownsCompletion);
     } catch (error) {
       if (!ownsCompletion()) return;
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(error?.message || "Enclosure name could not be saved.", "error");
       enclosureAliasInput.focus();
@@ -2441,6 +2443,17 @@
     return `<span class="sas-fabric-bay-chip ${populated ? "is-outside" : "is-empty"}" title="${label}">${label}</span>`;
   }
 
+  function sasFabricEnclosureLabel(fabric) {
+    const id = fabric?.selected_enclosure_id || state.snapshot.selected_enclosure_id || "";
+    const match = sasFabricList(state.snapshot.enclosures).find((entry) => entry?.id === id);
+    return fabric?.selected_enclosure_label || match?.label || state.snapshot.selected_enclosure_label || id || "";
+  }
+
+  // Without bay data, a slot number only counts the disks of the system.
+  function sasFabricBaysAreVirtual() {
+    return sasFabricList(state.snapshot.slots).some((slot) => slot?.physical_location_known === false);
+  }
+
   // The enclosure grid with affected bays lit: same rows, groups and gaps as
   // the Enclosure tab. `limit` caps only the flat no-layout fallback.
   function renderSasFabricBayChips(slots, limit = 60, expandKey = null) {
@@ -2494,7 +2507,9 @@
       maxRowMin = Math.max(maxRowMin, rowMin);
     });
     const laneMin = Math.max(250, maxRowMin + 26);
-    const edgeLabel = viewProfile?.edgeLabel || viewProfile?.edge_label || "System front";
+    const rawEdgeLabel = viewProfile?.edgeLabel || viewProfile?.edge_label || "System front";
+    const enclosureName = storageView && !sasFabricBaysAreVirtual() ? sasFabricEnclosureLabel(state.sasFabric?.data) : "";
+    const edgeLabel = enclosureName ? `${enclosureName} — ${rawEdgeLabel}` : rawEdgeLabel;
     return `
       <div class="sas-fabric-bay-layout" data-layout-mode="${escapeHtml(geometry.layoutMode)}" data-latch-edge="${escapeHtml(geometry.latchEdge)}" data-bay-columns="${maxColumns}" style="--sas-chip-min: ${chipMin}px; --sas-lane-min: ${laneMin}px">
         ${rowsMarkup}
@@ -2560,6 +2575,13 @@
 
   function renderSasFabricLane(controllerRecord, fabric, nodeMap, claimedSlots = null) {
     const storagePayload = isStorageFabricPayload(fabric);
+    const linuxSas = fabric.raw?.fabric_kind === "linux_ses" && fabric.raw.sas_transport_available === true;
+    // Twins of laneStages on the Storage Fabric page.
+    const [controllerTitle, pathsTitle, expandersTitle, enclosuresTitle, baysTitle] = linuxSas
+      ? ["HBA", "SAS Paths", "Expanders", "SG Enclosures", "Mapped Bays"]
+      : storagePayload
+        ? ["Source", "Storage Paths", "Transport Detail", "Enclosures / Views", "Mapped Bays"]
+        : ["Controller", "Paths", "Expanders", "SES / MPR Enclosures", "Impacted Bays"];
     const controllerId = controllerRecord.id || `controller:${controllerRecord.name}`;
     const controllerNode = nodeMap.get(controllerId) || {
       id: controllerId,
@@ -2580,41 +2602,45 @@
       .filter((node) => node.kind === "expander" && node.controller_id === controllerId)
       .sort((left, right) => String(left.label).localeCompare(String(right.label)));
     const enclosures = sasFabricList(fabric.nodes)
-      .filter((node) => ["mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node.kind) && node.controller_id === controllerId)
+      .filter((node) => ["mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node.kind)
+        && (node.controller_id === controllerId || (linuxSas && sasFabricList(node.raw?.controller_ids).includes(controllerId))))
       .sort((left, right) => String(left.label).localeCompare(String(right.label)));
     const slotSet = new Set(sasFabricSortedSlots(controllerRecord.related_slots || controllerNode.related_slots));
     paths.forEach((path) => sasFabricSortedSlots(path.slots).forEach((slot) => slotSet.add(slot)));
     expanders.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
-    enclosures.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
+    // A shelf that several HBAs reach lists the bays of all of them. This lane keeps the ones its own HBA reaches.
+    const ownSlots = slotSet.size > 0;
+    enclosures.filter((node) => node.controller_id === controllerId || !ownSlots)
+      .forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
     const laneSlots = Array.from(slotSet).sort((left, right) => left - right);
     laneSlots.forEach((slot) => claimedSlots?.add(slot));
     const laneRelated = sasFabricSelectionTouchesNode(controllerId) || sasFabricSelectionTouchesSlots(laneSlots);
     return `
       <section class="sas-fabric-lane${laneRelated ? " is-related" : ""}">
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Source" : "Controller"}</div>
+          <div class="sas-fabric-stage-title">${controllerTitle}</div>
           ${renderSasFabricNodeButton(controllerNode, {
             label: sasFabricDisplayLabel(controllerNode) || controllerName,
-            meta: sasFabricNodeMeta(controllerNode, controllerRecord) || controllerRecord.device || (storagePayload ? "storage source" : "HBA"),
+            meta: sasFabricNodeMeta(controllerNode, controllerRecord) || controllerRecord.device || (storagePayload && !linuxSas ? "storage source" : "HBA"),
             extra: "sas-fabric-controller-card",
           })}
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Storage Paths" : "Paths"}</div>
+          <div class="sas-fabric-stage-title">${pathsTitle}</div>
           <div class="sas-fabric-path-list">
             ${paths.length ? paths.map(renderSasFabricPathButton).join("") : `<span class="sas-fabric-empty-note">${storagePayload ? "No storage paths reported" : "No multipath states reported"}</span>`}
           </div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Transport Detail" : "Expanders"}</div>
+          <div class="sas-fabric-stage-title">${expandersTitle}</div>
           <div class="sas-fabric-compact-list">${renderSasFabricCompactNodes(expanders, 6, `expanders:${controllerId}`, sasFabricLaneListEmptyText(fabric, controllerName, "expanders"))}</div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Enclosures / Views" : "SES / MPR Enclosures"}</div>
+          <div class="sas-fabric-stage-title">${enclosuresTitle}</div>
           <div class="sas-fabric-compact-list">${renderSasFabricCompactNodes(enclosures, 6, `enclosures:${controllerId}`, sasFabricLaneListEmptyText(fabric, controllerName, "enclosures"))}</div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Mapped Bays" : "Impacted Bays"}</div>
+          <div class="sas-fabric-stage-title">${baysTitle}</div>
           <div class="sas-fabric-bay-list">${renderSasFabricBayChips(laneSlots, 72, `bays:${controllerId}`)}</div>
         </div>
       </section>
@@ -2639,6 +2665,11 @@
         alias: node.alias,
         related_slots: node.related_slots,
       }));
+    const storageView = getSelectedStorageViewRuntime();
+    const scopeEnclosure = storageView ? sasFabricEnclosureLabel(fabric) : "";
+    const scopeNote = storageView
+      ? `<div class="warning-item muted compact sas-fabric-enclosure-scope-note">${escapeHtml(`Showing ${sasFabricBaysAreVirtual() ? "the disks, not their bays, of" : "the bays of"} "${scopeEnclosure || "the enclosure behind it"}" while viewing "${storageView.label || storageView.id}".`)}</div>`
+      : "";
     // CORE bays the inventory knows stay drawn when no controller read
     // claims them (same rule as the Storage Fabric page).
     const coreInventory = !storagePayload && fabric.platform === "core";
@@ -2646,6 +2677,7 @@
       const { meta, message } = sasFabricNoControllerText(fabric, storagePayload);
       const inventorySlots = coreInventory ? sasFabricInventoryBaySlots(fabric) : [];
       return `
+        ${scopeNote}
         <div class="sas-fabric-host-row">${renderSasFabricNodeButton(hostNode, { meta })}</div>
         <div class="warning-item muted compact">${message}</div>
         ${inventorySlots.length ? `<div class="sas-fabric-lane-grid">${renderSasFabricInventoryGroup(inventorySlots, "Not attached to a controller. Controller data could not be read, so these come from the inventory.")}</div>` : ""}
@@ -2663,6 +2695,7 @@
       ? renderSasFabricInventoryGroup(unattachedSlots, `Not attached to a read controller. ${unattachedReason}, so these come from the inventory.`)
       : "";
     return `
+      ${scopeNote}
       <div class="sas-fabric-host-row">
         ${renderSasFabricNodeButton(hostNode, {
           label: sasFabricDisplayLabel(hostNode) || "Host",
@@ -2863,16 +2896,16 @@
     renderSasFabricInspector(fabric);
   }
 
-  async function fetchSasFabric(force = false, quiet = true) {
+  async function fetchSasFabric(force = false, quiet = true, checking = false) {
     if (state.snapshotMode || state.mappingReadback || !sasFabricPanel) {
       return;
     }
     const scopeKey = sasFabricScopeKey();
-    if (!force && state.sasFabric.data && state.sasFabric.scopeKey === scopeKey) {
+    if (!force && !checking && state.sasFabric.data && state.sasFabric.scopeKey === scopeKey) {
       renderSasFabric();
       return;
     }
-    if (!force && state.sasFabric.loading && state.sasFabric.pendingScopeKey === scopeKey) {
+    if (!force && !checking && state.sasFabric.loading && state.sasFabric.pendingScopeKey === scopeKey) {
       return;
     }
     const requestToken = state.sasFabric.requestToken + 1;
@@ -2886,7 +2919,7 @@
       params.set("force", force ? "true" : "false");
       const readFabric = () => fetchJson(`/api/sas-fabric?${params.toString()}`);
       // Only a non-forced load is retried after "still refreshing" (#1144).
-      const payload = force
+      const payload = force || checking
         ? await readFabric()
         : await retryBusyRead(readFabric, { isCurrent: () => requestToken === state.sasFabric.requestToken });
       if (requestToken !== state.sasFabric.requestToken) {
@@ -2907,6 +2940,10 @@
     } catch (error) {
       if (requestToken !== state.sasFabric.requestToken) {
         return;
+      }
+      if (force && error.unknown) {
+        setStatus(error.message, "warning");
+        return fetchSasFabric(false, true, true);
       }
       state.sasFabric.error = error.message || String(error);
       if (!quiet) {
@@ -3570,7 +3607,8 @@
       upgradeNotice.classList.add("hidden");
     } catch (error) {
       if (upgradeNoticeDismiss) upgradeNoticeDismiss.disabled = false;
-      renderUpgradeNotice();
+      if (error.unknown && upgradeNoticeText) upgradeNoticeText.textContent = error.message;
+      else renderUpgradeNotice();
     }
   }
 
@@ -4185,7 +4223,10 @@
     if (options.includeWindow === false) {
       return `${systemPart}|${enclosurePart}|${slot.slot}`;
     }
-    const identityPart = slot?.serial || slot?.gptid || slot?.sas_address || slot?.device_name || "empty";
+    const identityPart = JSON.stringify([
+      slot?.serial, slot?.logical_unit_id, slot?.multipath?.lunid, slot?.persistent_id_label,
+      slot?.gptid, slot?.sas_address, slot?.device_name,
+    ]);
     const kindPart = options.kind || "bundle";
     const windowPart = currentHistoryWindowHours() === null ? "all" : String(currentHistoryWindowHours());
     const generationPart = state.snapshotMode ? "snapshot" : `generation-${state.history.generation || 0}`;
@@ -4390,6 +4431,9 @@
       slot_label: slot.slot_label,
       device_name: identitySlot.device_name || null,
       serial: identitySlot.serial || null,
+      logical_unit_id: identitySlot.logical_unit_id || identitySlot.multipath?.lunid || null,
+      persistent_id_label: identitySlot.persistent_id_label || null,
+      gptid: identitySlot.gptid || null,
       enclosure_id: usesLiveSlotHistory
         ? (liveEnclosureId || `${view.id}`)
         : `storage-view:${view.id}`,
@@ -8237,29 +8281,21 @@
       // the wait shown, while the dialog stays open on the same basis (#1144).
       const estimate = await retryBusyRead(async () => {
         state.export.estimate.retryAtMs = 0;
-        const response = await fetch(buildScopedUrl("/api/export/enclosure-snapshot/estimate"), {
+        const { response, body: payload } = await globalThis.fetchPage(buildScopedUrl("/api/export/enclosure-snapshot/estimate"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(snapshotExportRequestPayload()),
-        });
+        }, { isCurrent });
         if (!isCurrent()) {
           return superseded;
         }
         if (!response.ok) {
-          let detail = `Estimate failed with ${response.status}`;
-          try {
-            const payload = await response.json();
-            detail = payload.detail || detail;
-          } catch (error) {
-            // Ignore parsing issues and use the HTTP status.
-          }
-          const failure = new Error(detail);
+          const failure = new Error(payload?.detail || `Estimate failed with ${response.status}`);
           failure.status = response.status;
           failure.retryAfterSeconds = retryAfterSecondsFrom(response);
           throw failure;
         }
-        const payload = await response.json();
-        return isCurrent() ? payload : superseded;
+        return payload;
       }, {
         isCurrent: () => isCurrent() && Boolean(exportSnapshotDialog?.open),
         onRetry: (attempt, delayMs) => {
@@ -8513,17 +8549,19 @@
     const diskHistory = payload?.disk_history;
     const historyHomes = Array.isArray(diskHistory?.homes) ? diskHistory.homes : [];
     if (diskHistory?.followed && historyHomes.length) {
+      const placeOf = (home) => JSON.stringify([home?.system_id, home?.enclosure_key, home?.slot]);
       const priorHomes = historyHomes
-        .filter((home) => home && home.sample_count)
+        .filter((home) => home?.sample_count && placeOf(home) !== placeOf(diskHistory.current_home))
         .map((home) => {
           const systemLabel = home.system_label || home.system_id || "unknown system";
           const enclosureLabel = home.enclosure_label || home.enclosure_id || "unknown enclosure";
           const slotLabel = home.slot_label || home.slot;
-          const lastSeenAt = home.last_seen_at ? formatTimestamp(home.last_seen_at) : null;
-          return `${systemLabel} / ${enclosureLabel} / slot ${slotLabel}${lastSeenAt ? ` through ${lastSeenAt}` : ""}`;
+          const last = new Date(home.last_seen_at || "");
+          const until = Number.isNaN(last.getTime()) ? "" : ` until ${last.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`;
+          return `${systemLabel} / ${enclosureLabel} / bay ${slotLabel}${until}`;
         });
       if (priorHomes.length) {
-        notes.push(`Disk metrics in this window follow the same disk across homes: ${priorHomes.join("; ")}. Slot-change events below still belong only to the currently selected slot.`);
+        notes.push(`Includes readings from before this disk moved: ${priorHomes.join("; ")}.`);
       }
     }
 
@@ -9299,6 +9337,7 @@
     showBayHealth(slot, diskHealthView(slot, smartEntry?.data, state.snapshotExportMeta?.generated_at));
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
+        + kvRowIfMeaningful("Assignment warning", slot.raw_status?.assignment_warning)
       : [
         kvRow("Device", slot.device_name),
         kvRow("Serial", slot.serial, true),
@@ -11019,22 +11058,10 @@
     const { readUiAuth = false, smartPickup = null, ...requestOptions } = options;
     const headers = { "Content-Type": "application/json", ...(requestOptions.headers || {}) };
     const requestHeaders = readUiAuth ? readUiAuthenticatedHeaders(url, headers) : headers;
-    const response = await fetch(url, {
+    const { response, body: payload } = await globalThis.fetchPage(url, {
       ...requestOptions,
       headers: requestHeaders,
-    });
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (!response.ok) {
-        const failure = new Error(`Request failed with ${response.status}`);
-        failure.status = response.status;
-        failure.detail = null;
-        throw failure;
-      }
-      throw error;
-    }
+    }, { write: readUiAuth && ["POST", "DELETE"].includes(requestOptions.method) });
     if (!response.ok || payload?.ok === false) {
       const failure = new Error(payload?.detail || `Request failed with ${response.status}`);
       failure.status = response.status;
@@ -11125,7 +11152,7 @@
     if (hadViewBay) state.sasFabric.selectedTraceId = defaultSasFabricTraceId();
   }
 
-  async function fetchStorageViewRuntime(force = false, quiet = true) {
+  async function fetchStorageViewRuntime(force = false, quiet = true, checking = false) {
     if (state.snapshotMode || state.mappingReadback) {
       return;
     }
@@ -11143,7 +11170,7 @@
       const readStorageViews = () => fetchJson(`/api/storage-views?${params.toString()}`);
       // Only a non-forced load is retried after "still refreshing" (#1144);
       // a forced one joins the running refresh and is never sent twice.
-      const payload = force
+      const payload = force || checking
         ? await readStorageViews()
         : await retryBusyRead(readStorageViews, {
           isCurrent,
@@ -11186,7 +11213,12 @@
       if (!isCurrent()) {
         return;
       }
+      if (force && error.unknown) {
+        setStatus(error.message, "warning");
+        return fetchStorageViewRuntime(false, true, true);
+      }
       state.storageViewsRuntimeError = error.message || String(error);
+      if (checking) return;
       // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
       if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
         const detail = String(state.storageViewsRuntimeError).trim().replace(/\.+$/, "");
@@ -11247,26 +11279,18 @@
       }
       state.export.downloadRetryAtMs = 0;
       setStatus("Preparing the offline copy...");
-      const response = await fetch(buildScopedUrl("/api/export/enclosure-snapshot"), {
+      const { response, body: blob } = await globalThis.fetchPage(buildScopedUrl("/api/export/enclosure-snapshot"), {
         method: "POST",
         signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: requestBody,
-      });
+      }, { download: true });
       if (!response.ok) {
-        let detail = `Request failed with ${response.status}`;
-        try {
-          const payload = await response.json();
-          detail = payload.detail || detail;
-        } catch (error) {
-          // Ignore JSON parsing failures and fall back to the HTTP status.
-        }
-        const failure = new Error(detail);
+        const failure = new Error(blob?.detail || `Request failed with ${response.status}`);
         failure.status = response.status;
         failure.retryAfterSeconds = retryAfterSecondsFrom(response);
         throw failure;
       }
-      const blob = await response.blob();
       if (!sameDialog() || scopeKey !== currentUiScopeKey()) return;
       const objectUrl = window.URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -11301,6 +11325,11 @@
     }
   }
 
+  function checkChange(error) {
+    setStatus(error.message, "warning");
+    void refreshSnapshot(false, "check-change");
+  }
+
   async function refreshSnapshot(force = false, reason = force ? "manual-refresh" : "auto-refresh", completionIsCurrent = null) {
     if (state.snapshotMode) {
       setStatus("Offline snapshot export. Live refresh is disabled.", "error");
@@ -11312,7 +11341,7 @@
     const mappingDraftAtStart = Boolean(state.mappingFormDirty);
     // Background refreshes keep quiet: progress shows in the countdown strip
     // and an earlier error stays on the status line until the user acts.
-    const background = reason === "auto-refresh" || String(reason).endsWith("-led-verify");
+    const background = reason === "auto-refresh" || String(reason).endsWith("-led-verify") || reason === "check-change";
     const perfRun = beginUiPerfRun(reason, {
       systemId: state.selectedSystemId,
       enclosureId: state.selectedEnclosureId,
@@ -11323,7 +11352,9 @@
       }
       const params = buildSelectionParams();
       params.set("force", force ? "true" : "false");
-      const readInventory = () => fetchJson(`/api/inventory?${params.toString()}`);
+      const readInventory = () => fetchJson(`/api/inventory?${params.toString()}`, {
+        waitStatus: () => force && reason === "manual-refresh" && refreshToken === state.latestRefreshToken && statusText,
+      });
       // A page load or scope switch answered "still refreshing" (no cached
       // view of this scope yet) is retried with the wait shown (#1144). A
       // forced Refresh already joins the running refresh and is never sent
@@ -11361,7 +11392,7 @@
       applySnapshot(snapshot);
       invalidateHistoryCaches();
       renderAll();
-      void fetchStorageViewRuntime(force, true);
+      void fetchStorageViewRuntime(force, true, reason === "check-change");
       if (state.sasFabric.open) {
         void fetchSasFabric(force, true);
       }
@@ -11407,6 +11438,7 @@
         archiveUiPerfRun(perfRun, "error", error.message || String(error));
       }
       if (refreshToken === state.latestRefreshToken) {
+        if (force && error.unknown) return checkChange(error);
         if (state.storageViewsRuntimeLoading) {
           state.storageViewsRuntimeError = "Inventory refresh failed; storage view freshness is unverified.";
         }
@@ -11415,6 +11447,7 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
+        if (reason === "check-change") return;
         setStatus(`Refresh failed: ${error.message || error}`, "error");
         state.refreshErrorShown = true;
         // The bays are still hidden after a write: go on waiting for the server.
@@ -11474,6 +11507,7 @@
     try {
       setStatus(`${action === "IDENTIFY" ? "Turning on" : "Turning off"} the locate light for slot ${slot.slot_label}...`);
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/led`, {
+        waitStatus: () => isSelectedBay(mutation) && statusText,
         method: "POST",
         readUiAuth: true,
         body: JSON.stringify({ action }),
@@ -11547,6 +11581,12 @@
         reportLocate(`The locate light request was sent for slot ${slot.slot_label}, but this system cannot confirm it immediately.`, "warning");
       }
     } catch (error) {
+      if (error.unknown) {
+        succeeded = null;
+        reportLocate(`No answer from the server. Result unknown. The light for bay ${slot.slot_label} may have changed. Check the bay and refresh.`, "warning");
+        if (mutation.scope === currentUiScopeKey()) void refreshSnapshot(false, "check-change");
+        return;
+      }
       handleWriteRejection(error);
       reportLocate(`Could not change the locate light for slot ${slot.slot_label}: ${error.message || error}`, "error");
     } finally {
@@ -11871,7 +11911,14 @@
       if (activeAuthToken === (state.writeAuthRequestToken || 0) && typeof handleWriteRejection === "function") {
         handleWriteRejection(error);
       }
-      publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
+      if (error.unknown) {
+        publish({ state: "UNKNOWN", message: error.message });
+        if (systemId !== state.selectedSystemId || activeAuthToken !== (state.writeAuthRequestToken || 0)) return;
+        if (mode !== "full") return void refreshSnapshot(false, "check-change");
+        // An observed job may predate our POST. Do not adopt it or start another poll loop.
+        const job = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync`, { readUiAuth: true }).catch(() => null);
+        if (Number.isInteger(job?.job_id)) publish({ state: "UNKNOWN", message: `${error.message} Tracked job ${job.job_id}: ${job.state}.` });
+      } else publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
     } finally {
       window.clearInterval(progressTimerId);
       if (pollTimerId !== null && typeof window.clearTimeout === "function") {
@@ -12013,6 +12060,7 @@
     try {
       setStatus(`Saving bay assignment for bay ${slot.slot_label}...`);
       const result = await sendScopedRequest(`/api/slots/${slot.slot}/mapping`, {
+        waitStatus: () => mutationContextIsCurrent(mutation) && statusText,
         method: "POST",
         readUiAuth: true,
         body: JSON.stringify(payload),
@@ -12021,11 +12069,13 @@
       if (!applyMappingChangeSnapshot(mutation, result)) return;
       setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`, result.warning ? "warning" : "info");
     } catch (error) {
+      if (error.unknown) succeeded = null;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
         await reloadAfterMappingDiskChange(error);
         return;
       }
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(`Save mapping failed: ${error.message || error}`, "error");
     } finally {
@@ -12071,7 +12121,7 @@
       queryParams.set("expected_revision", slot.mapping_clear_revision);
       const result = await sendScopedRequest(
         `/api/slots/${slot.slot}/mapping`,
-        { method: "DELETE", readUiAuth: true },
+        { method: "DELETE", readUiAuth: true, waitStatus: () => mutationContextIsCurrent(mutation) && statusText },
         queryParams,
       );
       succeeded = true;
@@ -12080,11 +12130,13 @@
         ? `Bay ${slot.slot_label} had no saved assignment.`
         : `Cleared mapping for slot ${slot.slot_label}.`);
     } catch (error) {
+      if (error.unknown) succeeded = null;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
         await reloadAfterMappingDiskChange(error);
         return;
       }
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(`Clear mapping failed: ${error.message || error}`, "error");
     } finally {
@@ -12235,6 +12287,7 @@
       if (!applyMappingChangeSnapshot(mutation, result)) return;
       setStatus(`Restored ${result.imported} bay assignment${result.imported === 1 ? "" : "s"}.`);
     } catch (error) {
+      if (error.unknown) succeeded = null;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_import_bays_changed") {
         // A bay the restore writes holds another disk than at its preview
@@ -12243,6 +12296,7 @@
         setStatus(error.detail || error.message, "error");
         return;
       }
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(`Restore failed: ${error.message || error}`, "error");
     } finally {

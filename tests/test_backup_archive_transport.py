@@ -7,6 +7,7 @@ real temporary directory that stands in for the mounted export.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import ftplib
 import hashlib
@@ -873,6 +874,7 @@ class FtpTargetTests(_TempCase):
     def setUp(self) -> None:
         super().setUp()
         FakeFTP.instances = []
+        self.real_ftp = transport.ftplib.FTP
         patcher_ftp = mock.patch.object(transport.ftplib, "FTP", FakeFTP)
         patcher_tls = mock.patch.object(transport.ftplib, "FTP_TLS", FakeFTPTLS)
         patcher_ftp.start()
@@ -923,6 +925,94 @@ class FtpTargetTests(_TempCase):
             with self.assertRaises(ArchiveVerificationError):
                 target.put(self.source(b"data"), "a.bin")
         self.assertEqual(FakeFTP.instances[0].files, {})
+
+    def test_only_a_missing_file_in_a_readable_ftp_folder_counts_as_gone(self) -> None:
+        with open_target(self.settings()) as target:
+            target.put(self.source(b"x"), "full/a.bin")
+            ftp = FakeFTP.instances[0]
+            for reply in ("530 sign in", "550 permission denied", "550 File unavailable, no access.", "550 Forbidden", "553 not allowed"):
+                with self.subTest(reply=reply), mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm(reply)):
+                    with self.assertRaises(ftplib.error_perm):
+                        target.get("full/b.bin", self.tmp / "out")
+            with self.assertRaises(ftplib.error_perm):
+                target.get("other/b.bin", self.tmp / "out")
+            with mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm("550 missing")):
+                with self.assertRaises(ftplib.error_perm):
+                    target.get("full/a.bin", self.tmp / "out")
+            # vsftpd and IIS lack MLSD. Without a parent listing, absence stays unconfirmed.
+            with mock.patch.object(ftp, "mlsd", side_effect=ftplib.error_perm("500 unsupported")):
+                with self.assertRaises(ftplib.error_perm):
+                    target.get("full/b.bin", self.tmp / "out")
+            ftp.files["/pub/jbod-ui/full/B.bin"] = b"other name"
+            with self.assertRaises(FileNotFoundError):
+                target.get("full/b.bin", self.tmp / "out")
+            self.assertFalse((self.tmp / "out").exists())
+            # Servers with MLSD use different wording for a file that isn't there.
+            for reply in ("550 Failed to open file.", "550 full/b.bin: No such file or directory",
+                          "550 Can't open full/b.bin: No such file or directory", "550 The system cannot find the file specified. "):
+                with self.subTest(reply=reply), mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm(reply)):
+                    with self.assertRaises(FileNotFoundError):
+                        target.get("full/b.bin", self.tmp / "out")
+            with mock.patch.object(ftp, "delete", side_effect=ftplib.error_perm("550 Delete operation failed.")):
+                self.assertIs(target.delete("full/b.bin"), False)
+
+    def test_an_endless_listing_proves_nothing_and_the_next_command_works(self) -> None:
+        def endless(ftp, path="", facts=()):  # As ftplib does: every line is kept before the first is returned.
+            lines = []
+            ftp.retrlines(f"MLSD {path}", lines.append)
+            return iter([(line, {"type": "file"}) for line in lines])
+
+        def lines(_ftp, _command, callback):
+            for number in range(20):
+                callback(f"other-{number}")
+            return "226 done"
+
+        with open_target(self.settings()) as target:
+            target.put(self.source(b"x"), "full/a.bin")
+            with mock.patch.object(FakeFTP, "mlsd", endless), mock.patch.object(FakeFTP, "retrlines", lines, create=True):
+                with mock.patch.object(transport, "MAX_LISTING_LINES", 20):
+                    self.assertIs(target.delete("full/b.bin"), False)
+                for limits in ({"MAX_LISTING_LINES": 19}, {"MAX_LISTING_SECONDS": -1}):
+                    with self.subTest(limits=limits), mock.patch.multiple(transport, **limits):
+                        for act in (lambda: target.delete("full/b.bin"), lambda: target.get("full/b.bin", self.tmp / "out"), target.list):
+                            with self.assertRaises(ConnectionError):
+                                act()
+                            self.assertTrue(target._needs_reconnect)
+            target.put(self.source(b"x"), "full/a.bin")
+            self.assertIs(target.delete("full/b.bin"), False)
+
+    def test_a_listing_that_trickles_without_a_line_end_is_cut(self) -> None:
+        control, control_far = socket.socketpair()
+        data, data_far = socket.socketpair()
+        stop = threading.Event()
+
+        def trickle() -> None:
+            with contextlib.suppress(OSError):
+                while not stop.wait(0.02):
+                    data_far.sendall(b"x")
+
+        class Ftp(transport._BoundedListings, self.real_ftp):
+            def transfercmd(self, *_: object) -> socket.socket:
+                return self.ntransfercmd()[0]
+
+        with mock.patch.object(self.real_ftp, "ntransfercmd", lambda *_a, **_k: (data, None)), \
+                mock.patch.object(self.real_ftp, "sendcmd", lambda *_a: "200 ok"), \
+                mock.patch.object(transport, "MAX_LISTING_SECONDS", 0.2):
+            ftp = Ftp()
+            ftp.sock, ftp.file = control, control.makefile("r", encoding="utf-8")
+            sender = threading.Thread(target=trickle, daemon=True)
+            sender.start()
+            started = time.monotonic()
+            try:
+                with self.assertRaisesRegex(ConnectionError, "too long"):
+                    ftp.retrlines("MLSD /x", lambda _line: None)
+                self.assertLess(time.monotonic() - started, 5)
+            finally:
+                stop.set()
+                sender.join(5)
+                ftp.file.close()
+                for end in (control, control_far, data, data_far):
+                    end.close()
 
     def test_denied_delete_of_existing_file_is_not_reported_as_success(self) -> None:
         with open_target(self.settings()) as target:
@@ -2488,21 +2578,26 @@ class S3TargetTests(_TempCase):
                 "AllAccessDisabled",
                 "NoSuchBucket",
                 "NoSuchKey",
+                "404",
                 "AccessDenied",
             ):
                 class ProviderError(RuntimeError):
                     response = {"Error": {"Code": code}}
 
                 error = ProviderError("provider detail")
-                expected = RuntimeError if code in {"NoSuchKey", "AccessDenied"} else ConnectionError
+                expected = {"NoSuchKey": FileNotFoundError, "AccessDenied": RuntimeError, "404": RuntimeError}.get(code, ConnectionError)
                 with self.subTest(code=code), mock.patch.object(client, "get_object", side_effect=error):
                     with self.assertRaises(expected) as caught:
                         target.get("full/a", self.tmp / "out")
-                    self.assertNotIsInstance(caught.exception, FileNotFoundError)
                     if code in {"AccountProblem", "AllAccessDisabled", "NoSuchBucket"}:
                         self.assertEqual(str(caught.exception), "S3 archive account or bucket cannot be used.")
                     elif expected is ConnectionError:
                         self.assertEqual(str(caught.exception), "S3 archive sign-in failed.")
+
+            error = RuntimeError("unrelated object")
+            error.response = {"Error": {"Code": "NoSuchKey", "Key": "full/other"}}
+            with mock.patch.object(client, "get_object", side_effect=error), self.assertRaises(RuntimeError):
+                target.get("full/a", self.tmp / "out")
 
     def test_s3_read_connection_failure_in_request_or_body(self) -> None:
         with open_target(self.settings()) as target:

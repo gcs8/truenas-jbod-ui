@@ -50,7 +50,7 @@ function functionSource(name) {
 }
 
 function loadFunctions(names, context = {}) {
-  const sandbox = vm.createContext({ ...context });
+  const sandbox = require("./helpers/page_request")(vm.createContext({ ...context }));
   vm.runInContext(
     `${names.map(functionSource).join("\n")}\nthis.__loaded = { ${names.join(", ")} };`,
     sandbox,
