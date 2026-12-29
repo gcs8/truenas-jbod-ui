@@ -73,14 +73,12 @@ def copy_history(store: HistoryStore, target: str, *, count_oversized: bool) -> 
     History's own copies and the rollback copy of a restore (``count_oversized``)
     use the ordinary open, which folds the log into the database when it closes.
     """
-    from history_service.store import count_oversized_restored_timestamps, patient_history_write_lock
+    from history_service.store import count_oversized_restored_timestamps
 
     if not store._initialize_enabled and not count_oversized:
         return copy_snapshot(store, target), None
     identity = store._database_file_identity()
-    with patient_history_write_lock(store.file_path) if count_oversized else nullcontext():
-        source = store._connect(migration_lock_held=count_oversized)
-    with closing(source), closing(sqlite3.connect(target)) as copy:
+    with closing(store._connect()) as source, closing(sqlite3.connect(target)) as copy:
         copy.execute("PRAGMA journal_mode=MEMORY")
         source.backup(copy)
         copy.commit()

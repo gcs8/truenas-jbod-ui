@@ -27,7 +27,7 @@ MAX_RECORD_BYTES = 1024 * 1024
 
 
 class BackupDiskNotMounted(ConnectionError):
-    """The one-shot job's status holds only this name, so it has to speak for itself."""
+    job_message = "The backup disk isn't mounted. Mount the disk and run the backup again, or change the folder."
 
 
 def _device(path: Path) -> int:
@@ -42,33 +42,33 @@ def _device(path: Path) -> int:
 
 
 class TargetDisks:
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, name: str = "target-disks.json") -> None:
         self._state_dir = state_dir
-        self._path = state_dir / "target-disks.json"
+        self._path = state_dir / name
 
     def require(self, target: ArchiveTarget) -> None:
-        """Raise ``BackupDiskNotMounted`` if this target's own disk is gone."""
+        """Raise ``ConnectionError`` if this target's own disk is gone."""
         if target.settings.provider != "filesystem":
             return
-        self.require_folder(target.target_id, target.settings.root)
+        self.require_folder(target.settings.root, target.target_id)
 
-    def require_folder(self, key: str, root: str | Path) -> None:
-        root = str(root)
+    def require_folder(self, root: str, target_id: str, *, job: bool = False) -> None:
         try:
             seen = self._load()
             own_disk = _device(Path(root)) not in {_device(Path("/")), _device(self._state_dir)}
         except OSError as exc:
             # Opening the target reports a folder that can't be read.
-            logger.warning("The disk of backup target %s could not be checked (%s).", key, type(exc).__name__)
+            logger.warning("The disk of backup target %s could not be checked (%s).", target_id, type(exc).__name__)
             return
-        previous = seen.get(key)
+        previous = seen.get(target_id)
         known = isinstance(previous, str) and Path(previous.strip()) == Path(root)
         if own_disk and not known:
-            self._save({**seen, key: root})
+            self._save({**seen, target_id: root})
         elif known and not own_disk:
-            raise BackupDiskNotMounted(
-                "The backup disk isn't mounted. Its folder is now on the app's disk. "
-                "Mount it and restart the backup container, or change the folder."
+            if job:
+                raise BackupDiskNotMounted(BackupDiskNotMounted.job_message)
+            raise ConnectionError(
+                "The backup disk isn't mounted. Mount the disk and restart the backup container, or change the folder."
             )
 
     def _load(self) -> dict[str, str]:

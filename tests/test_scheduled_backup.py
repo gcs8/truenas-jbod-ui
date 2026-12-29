@@ -1228,9 +1228,11 @@ class OneShotRotationTests(unittest.TestCase):
             else:
                 mount_point.symlink_to(target, target_is_directory=True)
 
+        self.status_file = self.status_file.with_name("target-disks.json")
+        record = self.status_file.with_name(".target-disks.json.disk")
         # A folder that was always on the app's disk keeps working and writes no disk record.
         self.night("ch", 2)
-        self.assertFalse((self.status_file.parent / "target-disks.json").exists())
+        self.assertFalse(record.exists())
 
         # Once seen on its own disk, an unmounted disk stops the job before creating anything there.
         mount(disk)
@@ -1239,17 +1241,28 @@ class OneShotRotationTests(unittest.TestCase):
         self.assertEqual(len(list(disk.rglob("jbod-*"))), 1)
 
         mount(None)
-        with self.assertRaisesRegex(ConnectionError, "isn't mounted"):
+        with self.assertRaisesRegex(ConnectionError, "Mount the disk and run the backup again, or change the folder"):
             self.night("ch", 2)
         self.assertEqual(list(mount_point.iterdir()), [], "nothing may be written to the app's disk")
-        record = self.status_file.parent / "target-disks.json"
         self.assertTrue(record.is_file())
         self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         status = read_scheduled_backup_status(self.status_file)
         assert status is not None
         self.assertEqual((status["failure_count"], status["last_error_code"]), (1, "BackupDiskNotMounted"))
 
-        # Mounting a disk back (or a new empty disk) works again; a different folder on the app's disk works on purpose.
+        from history_service.backup_health import evaluate_backup_health
+        problem, = evaluate_backup_health(archive=None, scheduled=status, archive_expected=False, scheduled_expected=True)
+        self.assertIn("Mount the disk and run the backup again, or change the folder.", problem.message)
+
+        # Copying the status directory onto the still-mounted device is not an outage.
+        mount(disk)
+        original = self.status_file
+        shutil.copytree(original.parent, disk / "status")
+        self.status_file = disk / "status" / original.name
+        self.night("ch", 2)
+        self.status_file = original
+
+        # A new empty disk works again; a different folder on the app's disk works on purpose.
         replacement = Path(tempfile.mkdtemp(prefix="jbod-oneshot-", dir="/dev/shm"))
         self.addCleanup(shutil.rmtree, replacement, True)
         mount(replacement)

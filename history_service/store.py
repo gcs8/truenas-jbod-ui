@@ -2491,7 +2491,7 @@ class HistoryStore:
             return broken_path, quarantined_at
         raise FileExistsError("Could not allocate a unique history quarantine evidence name.")
 
-    def _publish_quarantine_intent(self, intent_path: Path) -> None:
+    def _publish_quarantine_intent(self, intent_path: Path, content: bytes = QUARANTINE_INTENT_BYTES) -> None:
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -2501,8 +2501,8 @@ class HistoryStore:
         )
         descriptor = os.open(intent_path, flags, 0o600)
         try:
-            written = os.write(descriptor, QUARANTINE_INTENT_BYTES)
-            if written != len(QUARANTINE_INTENT_BYTES):
+            written = os.write(descriptor, content)
+            if written != len(content):
                 raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
             os.fsync(descriptor)
         finally:
@@ -2682,8 +2682,7 @@ class HistoryStore:
             source_identity, oversized_timestamps = store_backup.copy_history(
                 self, f"/proc/self/fd/{temp_fd}", count_oversized=count_oversized_timestamps
             )
-            lock = patient_history_write_lock(self.file_path) if count_oversized_timestamps else history_write_lock(self.file_path, blocking=True)
-            with lock:
+            with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
                         raise HistoryBackupSourceReplacedError(
@@ -4940,6 +4939,7 @@ class HistoryStore:
         *,
         temp_descriptor: int | None = None,
         expected_content: tuple[int, str] | None = None,
+        keep_mode: bool = False,
     ) -> None:
         with ExitStack() as descriptor_stack:
             if temp_descriptor is None:
@@ -4980,7 +4980,7 @@ class HistoryStore:
                 ):
                     raise ValueError(f"History replacement refuses changed target path {target_path}.")
 
-            target_mode = self.shared_file_mode if self.permission_repair_enabled else None
+            target_mode = self.shared_file_mode if self.permission_repair_enabled and not keep_mode else None
             if target_metadata is not None and not self.permission_repair_enabled:
                 target_mode = stat.S_IMODE(target_metadata.st_mode)
             if target_mode is not None and stat.S_IMODE(temp_metadata.st_mode) != target_mode:

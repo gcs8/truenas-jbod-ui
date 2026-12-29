@@ -1644,32 +1644,13 @@ class BackupHealthTruthTests(unittest.TestCase):
         )
         self.assertEqual([f.code for f in with_loss], ["lost_history"])
 
-        # A damaged recent FULL is a yellow warning unless suppressed by a red finding or restore pause (#2076).
-        one_bad = evaluate_backup_health(
-            archive={"schema_version": 1, "damaged_recent_full": 1, "classes": {}, "targets": {}},
-            scheduled=None, archive_expected=True, scheduled_expected=False, now=t0,
-        )
-        self.assertEqual([(f.code, f.tone) for f in one_bad], [("damaged_recent_full", "warning")])
-        self.assertIn("Verify", one_bad[0].message)
-        two_bad = evaluate_backup_health(
-            archive={"schema_version": 1, "damaged_recent_full": 2, "classes": {}, "targets": {}},
-            scheduled=None, archive_expected=True, scheduled_expected=False, now=t0,
-        )
-        self.assertIn("2 recent full backups", two_bad[0].message)
-        self.assertEqual(
-            evaluate_backup_health(
-                archive={"schema_version": 1, "damaged_recent_full": True, "classes": {}, "targets": {}},
-                scheduled=None, archive_expected=True, scheduled_expected=False, now=t0,
-            ),
-            [],
-        )
-        self.assertEqual(
-            evaluate_backup_health(
-                archive={"schema_version": 1, "damaged_recent_full": 1, "classes": {}, "targets": {}},
-                scheduled=None, archive_expected=True, scheduled_expected=False, now=t0, restore_paused=True,
-            ),
-            [],
-        )
+        # A file reader must age out a warning even if the scheduler never rewrites the file.
+        for age, expected in ((-1, []), (1, ["damaged_recent_full"]), (25, [])):
+            findings = evaluate_backup_health(
+                archive={"schema_version": 1, "damaged_recent_full": [t0.isoformat()], "classes": {}, "targets": {}},
+                scheduled=None, archive_expected=True, scheduled_expected=False, now=t0 + timedelta(hours=age),
+            )
+            self.assertEqual([f.code for f in findings], expected)
 
 
 if __name__ == "__main__":

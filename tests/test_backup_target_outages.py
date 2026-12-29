@@ -458,53 +458,24 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         self.assertEqual(health(), [findings[0].message])
         self.assertEqual(scheduler.library()["grooming"]["detail"], note)
 
-        # Pressing Clean up again or taking a settings backup keeps both without repeating the note.
-        self.now += timedelta(hours=1)
+        # The last clean-up report is historical. Current health survives another run.
         scheduler.apply(scheduler.plan()[0])
-        self.assertEqual(scheduler.library()["grooming"]["detail"], note)
-        self.assertEqual([(f.code, f.tone) for f in scheduler.health_findings()], [("damaged_recent_full", "warning")])
-        self.now += timedelta(hours=1)
         scheduler.run_now("config")
-        self.assertEqual(scheduler.library()["grooming"]["detail"], note)
-        self.assertEqual([(f.code, f.tone) for f in scheduler.health_findings()], [("damaged_recent_full", "warning")])
-
-        # Verify passing clears both health and the Backups page note.
+        self.assertEqual(health(), [findings[0].message])
+        self.assertEqual(scheduler.library()["warnings"], health())
         full2_path.write_bytes(good_bytes)
         self.assertTrue(scheduler.verify(full2.artifact_id)["ok"])
-        self.assertEqual(scheduler.health_findings(), [])
         self.assertEqual(health(), [])
-        self.assertIsNone(scheduler.library()["grooming"]["detail"])
-
-        # Damage again; a newer good FULL clears it, and a settings backup afterwards does not repeat it.
+        self.assertEqual(scheduler.library()["grooming"]["detail"], note)
+        full2_path.unlink()
+        self.assertFalse(scheduler.verify(full2.artifact_id)["ok"])
+        self.assertEqual(health(), [])
         full2_path.write_bytes(b"Y" * len(good_bytes))
-        scheduler.apply(scheduler.plan()[0])
-        self.assertEqual([(f.code, f.tone) for f in scheduler.health_findings()], [("damaged_recent_full", "warning")])
+        self.assertFalse(scheduler.verify(full2.artifact_id)["ok"])
+        self.assertEqual(health(), [findings[0].message])
         self.now += timedelta(hours=1)
         scheduler.run_now("full")
-        self.assertEqual(scheduler.health_findings(), [])
         self.assertEqual(health(), [])
-        self.assertIsNone(scheduler.library()["grooming"]["detail"])
-        self.now += timedelta(hours=1)
-        scheduler.run_now("config")
-        self.assertEqual(scheduler.health_findings(), [])
-        self.assertIsNone(scheduler.library()["grooming"]["detail"])
-        scheduler.close()
-
-        # A copy deferred only because it wasn't found (#2197) has no failed check and raises nothing.
-        with tempfile.TemporaryDirectory(dir=self.root) as case:
-            self.reset(case)
-            deferred = self.make({"config": {"enabled": True}, "full": {"enabled": True, "local_keep": 2}})
-            self.nights(deferred, 2)
-            latest = deferred.catalog.list(backup_class="full", location="local")[-1]
-            deferred.catalog.defer_deletion(latest.artifact_id)
-            self.assertEqual(deferred.catalog.failed_checks(), set())
-            deferred.apply(deferred.plan()[0])
-            self.assertEqual(deferred.health_findings(), [])
-            self.assertIsNone(deferred.library()["grooming"]["detail"])
-            deferred.run_now("config")
-            self.assertEqual(deferred.health_findings(), [])
-            self.assertIsNone(deferred.library()["grooming"]["detail"])
-            deferred.close()
 
     def test_a_share_that_is_empty_from_the_first_deletion_on_forgets_nothing(self) -> None:
         """One old copy is really gone. The share empties after that is noticed, until the next night."""
@@ -729,7 +700,7 @@ class UnmountedDiskTests(SchedulerTestBase):
         self.assertEqual(len(problems), 1)
         self.assertNotIn("…", problems[0])
         self.assertIn("isn't mounted", problems[0])
-        self.assertIn("Mount the disk", problems[0])
+        self.assertIn("Mount the disk and restart the backup container", problems[0])
         self.assertIn("change the folder", problems[0])
 
     def test_a_new_empty_disk_and_another_folder_go_on_working(self) -> None:

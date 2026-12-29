@@ -111,6 +111,10 @@ class HistoryWriteLockBusy(sqlite3.OperationalError):
     """The socket or shared directory lock could not be acquired immediately."""
 
 
+class RestoreUndone(HistoryWriteLockBusy):
+    """The lock was busy after admission and the transaction rolled back."""
+
+
 @contextmanager
 def history_snapshot_lock(database_path: Path) -> Iterator[None]:
     """Give an active retention pass up to five minutes, without replaying a snapshot."""
