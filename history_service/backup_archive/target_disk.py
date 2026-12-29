@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 MAX_RECORD_BYTES = 1024 * 1024
 
 
+class BackupDiskNotMounted(ConnectionError):
+    """The one-shot job's status holds only this name, so it has to speak for itself."""
+
+
 def _device(path: Path) -> int:
     """The device that holds ``path``, or would hold it once its folders are made."""
     while True:
@@ -43,7 +47,7 @@ class TargetDisks:
         self._path = state_dir / "target-disks.json"
 
     def require(self, target: ArchiveTarget) -> None:
-        """Raise ``ConnectionError`` if this target's own disk is gone."""
+        """Raise ``BackupDiskNotMounted`` if this target's own disk is gone."""
         if target.settings.provider != "filesystem":
             return
         self.require_folder(target.target_id, target.settings.root)
@@ -62,9 +66,9 @@ class TargetDisks:
         if own_disk and not known:
             self._save({**seen, key: root})
         elif known and not own_disk:
-            raise ConnectionError(
+            raise BackupDiskNotMounted(
                 "The backup disk isn't mounted. Its folder is now on the app's disk. "
-                "Mount the disk and restart the backup scheduler, or change the folder."
+                "Mount it and restart the backup container, or change the folder."
             )
 
     def _load(self) -> dict[str, str]:

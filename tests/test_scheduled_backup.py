@@ -1247,7 +1247,7 @@ class OneShotRotationTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         status = read_scheduled_backup_status(self.status_file)
         assert status is not None
-        self.assertEqual((status["failure_count"], status["last_error_code"]), (1, "ConnectionError"))
+        self.assertEqual((status["failure_count"], status["last_error_code"]), (1, "BackupDiskNotMounted"))
 
         # Mounting a disk back (or a new empty disk) works again; a different folder on the app's disk works on purpose.
         replacement = Path(tempfile.mkdtemp(prefix="jbod-oneshot-", dir="/dev/shm"))
