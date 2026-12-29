@@ -19,7 +19,6 @@ logger = logging.getLogger(__name__)
 # TRACE is uvicorn's name for level 5. Admin and History always took it, because
 # uvicorn registers it before it loads them.
 LOG_LEVELS = ("NOTSET", "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL")
-DEFAULT_APP_GID = 10001
 _warned: set[str] = set()
 
 
@@ -82,10 +81,10 @@ def env_switch(env_name: str, *, default: bool) -> bool:
     return default
 
 
-def env_whole_number(env_name: str, default: int | None = None) -> int | None:
-    """A whole number, or ``default`` when the setting is absent or blank."""
+def env_whole_number(env_name: str) -> int | None:
+    """A whole number, or None when the setting is absent or blank."""
     if not env_is_set(env_name):
-        return default
+        return None
     try:
         return int(os.environ[env_name])
     except ValueError:

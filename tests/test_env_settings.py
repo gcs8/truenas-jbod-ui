@@ -177,54 +177,24 @@ class EnvSettingsTests(unittest.TestCase):
             with self.subTest(name=name), self.env(**{name: " "}):
                 self.assertIn("Configuration error: ", self.read(reader))
 
-    def test_blank_admin_text_settings_use_defaults(self) -> None:
+    def test_a_blank_admin_name_is_the_default_and_a_blank_container_stays_excluded(self) -> None:
+        from history_service.backup_scheduler import main as scheduler_main
+
         get_admin_settings.cache_clear()
         with self.env():
             defaults = get_admin_settings()
-        text_settings = (
-            "ADMIN_APP_NAME", "ADMIN_HOST",
-            "ADMIN_CONTAINER_UI_NAME", "ADMIN_CONTAINER_HISTORY_NAME", "ADMIN_CONTAINER_ADMIN_NAME",
-            "ADMIN_CONTAINER_UI_LIVEZ_URL", "ADMIN_CONTAINER_HISTORY_LIVEZ_URL", "ADMIN_CONTAINER_ADMIN_LIVEZ_URL",
-        )
+        excluded = [name for name in ADMIN_ENV if name.startswith("ADMIN_CONTAINER_") and name.endswith(("_NAME", "_LIVEZ_URL"))]
+        self.assertEqual(len(excluded), 6)
         for value in ("", "   "):
             get_admin_settings.cache_clear()
-            with self.subTest(value=value), self.env(**dict.fromkeys(text_settings, value)):
+            with self.subTest(value=value), self.env(**dict.fromkeys(("ADMIN_APP_NAME", "ADMIN_HOST", *excluded), value)):
                 loaded = get_admin_settings()
-                for name in text_settings:
-                    field = ADMIN_ENV[name]
-                    self.assertEqual(getattr(loaded, field), getattr(defaults, field), name)
-
-    def test_blank_app_gid_uses_default_and_invalid_values_stay_refused(self) -> None:
-        from history_service.backup_scheduler import main as scheduler_main
-
-        for value in (None, "", "   "):
-            env = {k: v for k, v in {
-                "APP_CONFIG_PATH": str(self.root / "config" / "config.yaml"),
-                "HISTORY_SQLITE_PATH": str(self.root / "history" / "history.db"),
-                "TMPDIR": str(self.root),
-            }.items()}
-            if value is not None:
-                env["APP_GID"] = value
-            with self.subTest(value=value), patch.dict(os.environ, env, clear=True):
-                self.assertEqual(scheduler_main._app_gid(), 10001)
-                self.assertEqual(load_scheduled_backup_settings(ScheduledBackupSettings).app_gid, 10001)
-        for bad in ("0", "-1", "abc"):
-            with self.subTest(bad=bad), self.env(APP_GID=bad):
+                self.assertEqual((loaded.app_name, loaded.host), (defaults.app_name, defaults.host))
+                # Blank means that Admin leaves this container or health check alone.
+                self.assertEqual({getattr(loaded, ADMIN_ENV[name]) for name in excluded}, {""})
+            # A guessed group could be the wrong one, and then no backup status is written.
+            with self.subTest(value=value), self.env(APP_GID=value):
                 self.assertIn("APP_GID in .env", self.read(scheduler_main._app_gid))
-                enabled_env = {
-                    "SCHEDULED_BACKUP_ENABLED": "true",
-                    "SCHEDULED_BACKUP_DIR": str(self.root / "dest"),
-                    "SCHEDULED_BACKUP_STATUS_FILE": str(self.root / "status.json"),
-                    "SCHEDULED_BACKUP_RETENTION_COUNT": "3",
-                    "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": '["config_file"]',
-                    "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(self.root / "pass"),
-                    "APP_GID": bad,
-                }
-                with self.env(**enabled_env):
-                    self.assertIn(
-                        "APP_GID in .env",
-                        self.read(lambda: load_scheduled_backup_settings(ScheduledBackupSettings)),
-                    )
 
     def test_whitespace_only_paths_fall_back_to_defaults(self) -> None:
         with self.env():

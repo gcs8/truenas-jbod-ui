@@ -12,7 +12,6 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from app.config import Settings
-from app.env_values import DEFAULT_APP_GID, env_text
 from app.services.atomic_write import write_atomically
 from app.services.external_ssh_keys import ExternalSSHKeys
 
@@ -51,8 +50,8 @@ def private_key_warnings(
             continue
         try:
             # Both services use the UI identity, even when admin runs as root.
-            uid = int(env_text("APP_UID", str(DEFAULT_APP_GID)))
-            gid = int(env_text("APP_GID", str(DEFAULT_APP_GID)))
+            uid = int(os.getenv("APP_UID") or "10001")
+            gid = int(os.getenv("APP_GID") or "10001")
         except ValueError:
             warnings.append(f"{label}: cannot check ownership. Set APP_UID and APP_GID to numeric IDs.")
             continue

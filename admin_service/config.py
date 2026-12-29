@@ -76,19 +76,9 @@ FILE_SECRET_ENV_OVERRIDES = frozenset({"ADMIN_AUTH_PASSWORD"})
 
 # Blank keeps the default here, as in the other services. A blank number stops
 # Admin instead, because it could switch off auto-stop without a word (#782).
+# A blank container name or health address is a choice: Admin leaves that one alone.
 BLANK_IS_DEFAULT_FIELDS = frozenset({
-    "allow_plaintext_backup_export",
-    "app_name",
-    "clean_backup_targets",
-    "config_source",
-    "container_admin_livez_url",
-    "container_admin_name",
-    "container_history_livez_url",
-    "container_history_name",
-    "container_ui_livez_url",
-    "container_ui_name",
-    "host",
-    "host_prep_temp_dir",
+    "allow_plaintext_backup_export", "app_name", "clean_backup_targets", "config_source", "host", "host_prep_temp_dir",
 })
 
 

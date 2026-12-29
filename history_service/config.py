@@ -10,14 +10,7 @@ from typing import Any, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error
-from app.env_values import (
-    DEFAULT_APP_GID,
-    annotation_is_text,
-    env_switch,
-    env_text,
-    env_whole_number,
-    parse_env_scalar,
-)
+from app.env_values import annotation_is_text, env_switch, env_text, env_whole_number, parse_env_scalar
 from app.http_auth import configured_origin_identity
 from app.secret_files import load_secret_environment_value
 
@@ -320,10 +313,10 @@ def load_scheduled_backup_settings(model: type[SettingsT]) -> SettingsT:
             enabled=env_switch("SCHEDULED_BACKUP_ENABLED", default=False),
             destination_dir=os.getenv("SCHEDULED_BACKUP_DIR"),
             status_file=os.getenv("SCHEDULED_BACKUP_STATUS_FILE"),
-            retention_count=env_whole_number("SCHEDULED_BACKUP_RETENTION_COUNT", 0),
+            retention_count=env_whole_number("SCHEDULED_BACKUP_RETENTION_COUNT") or 0,
             included_groups=groups,
             passphrase_file=os.getenv("SCHEDULED_BACKUP_PASSPHRASE_FILE"),
-            app_gid=env_whole_number("APP_GID", DEFAULT_APP_GID),
+            app_gid=env_whole_number("APP_GID"),
             archive_format=env_text("BACKUP_FULL_ARCHIVE_FORMAT", model.model_fields["archive_format"].default).lower(),
         )
     except ValidationError as exc:
