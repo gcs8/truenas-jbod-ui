@@ -393,13 +393,18 @@ def _target_mode(relative: Path, metadata: os.stat_result) -> int:
     return APP_FILE_MODE
 
 
+def _would_stop(sig: int) -> bool:
+    # A background shell or nohup may have deliberately ignored a signal.
+    return signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler)
+
+
 def _restore_changed(
     changed: list[tuple[int, Path, os.stat_result]],
 ) -> list[tuple[Path, Exception]]:
     rollback_failures: list[tuple[Path, Exception]] = []
     previous_handler = None
     in_main_thread = threading.current_thread() is threading.main_thread()
-    if in_main_thread:
+    if in_main_thread and _would_stop(signal.SIGINT):
         previous_handler = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
     try:
         for descriptor, path, metadata in reversed(changed):
@@ -409,7 +414,7 @@ def _restore_changed(
             except Exception as exc:  # pragma: no cover - catastrophic host failure
                 rollback_failures.append((path, exc))
     finally:
-        if in_main_thread:
+        if previous_handler is not None:
             signal.signal(signal.SIGINT, previous_handler)
     return rollback_failures
 
@@ -583,7 +588,7 @@ def apply_with_writer_fence(
 def _apply_signals(received: list[int]) -> Iterator[Callable[[], None]]:
     # The CLI is single threaded. Keep signals blocked through rollback and
     # fence release; raise only where the undo list and descriptors are intact.
-    stops = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM}
+    stops = {sig for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM) if _would_stop(sig)}
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
     watched = stops - previous
     handlers = {}
@@ -654,7 +659,13 @@ def main() -> int:
                 ". The writer-fence folder may remain prepared. Keep writers stopped, check any listed paths "
                 "and rerun the same --apply command to finish or verify the change."
             )
-        print(f"interrupted: {detail}" if detail else "interrupted", file=sys.stderr)
+        try:
+            print(f"interrupted: {detail}" if detail else "interrupted", file=sys.stderr, flush=True)
+        except OSError:
+            # A disconnected terminal can fail again on Python's final flush,
+            # replacing the signal exit status with 120.
+            with contextlib.suppress(OSError):
+                sys.stderr.close()
         return 128 + (received[0] if received else signal.SIGINT)
     print(f"preflight=ok entries={len(entries)} apply={str(args.apply).lower()} uid={args.uid} gid={args.gid}")
     return 0

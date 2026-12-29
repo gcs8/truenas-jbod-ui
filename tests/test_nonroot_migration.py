@@ -1136,6 +1136,11 @@ chmod, restore, close = os.fchmod, mod['_restore_changed'], mod['_close_opened_d
 def interrupt(fd, mode):
     chmod(fd, mode)
     if mode == 0o770 and phase != 'late':
+        if phase == 'terminal':
+            master, slave = os.openpty()
+            os.dup2(slave, 2)
+            os.close(slave)
+            os.close(master)  # the pending HUP report will get EIO
         os.kill(os.getpid(), int(signum))
 def again(changed):
     if phase == 'twice':
@@ -1149,23 +1154,35 @@ mod.update(_restore_changed=again, _close_opened_descriptors=cleanup)
 with patch.object(os, 'geteuid', return_value=0), patch.object(os, 'fchmod', interrupt):
     sys.exit(main())
 """
-        for sig, phase in ((signal.SIGTERM, "during"), (signal.SIGHUP, "during"),
-                           (signal.SIGINT, "twice"), (signal.SIGINT, "late")):
+        wrappers = {
+            "nohup": ["nohup"],
+            "background": ["sh", "-c", '"$@" & wait $!', "sh"],
+            "parent": ["sh", "-c", "trap '' TERM; exec \"$@\"", "sh"],
+            "detached": ["setsid"],
+        }
+        for sig, phase in (
+            (signal.SIGTERM, "during"), (signal.SIGHUP, "during"),
+            (signal.SIGINT, "twice"), (signal.SIGINT, "late"),
+            (signal.SIGHUP, "nohup"), (signal.SIGINT, "background"),
+            (signal.SIGTERM, "parent"), (signal.SIGHUP, "detached"), (signal.SIGHUP, "terminal"),
+        ):
             with self.subTest(sig=sig, phase=phase):
                 data = self.root / "data"
                 data.chmod(0o700)
                 self.selected.parent.chmod(0o700)
                 self.selected.chmod(0o600)
                 child = self._spawn([
-                    sys.executable, "-I", "-B", "-c", script, str(SCRIPT_PATH), str(int(sig)), phase,
+                    *wrappers.get(phase, []), sys.executable, "-I", "-B", "-c", script, str(SCRIPT_PATH), str(int(sig)), phase,
                     str(self.root), "--apply", "--uid", str(os.getuid()), "--gid", str(os.getgid()),
                 ])
                 _, error = child.communicate(timeout=10)
                 modes = [stat.S_IMODE(p.stat().st_mode) for p in (data, self.selected.parent, self.selected)]
-                self.assertEqual(modes, [0o770, 0o770, 0o660] if phase == "late" else [0o700, 0o700, 0o600])
-                self.assertEqual(child.returncode, 128 + sig, error)
-                self.assertIn("completed" if phase == "late" else "restored", error)
-                self.assertIn("--apply", error)
+                ignored = phase in {"nohup", "background", "parent"}
+                self.assertEqual(child.returncode, 0 if ignored else 128 + sig, error)
+                self.assertEqual(modes, [0o770, 0o770, 0o660] if ignored or phase == "late" else [0o700, 0o700, 0o600])
+                if not ignored and phase != "terminal":
+                    self.assertIn("completed" if phase == "late" else "restored", error)
+                    self.assertIn("--apply", error)
                 self.assertTrue(self._try_exclusive())
 
     def test_apply_rolls_back_on_interrupt_before_releasing_writer_fence(self) -> None:
