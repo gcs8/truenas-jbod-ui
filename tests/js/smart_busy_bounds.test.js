@@ -65,7 +65,7 @@ function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Inf
   };
   const nothing = () => {};
   const page = vm.createContext({
-    state, window, console: { debug: nothing, error: nothing }, Date: { now: () => clock.now }, URLSearchParams, encodeURIComponent,
+    state, window, document: { hidden: false }, console: { debug: nothing, error: nothing }, Date: { now: () => clock.now }, URLSearchParams, encodeURIComponent,
     AbortSignal: { timeout: () => null },
     SMART_SUMMARY_CACHE_TTL_MS: TTL_MS, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, SMART_BATCH_REQUEST_TIMEOUT_MS: 60000,
     SMART_BUSY_PAUSE_MS: Number(APP_SOURCE.match(/const SMART_BUSY_PAUSE_MS = (\d+);/)?.[1]),
@@ -148,11 +148,11 @@ if (process.env.SMART_BUSY_TABLE) {
 
           const auto = openPage({ strategy, bays, retryAfter });
           await auto.runUntil(20 * MINUTE);
-          assert.ok(auto.calls.length <= run * 41, `${label}: ${auto.calls.length} requests in 41 refreshes`);
+          assert.ok(auto.calls.length <= run + 40 * Math.min(WORKERS, chunks), `${label}: ${auto.calls.length} requests in 41 refreshes`);
 
           const off = openPage({ strategy, bays, retryAfter, refreshSeconds: 0 });
           await off.runUntil(20 * MINUTE);
-          assert.equal(off.calls.length, run * 2, `${label}: automatic refresh off`);
+          assert.equal(off.calls.length, run + Math.min(WORKERS, chunks), `${label}: automatic refresh off`);
           assert.equal(off.clock.timers.length, 0, `${label}: nothing is left waiting`);
           const pause = off.calls[run].at - off.calls[run - 1].at;
           assert.ok(pause >= MINUTE, `${label}: the later attempt came after ${pause} ms`);
@@ -173,6 +173,53 @@ if (process.env.SMART_BUSY_TABLE) {
         await later.runUntil(20 * MINUTE);
         assert.ok(later.allRead(), `${bays} bays: the later attempt reads all`);
       }
+    });
+  }
+
+  for (const view of [null, savedView(3)]) {
+    const kind = view ? "saved" : "live";
+    test(`${kind}: automatic refresh owns the next attempt, even when hidden`, async () => {
+      const h = openPage({ view, refreshSeconds: 0 });
+      h.state.autoRefresh = true;
+      await h.runUntil(5000);
+      assert.equal(h.calls.length, FULL_RUN);
+      assert.equal(h.clock.timers.length, 0);
+      h.page.document.hidden = true;
+      h.state.autoRefresh = false;
+      await h.runUntil(2 * MINUTE);
+      assert.equal(h.calls.length, FULL_RUN);
+      h.page.document.hidden = false;
+      h.refresh();
+      await h.runUntil(2 * MINUTE + 5000);
+      assert.equal(h.calls.length, FULL_RUN + 1);
+      h.page.document.hidden = true;
+      await h.runUntil(4 * MINUTE);
+      assert.equal(h.calls.length, FULL_RUN + 1);
+      h.page.document.hidden = false;
+      if (view) void h.page.ensureStorageViewSmartSummary(view, view.slots[0]);
+      else void h.page.ensureSmartSummaryOnInteraction(h.state.snapshot.slots[0]);
+      h.page.document.hidden = true;
+      await h.runUntil(5 * MINUTE);
+      assert.equal(h.calls.length, FULL_RUN + 2);
+    });
+
+    test(`${kind}: an hour's Retry-After cannot lock out a click past five minutes`, async () => {
+      const h = openPage({ view, refreshSeconds: 0, retryAfter: 3600, busyUntil: MINUTE });
+      h.state.autoRefresh = true;
+      await h.runUntil(MINUTE);
+      const click = () => view ? h.page.ensureStorageViewSmartSummary(view, view.slots[0])
+        : h.page.ensureSmartSummaryOnInteraction(h.state.snapshot.slots[0]);
+      void click();
+      await h.runUntil(2 * MINUTE);
+      assert.equal(h.calls.length, FULL_RUN);
+      h.page.document.hidden = true;
+      await h.runUntil(6 * MINUTE);
+      assert.equal(h.calls.length, FULL_RUN);
+      h.page.document.hidden = false;
+      void click();
+      await h.runUntil(7 * MINUTE);
+      assert.equal(h.calls.length, FULL_RUN + 1);
+      assert.equal(h.readAt[0], 6 * MINUTE + 50);
     });
   }
 
@@ -199,10 +246,10 @@ if (process.env.SMART_BUSY_TABLE) {
   test("a busy view slot stops the view's other reads, and all are read later", async () => {
     const busy = openPage({ view: savedView(60) });
     await busy.runUntil(20 * MINUTE);
-    assert.ok(busy.calls.length <= FULL_RUN * 41, `${busy.calls.length} requests`);
+    assert.ok(busy.calls.length <= FULL_RUN + 40, `${busy.calls.length} requests`);
     const off = openPage({ view: savedView(60), refreshSeconds: 0 });
     await off.runUntil(20 * MINUTE);
-    assert.equal(off.calls.length, FULL_RUN * 2);
+    assert.equal(off.calls.length, FULL_RUN + 1);
     for (const refreshSeconds of [30, 0]) {
       const h = openPage({ view: savedView(60), busyUntil: 20_000, refreshSeconds });
       await h.runUntil(20 * MINUTE - TTL_MS);

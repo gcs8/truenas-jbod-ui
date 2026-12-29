@@ -4526,6 +4526,7 @@
       data,
       readAt: data ? entry.readAt : undefined,
       keptAfter: entry?.keptAfter,
+      wasBusy: Boolean(entry?.transient),
       requestedAt: Date.now(),
       generation: state.smartSummaryGeneration,
     };
@@ -4554,7 +4555,7 @@
       ...(failure && owner.data ? { keptAfter: failure } : {}),
       ...(isSmartSummaryTimeout(error) ? { timedOut: true, timeoutMs } : {}),
       ...(busyReadRetryDelayMs(error) === null ? {}
-        : { transient: true, retryNotBefore: now + Math.max(1000, error.retryAfterSeconds * 1000) }),
+        : { transient: true, retryNotBefore: now + Math.min(300_000, Math.max(1000, error.retryAfterSeconds * 1000)) }),
     };
     return true;
   }
@@ -4651,6 +4652,8 @@
         max_concurrency: Math.min(SMART_BATCH_REQUEST_MAX_CONCURRENCY, slots.length),
       }),
     });
+    // A later refresh probes a busy batch once, without another retry budget.
+    if (slots.some((slot) => slot.owner?.wasBusy)) return read();
     // One timeout retry per batch, independent of the existing 503 budget.
     let retriedTimeout = false;
     return retryBusyRead(async () => {
@@ -4788,9 +4791,9 @@
   // automatic refresh off there may be none of these, so ask one more time after a longer pause.
   function readBusySmartLater(entries, isCurrent, read) {
     const busyUntil = entries.reduce((latest, entry) => (entry?.transient ? Math.max(latest, entry.retryNotBefore) : latest), 0);
-    if (!busyUntil) return;
+    if (state.autoRefresh || !busyUntil) return;
     window.setTimeout(() => {
-      if (!state.autoRefresh && isCurrent()) read();
+      if (!state.autoRefresh && !globalThis.document?.hidden && isCurrent()) read();
     }, Math.max(SMART_BUSY_PAUSE_MS, busyUntil - Date.now() + 1000));
   }
 
@@ -10992,7 +10995,7 @@
     const isCurrent = options.isCurrent || (() => true);
     const onRetry = options.onRetry || null;
     const wait = options.wait || waitMs;
-    const limit = options.limit || BUSY_READ_RETRY_LIMIT;
+    const limit = options.limit ?? BUSY_READ_RETRY_LIMIT;
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await read();
@@ -12218,6 +12221,7 @@
     let payload = null;
     try {
       payload = await retryBusyRead(() => sendScopedRequest(`/api/slots/${slot.slot}/smart`, { signal: smartSummaryRequestSignal() }), {
+        limit: owner.wasBusy ? 0 : undefined,
         isCurrent: () => state.smartSummaries[cacheKey] === owner,
         onRetry: (attempt, delayMs) => {
           owner.retryNote = busyReadRetryMessage(attempt, delayMs);
@@ -12269,6 +12273,7 @@
       // "still refreshing". Retry it like the page's other reads, showing
       // the wait, while this request still owns the slot (#1144).
       payload = await retryBusyRead(() => fetchJson(scopedUrl, { signal: smartSummaryRequestSignal(), smartPickup }), {
+        limit: owner.wasBusy ? 0 : undefined,
         isCurrent: () => state.smartSummaries[cacheKey] === owner && state.selectedStorageViewRuntimeId === view.id
           && buildSelectionParams().toString() === requestScope,
         onRetry: (attempt, delayMs) => {
