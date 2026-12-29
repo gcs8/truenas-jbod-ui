@@ -8611,6 +8611,8 @@ class InventoryService(
                 bmc_context = self._build_bmc_platform_context(bmc_inventory)
             if self.system.truenas.platform == "ipmi":
                 platform_context = bmc_context
+                if bmc_inventory.drive_list_gap:
+                    platform_context["disk_census"] = "partial"
             else:
                 platform_context["bmc"] = bmc_context
 
