@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import yaml
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from admin_service.config import AdminSettings, get_admin_settings
@@ -35,6 +35,7 @@ from app.config import (
     runtime_behavior_settings_payload,
 )
 from app.env_values import env_log_level
+from app.error_replies import error_reply
 from app.logging_config import configure_service_logging
 from app.http_auth import (
     BrowserWriteOriginDecision,
@@ -47,7 +48,7 @@ from app.http_auth import (
     unlisted_host_rejection_detail,
 )
 from app.metrics import observe_backup_operation
-from app.request_context import REQUEST_ID_HEADER, current_request_id, generate_request_id
+from app.request_context import current_request_id, generate_request_id
 from app.script_json import register_script_json_filters
 from app.models.domain import (
     QuantastorNodeDiscoveryRequest,
@@ -159,7 +160,7 @@ def admin_error_response(
     exc_info: Any = None,
     state: str | None = None,
     code: str | None = None,
-) -> JSONResponse:
+) -> Response:
     """One admin error surface: the correlation id in the body, header and log.
 
     The log line carries the id and the status only. Paths, hosts, request
@@ -174,19 +175,12 @@ def admin_error_response(
         status_code,
         exc_info=exc_info,
     )
-    response_headers = {REQUEST_ID_HEADER: request_id}
-    if headers:
-        response_headers.update(headers)
-    body = {"ok": False, "detail": detail, "request_id": request_id}
+    extras: dict[str, Any] = {}
     if state:
-        body["state"] = state
+        extras["state"] = state
     if code:
-        body["code"] = code
-    return JSONResponse(
-        body,
-        status_code=status_code,
-        headers=response_headers,
-    )
+        extras["code"] = code
+    return error_reply(detail, status_code, headers=headers, request_id=request_id, **extras)
 
 
 def build_offline_recovery_state(
