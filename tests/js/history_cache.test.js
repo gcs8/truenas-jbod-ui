@@ -552,3 +552,16 @@ test("failed inventory refresh marks retained panel and heatmap history stale wi
   assert.equal(state.heatmap.freshness, "stale");
   assert.equal(state.heatmap.error, "inventory unavailable");
 });
+
+test("the note names every earlier place of the disk, and never the one it is in now", () => {
+  const { buildHistoryNoteText } = loadFunctions(["buildHistoryNoteText"], {
+    getSelectedHistorySmartEntry: () => ({ slotLike: null, smartEntry: null }),
+    isNvmeLikeSlot: () => false, hasHistoryCounterScaleDiscontinuity: () => false, buildSelectedDiskIdentity: () => ({}),
+  });
+  const place = (slot, last_seen_at) => ({ system_id: "a", system_label: "Rack", enclosure_key: "s", enclosure_label: "Shelf", slot, slot_label: `0${slot}`, sample_count: 2, last_seen_at });
+  const now = place(1, "2026-12-01T12:00:00Z");
+  const note = (homes) => buildHistoryNoteText({ metrics: {}, disk_history: { followed: true, homes, current_home: now } }, null);
+  assert.match(note([place(7, "2026-11-12T12:00:00Z"), now]), /Includes readings from before this disk moved: Rack \/ Shelf \/ bay 07 until [^;]*2026\.$/);
+  assert.doesNotMatch(note([place(7, "2026-11-12T12:00:00Z"), now]), /bay 01/);
+  assert.doesNotMatch(note([now]), /moved/);
+});

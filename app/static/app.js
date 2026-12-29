@@ -8484,14 +8484,16 @@
     const diskHistory = payload?.disk_history;
     const historyHomes = Array.isArray(diskHistory?.homes) ? diskHistory.homes : [];
     if (diskHistory?.followed && historyHomes.length) {
+      const placeOf = (home) => JSON.stringify([home?.system_id, home?.enclosure_key, home?.slot]);
       const priorHomes = historyHomes
-        .filter((home) => home?.added_until)
+        .filter((home) => home?.sample_count && placeOf(home) !== placeOf(diskHistory.current_home))
         .map((home) => {
           const systemLabel = home.system_label || home.system_id || "unknown system";
           const enclosureLabel = home.enclosure_label || home.enclosure_id || "unknown enclosure";
           const slotLabel = home.slot_label || home.slot;
-          const until = new Date(home.added_until).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-          return `${systemLabel} / ${enclosureLabel} / bay ${slotLabel} until ${until}`;
+          const last = new Date(home.last_seen_at || "");
+          const until = Number.isNaN(last.getTime()) ? "" : ` until ${last.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`;
+          return `${systemLabel} / ${enclosureLabel} / bay ${slotLabel}${until}`;
         });
       if (priorHomes.length) {
         notes.push(`Includes readings from before this disk moved: ${priorHomes.join("; ")}.`);

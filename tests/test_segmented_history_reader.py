@@ -166,7 +166,7 @@ class HistoryReadConsistencyTests(unittest.TestCase):
                 self.assertEqual(values(added), [10, 8, 40, 30, 20, 10])
                 self.assertEqual(added["sample_counts"], {"temperature_c": 6})
                 self.assertEqual(added["disk_history"]["prior_home_count"], 1)
-                self.assertEqual([h["system_id"] for h in added["disk_history"]["homes"] if h.get("added_until")], ["old"])
+                self.assertEqual([h["system_id"] for h in added["disk_history"]["homes"]], ["new", "old"])
                 self.assertEqual(bundle(1), single)  # No note for a point outside the limit.
                 self.assertEqual(values(bundle(2)), [10, 8])
                 self.assertEqual(values(bundle(since="2026-01-04T00:00:00+00:00")), [10, 8, 40])

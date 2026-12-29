@@ -240,8 +240,6 @@ def _merge(bundle, current, extra, limits, since, budget):
             t = row["observed_at"]
             h["first_seen_at"] = min(t, h.get("first_seen_at", t), key=history_utc_instant)
             h["last_seen_at"] = max(t, h.get("last_seen_at", t), key=history_utc_instant)
-            if place != _home(current):
-                h["added_until"] = max(t, h.get("added_until", t), key=history_utc_instant)
             h["sample_count"] = h.get("sample_count", 0) + row.get("sample_count", 1)
     if not changes:
         return
