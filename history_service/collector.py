@@ -21,6 +21,7 @@ from typing import Any
 from history_service import store_retention_pass
 from history_service.collection_schedule import interval_due, seconds_until_next_pass
 from history_service.config import HistorySettings
+from history_service.disk_history import EVENT_HOME_INDEX
 from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.scope_enumeration import (
@@ -333,6 +334,8 @@ class HistoryCollector:
         # (st_dev, st_ino) of the hot database whose indexes are complete. An
         # online restore publishes a new file, so its indexes are checked again.
         self._chronological_indexes_identity: tuple[int, int] | None = None
+        self._event_index_identity: tuple[int, int] | None = None
+        self._event_index_retry_at = 0.0
         self._index_build_failures = 0
         # Set by a refusal for lack of disk space (#1093); collection goes on
         # and the run loop retries the build at _index_build_space_retry_at.
@@ -1260,6 +1263,24 @@ class HistoryCollector:
             self.current_collection_activity = None
             self._run_lock.release()
 
+    def _build_event_index(self) -> None:
+        """Optional hot-file upgrade. Never gate startup or a collection pass."""
+        identity = self._history_database_identity()
+        if not identity or identity == self._event_index_identity or time.monotonic() < self._event_index_retry_at:
+            return
+        try:
+            self._build_index_blocking(EVENT_HOME_INDEX, 1, 1)
+        except (HistoryIndexBuildCancelled, HistoryCollectionAlreadyRunning):
+            return
+        except Exception as exc:  # noqa: BLE001 - same damage policy, otherwise retry after collecting.
+            if is_database_corruption_error(exc):
+                self._pause_for_damage(exc)
+            else:
+                self._event_index_retry_at = time.monotonic() + INDEX_BUILD_SLOW_RETRY_SECONDS
+                logger.warning("Optional history event index deferred (%s); will retry.", type(exc).__name__)
+        else:
+            self._event_index_identity = identity
+
     def _poll_interval(self) -> float:
         base = min(self.settings.poll_interval_seconds, 30) if self.last_success_at is None else self.settings.poll_interval_seconds
         return max(1.0, float(base))
@@ -1377,6 +1398,8 @@ class HistoryCollector:
                     collection_kind="background",
                 )
                 pass_finished = True
+                if not self._stopping.is_set() and not self._index_build_failures:
+                    await asyncio.to_thread(self._build_event_index)
                 observe_history_collection_run(
                     service_name=HISTORY_METRICS_SERVICE_NAME,
                     result="success",

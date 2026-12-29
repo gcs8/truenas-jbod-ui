@@ -59,6 +59,11 @@ def _drive(row) -> str | None:
 # Shared by all sources. Count rows examined, not just points returned.
 MAX_DRIVE_KEYS = 64
 MAX_DRIVE_ROWS = 8_192
+EVENT_HOME_INDEX = "idx_slot_events_disk_home"
+EVENT_HOME_SQL = (
+    f"CREATE INDEX IF NOT EXISTS {EVENT_HOME_INDEX} ON slot_events "
+    "(disk_identity_key, system_id, enclosure_key, slot, serial, logical_unit_id, persistent_id_label, gptid)"
+)
 MAX_EVENTS = 250_000
 DRIVE_SECONDS = 2.0
 
@@ -89,15 +94,6 @@ def _veto_rows(db, serial, bounds, budget):
         if row["serial"] == serial:
             yield dict(row)
 
-    # Only events lack a suitable index. Bound the scan, including unrelated rows.
-    budget.events -= db.execute(
-        "SELECT count(*) FROM (SELECT id FROM slot_events LIMIT ?)", (budget.events + 1,),
-    ).fetchone()[0]
-    budget.check()
-    for row in db.execute(
-        "SELECT DISTINCT serial, logical_unit_id, persistent_id_label, gptid FROM slot_events WHERE serial = ?", (serial,),
-    ):
-        yield dict(row)
     for name, in db.execute(
         "SELECT name FROM history_maintenance_state WHERE name >= 'failed_disk:' AND name < 'failed_disk;' LIMIT ?",
         (budget.raw + 1,),
@@ -112,12 +108,39 @@ def _veto_rows(db, serial, bounds, budget):
             yield disk
 
 
-def _keys(db, bounds, budget):
+def _events(db, serial, bounds, indexed, budget):
+    # Legacy sealed files stay immutable. Scan them only to check a candidate
+    # discovered elsewhere, as in the raw-only reader.
+    source, args = "slot_events", (serial,)
+    if indexed:
+        # Keyless observations can still veto a join but cannot prove a home.
+        source += (
+            f" INDEXED BY {EVENT_HOME_INDEX} WHERE (disk_identity_key IS NULL OR disk_identity_key='' OR "
+            "(disk_identity_key >= ? AND disk_identity_key < ?)) AND serial=?"
+        )
+        args = (*bounds, serial)
+    else:
+        budget.events -= db.execute(
+            "SELECT count(*) FROM (SELECT id FROM slot_events LIMIT ?)", (budget.events + 1,),
+        ).fetchone()[0]
+        budget.check()
+        source += " WHERE serial=?"
+    for row in db.execute(
+        "SELECT DISTINCT disk_identity_key, system_id, enclosure_key, slot, serial, logical_unit_id, "
+        f"persistent_id_label, gptid FROM {source} LIMIT ?", (*args, budget.raw + 1),
+    ):
+        budget.visit()
+        yield row
+
+
+def _keys(db, bounds, budget, *, events=False):
     # Jump to the next distinct key without walking all entries for this one.
     lower, upper = bounds
+    source = (f"slot_events INDEXED BY {EVENT_HOME_INDEX}" if events
+              else "metric_samples INDEXED BY idx_metric_samples_disk_identity")
     while True:
         key = db.execute(
-            "SELECT MIN(disk_identity_key) FROM metric_samples INDEXED BY idx_metric_samples_disk_identity "
+            f"SELECT MIN(disk_identity_key) FROM {source} "
             "WHERE disk_identity_key > ? AND disk_identity_key < ?", (lower, upper),
         ).fetchone()[0]
         if key is None:
@@ -146,8 +169,14 @@ def _previous(dbs, current, limits, budget):
         return []
     bounds = serial.casefold() + "|", serial.casefold() + "}"
     keys = [(db, k) for db in dbs for k in _keys(db, bounds, budget)]
-    if not any(k != key for _, k in keys):
-        return []  # No change of key: don't scan events or touch any rollups.
+    indexed = {db for db in dbs if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=? AND sql=?",
+        (EVENT_HOME_INDEX, EVENT_HOME_SQL.replace(" IF NOT EXISTS", "")),
+    ).fetchone()}
+    if not any(k != key for _, k in keys) and not any(
+        k != key for db in indexed for k in _keys(db, bounds, budget, events=True)
+    ):
+        return []  # No other key: no veto scan or summary lookup.
 
     def matches(row):
         if row["serial"] != serial:
@@ -157,10 +186,16 @@ def _previous(dbs, current, limits, budget):
             raise _Uncertain
         return bool(found)
 
+    points, places = [], set()
     for db in dbs:
         for row in _veto_rows(db, serial, bounds, budget):
             matches(row)
-    points, places = [], set()
+        for row in _events(db, serial, bounds, db in indexed, budget):
+            k = row["disk_identity_key"]
+            if matches(row) and isinstance(k, str) and k != key and bounds[0] < k < bounds[1]:
+                places.add((_home(row), k))
+                if len(places) > MAX_DRIVE_KEYS:
+                    raise _Uncertain
     for db, k in keys:
         matched = False
         for order in ("ASC", "DESC"):
