@@ -15,6 +15,9 @@
 </head>
 <body{% if write_policy is defined and write_policy.mode == "read_only" %} class="read-only-display"{% endif %}>
   {% block body %}{% endblock %}
+  {% if not snapshot_mode %}
+  <script src="{{ url_for('static', path='app_requests.js') }}?v={{ app_version }}" defer></script>
+  {% endif %}
   {% block scripts %}
   {% if not snapshot_mode %}
   <script src="{{ url_for('static', path='app_inventory_age.js') }}?v={{ app_version }}" defer></script>

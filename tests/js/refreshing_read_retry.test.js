@@ -82,6 +82,7 @@ function load(names, context = {}) {
     SMART_BATCH_REQUEST_TIMEOUT_MS: constantValue("SMART_BATCH_REQUEST_TIMEOUT_MS"),
     ...context,
   });
+  require("./helpers/page_request")(sandbox);
   vm.runInContext(`${[...RETRY_HELPERS, ...names].map(functionSource).join("\n")}
 this.__loaded = { ${[...RETRY_HELPERS, ...names].join(", ")} };`, sandbox);
   return { ...sandbox.__loaded, waits, sandbox };
@@ -532,6 +533,24 @@ test("reopening the dialog cannot revive a cancelled download retry", async () =
   assert.deepEqual(h.downloads, ["snapshot.zip"]);
 });
 
+test("an offline copy can outlast a refresh but a stalled body releases the dialog", async () => {
+  const h = exportDialogHarness([{ ...httpResponse(200, {}), blob: () => new Promise(() => {}) }]);
+  let tick;
+  h.sandbox.setInterval = fn => { tick = fn; return 1; };
+  h.sandbox.clearInterval = () => { tick = null; };
+  const download = h.exportEnclosureSnapshot();
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 3599; i++) tick();
+  assert.equal(h.requests[0].options.signal.aborted, false);
+  tick();
+  await download;
+  assert.equal(h.requests[0].options.signal.aborted, true);
+  assert.equal(h.state.export.running, false);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.downloads.length, 0);
+  assert.equal(tick, null);
+});
+
 test("closing aborts the download and keeps it locked until the body settles", async () => {
   let finishBody;
   const h = exportDialogHarness([{ ...httpResponse(200, {}), blob: () => new Promise(resolve => { finishBody = resolve; }) }]);
@@ -540,6 +559,7 @@ test("closing aborts the download and keeps it locked until the body settles", a
   const signal = h.requests[0].options.signal;
   h.closeSnapshotExportDialog();
   assert.equal(signal?.aborted, true, "Cancel must abort the export POST");
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.statuses.at(-1).text, "Download cancelled.");
   h.dialog.open = true;
   h.syncSnapshotExportDialog();
@@ -675,6 +695,48 @@ test("an enclosure switch answered 'still refreshing' is retried with the wait s
   assert.equal(state.applied.selected_enclosure_id, "enclosure-b");
   assert.ok(statuses.some((message) => /^Loading\.\.\. The inventory is still refreshing\. Trying again in 2 s/.test(message)), statuses);
   assert.equal(statuses.at(-1), "Up to date.");
+});
+
+test("the queue gets fresh read budgets and a wake-up is only one tick", async () => {
+  const calls = [];
+  let tick;
+  const { fetchJson } = load(["fetchJson"], {
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+    fetch: (_url, { signal }) => new Promise(resolve => calls.push({ signal, resolve })),
+  });
+  const results = Promise.allSettled(Array.from({ length: 10 }, () => fetchJson("/api/inventory")));
+  for (let i = 0; i < 600; i++) tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(call => call.signal.aborted).length, 4);
+  for (let i = 0; i < 580; i++) tick();
+  calls.slice(4).forEach(call => call.resolve(httpResponse(200, { current: true })));
+  const answers = await results;
+  assert.ok(answers.slice(0, 4).every(answer => answer.reason.name === "TimeoutError"));
+  assert.ok(answers.slice(4).every(answer => answer.value.current));
+  assert.equal(tick, null);
+});
+
+test("a forced refresh can outlive a worker and a full source round, then checks without forcing", async () => {
+  const state = refreshState(), calls = [], statuses = [];
+  let tick;
+  const { refreshSnapshot } = load(["refreshSnapshot", "checkChange", "fetchJson"], {
+    ...refreshContext(state, null, statuses),
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+    fetch(url) {
+      calls.push(url);
+      return calls.length === 1 ? new Promise(() => {}) : httpResponse(200, { current: true });
+    },
+  });
+  const pending = refreshSnapshot(true);
+  for (let i = 0; i < 899; i++) tick();
+  assert.equal(calls.length, 1);
+  tick();
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["/api/inventory?force=true", "/api/inventory?force=false"]);
+  assert.equal(state.applied.current, true);
+  assert.match(statuses.at(-1), /result unknown/i);
+  assert.equal(tick, null);
 });
 
 test("a forced Refresh is never sent twice", async () => {

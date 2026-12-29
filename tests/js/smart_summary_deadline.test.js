@@ -47,6 +47,7 @@ function load(names, bindings = {}) {
     getSelectedLiveSlot: () => null, waitMs: async () => {}, BUSY_READ_RETRY_LIMIT: 3, BUSY_READ_RETRY_MAX_DELAY_MS: 10000,
     ...bindings,
   });
+  require("./helpers/page_request")(context);
   const helpers = ["smartSummaryRequestSignal", "isSmartSummaryTimeout", "smartSummaryFailureMessage", "smartSummaryAgeMs", "isSmartEntryCurrent", "isSmartEntryInFlight",
     "smartEntryNeedsRead", "startSmartRead", "settleSmartRead", "busyReadRetryDelayMs", "retryBusyRead"];
   vm.runInContext([...new Set([...helpers, ...names])].map(functionSource).join("\n"), context, { filename: "app.js" });

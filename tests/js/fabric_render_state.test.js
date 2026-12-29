@@ -245,8 +245,13 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
     window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
   require("./helpers/fabric_topology").loadViewCopy(sandbox);
+  let tick;
+  sandbox.setInterval = callback => { tick = callback; return 1; };
+  sandbox.clearInterval = () => { tick = null; };
+  require("./helpers/page_request")(sandbox);
   vm.runInContext(source, sandbox);
   return {
+    advance(seconds) { while (seconds-- > 0) tick?.(); },
     ...sandbox.window.__fabricTest,
     fabric, elements, handlers, focusLog, fetchLog, replaceStateLog, counters, document,
     HTMLInputElement, HTMLFormElement, HTMLDetailsElement, Element, requests, timers,
@@ -681,6 +686,27 @@ for (const phase of ["POST", "readback"]) {
     });
   }
 }
+
+test("a timed-out rename checks the saved name once and keeps the draft", async () => {
+  const page = loadFabricPage({ controlled: true });
+  const { form } = openFabricAlias(page);
+  page.requests.length = 0;
+  submitFabricAlias(page, form);
+  const post = page.requests.at(-1);
+  page.advance(900);
+  await drainFabricTasks();
+  assert.equal(post.options.signal.aborted, true);
+  assert.equal(page.requests.length, 2);
+  assert.equal(page.requests[1].url, "/api/sas-fabric?system_id=demo&enclosure_id=enc-1");
+  page.requests[1].resolve(fabricResponse("demo", "enc-1", "Saved name"));
+  await drainFabricTasks();
+  assert.equal(page.state.fabric.nodes.find(n => n.id === "expander:0:1").label, "Saved name");
+  assert.equal(page.state.aliasDraft, "First draft");
+  assert.match(page.state.error, /result unknown/i);
+  post.resolve({ ok: true });
+  await drainFabricTasks();
+  assert.equal(page.requests.length, 2);
+});
 
 for (const clear of [false, true]) {
   test(`alias ownership: current ${clear ? "clear" : "save"} captures scope and updates through readback`, async () => {

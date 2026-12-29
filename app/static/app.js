@@ -1294,6 +1294,7 @@
       await refreshSnapshot(true, "enclosure-alias", ownsCompletion);
     } catch (error) {
       if (!ownsCompletion()) return;
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(error?.message || "Enclosure name could not be saved.", "error");
       enclosureAliasInput.focus();
@@ -2863,16 +2864,16 @@
     renderSasFabricInspector(fabric);
   }
 
-  async function fetchSasFabric(force = false, quiet = true) {
+  async function fetchSasFabric(force = false, quiet = true, checking = false) {
     if (state.snapshotMode || state.mappingReadback || !sasFabricPanel) {
       return;
     }
     const scopeKey = sasFabricScopeKey();
-    if (!force && state.sasFabric.data && state.sasFabric.scopeKey === scopeKey) {
+    if (!force && !checking && state.sasFabric.data && state.sasFabric.scopeKey === scopeKey) {
       renderSasFabric();
       return;
     }
-    if (!force && state.sasFabric.loading && state.sasFabric.pendingScopeKey === scopeKey) {
+    if (!force && !checking && state.sasFabric.loading && state.sasFabric.pendingScopeKey === scopeKey) {
       return;
     }
     const requestToken = state.sasFabric.requestToken + 1;
@@ -2886,7 +2887,7 @@
       params.set("force", force ? "true" : "false");
       const readFabric = () => fetchJson(`/api/sas-fabric?${params.toString()}`);
       // Only a non-forced load is retried after "still refreshing" (#1144).
-      const payload = force
+      const payload = force || checking
         ? await readFabric()
         : await retryBusyRead(readFabric, { isCurrent: () => requestToken === state.sasFabric.requestToken });
       if (requestToken !== state.sasFabric.requestToken) {
@@ -2907,6 +2908,10 @@
     } catch (error) {
       if (requestToken !== state.sasFabric.requestToken) {
         return;
+      }
+      if (force && error.unknown) {
+        setStatus(error.message, "warning");
+        return fetchSasFabric(false, true, true);
       }
       state.sasFabric.error = error.message || String(error);
       if (!quiet) {
@@ -3570,7 +3575,8 @@
       upgradeNotice.classList.add("hidden");
     } catch (error) {
       if (upgradeNoticeDismiss) upgradeNoticeDismiss.disabled = false;
-      renderUpgradeNotice();
+      if (error.unknown && upgradeNoticeText) upgradeNoticeText.textContent = error.message;
+      else renderUpgradeNotice();
     }
   }
 
@@ -8202,29 +8208,21 @@
       // the wait shown, while the dialog stays open on the same basis (#1144).
       const estimate = await retryBusyRead(async () => {
         state.export.estimate.retryAtMs = 0;
-        const response = await fetch(buildScopedUrl("/api/export/enclosure-snapshot/estimate"), {
+        const { response, body: payload } = await globalThis.fetchPage(buildScopedUrl("/api/export/enclosure-snapshot/estimate"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(snapshotExportRequestPayload()),
-        });
+        }, { isCurrent });
         if (!isCurrent()) {
           return superseded;
         }
         if (!response.ok) {
-          let detail = `Estimate failed with ${response.status}`;
-          try {
-            const payload = await response.json();
-            detail = payload.detail || detail;
-          } catch (error) {
-            // Ignore parsing issues and use the HTTP status.
-          }
-          const failure = new Error(detail);
+          const failure = new Error(payload?.detail || `Estimate failed with ${response.status}`);
           failure.status = response.status;
           failure.retryAfterSeconds = retryAfterSecondsFrom(response);
           throw failure;
         }
-        const payload = await response.json();
-        return isCurrent() ? payload : superseded;
+        return payload;
       }, {
         isCurrent: () => isCurrent() && Boolean(exportSnapshotDialog?.open),
         onRetry: (attempt, delayMs) => {
@@ -10984,22 +10982,10 @@
     const { readUiAuth = false, smartPickup = null, ...requestOptions } = options;
     const headers = { "Content-Type": "application/json", ...(requestOptions.headers || {}) };
     const requestHeaders = readUiAuth ? readUiAuthenticatedHeaders(url, headers) : headers;
-    const response = await fetch(url, {
+    const { response, body: payload } = await globalThis.fetchPage(url, {
       ...requestOptions,
       headers: requestHeaders,
-    });
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (!response.ok) {
-        const failure = new Error(`Request failed with ${response.status}`);
-        failure.status = response.status;
-        failure.detail = null;
-        throw failure;
-      }
-      throw error;
-    }
+    }, { write: readUiAuth && ["POST", "DELETE"].includes(requestOptions.method) });
     if (!response.ok || payload?.ok === false) {
       const failure = new Error(payload?.detail || `Request failed with ${response.status}`);
       failure.status = response.status;
@@ -11090,7 +11076,7 @@
     if (hadViewBay) state.sasFabric.selectedTraceId = defaultSasFabricTraceId();
   }
 
-  async function fetchStorageViewRuntime(force = false, quiet = true) {
+  async function fetchStorageViewRuntime(force = false, quiet = true, checking = false) {
     if (state.snapshotMode || state.mappingReadback) {
       return;
     }
@@ -11108,7 +11094,7 @@
       const readStorageViews = () => fetchJson(`/api/storage-views?${params.toString()}`);
       // Only a non-forced load is retried after "still refreshing" (#1144);
       // a forced one joins the running refresh and is never sent twice.
-      const payload = force
+      const payload = force || checking
         ? await readStorageViews()
         : await retryBusyRead(readStorageViews, {
           isCurrent,
@@ -11151,7 +11137,12 @@
       if (!isCurrent()) {
         return;
       }
+      if (force && error.unknown) {
+        setStatus(error.message, "warning");
+        return fetchStorageViewRuntime(false, true, true);
+      }
       state.storageViewsRuntimeError = error.message || String(error);
+      if (checking) return;
       // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
       if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
         const detail = String(state.storageViewsRuntimeError).trim().replace(/\.+$/, "");
@@ -11212,26 +11203,18 @@
       }
       state.export.downloadRetryAtMs = 0;
       setStatus("Preparing the offline copy...");
-      const response = await fetch(buildScopedUrl("/api/export/enclosure-snapshot"), {
+      const { response, body: blob } = await globalThis.fetchPage(buildScopedUrl("/api/export/enclosure-snapshot"), {
         method: "POST",
         signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: requestBody,
-      });
+      }, { download: true });
       if (!response.ok) {
-        let detail = `Request failed with ${response.status}`;
-        try {
-          const payload = await response.json();
-          detail = payload.detail || detail;
-        } catch (error) {
-          // Ignore JSON parsing failures and fall back to the HTTP status.
-        }
-        const failure = new Error(detail);
+        const failure = new Error(blob?.detail || `Request failed with ${response.status}`);
         failure.status = response.status;
         failure.retryAfterSeconds = retryAfterSecondsFrom(response);
         throw failure;
       }
-      const blob = await response.blob();
       if (!sameDialog() || scopeKey !== currentUiScopeKey()) return;
       const objectUrl = window.URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -11266,6 +11249,11 @@
     }
   }
 
+  function checkChange(error) {
+    setStatus(error.message, "warning");
+    void refreshSnapshot(false, "check-change");
+  }
+
   async function refreshSnapshot(force = false, reason = force ? "manual-refresh" : "auto-refresh", completionIsCurrent = null) {
     if (state.snapshotMode) {
       setStatus("Offline snapshot export. Live refresh is disabled.", "error");
@@ -11277,7 +11265,7 @@
     const mappingDraftAtStart = Boolean(state.mappingFormDirty);
     // Background refreshes keep quiet: progress shows in the countdown strip
     // and an earlier error stays on the status line until the user acts.
-    const background = reason === "auto-refresh" || String(reason).endsWith("-led-verify");
+    const background = reason === "auto-refresh" || String(reason).endsWith("-led-verify") || reason === "check-change";
     const perfRun = beginUiPerfRun(reason, {
       systemId: state.selectedSystemId,
       enclosureId: state.selectedEnclosureId,
@@ -11326,7 +11314,7 @@
       applySnapshot(snapshot);
       invalidateHistoryCaches();
       renderAll();
-      void fetchStorageViewRuntime(force, true);
+      void fetchStorageViewRuntime(force, true, reason === "check-change");
       if (state.sasFabric.open) {
         void fetchSasFabric(force, true);
       }
@@ -11372,6 +11360,7 @@
         archiveUiPerfRun(perfRun, "error", error.message || String(error));
       }
       if (refreshToken === state.latestRefreshToken) {
+        if (force && error.unknown) return checkChange(error);
         if (state.storageViewsRuntimeLoading) {
           state.storageViewsRuntimeError = "Inventory refresh failed; storage view freshness is unverified.";
         }
@@ -11380,6 +11369,7 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
+        if (reason === "check-change") return;
         setStatus(`Refresh failed: ${error.message || error}`, "error");
         state.refreshErrorShown = true;
         // The bays are still hidden after a write: go on waiting for the server.
@@ -11512,6 +11502,12 @@
         reportLocate(`The locate light request was sent for slot ${slot.slot_label}, but this system cannot confirm it immediately.`, "warning");
       }
     } catch (error) {
+      if (error.unknown) {
+        succeeded = null;
+        reportLocate(`No answer from the server. Result unknown. The light for bay ${slot.slot_label} may have changed. Check the bay and refresh.`, "warning");
+        if (mutation.scope === currentUiScopeKey()) void refreshSnapshot(false, "check-change");
+        return;
+      }
       handleWriteRejection(error);
       reportLocate(`Could not change the locate light for slot ${slot.slot_label}: ${error.message || error}`, "error");
     } finally {
@@ -11836,7 +11832,14 @@
       if (activeAuthToken === (state.writeAuthRequestToken || 0) && typeof handleWriteRejection === "function") {
         handleWriteRejection(error);
       }
-      publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
+      if (error.unknown) {
+        publish({ state: "UNKNOWN", message: error.message });
+        if (systemId !== state.selectedSystemId || activeAuthToken !== (state.writeAuthRequestToken || 0)) return;
+        if (mode !== "full") return void refreshSnapshot(false, "check-change");
+        // An observed job may predate our POST. Do not adopt it or start another poll loop.
+        const job = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync`, { readUiAuth: true }).catch(() => null);
+        if (Number.isInteger(job?.job_id)) publish({ state: "UNKNOWN", message: `${error.message} Tracked job ${job.job_id}: ${job.state}.` });
+      } else publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
     } finally {
       window.clearInterval(progressTimerId);
       if (pollTimerId !== null && typeof window.clearTimeout === "function") {
@@ -11986,11 +11989,13 @@
       if (!applyMappingChangeSnapshot(mutation, result)) return;
       setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`, result.warning ? "warning" : "info");
     } catch (error) {
+      if (error.unknown) succeeded = null;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
         await reloadAfterMappingDiskChange(error);
         return;
       }
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(`Save mapping failed: ${error.message || error}`, "error");
     } finally {
@@ -12045,11 +12050,13 @@
         ? `Bay ${slot.slot_label} had no saved assignment.`
         : `Cleared mapping for slot ${slot.slot_label}.`);
     } catch (error) {
+      if (error.unknown) succeeded = null;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
         await reloadAfterMappingDiskChange(error);
         return;
       }
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(`Clear mapping failed: ${error.message || error}`, "error");
     } finally {
@@ -12200,6 +12207,7 @@
       if (!applyMappingChangeSnapshot(mutation, result)) return;
       setStatus(`Restored ${result.imported} bay assignment${result.imported === 1 ? "" : "s"}.`);
     } catch (error) {
+      if (error.unknown) succeeded = null;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_import_bays_changed") {
         // A bay the restore writes holds another disk than at its preview
@@ -12208,6 +12216,7 @@
         setStatus(error.detail || error.message, "error");
         return;
       }
+      if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
       setStatus(`Restore failed: ${error.message || error}`, "error");
     } finally {

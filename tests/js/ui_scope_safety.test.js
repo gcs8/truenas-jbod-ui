@@ -21,6 +21,67 @@ function load(names, context) {
 function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; }
 const guardNames = ["currentUiScopeKey", "isSelectedBay", "inventoryScopeMatchesSelection", "captureMutationContext", "mutationContextIsCurrent", "finishMutationContext", "getSelectedLiveSlot"];
 
+// A lost response can follow a successful write. Exercise the real action,
+// request and inventory readback, including a body that ignores cancellation.
+for (const action of ["sendLedAction", "saveMapping"]) {
+  test(`${action}: a lost answer is not a refusal and never replays the write`, async () => {
+    const slot = { slot: 0, slot_label: "00", led_supported: true, identify_active: false };
+    const state = {
+      snapshot: { selected_system_id: "a", selected_enclosure_id: "one", slots: [slot] },
+      selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0, latestRefreshToken: 1,
+      mappingFormDirty: true, mappingFormScopeKey: "a|one||0", mappingFormBaseRevision: "r",
+      refreshesInFlight: 0, sasFabric: {}, history: {},
+    };
+    const calls = [], status = [];
+    let tick, signal;
+    const current = { ...state.snapshot, slots: [{ ...slot, identify_active: true }] };
+    const c = load([...guardNames, "cloneJsonValue", "mappingFormScopeKey", action,
+      "sendScopedRequest", "fetchJson", "refreshSnapshot", "checkChange", "retryBusyRead"], {
+      state, URLSearchParams, AbortController, document: { hidden: false },
+      setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+      getSlotById: () => slot, mappingForm: {}, FormData: class { get() { return "draft"; } },
+      writeBlockedByPolicy: () => false, handleWriteRejection() {}, readUiAuthenticatedHeaders: () => ({}),
+      buildScopedUrl: url => url, buildSelectionParams: () => new URLSearchParams(),
+      setStatus(message) { status.push(message); }, cancelAutoRefreshTimer() {}, beginUiPerfRun() {},
+      applySnapshot(value) { state.snapshot = value; }, invalidateHistoryCaches() {}, renderAll() {},
+      fetchStorageViewRuntime() {}, waitForNextPaint() {}, renderUiPerfPanel() {}, refreshHistoryStatus: async () => {},
+      completeUiPerfHistory() {}, setUiPerfSmartPending() {}, candidateSlotsForSmartPrefetch: () => [],
+      currentSmartPrefetchScopeKey() {}, scheduleSmartPrefetch() {}, ensureHeatmapData() {}, maybeFinalizeUiPerfRun() {},
+      scheduleAutoRefresh() {}, BUSY_READ_RETRY_LIMIT: 3, waitMs() {},
+      async fetch(url, options) {
+        calls.push([options.method || "GET", url]);
+        if (!options.method) return { ok: true, json: async () => current };
+        signal = options.signal;
+        return { ok: true, json: () => new Promise(() => {}) };
+      },
+    });
+    require("./helpers/page_request")(c);
+    const work = c[action](action === "saveMapping" ? { preventDefault() {} } : "IDENTIFY");
+    await new Promise(resolve => setImmediate(resolve));
+    c.document.hidden = true;
+    for (let i = 0; i < 1800; i++) tick?.();
+    c.document.hidden = false;
+    for (let i = 0; i < 899; i++) tick?.();
+    assert.equal(calls.length, 1);
+    tick?.();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(status.at(-1), /result unknown/i);
+    assert.doesNotMatch(status.at(-1), /failed|could not change/i);
+    await work;
+    assert.equal(signal.aborted, true);
+    assert.equal(tick, null);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0][0], "POST");
+    assert.deepEqual(calls[1], ["GET", "/api/inventory?force=false"]);
+    assert.equal(state.snapshot, current);
+    assert.equal(Object.values(state.mutationResults)[0].succeeded, null);
+    assert.equal(state.mappingFormDirty, true);
+    assert.equal(state.mappingFormBaseRevision, "r");
+    assert.equal(state.refreshesInFlight, 0);
+  });
+}
+
+
 test("explicit enclosure cache miss never borrows or relabels another shelf", () => {
   const state = { snapshotReuseCache: {} }; let applied;
   const c = load(["cloneJsonValue", "snapshotReuseCacheKey", "snapshotHasTrustedTopology", "rememberReusableSnapshot", "findReusableSnapshot", "applyReusableSnapshot"], {state, applySnapshot(s) { applied=s; }, renderAll() {}});

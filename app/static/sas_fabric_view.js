@@ -821,22 +821,10 @@
     const { readUiAuth = false, smartPickup = null, ...requestOptions } = options;
     const headers = { "Content-Type": "application/json", ...(requestOptions.headers || {}) };
     const requestHeaders = readUiAuth ? readUiAuthenticatedHeaders(url, headers) : headers;
-    const response = await fetch(url, {
+    const { response, body: payload } = await globalThis.fetchPage(url, {
       ...requestOptions,
       headers: requestHeaders,
-    });
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (!response.ok) {
-        const failure = new Error(`Request failed with ${response.status}`);
-        failure.status = response.status;
-        failure.detail = null;
-        throw failure;
-      }
-      throw error;
-    }
+    }, { write: readUiAuth && ["POST", "DELETE"].includes(requestOptions.method) });
     if (!response.ok || payload?.ok === false) {
       const failure = new Error(payload?.detail || `Request failed with ${response.status}`);
       failure.status = response.status;
@@ -3621,6 +3609,13 @@
       if (!ownsCompletion()) return;
       if (!handleFabricWriteRejection(error)) {
         state.error = error.message || String(error);
+      }
+      if (error.unknown) {
+        render();
+        const fabric = await fetchJson(readbackUrl).catch(() => null);
+        if (!ownsCompletion() || !fabric) return;
+        applyFabric(fabric, state.snapshot);
+        state.error = error.message;
       }
       render();
     } finally {
