@@ -10,7 +10,7 @@ import re
 import socket
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,6 +23,8 @@ _MAX_BODY = 16 * 1024
 # History's /healthz lists its skipped shelves, unlike the short /livez.
 _MAX_HISTORY_BODY = 256 * 1024
 _TIMEOUT = "Health check timed out."
+_HISTORY_HEALTH_TIMEOUT = "History responded, but its health check timed out."
+_HISTORY_HEALTH_UNCONFIRMED = "History responded, but did not confirm it is healthy."
 # A slow DNS lookup can outlive the socket timeout. Limit each service
 # separately and never queue work behind a previous refresh.
 _slots = {key: threading.BoundedSemaphore(2) for key in ("ui", "history", "admin", "backup-scheduler")}
@@ -61,7 +63,18 @@ class _DeadlineResponse(http.client.HTTPResponse):
         self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, deadline))
 
 
-def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any]:
+def _reported_problem(response: http.client.HTTPResponse, max_body: int) -> str | None:
+    """Why the service itself says that it is down. The 503 stands if that can't be read."""
+    with suppress(http.client.HTTPException, OSError, ValueError, RecursionError):
+        if (response.length or 0) <= max_body:
+            payload = json.loads(response.read(max_body + 1))
+            if not response.length and isinstance(payload, dict) and payload.get("status") == "down":
+                return str(payload.get("detail") or "").strip() or None
+    return None
+
+
+def _probe(url: str, timeout: float, max_body: int = _MAX_BODY, explain: bool = False) -> dict[str, Any]:
+    """One health request. With ``explain`` it also waits for the reason in a 503, so only where one is shown."""
     started = time.monotonic()
     deadline = started + timeout
     try:
@@ -88,7 +101,9 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any
                 if status == 200 and (response.length or 0) > max_body:
                     return {"status_text": "Health response was too large."}
                 body = response.read(max_body + 1) if status == 200 else b""
-                _remaining(deadline)
+                problem = _reported_problem(response, max_body) if explain and status == 503 else None
+                if status != 503:
+                    _remaining(deadline)
                 if status == 200 and response.length:
                     return {"status_text": "Health response was incomplete."}
     except TimeoutError:
@@ -100,7 +115,9 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY) -> dict[str, Any
 
     result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
     if 500 <= status < 600:
-        result.update(status="down", status_text=f"Health check failed (HTTP {status}).")
+        result.update(status="down", status_text=f"Health check failed (HTTP {status}).", http_status=status)
+        if problem:
+            result["problem"] = problem
     elif 300 <= status < 400:
         result["status_text"] = "Health check redirected. Configure a direct URL."
     elif status != 200:
@@ -136,12 +153,19 @@ def port_answers(url: str, timeout: float) -> bool:
         return False
 
 
+def _history_health_url(livez_url: str) -> str | None:
+    stripped = livez_url.strip()
+    base = stripped.removesuffix("/livez")
+    return None if base == stripped else f"{base}/healthz"
+
+
 def history_problem(livez_url: str, timeout: float) -> str | None:
-    """Why History calls itself degraded, or None. /livez only says that it runs (#1914)."""
-    base = livez_url.strip().removesuffix("/livez")
-    if base == livez_url.strip():
+    """Why History calls itself degraded or down, or None. /livez only says that it runs (#1914)."""
+    health_url = _history_health_url(livez_url)
+    if health_url is None:
         return None
-    return _probe(f"{base}/healthz", timeout, _MAX_HISTORY_BODY).get("problem") or None
+    health = _probe(health_url, timeout, _MAX_HISTORY_BODY, explain=True)
+    return health.get("problem") or (health.get("status_text") if health.get("http_status") == 503 else None)
 
 
 def with_history_problem(status_text: str, livez_url: str, timeout: float) -> str:
@@ -174,9 +198,24 @@ def _probe_scheduler(deadline: float) -> dict[str, Any]:
 
 def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
     try:
-        result.update(_probe_scheduler(deadline) if key == "backup-scheduler" else _probe(url, _remaining(deadline)))
-        if key == "history" and result.get("status") == "up":
-            result["status_text"] = with_history_problem(result.get("status_text", ""), url, _remaining(deadline))
+        live = _probe_scheduler(deadline) if key == "backup-scheduler" else _probe(url, _remaining(deadline))
+        health_url = _history_health_url(url) if key == "history" and live.get("status") == "up" else None
+        if health_url is None:
+            result.update(live)
+            return
+        # Never show "Health check passed." before /healthz answers (#1914).
+        result.update({**live, "status_text": _HISTORY_HEALTH_TIMEOUT})
+        health = _probe(health_url, _remaining(deadline), _MAX_HISTORY_BODY, explain=True)
+        problem = health.get("problem") or None
+        if health.get("status") == "up":
+            result["status_text"] = live.get("status_text", "Health check passed.")
+        elif health.get("http_status") == 503:  # Only this one is History's own word. A gateway sends the others.
+            detail = f"History reports a problem: {problem}" if problem else health.get("status_text") or "Health check failed."
+            result.update(status="down", status_text=detail)
+        elif problem:
+            result["status_text"] = f"{live.get('status_text', '').rstrip('.')}. History reports a problem: {problem}"
+        elif health.get("status_text") != _TIMEOUT:
+            result["status_text"] = _HISTORY_HEALTH_UNCONFIRMED
     except TimeoutError:
         result.setdefault("status_text", _TIMEOUT)
     finally:
@@ -215,11 +254,12 @@ def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[s
                 result["status_text"] = "Could not start the health check."
     cards = []
     for key, meta in services.items():
-        observation = observations[key]
         if worker := probes.get(key):
             worker.join(max(0, deadline - time.monotonic()))
-            if worker.is_alive() and "status" not in observation:
-                observation = {"status_text": _TIMEOUT}
+        late = bool(worker and worker.is_alive())  # Before the copy: a worker that is done has written everything.
+        observation = dict(observations[key])
+        if late and "status" not in observation:
+            observation = {"status_text": _TIMEOUT}
         status = observation.get("status", "unknown")
         cards.append({
             "key": key, "label": meta["label"], "description": meta["description"],

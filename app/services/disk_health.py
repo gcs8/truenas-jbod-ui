@@ -54,6 +54,11 @@ def health_is_bad(*values: str | None) -> bool:
     return any(_bad_grade(value) is not None for value in values if value)
 
 
+def _ses_ok(text: str) -> bool:
+    status = SES_STATUS_BYTES_REGEX.search(text)
+    return status is None or int(status.group(1), 16) & 0x0F == 1
+
+
 def _grade_words(text: str) -> str:
     """One text's grade, with its SES status bytes read as bytes."""
     if bad := _bad_grade(text):
@@ -70,7 +75,8 @@ def _grade_words(text: str) -> str:
 
 
 def _words(text: str) -> str:
-    return SES_STATUS_BYTES_REGEX.sub("", text).strip().lower()
+    plain = SES_STATUS_BYTES_REGEX.sub("", text).strip().lower()
+    return plain if _ses_ok(text) or (plain and plain not in _GOOD) else text.strip().lower()
 
 
 def _positive(value: object) -> bool:

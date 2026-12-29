@@ -10028,7 +10028,7 @@
     return `The disks of this ${place} couldn't be read. Warnings below say why.`;
   }
 
-  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null) {
+  function summarizeMappingHealth(slots, layoutSlotCount, summary, reported = null, partial = false) {
     let unreported = 0;
     const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
     (Array.isArray(slots) ? slots : []).forEach((slot) => {
@@ -10069,12 +10069,17 @@
     } else if (counts.unknown > 0) {
       headline = `${counts.unknown} bay${counts.unknown === 1 ? " has" : "s have"} an unknown state.`;
     } else if (populated > 0) {
-      headline = populated === 1 ? "The only disk is in a known bay." : `All ${populated} disks are in known bays.`;
+      if (partial) {
+        headline = populated === 1 ? "1 disk is in a known bay." : `${populated} disks are in known bays.`;
+      } else {
+        headline = populated === 1 ? "The only disk is in a known bay." : `All ${populated} disks are in known bays.`;
+      }
     } else {
       headline = "No disks are reported in this view.";
     }
+    if (partial) headline += " This read was partial, so some disks may be missing.";
     if (unreported) headline += ` Disk health not reported for ${unreported}.`;
-    const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown + unreported > 0 ? "unknown" : "ok";
+    const tone = counts.unmatched > 0 || partial ? "warning" : counts.unverified + counts.unknown + unreported > 0 ? "unknown" : "ok";
     // Disks in other shelves or without a bay are normal. Only a disk that a bay here reports can be missing.
     const extra = summary?.duplicate_disk_view_count || 0;
     const plain = (serial) => String(serial || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -10263,12 +10268,17 @@
     summaryManualMappingCount.textContent = String(summary.manual_mapping_count ?? 0);
     summarySshSlotHintCount.textContent = String(summary.ssh_slot_hint_count ?? 0);
     const selectedView = getSelectedStorageViewRuntime();
+    const read = state.snapshot.platform_context || {};
     const withheld = Boolean(selectedView && state.storageViewsOutdated
       && !(selectedView.slots?.length && selectedView.slots.every((slot) => getLiveBackedStorageViewSlot(selectedView, slot))));
     const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
     const notRead = withheld ? withheldStorageViewText() : !selectedView && unreadText;
     const health = notRead ? { headline: notRead, tone: "unknown" }
-      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary, state.reportedHealth);
+      : summarizeMappingHealth(
+        healthScope.slots, healthScope.layoutSlotCount, selectedView ? null : summary,
+        // Only what the server itself calls partial. A failed source hides no disk if another one lists them all.
+        state.reportedHealth, !selectedView && (read.disk_census === "partial" || read.bays_unread === true),
+      );
     if (mappingHealthSummary) {
       const hint = !state.snapshotMode && selectedView && !state.heatmap.enabled && health.headline.includes("health not reported")
         ? " Select a disk or use Heat Map to read SMART." : "";

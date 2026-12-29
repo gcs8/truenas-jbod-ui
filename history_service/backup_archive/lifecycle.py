@@ -19,7 +19,7 @@ import hashlib
 import os
 import stat
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol
@@ -89,7 +89,7 @@ class GroomableTarget(Protocol):
 
     def list(self, prefix: str = "") -> list[Any]: ...
 
-    def delete(self, name: str) -> None: ...
+    def delete(self, name: str) -> bool | None: ...
 
 
 TargetResolver = Callable[[str], GroomableTarget]
@@ -359,7 +359,7 @@ class LifecycleManager:
     def _decide(self, rule: RetentionRule, now: datetime, unreadable: Collection[str] = frozenset()) -> GroomingPlan:
         records = self._group(rule)
         recorded = {r.artifact_id: r.contents for r in records if r.contents is not None}
-        return deletion_plan(
+        plan = deletion_plan(
             records,
             {**self.legacy_contents, **recorded},
             rule,
@@ -368,6 +368,8 @@ class LifecycleManager:
             unreadable=unreadable,
             grace=self.unverified_grace,
         )
+        kept = self.catalog.kept_elsewhere()
+        return replace(plan, items=tuple(item for item in plan.items if item.record.artifact_id not in kept))
 
     def plan(self, now: datetime) -> GroomingPlan:
         """A dry run that reads only the catalogue, oldest copy first."""
@@ -561,9 +563,9 @@ class LifecycleManager:
         try:
             if not gone and isinstance(target, LocalDirectoryTarget):
                 matched = {w.name: (w.size, w.sha256) for w in item.witnesses if run.reads.get(w.artifact_id) == _MATCH}
-                target.delete(record.name, keepers=matched)
+                gone = target.delete(record.name, keepers=matched) is False
             elif not gone:
-                target.delete(record.name)
+                gone = target.delete(record.name) is False
         except FileNotFoundError:
             gone = True
         except Exception:
@@ -573,6 +575,11 @@ class LifecycleManager:
             if self._object_still_present(target, record.name):
                 self.catalog.release_deletion(record.artifact_id)
             raise
+        if gone and record.verified:
+            # A share that is empty for a moment looks the same. The next clean-up reads this copy again, then decides.
+            self.catalog.defer_deletion(record.artifact_id)
+            run.kept.append(item)
+            return
         reason = f"{item.kind}: {item.reason}" + ("; object was already missing" if gone else "")
         self.catalog.record_deletion(record.artifact_id, reason=reason, actor=actor, now=clock(), expected=record)
         (run.missing if gone else run.deleted).append(item)

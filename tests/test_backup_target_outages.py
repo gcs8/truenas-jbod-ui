@@ -17,12 +17,13 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
 import paramiko
-from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError
+from smbprotocol.exceptions import SMBConnectionClosed, SMBOSError, SMBException
 from smbprotocol.transport import Tcp
 
 from history_service.backup_archive import transport
@@ -210,7 +211,13 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         def session_deleted(_client, path):
             return SMBOSError(0xC0000203, path)
 
-        for failure in (closed, signed_in_again_without_the_password, session_deleted):
+        def reply_not_signed(client, _path):
+            client.hang_up()  # smbprotocol closes the connection itself
+            return SMBException("Server message signature could not be verified: 00 != ff")
+
+        lost = "SMB archive connection was lost."
+        for failure, message in ((closed, lost), (signed_in_again_without_the_password, lost), (session_deleted, lost),
+                                 (reply_not_signed, "a reply that was not correctly signed or encrypted")):
             with self.subTest(failure=failure.__name__), tempfile.TemporaryDirectory(dir=self.root) as case:
                 self.reset(case)
                 client = _SmbClient()
@@ -220,7 +227,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                         {"provider": "smb", "hostname": "nas.example.test", "share": "s", "root": "b"},
                         lambda: setattr(client, "failure", failure), lambda: setattr(client, "failure", None),
                         lambda: [path.split("\\b\\")[1].replace("\\", "/") for path in client.files],
-                        "SMB archive connection was lost.",
+                        message,
                     )
 
     def test_s3_account(self) -> None:
@@ -266,6 +273,202 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         scheduler.close()
         corrected = self.make({**classes, "targets": [first, {**second, "root": str(self.root / "new")}, other]})
         self.assertNotIn("target_degraded", [f.code for f in corrected.health_findings()])
+
+    def nights(self, scheduler, count: int) -> list[str]:
+        names = []
+        for _ in range(count):
+            self.now += timedelta(days=1)
+            names.append(scheduler.run_now("full").name)
+        return names
+
+    def test_a_backup_marked_keep_at_another_destination_stays(self) -> None:
+        """The same folder under two spellings, with one mark. Nobody has to find out that it is one folder."""
+        smb = {"provider": "smb", "hostname": "nas.example.test", "share": "s"}
+        two = [{**smb, "target_id": "away", "label": "Away", "root": "box"},
+               {**smb, "target_id": "second", "label": "Second", "root": "/box/./"}]
+        for name, change in (
+            ("disabled", lambda rows: [rows[0], {**rows[1], "enabled": False}]), ("removed", lambda rows: rows[:1]),
+            ("both on", lambda rows: rows),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                client = _SmbClient()
+                self.opener = self.open_target = transport.open_target
+                full = {"enabled": True, "local_keep": 1, "remote_keep": 10}
+                with mock.patch.dict(sys.modules, {"smbclient": client}):
+                    first = self.make({"full": full, "targets": two})
+                    marked, other = self.nights(first, 2)
+                    [mark] = [r for r in first.catalog.list(location="second") if r.name == marked]
+                    first.preserve(mark.artifact_id, reason="keep", actor="test")
+                    first.close()
+                    scheduler = self.make({"full": {**full, "remote_keep": 1}, "targets": change(two)})
+                    token, _, plan = scheduler.plan()
+                    self.assertNotIn(marked, [item.record.name for item in plan.items])
+                    self.assertTrue(scheduler.apply(token).complete)
+                    [last] = self.nights(scheduler, 1)
+                    away = r"\\nas.example.test\s\box\full" + "\\"
+                    left = {path.removeprefix(away) for path in client.files if path.startswith(away)}
+                    self.assertEqual(left, {Path(marked).name, Path(last).name})  # The unmarked one rotated.
+                    self.assertEqual([r.name for r in scheduler.catalog.list(location="local")], [last])
+                    [row] = [a for a in scheduler.library()["artifacts"] if a["location"] == "away" and a["kept_elsewhere"]]
+                    self.assertEqual((row["created_at"], row["preserved"]), (service._iso(mark.created_at), False))
+
+                    scheduler.unpreserve(mark.artifact_id, actor="test")  # Its destination may be off or gone.
+                    last = self.nights(scheduler, 2)[-1]
+                    self.assertNotIn(marked, [r.name for r in scheduler.catalog.list(location="away")])
+                    self.assertEqual({path.removeprefix(away) for path in client.files if path.startswith(away)}, {Path(last).name})
+                    self.assertTrue(scheduler.library()["grooming"]["ok"])
+                    scheduler.close()
+
+    def test_a_mark_between_the_preview_and_the_deletion_counts(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                self.opener = self.open_target = lambda settings: contextlib.nullcontext(
+                    transport.LocalDirectoryTarget(self.away / settings.target_id))
+                away = {**TARGET, "target_id": "away", "root": "/unused-away"}
+                rows = [away, {**TARGET, "root": "/unused-nas"}]
+                full = {"enabled": True, "local_keep": 1, "remote_keep": 5}
+                first = self.make({"full": full, "targets": rows})
+                old, _ = self.nights(first, 2)
+                first.close()
+                scheduler = self.make({"full": {**full, "remote_keep": 1}, "targets": rows})
+                token, _, plan = scheduler.plan()
+                self.assertEqual({item.record.name for item in plan.items}, {old})
+                [mark] = [r for r in scheduler.catalog.list(location="nas") if r.name == old]
+                claim = scheduler.catalog.claim_deletion
+
+                def keep() -> None:
+                    scheduler.preserve(mark.artifact_id, reason="keep", actor="test")
+
+                def claimed(*args, **kwargs):  # The last moment before the deletion.
+                    if not scheduler.catalog.get(mark.artifact_id).preserved:
+                        keep()
+                    return claim(*args, **kwargs)
+
+                if late:
+                    with mock.patch.object(scheduler.catalog, "claim_deletion", claimed):
+                        result = scheduler.apply(token)
+                else:
+                    keep()
+                    result = scheduler.apply(token)
+                self.assertEqual(result.deleted, ())
+                self.assertEqual(scheduler.catalog.claimed_deletions(), [])
+                for target in ("away", "nas"):
+                    self.assertTrue((self.away / target / old).is_file())
+
+    def test_marks_that_do_not_count_at_a_destination(self) -> None:
+        self.opener = self.open_target
+        full = {"enabled": True, "local_keep": 5, "remote_keep": 1}
+        scheduler = self.make({"full": full, "targets": [TARGET]})
+        self.nights(scheduler, 1)
+        [local] = scheduler.catalog.list(location="local")
+        scheduler.preserve(local.artifact_id, reason="keep", actor="test")
+        # The same name at a destination that is gone, but other bytes.
+        scheduler.catalog.add(replace(local, artifact_id="f" * 32, location="gone", sha256="0" * 64, preserved=True,
+                                      preserve_reason="keep", preserved_by="test"))
+        # The app's own mark after an upload it could not confirm. A flaky destination must not fill a good one.
+        scheduler.catalog.add(replace(local, artifact_id="e" * 32, location="flaky", preserved=True,
+                                      preserve_reason="uncertain", preserved_by=service.APP_KEEP_ACTOR))
+        [last] = self.nights(scheduler, 1)
+        self.assertEqual([r.name for r in scheduler.catalog.list(location="nas")], [last])
+
+    def test_other_servers_with_the_same_share_name_still_rotate(self) -> None:
+        clients = {445: _SmbClient(), 1445: _SmbClient()}
+        smb = {"provider": "smb", "hostname": "nas.example.test", "share": "s", "root": "box"}
+        rows = [{**smb, "target_id": "away"}, {**smb, "target_id": "second", "port": 1445}]
+        full = {"enabled": True, "local_keep": 1, "remote_keep": 1}
+
+        def opened(settings):
+            sys.modules["smbclient"] = clients[settings.effective_port or 445]
+            return transport.open_target(settings)
+
+        self.open_target = opened
+        with mock.patch.dict(sys.modules, {"smbclient": clients[445]}):
+            first = self.make({"full": full, "targets": rows})
+            before = self.nights(first, 1)
+            first.close()
+            scheduler = self.make({"full": full, "targets": [rows[0], {**rows[1], "enabled": False}]})
+            last = self.nights(scheduler, 3)[-1]
+        for port, name in ((445, last), (1445, before[0])):
+            self.assertEqual([path.split("\\")[-1] for path in clients[port].files], [Path(name).name])
+
+    def test_sftp_without_a_listing_notes_a_missing_copy_the_night_after(self) -> None:
+        folder = type("Folder", (_SftpFolder,), {
+            "root": self.away, "list_folder": lambda self, path: paramiko.SFTP_PERMISSION_DENIED})
+        server = self.enterContext(sftp_stall_server.StallingSftpServer(stall="request", interface=folder))
+        known_hosts, password = self.root / "known_hosts", self.secret("password", sftp_stall_server.PASSWORD)
+        server.write_known_hosts(known_hosts)
+        self.opener = self.open_target = transport.open_target
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 1, "remote_keep": 1}, "targets": [{
+            "target_id": "away", "provider": "sftp", "hostname": "127.0.0.1", "port": server.port, "root": "/b",
+            "username": sftp_stall_server.USERNAME, "password_file": password, "known_hosts_path": str(known_hosts)}]})
+        [gone] = self.nights(scheduler, 1)
+        (self.away / "b" / gone).unlink()
+        [last] = self.nights(scheduler, 1)
+        self.assertTrue(scheduler.library()["grooming"]["ok"])
+        self.assertEqual([(r.name, r.verified) for r in scheduler.catalog.list(location="away")], [(gone, False), (last, True)])
+        [last] = self.nights(scheduler, 1)
+        self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last])
+
+    def test_a_missing_old_copy_raises_no_alarm_after_a_settings_backup(self) -> None:
+        """Settings backups don't read fulls again, so they must not call this one damaged."""
+        for hours in (1, 24):  # Between the fulls: the missing one is under or over the day of grace.
+            with self.subTest(hours=hours), tempfile.TemporaryDirectory(dir=self.root) as case:
+                self.reset(case)
+                self.opener = self.open_target = transport.open_target
+                scheduler = self.make({"config": {"enabled": True}, "full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
+                                       "targets": [{**TARGET, "target_id": "away", "root": str(self.away)}]})
+                old = scheduler.run_now("full").name
+                (self.away / old).unlink()
+                self.now += timedelta(hours=hours)
+                last = scheduler.run_now("full").name
+                self.assertEqual([(r.name, r.verified) for r in scheduler.catalog.list(backup_class="full", location="away")],
+                                 [(old, False), (last, True)])
+                for _ in range(3):
+                    self.now += timedelta(hours=10)
+                    scheduler.run_now("config")
+                    grooming = scheduler.library()["grooming"]
+                    self.assertEqual((grooming["ok"], grooming["detail"], grooming["failed_locations"]), (True, None, {}))
+                last = scheduler.run_now("full").name
+                self.assertEqual([r.name for r in scheduler.catalog.list(backup_class="full", location="away")], [last])
+                scheduler.close()
+
+    def test_a_share_that_is_empty_from_the_first_deletion_on_forgets_nothing(self) -> None:
+        """One old copy is really gone. The share empties after that is noticed, until the next night."""
+        self.opener = self.open_target = transport.open_target
+        delete, hidden = transport.LocalDirectoryTarget.delete, self.root / "hidden"
+        full = {"enabled": True, "local_keep": 1, "remote_keep": 5}
+        away = [{**TARGET, "target_id": "away", "root": str(self.away)}]
+        first = self.make({"full": full, "targets": away})
+        gone, old, _ = self.nights(first, 3)
+        first.close()
+        scheduler = self.make({"full": {**full, "remote_keep": 1}, "targets": away})
+        (self.away / gone).unlink()
+
+        def emptied(target, name, **kwargs):
+            found = delete(target, name, **kwargs)
+            if target._root == self.away and not hidden.exists():
+                self.away.rename(hidden)
+                (self.away / name).parent.mkdir(parents=True)
+            return found
+
+        with mock.patch.object(transport.LocalDirectoryTarget, "delete", emptied):
+            token, _, plan = scheduler.plan()
+            self.assertEqual({item.record.name for item in plan.items if item.record.location == "away"}, {gone, old})
+            self.assertEqual(scheduler.apply(token).already_missing, ())
+        self.assertEqual({r.name for r in scheduler.catalog.list(location="away")} & {gone, old}, {gone, old})
+        self.assertTrue((hidden / old).is_file())
+        shutil.rmtree(self.away)
+        hidden.rename(self.away)
+        [last] = self.nights(scheduler, 1)
+        [last] = self.nights(scheduler, 1)
+        # Back again, the old copy passed its check and was really deleted. The other one was gone two nights in a row.
+        self.assertEqual([r.name for r in scheduler.catalog.list(location="away")], [last])
+        self.assertEqual(self.folder_files(self.away)(), [last])
+        reasons = {t.record.name: t.reason for t in scheduler.catalog.tombstones(location="away")}
+        self.assertIn("already missing", reasons[gone])
+        self.assertNotIn("already missing", reasons[old])
 
     def test_remount_while_the_next_destination_is_read(self):
         self.open_target = transport.open_target
@@ -335,7 +538,7 @@ class DeleteAnswerTests(transport_fixtures._TempCase):
                 self.assertNotIsInstance(caught.exception, ConnectionError)
                 folder.refuse_delete = False
                 target.delete("a.bin")
-                target.delete("a.bin")  # already gone
+                self.assertIs(target.delete("a.bin"), False)  # already gone
 
     def test_smb_refusal(self) -> None:
         client = _SmbClient()
@@ -348,7 +551,7 @@ class DeleteAnswerTests(transport_fixtures._TempCase):
                 with self.assertRaises(SMBOSError):
                     target.delete("a.bin")
                 client.failure = None
-                target.delete("a.bin")  # already gone
+                self.assertIs(target.delete("a.bin"), False)  # already gone
 
     def test_ftp_signs_in_again_after_421(self) -> None:
         root = self.tmp / "away"

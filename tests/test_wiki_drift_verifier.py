@@ -368,6 +368,106 @@ class WikiDriftVerifierTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("external wiki differs from repository wiki/", completed.stdout)
 
+    def test_final_validator_accepts_recorded_wiki_commit_after_wiki_moves_on(self) -> None:
+        evidence = "; ".join(
+            (
+                "Wiki drift verification: PASS",
+                f"Repository commit: {self.repository_commit}",
+                f"External wiki commit: {self.external_commit}",
+                "Compared files: 2",
+            )
+        )
+        self._write_release_wrap(evidence)
+        # After the release tag, install pages advance on main and the external wiki.
+        self._write(self.repository / "wiki" / "Home.md", b"# Home v0.22.3\n")
+        later_repo = self._commit(self.repository, "docs: advance install pages to v0.22.3")
+        later_external = self._external_revision(writes={"Home.md": b"# Home v0.22.3\n"})
+        self.assertNotEqual(later_external, self.external_commit)
+
+        completed = self._run_release_validator(external_commit=self.external_commit)
+
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("checklist evidence is complete", completed.stdout)
+
+        # Standalone drift verification checks main HEAD against external HEAD and rejects an older external commit.
+        standalone_moved = self._run(repository_commit=later_repo, external_commit=later_external)
+        self.assertEqual(standalone_moved.returncode, 0, standalone_moved.stderr)
+        standalone_old = self._run(repository_commit=later_repo, external_commit=self.external_commit)
+        self.assertEqual(standalone_old.returncode, 2)
+        self.assertIn("external wiki commit does not match external wiki source HEAD", standalone_old.stderr)
+
+    def test_final_validator_rejects_wrong_or_unreachable_wiki_commit(self) -> None:
+        later_external = self._external_revision(writes={"Home.md": b"# Home v0.22.3\n"})
+        # Passing the moved-on HEAD fails because its tree differs from the release tag.
+        later_evidence = "; ".join(
+            (
+                "Wiki drift verification: PASS",
+                f"Repository commit: {self.repository_commit}",
+                f"External wiki commit: {later_external}",
+                "Compared files: 2",
+            )
+        )
+        self._write_release_wrap(later_evidence)
+        wrong_tree = self._run_release_validator(external_commit=later_external)
+        self.assertEqual(wrong_tree.returncode, 1)
+        self.assertIn("external wiki differs from repository wiki/", wrong_tree.stdout)
+
+        # A commit with matching bytes on an unrelated branch (unreachable from HEAD) fails.
+        subprocess.run(["git", "checkout", "-q", "--orphan", "unrelated"], cwd=self.external, check=True)
+        self._write(self.external / "Home.md", b"# Home\n")
+        self._write(self.external / "images" / "overview.png", b"\x89PNG\r\nrepo-image\x00")
+        unreachable = self._commit(self.external, "unrelated matching wiki commit")
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=self.external, check=True)
+        unreachable_evidence = "; ".join(
+            (
+                "Wiki drift verification: PASS",
+                f"Repository commit: {self.repository_commit}",
+                f"External wiki commit: {unreachable}",
+                "Compared files: 2",
+            )
+        )
+        self._write_release_wrap(unreachable_evidence)
+        not_reachable = self._run_release_validator(external_commit=unreachable)
+        self.assertEqual(not_reachable.returncode, 1)
+        self.assertIn("external wiki commit is not reachable from external wiki source HEAD", not_reachable.stdout)
+
+        # A commit SHA absent from the external wiki still fails.
+        missing = "a" * 40
+        missing_result = self._run_release_validator(external_commit=missing)
+        self.assertEqual(missing_result.returncode, 1)
+        self.assertIn("external wiki commit is unavailable", missing_result.stdout)
+
+        # A reachable commit whose bytes match the tag still fails when the wrap names another commit.
+        self._write_release_wrap(later_evidence)
+        mismatched_wrap = self._run_release_validator(external_commit=self.external_commit)
+        self.assertEqual(mismatched_wrap.returncode, 1)
+        self.assertIn("evidence does not contain the exact wiki verification receipt", mismatched_wrap.stdout)
+
+        # Pre-tag validation still requires the external wiki commit to be external HEAD.
+        pre_tag = subprocess.run(
+            [
+                sys.executable,
+                str(RELEASE_VALIDATOR),
+                "0.22.3",
+                "--phase",
+                "pre-tag",
+                "--repository",
+                str(self.repository),
+                "--repository-commit",
+                self.repository_commit,
+                "--wiki-source",
+                str(self.external),
+                "--external-wiki-commit",
+                self.external_commit,
+            ],
+            cwd=self.repository,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(pre_tag.returncode, 1)
+        self.assertIn("external wiki commit does not match external wiki source HEAD", pre_tag.stdout)
+
     def test_wiki_publish_guide_keeps_publication_manual_and_documents_verification(self) -> None:
         guide = (REPOSITORY / "docs" / "PUBLISHING_THE_WIKI.md").read_text(encoding="utf-8")
 

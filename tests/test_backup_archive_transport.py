@@ -609,7 +609,7 @@ class FilesystemTargetTests(_TempCase):
             self.assertTrue(all(isinstance(item, RemoteObject) and item.modified.tzinfo for item in listed))
             self.assertEqual([item.name for item in target.list("full/")], ["full/backup-1.tar.zst"])
             target.delete("full/backup-1.tar.zst")
-            target.delete("full/backup-1.tar.zst")  # idempotent
+            self.assertIs(target.delete("full/backup-1.tar.zst"), False)  # idempotent
             self.assertEqual([item.name for item in target.list()], ["config/c-1.tar"])
 
     def test_put_replaces_existing_atomically(self) -> None:
@@ -1691,6 +1691,8 @@ class FakeSmbClient(types.ModuleType):
             data = buffer.getvalue()
             self.files[path] = data[:-1] + b"?" if self.corrupt and data else data
         else:
+            if path not in self.files:
+                raise FileNotFoundError(errno_enoent(), "missing")
             yield io.BytesIO(self.files[path])
 
     def replace(self, src, dst, *, connection_cache=None, port=445):
@@ -2007,6 +2009,107 @@ class SmbTargetTests(_TempCase):
         with mock.patch.object(smb_os, "lstat") as real_lstat:
             real_entry(regular, FileAttributes.FILE_ATTRIBUTE_NORMAL, **target._smb_kwargs()).stat()
         real_lstat.assert_called_once_with(regular, connection_cache=cache_ref, port=1445)
+
+    def test_smb_reply_security_errors_get_safe_plain_sentence(self) -> None:
+        from smbprotocol.exceptions import SMBConnectionClosed, SMBException
+
+        from history_service.backup_archive.errors import describe_error
+
+        expected = (
+            "The SMB server sent a reply that was not correctly signed or encrypted. "
+            "Check the signing and encryption settings on the server and for this destination."
+        )
+        for message in (
+            f"Server message signature could not be verified: {'00' * 16} != {'ff' * 16}",
+            "Received unencrypted response for encrypted request 42",
+            "Server message signature could not be verified: nas.example.test backup-user raw-reply",
+        ):
+            with self.subTest(message=message):
+                detail = describe_error(SMBException(message))
+                self.assertEqual(detail, expected)
+                for leaked in ("SMBException", "nas.example.test", "backup-user", "raw-reply", "0000", "42"):
+                    self.assertNotIn(leaked, detail)
+
+        self.assertEqual(
+            describe_error(
+                SMBException(
+                    "Connection timeout of 60 seconds exceeded while waiting for a message id 7 response from the server"
+                )
+            ),
+            "SMBException",
+        )
+        self.assertEqual(
+            describe_error(SMBConnectionClosed("Server message signature could not be verified: 00 != ff")),
+            "SMBConnectionClosed",
+        )
+        self.assertEqual(
+            describe_error(RuntimeError("Received unencrypted response for encrypted request 42")),
+            "RuntimeError",
+        )
+
+        fake = FakeSmbClient()
+        with (
+            mock.patch.dict(sys.modules, {"smbclient": fake}),
+            mock.patch.object(
+                fake,
+                "open_file",
+                side_effect=SMBException("Received unencrypted response for encrypted request 7"),
+            ),
+        ):
+            with open_target(self.settings()) as target:
+                result = target.test()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["detail"], expected)
+
+    def test_smb_disallowed_entry_name_error_gets_safe_plain_sentence(self) -> None:
+        import smbclient._io as smb_io
+        from smbprotocol.exceptions import SMBOSError
+        from smbprotocol.file_info import FileIdFullDirectoryInformation
+        from smbprotocol.header import NtStatus
+
+        from history_service.backup_archive.errors import describe_error
+
+        expected = (
+            "This folder can't be listed, because the server sent a file name that is empty or has a character "
+            "that isn't allowed, such as a colon. "
+            "Look for such a file on the server and rename it."
+        )
+        share_dir = "\\\\nas.example.test\\backups\\backup-user\\archive"
+        directory = object.__new__(smb_io.SMBDirectoryIO)
+        directory._name = share_dir
+
+        for bad_name in ("bad:name.tar", "bad\\name.tar", "bad/name.tar", ""):
+            with self.subTest(bad_name=bad_name):
+                entry = FileIdFullDirectoryInformation()
+                entry["file_name"] = bad_name.encode("utf-16-le")
+                with self.assertRaises(SMBOSError) as caught:
+                    directory._check_entry_name(entry)
+                exc = caught.exception
+                fake = FakeSmbClient()
+                with (
+                    mock.patch.dict(sys.modules, {"smbclient": fake}),
+                    mock.patch.object(fake, "scandir", side_effect=exc),
+                ):
+                    with open_target(self.settings()) as target:
+                        with self.assertRaises(SMBOSError) as listed:
+                            target.list()
+                detail = describe_error(listed.exception)
+                self.assertEqual(detail, expected)
+                for leaked in ("SMBOSError", "Invalid argument", "nas.example.test", "backup-user", "bad"):
+                    self.assertNotIn(leaked, detail)
+
+        self.assertEqual(
+            describe_error(SMBOSError(NtStatus.STATUS_OBJECT_NAME_INVALID, share_dir)),
+            "SMBOSError",
+        )
+        self.assertEqual(
+            describe_error(SMBOSError(NtStatus.STATUS_NOT_A_REPARSE_POINT, share_dir)),
+            "SMBOSError: Invalid argument",
+        )
+        self.assertEqual(
+            describe_error(OSError(errno.EINVAL, "bad:name.tar", share_dir)),
+            "OSError: Invalid argument",
+        )
 
 
 # --------------------------------------------------------------------------
