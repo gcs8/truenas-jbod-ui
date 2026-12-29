@@ -330,7 +330,7 @@ ADMIN_BOOTSTRAP = {
                     "enabled": True,
                     "order": 10,
                     "render": {"show_in_main_ui": True, "show_in_admin_ui": True},
-                    "binding": {"mode": "manual", "device_names": []},
+                    "binding": {"mode": "auto", "device_names": []},
                 }
             ],
         }
@@ -398,7 +398,7 @@ ADMIN_BOOTSTRAP_QUANTASTOR_HA = {
                     "enabled": True,
                     "order": 10,
                     "render": {"show_in_main_ui": True, "show_in_admin_ui": True},
-                    "binding": {"mode": "manual", "device_names": [], "target_system_id": "synthetic-qs-node-b"},
+                    "binding": {"mode": "auto", "device_names": [], "target_system_id": "synthetic-qs-node-b"},
                 }
             ],
         }

@@ -997,6 +997,8 @@ class SegmentedHistoryReader:
             for system_id in exclude_system_ids
             if system_id and system_id.strip()
         }
+        label_times: dict[str, float] = {}
+        timestamps = {**HISTORY_TABLE_TIMESTAMPS, "slot_state_current": "last_seen_at", "metric_rollups": "last_observed_at"}
         summaries: dict[str, dict[str, Any]] = {}
         for path in (self.hot_path, *self._selected_segment_paths(since=None)):
             opened_identity = (
@@ -1042,8 +1044,10 @@ class SegmentedHistoryReader:
                         )
                         for row in connection.execute(
                             f"""
-                            SELECT system_id, MAX(system_label) AS system_label,
-                                   COUNT(*) AS row_count
+                            -- SQLite takes the bare label from the row with the
+                            -- single MAX. Count even rows without a label.
+                            SELECT system_id, system_label, COUNT(*) AS row_count,
+                                   MAX(CASE WHEN system_label != '' THEN julianday({timestamps[table_name]}) END) AS label_time
                             FROM {table_name}
                             GROUP BY system_id
                             """
@@ -1066,8 +1070,13 @@ class SegmentedHistoryReader:
                             "metric_rollup_count": 0,
                         },
                     )
+                    # Hot counts visit current slots first, then historical
+                    # tables. Never replace their label with a sealed one.
                     if row["system_label"]:
-                        summary["system_label"] = row["system_label"]
+                        stamp = float("inf") if path == self.hot_path else row["label_time"] or 0
+                        if stamp > label_times.get(system_id, float("-inf")):
+                            label_times[system_id] = stamp
+                            summary["system_label"] = row["system_label"]
                     summary[key] += int(row["row_count"])
         # Match the unsegmented summary shape; the admin page reads only
         # total_rows (#1082). Derived after merging, so cached per-segment

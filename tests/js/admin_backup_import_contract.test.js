@@ -99,7 +99,7 @@ function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), co
     },
   };
   const api = loadAdminFunctions([
-    ...transportNames, ...restoreNames, "runImportBackup", "readOptionalSecretValue",
+    ...transportNames, ...restoreNames, "runImportBackup", "readOptionalSecretValue", "clearFieldError", "showFieldError",
     "restartFailureKeys", "describeMaintenanceOutcome", "maintenanceKeys", "describeServices", "serviceName",
     "describeBackupContents", "importedBackupGroupKeys",
   ], {
@@ -345,7 +345,7 @@ for (const runtime of [
         backupUnpausedRestoreCancel: dlg.cancelBtn,
       };
       const api = loadAdminFunctions([
-        ...transportNames, ...restoreNames, "confirmActionDialog", "confirmUnpausedRestore", "runImportBackup", "readOptionalSecretValue",
+        ...transportNames, ...restoreNames, "confirmActionDialog", "confirmUnpausedRestore", "runImportBackup", "readOptionalSecretValue", "clearFieldError", "showFieldError",
         "restartFailureKeys", "describeMaintenanceOutcome", "maintenanceKeys", "describeServices", "serviceName",
         "describeBackupContents", "importedBackupGroupKeys",
       ], {

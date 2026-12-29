@@ -934,6 +934,53 @@ for (const viewport of [NARROW, ...DESKTOP]) {
 
 // ---- #1146 admin -------------------------------------------------------------
 
+const beforeUnload = (page) => page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+
+test("admin draft survives a refused Admin restart", async ({ page }) => {
+  const errors = await openAdmin(page, DESKTOP[0]);
+  await page.route("**/api/admin/runtime/containers/admin/restart", route => route.fulfill({ status: 400, json: { detail: "Refused" } }));
+  await page.locator("#setup-system-label").fill("Draft");
+  expect(await beforeUnload(page)).toBe(true);
+  await page.locator('[data-container-key=admin][data-runtime-action=restart]').click();
+  await page.locator("#backup-unpaused-restore-confirm").click();
+  await expect(page.locator("#admin-status-banner")).toContainText("failed");
+  expect(await beforeUnload(page)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("admin field messages follow the missing value without a request", async ({ page }) => {
+  const errors = await openAdmin(page, DESKTOP[0]);
+  const requests = [];
+  page.on("request", req => { if (req.url().endsWith("/api/admin/system-setup")) requests.push(req.method()); });
+  await page.locator("#backup-import-button").click();
+  await expect(page.locator("#backup-import-pick-button")).toBeFocused();
+  await page.locator("#backup-import-file").setInputFiles({ name: "fixture.zip", mimeType: "application/zip", buffer: Buffer.alloc(0) });
+  await expect(page.locator("#backup-import-result")).not.toContainText("Choose a backup file");
+  await page.locator("#setup-system-label").fill("Example");
+  await page.locator("#setup-truenas-host").fill("nas.example.test");
+  await page.locator("#setup-ssh-enabled").check();
+  await page.locator("#setup-ssh-key-mode").selectOption("generate");
+  await page.locator("#setup-create-button").click();
+  await expect(page.locator("#setup-result")).toContainText("Create key");
+  await page.locator("#setup-ssh-key-mode").selectOption("none");
+  await expect(page.locator("#setup-result")).not.toContainText("Create key");
+  await expect(page.locator("#setup-generate-key-button")).not.toHaveAttribute("aria-invalid", "true");
+  await page.locator("#setup-ssh-enabled").uncheck();
+  await page.locator("#setup-platform").selectOption("ipmi");
+  await page.locator("#setup-bmc-host").fill("bmc.example.test");
+  for (const field of ["username", "password"]) {
+    await page.locator("#setup-create-button").click();
+    const input = page.locator(`#setup-bmc-${field}`);
+    await expect(input).toHaveAttribute("aria-invalid", "true");
+    await expect(input).toBeFocused();
+    await input.fill("synthetic");
+    await expect(input).not.toHaveAttribute("aria-invalid", "true");
+    await expect(page.locator("#setup-result")).toBeEmpty();
+  }
+  expect(requests).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 async function openAdmin(page, viewport) {
   await page.setViewportSize(viewport);
   const errors = await routeSynthetic(page, fixture.admin.html, { api: fixture.admin.api });
@@ -977,6 +1024,56 @@ for (const viewport of [NARROW, ...DESKTOP]) {
       const box = button.getBoundingClientRect();
       return document.elementFromPoint(box.left + (box.width / 2), box.top + (box.height / 2)) === button;
     }), "Load selected is the topmost element at its centre").toBe(true);
+    await page.locator("[data-admin-view-button=backups]").click();
+    await expect(page.locator("#backup-library")).toBeVisible();
+    expect(await page.locator("#backup-library").evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft))).toBeGreaterThanOrEqual(18);
+    await page.route("**/api/admin/backups/policy", route => route.fulfill({ json: {
+      revision: "sample", classes: {
+        config: { values: { enabled: true, local_keep: 30 }, locked: {} },
+        full: { values: { enabled: true, schedule: "0 4 * * *", local_keep: 7 }, locked: {} },
+      },
+      targets: [{ original_target_id: "copy", values: { target_id: "copy", label: "Copy", provider: "sftp", hostname: "nas.example.test" } }],
+      target_fields: ["provider", "hostname"], providers: ["filesystem", "sftp"], secret_fields: ["password_file"],
+    } }));
+    await page.locator("#backup-library-edit-button").click();
+    const schedule = page.locator("#backup-edit-full-schedule");
+    await expect(schedule).toBeEditable();
+    await expect(page.locator('[data-backup-action="policy-save"]')).toBeVisible();
+    await expect(page.locator("#backup-library-dialog[open]")).toBeVisible();
+    expect(await page.locator("#backup-library-dialog").evaluate((d) => {
+      d.scrollTop = 0;
+      const dr = d.getBoundingClientRect(), ar = d.querySelector(".backup-dialog-actions").getBoundingClientRect();
+      return ar.bottom <= dr.bottom + 1 && ar.bottom <= window.innerHeight + 1;
+    }), "Backup settings dialog actions stay in view").toBe(true);
+    await capture(page, `admin-policy-${viewport.width}`, page.locator("#backup-library-dialog"));
+    if (viewport.width === DESKTOP[0].width) {
+      expect(await beforeUnload(page)).toBe(false);
+      await schedule.fill("15 2 * * *");
+      expect(await beforeUnload(page)).toBe(true);
+      await schedule.fill("0 4 * * *");
+      expect(await beforeUnload(page)).toBe(false);
+      await page.locator('[data-backup-action="policy-add-target"]').click();
+      expect(await beforeUnload(page)).toBe(true);
+      await page.locator('[data-backup-action="policy-remove-target"]').last().click();
+      expect(await beforeUnload(page)).toBe(false);
+      await page.setViewportSize({ width: 640, height: 160 });
+      await page.locator("#backup-edit-config-enabled").focus();
+      await page.keyboard.press("Tab");
+      const field = page.locator("#backup-edit-config-local_keep");
+      await expect(field).toBeFocused();
+      await expect(field).toBeInViewport({ ratio: 1 });
+      await capture(page, "admin-short-dialog", page.locator("#backup-library-dialog"));
+      expect(await page.locator("#backup-dialog-body").evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Tab");
+      await expect(schedule).toBeFocused();
+      await schedule.fill("15 2 * * *");
+      await expect(schedule).toBeInViewport({ ratio: 1 });
+      await page.locator('[data-backup-action="policy-save"]').focus();
+      await expect(page.locator('[data-backup-action="policy-save"]')).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Escape");
+      expect(await beforeUnload(page)).toBe(false);
+    }
     expect(errors).toEqual([]);
   });
 }
