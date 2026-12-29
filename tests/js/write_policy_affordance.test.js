@@ -74,6 +74,7 @@ function functionSource(source, name) {
 
 function loadFunctions(names, context = {}) {
   const sandbox = vm.createContext({ URLSearchParams, ...context });
+  require("./helpers/page_request")(sandbox);
   const source = names.map((name) => functionSource(APP_SOURCE, name)).join("\n");
   const exports = names.map((name) => `this.__${name} = ${name};`).join("\n");
   vm.runInContext(`${source}\n${exports}`, sandbox, { filename: "write-policy-affordance.behavior.js" });
@@ -82,6 +83,7 @@ function loadFunctions(names, context = {}) {
 
 function loadFabricFunctions(names, context = {}) {
   const sandbox = vm.createContext({ ...context });
+  require("./helpers/page_request")(sandbox);
   const source = names.map((name) => functionSource(FABRIC_SOURCE, name)).join("\n");
   const exports = names.map((name) => `this.__${name} = ${name};`).join("\n");
   vm.runInContext(`${source}\n${exports}`, sandbox, { filename: "fabric-write-policy.behavior.js" });
