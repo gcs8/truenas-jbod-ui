@@ -953,7 +953,7 @@ for (const [name, backing, slot, expected] of [
 }
 
 function lightNoticeFixture() {
-  const status = [], detailLightNotice = {textContent: "", dataset: {}}, scrolls = [];
+  const status = [], detailLightNotice = {textContent: "", dataset: {}}, scrolls = [], sent = [], refreshes = [];
   const slot = {slot: 0, slot_label: "00", led_supported: true, state: "healthy", present: true};
   const state = {snapshotMode: false, snapshot: {selected_system_id: "a", selected_enclosure_id: "one", slots: [slot]},
     selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0, latestRefreshToken: 1, selectionEpoch: 0,
@@ -961,13 +961,14 @@ function lightNoticeFixture() {
   let reply;
   const c = load(["cloneJsonValue", "snapshotReuseCacheKey", "snapshotUpdatedMs", ...guardNames, "applyMappingChangeSnapshot", "showLightNotice", "sendLedAction"], {
     state, detailLightNotice, URLSearchParams, writeBlockedByPolicy: () => false, getSlotById: () => slot, renderAll() {}, handleWriteRejection() {},
+    refreshSnapshot: (...args) => { refreshes.push(args); },
     detailLedControls: {getBoundingClientRect: () => ({top: 100})},
     window: {innerHeight: 800, scrollBy: () => scrolls.push("page")},
     setTextIfChanged: (node, text) => { node.textContent = text; },
     setStatus: (message, tone) => status.push([message, tone]), locateLightSourceLabel: () => "synthetic enclosure",
-    sendScopedRequest: async () => { if (reply instanceof Error) throw reply; return reply; },
+    sendScopedRequest: async (_path, {body}) => { sent.push(JSON.parse(body)); if (reply instanceof Error) throw reply; return reply; },
     applySnapshot() {}, invalidateHistoryCaches() {}, invalidateSmartRequests() {}, resetSasFabricData() {}, renderScopeAvailability() {},
-    fetchStorageViewRuntime() {}, scheduleSmartPrefetch() {}, refreshSnapshot() {},
+    fetchStorageViewRuntime() {}, scheduleSmartPrefetch() {},
   });
   detailLightNotice.scrollIntoView = () => scrolls.push("notice");
   const light = (action, fields = {}) => {
@@ -976,7 +977,7 @@ function lightNoticeFixture() {
     return c.sendLedAction(action);
   };
   const shown = () => detailLightNotice.textContent;
-  return {c, state, status, scrolls, light, shown};
+  return {c, state, slot, status, scrolls, sent, refreshes, light, shown};
 }
 const NOTICE = "Bay 00: synthetic notice.";
 
@@ -999,6 +1000,33 @@ test("a light reply shows its warning once in the status line and below the butt
   assert.deepEqual([f.shown(), f.status.at(-1)[1]], ["", undefined]);
   await f.light("IDENTIFY", new Error("synthetic"));
   assert.match(f.shown(), /Could not change/);
+});
+
+test("a light tells the server which disk the page shows, and reads the bays again when another one is there", async () => {
+  for (const [name, changes, fields, refreshes] of [
+    ["another disk", {}, {warning: NOTICE, disk_changed: true}, 1],
+    ["the same disk", {}, {}, 0],
+    ["another disk, with unsaved changes in the bay form", {mappingFormDirty: true}, {warning: NOTICE, disk_changed: true}, 0],
+    ["another disk, while another write runs", {otherWrite: true}, {warning: NOTICE, disk_changed: true}, 0],
+    ["another disk, on a shelf the page has left", {left: true}, {warning: NOTICE, disk_changed: true}, 0],
+  ]) {
+    const f = lightNoticeFixture();
+    f.slot.serial = "SER-A";
+    f.state.mappingFormDirty = Boolean(changes.mappingFormDirty);
+    if (changes.otherWrite) f.c.captureMutationContext("saveMapping");
+    const press = f.light("IDENTIFY", fields);
+    if (changes.left) f.state.selectedEnclosureId = "two";
+    await press;
+    assert.deepEqual(f.sent, [{action: "IDENTIFY", shown_serial: "SER-A"}], name);
+    assert.equal(f.refreshes.length, refreshes, name);
+    if (refreshes) {
+      assert.deepEqual(f.refreshes[0], [false, "locate-led-verify"], "a quiet refresh keeps the status line");
+      assert.equal(f.shown(), NOTICE);
+    }
+  }
+  const f = lightNoticeFixture();
+  await f.light("CLEAR");
+  assert.deepEqual(f.sent, [{action: "CLEAR", shown_serial: null}]);
 });
 
 test("the light notice belongs to one bay and a late reply for another bay leaves it alone", async () => {
