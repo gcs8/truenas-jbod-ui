@@ -296,7 +296,7 @@ test("loading a system saved with a card profile after a chassis system keeps th
   const context = vm.createContext({
     console, state, elements,
     renderProfileOptions: api.renderProfileOptions,
-    retireAdminEditorControls: () => {},
+    retireAdminEditorControls: () => {}, clearFieldError: () => {}, setupValues: () => "",
     normalizeHaNodes: (nodes) => nodes,
     replaceStorageViewState: () => {},
   });
@@ -389,7 +389,7 @@ test("loading another system resets Add a view to that system's default", () => 
   const context = vm.createContext({
     console, state, elements,
     renderProfileOptions: api.renderProfileOptions,
-    retireAdminEditorControls: () => {},
+    retireAdminEditorControls: () => {}, clearFieldError: () => {}, setupValues: () => "",
     normalizeHaNodes: (nodes) => nodes,
     // The real replaceStorageViewState ends in renderStorageViews, which
     // renders the Add select.

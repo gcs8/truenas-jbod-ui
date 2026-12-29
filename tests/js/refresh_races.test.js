@@ -88,12 +88,12 @@ function mappingChangeHelpers(source, names) {
 }
 
 function raceSandbox(context) {
-  return vm.createContext({
+  return require("./helpers/page_request")(vm.createContext({
     inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope",
     captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {},
     renderStorageViewRuntimeStatus() {}, fetchStorageViewRuntime() {}, fetchSasFabric() {},
     AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, ...context,
-  });
+  }));
 }
 
 function loadFunction(source, name, context = {}) {

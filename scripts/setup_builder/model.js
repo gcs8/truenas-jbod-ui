@@ -53,12 +53,11 @@ const SetupPackage = (() => {
     const host = validate(m, o), files = {}, pending = [], prep = [];
     const chosen = ['enclosure-ui', ...(o.history ? ['enclosure-history'] : []), ...(o.admin ? ['enclosure-admin'] : []),
       ...(o.backup ? ['enclosure-backup-scheduler'] : [])];
-    const services = Object.fromEntries(chosen.map(n => [n, structuredClone(m.compose.services[n])]));
+    const services = structuredClone(m.compose.services);
     const image = o.updates === 'latest' ? m.image.split('@')[0] + ':latest' : m.image;
-    const compose = {services}, env = {JBOD_UI_IMAGE:image};
-    if (o.admin) compose.volumes = m.compose.volumes;
+    const compose = {services, volumes:m.compose.volumes}, env = {JBOD_UI_IMAGE:image};
     for (const s of Object.values(services)) {
-      s.image = image;
+      s.image = '${JBOD_UI_IMAGE:-' + image + '}';
       s.volumes = s.volumes.map(v => v.replace(/^\.\/data:/, o.data + ':'));
     }
     const profiles = chosen.flatMap(n => services[n].profiles || []);
@@ -112,9 +111,9 @@ const SetupPackage = (() => {
       }
     }
     if (o.basic) { env.ADMIN_AUTH_MODE = 'basic'; env.ADMIN_AUTH_USERNAME = o.login; secret('admin_auth_password', o.password); }
-    if (o.admin) env.ADMIN_AUTO_STOP_SECONDS = '0'; // Compose files up to v0.24.8 default to an hour.
-    if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${adminLan ? browserHost : loopback}:${m.defaults.ADMIN_PORT}`;
-    if (o.history) {
+    env.ADMIN_AUTO_STOP_SECONDS = '0';
+    env.ADMIN_PUBLIC_ORIGIN = `http://${adminLan ? browserHost : loopback}:${m.defaults.ADMIN_PORT}`;
+    if (services['enclosure-history']) {
       env.HISTORY_PUBLIC_ORIGIN = `http://${env.HISTORY_BIND_ADDRESS}:${m.defaults.HISTORY_PORT}`;
       env.HISTORY_REFRESH_AUTH_MODE = 'token'; secret('history_refresh_token', historyToken);
     }
@@ -156,7 +155,7 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
       'Open the address the installer prints and look for your disks.'
     ];
     Object.assign(files, m.installer);
-    files['setup/options.json'] = JSON.stringify({url:uiUrl, gid:Number(o.gid), ssh:needsSsh, ca:needsCa,
+    files['setup/options.json'] = JSON.stringify({url:uiUrl, platform:o.platform, gid:Number(o.gid), ssh:needsSsh, ca:needsCa,
       admin_tunnel_port:o.admin && !adminLan ? Number(m.defaults.ADMIN_PORT) : null,
       backup:o.backup, access:o.access, updates:o.updates, image, trust:sshOnly(o.platform) ? 'ssh' : o.trust, storage:host, secrets:Object.keys(compose.secrets || {}),
       mounts:[...new Set(Object.values(services).flatMap(s => s.volumes.filter(v => v.startsWith('./')).map(v => v.split(':')[0].slice(2))))]}, null, 2) + '\n';
@@ -169,7 +168,9 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
       + `\n\nImage: ${image}\n${o.updates === 'latest' ? 'Any pull can change the version without review.' : 'Docker pulls the exact recorded release image.'}\n`
       + '\nKeep the zip private. The installer needs Bash, Python 3, Docker Engine and Docker Compose with --wait on Linux. '
       + 'For backups it asks for a passphrase and sudo permission to set ownership. Do not run the installer itself with sudo. '
-      + 'Rerun from this folder after an interruption. --force restores changed files only for this same package; it never adopts a different installation.\n'
+      + 'Run ./install.sh again to retry. Even with --force, your saved systems, keys and passwords stay in place.\n'
+      + 'In installation/.env, JBOD_UI_IMAGE selects the version. To add Admin or History, add admin or history to COMPOSE_PROFILES, separated by commas. Run ./install.sh again.\n'
+      + (!o.basic ? `Admin added later is only on this computer at ${env.ADMIN_PUBLIC_ORIGIN}. It has no password, so anyone who can use this computer can control Docker through Admin. In installation/.env set ADMIN_AUTH_MODE=basic and put your login name in ADMIN_AUTH_USERNAME and your password in ADMIN_AUTH_PASSWORD before starting Admin.\n` : '')
       + '\nDoing it by hand / remote Docker host\n\n' + manual.join('\n\n') + '\n';
     return {files, instructions, manual, profiles, uiUrl, settings:{environment:env, config, services:chosen, secrets:Object.keys(compose.secrets || {})}};
   }
