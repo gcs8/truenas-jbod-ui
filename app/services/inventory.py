@@ -6139,10 +6139,10 @@ class InventoryService(
         bay = (slot_view.enclosure_id, slot)
         fallback = self._core_light_fallbacks.get(bay) if core_clear else None
         same_element = fallback is not None and fallback == _core_identify_target(slot_view.ssh_ses_targets)
+        api_failed = False
         warning = f"Bay {slot_view.slot_label}: the locate light may still be on."
         if slot_view.led_backend == "api":
             api_slot_number = slot + self.settings.layout.api_slot_number_base
-            api_failed = False
             started = time.perf_counter()
             try:
                 await self.truenas_client.set_slot_status(slot_view.enclosure_id or "", api_slot_number, action.value)
@@ -6171,29 +6171,21 @@ class InventoryService(
                     slot_view, device="truenas-api", element=api_slot_number,
                     action=action, exit_status=0, started=started,
                 )
-            if core_clear:
-                # A recovered API may switch a different light. Never infer an
-                # extra SES command from a slot number or a lit inventory row.
-                if fallback is not None:
-                    use_shelf = same_element
-                else:
-                    # Keep the normal fallback on API failure, including after restart.
-                    use_shelf = api_failed and slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None
-                if use_shelf:
-                    try:
-                        confirmation = await dispatch_sudo_led()
-                    except TrueNASAPIError as exc:
-                        if api_failed:
-                            error = LedSessionBusyError if isinstance(exc, LedSessionBusyError) else TrueNASAPIError
-                            raise error(f"{warning} The TrueNAS API failed. {exc}", reason=exc.reason) from exc
-                        warning += " Clear over SSH could not be verified."
-                    else:
-                        if api_failed:
-                            warning += " TrueNAS did not confirm Clear."
-                elif fallback is not None and not api_failed:
-                    warning += " The shelf target has changed."
-                elif api_failed:
-                    raise TrueNASAPIError(f"{warning} The TrueNAS API failed and no matching shelf target is available.")
+            # Keep the usual SSH fallback on failure. After API recovery only
+            # the exact element we used for Identify warrants a second Clear.
+            if api_failed:
+                warning += " The TrueNAS API request failed."
+                if fallback is not None and not same_element:
+                    raise TrueNASAPIError(f"{warning} The shelf target has changed.")
+                if not same_element and (not slot_view.ssh_ses_device or slot_view.ssh_ses_element_id is None):
+                    raise TrueNASAPIError(f"{warning} No shelf target is available.")
+            if api_failed or same_element:
+                try:
+                    confirmation = await dispatch_sudo_led()
+                except TrueNASAPIError as exc:
+                    if api_failed:
+                        error = LedSessionBusyError if isinstance(exc, LedSessionBusyError) else TrueNASAPIError
+                        raise error(f"{warning} {exc}", reason=exc.reason) from exc
         elif slot_view.led_backend in self.SUDO_LED_BACKENDS:
             try:
                 confirmation = await dispatch_sudo_led()
@@ -6238,16 +6230,15 @@ class InventoryService(
                 slot_view.led_reason
                 or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot_view.slot_label}."
             )
-        if core_clear and (slot_view.led_backend == "api" or fallback is not None):
-            # A refresh may have selected SSH or a BMC instead. Only an off
-            # reading of this exact element retires this press, never a later one.
-            if same_element and confirmation["confirmed"] and self._core_light_fallbacks.get(bay) is fallback:
-                del self._core_light_fallbacks[bay]
-            # SES readback describes that element, not the API slot. After
-            # restart we also can't know which fallback a past press used.
+        shelf_off = same_element and confirmation["confirmed"]
+        # A later Identify owns a new record even at the same address.
+        if shelf_off and self._core_light_fallbacks.get(bay) is fallback:
+            del self._core_light_fallbacks[bay]
+        if api_failed or (fallback is not None and not shelf_off):
             if confirmation["identify_active"] is not True:
                 confirmation["identify_active"] = None
             confirmation.update(confirmed=False, warning=warning)
+
         if invalidate_snapshot:
             self.invalidate_physical_enclosure_snapshot_cache(
                 reason="set_slot_led",
@@ -16489,7 +16480,7 @@ class InventoryService(
             target_host, [readback_command], then=shelf_check, reads_first=True,
         )
         results = results[1:]
-        if requested_active and slot_view.led_backend == "api":
+        if requested_active and getattr(slot_view, "led_backend", None) == "api":
             # Remember the actual element after dispatch, not a saved disk or a
             # proposed target that failed the grant or shelf check.
             self._core_light_fallbacks[slot_view.enclosure_id, slot_view.slot] = dict(action_target)

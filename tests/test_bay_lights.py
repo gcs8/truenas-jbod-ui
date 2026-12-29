@@ -106,7 +106,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service.get_snapshot = AsyncMock(return_value=self.snapshot)
         return slots
 
-    async def commands(self, slot: int, *, api_fails: bool = False, actions=(LedAction.identify, LedAction.clear)) -> list:
+    async def commands(self, slot: int, *, api_fails: bool = False, actions=(LedAction.identify, LedAction.clear),
+                       readback="") -> list:
         """Run Identify and Clear for real and return what each one sent."""
         service, sent = self.service, []
         self.replies = []
@@ -120,7 +121,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     if "sg_ses" in command else "".join(
                         f"{device[5:]}:\n\tEnclosure Name: Synthetic\n"
                         + (f"\tEnclosure ID: {shelf}\n" if shelf else "") for device, shelf in shelves.items())
-                return SSHCommandResult(command=command, ok=True, stdout=text, exit_code=0)
+                return SSHCommandResult(command=command, ok=True, stdout=text + readback, exit_code=0)
 
             results = [(answer(command), 0.0) for command in commands]
             if then is not None:
@@ -151,16 +152,27 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.replies[0]["confirmed"])
         self.assertIn("may still be on", self.replies[0]["warning"])
 
+        off = ("  Element 10, Type: Array Device Slot\n"
+               "    Status: Not Installed (0x05 0x00 0x00 0x00)\n    Description: Slot00\n")
+        self.assertEqual(len(await self.commands(0, actions=[LedAction.clear], readback=off)), 2)
+        self.assertTrue(self.replies[0]["confirmed"])
+        self.assertNotIn("warning", self.replies[0])
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertNotIn("warning", self.replies[0])
+        self.assertIsNone(self.replies[0]["confirmed"])
+
     async def test_core_clear_does_not_guess_after_a_target_change_or_restart(self):
         slot = self.bays("core", bmc=False, listed=True)[0]
         await self.commands(0, api_fails=True, actions=[LedAction.identify])
         slot.ssh_ses_targets[0]["ses_element_id"] = slot.ssh_ses_element_id = 11
         self.service._remember_led_snapshot(SHELF, self.snapshot)
-        for restart in (False, True):
-            if restart:
-                self.bays("core", bmc=False, listed=True)
-            self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
-            self.assertIn("may still be on", self.replies[0].get("warning", ""))
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertIn("may still be on", self.replies[0]["warning"])
+
+        self.bays("core", bmc=False, listed=True)
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertNotIn("warning", self.replies[0])
+        self.assertIsNone(self.replies[0]["confirmed"])
 
     async def test_every_light_names_its_own_bay_whatever_is_assigned(self) -> None:
         def bmc(bay):
@@ -201,10 +213,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.replies[0].get("warning"), None if shown == held else (
                             f"Bay {slots[bay].slot_label}: the hardware reports disk {held} at this light, but the page shows {shown}. "
                             "Check the serial number before you pull a drive."))
-                        if label == "core API":
-                            self.assertIn("may still be on", self.replies[1].get("warning", ""))
-                        else:
-                            self.assertNotIn("warning", self.replies[1])
+                        self.assertNotIn("warning", self.replies[1])
                         if bay == 0 and case == "disk of the next bay":
                             self.assertIn("SER-B", slots[bay].raw_status["assignment_warning"])
                         noticed.add((label, case, bay)) if shown != held else None
@@ -250,10 +259,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.replies[0].get("warning"), (
                     f"Bay {slot.slot_label}: the hardware reports no disk at this light, but the page shows SER-A. "
                     "Check the serial number before you pull a drive.") if empty else None)
-                if platform == "core":
-                    self.assertIn("may still be on", self.replies[1].get("warning", ""))
-                else:
-                    self.assertNotIn("warning", self.replies[1])
+                self.assertNotIn("warning", self.replies[1])
         # Without a disk on the page there is nothing to compare.
         self.bays("core", ses="", bmc=False, listed=True, bay_1="Not Installed")
         await self.commands(1)
