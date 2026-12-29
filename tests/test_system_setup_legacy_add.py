@@ -514,10 +514,12 @@ class LegacySystemAddRouteTests(_LegacyConfigMixin, unittest.TestCase):
         before = self._effective_dumps()
         serialized = serialize_systems(load_settings(create_directories=False))[0]
         self.assertEqual(serialized["id"], "default")
+        self.assertIs(serialized["in_systems_list"], False)
 
         status, response = self._post_setup(_loaded_form_payload(serialized, label="Archive"))
 
         self.assertEqual(status, 200, response)
+        self.assertEqual([item["in_systems_list"] for item in response["systems"]], [True])
         self.assertTrue(response["updated_existing"])
         saved = self._effective_default()
         self.assertEqual(list(saved), ["default"])

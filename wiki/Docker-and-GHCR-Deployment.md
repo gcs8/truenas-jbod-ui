@@ -154,6 +154,10 @@ docker compose -f compose.yaml -f docker-compose.secrets.yml pull
 docker compose -f compose.yaml -f docker-compose.secrets.yml up -d
 ```
 
+Use both files each time you start or recreate a service, Admin included. A
+save in Admin can only keep a key or password that Admin gets too. See
+[[Moving a single system into systems|Advanced-Configuration#moving-a-single-system-into-systems]].
+
 This compatibility path applies only to the top-level single-system process
 variables. It does not externalize saved multi-system or BMC credentials from
 `config/config.yaml`. Keep that file and admin-generated backups protected.
