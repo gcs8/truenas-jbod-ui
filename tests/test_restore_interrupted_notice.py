@@ -871,6 +871,12 @@ os._exit(0)
         with self.assertRaisesRegex(ValueError, "on the server"):
             self.restore(target, "segmented settings")
         self.assertEqual(contents(target.config), before)
+        # A nightly rotation that stopped touches no settings, so it doesn't stand in their way.
+        journal = activation_pending_path(target.database)
+        journal.write_text(json.dumps({**json.loads(journal.read_text()), "operation": "rotate", "journal_version": 1}), encoding="utf-8")
+        self.restore(target, "segmented settings")
+        self.assertNotEqual(contents(target.config), before)
+        self.assertTrue(journal.exists())
 
     def test_interrupted_retries_do_not_hide_a_seal_after_marker_damage(self) -> None:
         target = self.install("segmented")

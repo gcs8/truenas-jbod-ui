@@ -576,11 +576,19 @@ class RestoreMarker:
             raise
         return self
 
+    def _unfinished_restore(self) -> bool:
+        """Whether the journal is of a restore, which can also put settings back. Up to v0.24.7 it's the only trace."""
+        from history_service.segmented_restore import read_activation_journal
+
+        with suppress(OSError, ValueError):
+            return read_activation_journal(activation_pending_path(self.history))[0].get("operation") == "segmented-restore"
+        return False
+
     def _require_repairable(self) -> None:
         steps = recovery_steps(self.history, self.segments)
         if steps and self.interrupted:
             raise ValueError(describe(self.earlier, "admin", self.history, self.segments))
-        if steps:  # Older segmented restores left just the journal, even when replacing settings.
+        if steps and (self.history in self.targets or self._unfinished_restore()):
             raise ValueError(f"A segmented history rotation or restore was interrupted. {steps} Nothing was changed.")
         missing = {group for attempt in self.earlier for group in attempt.groups} - set(self.groups)
         if missing:

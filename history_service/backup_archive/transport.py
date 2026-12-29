@@ -868,7 +868,9 @@ class FtpTarget(_TargetBase):
             try:
                 self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
             except BaseException as exc:
-                if isinstance(exc, ftplib.error_perm) and not download.size and self._confirmed_missing(path, exc):
+                # Servers word a missing file differently. A reply about access is never one, whatever the listing says.
+                if (isinstance(exc, ftplib.error_perm) and str(exc).startswith("550") and not download.size
+                        and not re.search(r"permi|denied|access|auth|allow", str(exc), re.I) and self._confirmed_missing(path)):
                     raise FileNotFoundError(name) from exc
                 # Any failure but a plain refusal may leave RETR's reply pending or the socket unusable.
                 if not isinstance(exc, (ftplib.error_temp, ftplib.error_perm)) or _ftp_connection_lost(exc):
@@ -892,14 +894,12 @@ class FtpTarget(_TargetBase):
         try:
             self._ftp.delete(path)
         except ftplib.error_perm as exc:
-            if self._confirmed_missing(path, exc):
+            if self._confirmed_missing(path):
                 return False
             raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
 
-    def _confirmed_missing(self, path: str, reply: ftplib.error_perm) -> bool:
-        # A 550 can also mean access denied. Require both a missing-file reply and a complete parent listing.
-        if not re.fullmatch(r"550 (?:missing|(?:file )?not found|no such file(?: or directory)?)\.?", str(reply), re.I):
-            return False
+    def _confirmed_missing(self, path: str) -> bool:
+        """Only a complete listing of the parent that lacks the name proves that the object is gone."""
         parent, leaf = posixpath.split(path)
         count = 0
         absent = True
@@ -908,7 +908,7 @@ class FtpTarget(_TargetBase):
             nonlocal count, absent
             count += 1
             facts, _, entry = line.partition(" ")
-            if count > 10_000 or not entry.strip() or "/" in entry or not re.fullmatch(r"(?:[\w.-]+=[^; ]+;)+", facts):
+            if count > 10_000 or not entry.strip() or "/" in entry or not re.fullmatch(r"(?:[\w.-]+=[^;]*;)+", facts):
                 raise ValueError("Incomplete FTP listing")
             if entry.strip().casefold() == leaf.casefold():
                 absent = False
