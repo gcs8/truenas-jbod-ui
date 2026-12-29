@@ -214,8 +214,8 @@ def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], sho
     note_disk_name(view, source, f"disk {found}" if found else "another disk", shown)
 
 
-def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord) -> None:
-    page = shown.serial or shown.device_name or "another disk"
+def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | None) -> None:
+    page = (shown.serial or shown.device_name if shown else view.serial or view.gptid) or "another disk"
     view.led_notices[source] = (
         f"Bay {view.slot_label}: the hardware reports {found} at this light, but the page shows {page}. {CHECK_SERIAL}"
     )
@@ -233,7 +233,7 @@ def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: Dis
 
 def note_empty_bay(view: SlotView, source: str, shown: DiskRecord | None) -> None:
     """For a bay that this light's own source calls empty, not for one it didn't read."""
-    if view.led_supported and shown is not None:
+    if view.led_supported and (shown is not None or view.serial or view.gptid):
         note_disk_name(view, source, "no disk", shown)
 
 
@@ -285,6 +285,7 @@ class BayLights:
         self.drives = {slot: bmc_drive_of(disk) for slot, disk in self.placed.items()}
         self.shown: dict[int, DiskRecord | None] = {}
         self.replaced: list[DiskRecord] = []
+        self._shelf_names = {slot: bool(bay.get("device_names_source")) for slot, bay in bays.items() if platform in {"core", "scale"}}
         self._api_empty = {slot for slot, bay in (api_bays or {}).items() if _api_row_says_empty(bay)}
         for slot, bay in (api_bays or {}).items():
             # The merged bay keeps the stronger SES name, or fills in the API's when SES has none.
@@ -382,6 +383,17 @@ class BayLights:
             # The bay reported a serial that belongs to no known disk.
             for source in ("api", "ses"):
                 note_disk_name(view, source, f"disk {hint}", shown)
+        # Which source is right can't be known, so this only says that they disagree. The light stays as it is.
+        listed = [reading for reading in readings if view.slot in self._shelf_names and not reading.unscoped]
+        truenas = [reading for reading in listed if reading.mapping_source.startswith("api-")]
+        for other, reading in ((b, a) for a in truenas for b in listed if certainly_different(a.disk, b.disk)):
+            unclear = other.mapping_source.startswith("device-") and not self._shelf_names[view.slot]
+            text = "the sources disagree about this bay: {} or {}" if unclear else "the shelf reports {} here, but TrueNAS reports {}"
+            text = "TrueNAS gives two answers for this bay: {} and {}" if other in truenas else text
+            text = text.format(*(f"disk {item.disk.serial or item.disk.device_name}" for item in (other, reading)))
+            for source in ("api", "ses", "bmc"):
+                view.led_notices.setdefault(source, f"Bay {view.slot_label}: {text}. {CHECK_SERIAL}")
+            break
 
 
 def _position(drive: DiskRecord) -> tuple[Any, Any]:

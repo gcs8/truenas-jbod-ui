@@ -40,7 +40,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None):
+             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None,
+             rows="", twin=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -87,7 +88,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 bay: SESMapSlot(
                     slot_number=bay, element_id=bay + 10, ses_device=device, present=letter != "-" if letter != " " else None,
                     **({} if letter == " " else dict(presence_source="sesutil_show") if letter == "-" else dict(sas_address=sas(letter)) if platform == "quantastor"
-                       else dict(serial=f"SER_{letter}") if serial_text else dict(device_names=[f"sd{letter.lower()}"])),
+                       else dict(serial=f"SER_{letter}") if serial_text else dict(
+                           device_names=[f"sd{letter.lower()}"], device_names_source="sesutil_show" if rows else None)),
                 ) for bay, letter in enumerate(ses)}))
         for disk in raw.disks:
             if serials and disk.get("serial", "")[-1:] in serials:
@@ -97,6 +99,13 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             raw.disks.append(dict(name="sdz", lunid=lun[1]))
         if listed or (platform == "core" and not ses.strip()):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
+        if twin:  # The second path to disk A, read without a serial number.
+            raw.disks[0]["lunid"] = sas("A")
+            raw.disks.append(dict(name="sdz", lunid=sas("A")))
+        if rows:  # TrueNAS's own bay list. `disk.query` can leave the shelf out all the same.
+            raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[
+                dict(slot=bay + 1, status="OK", **({} if letter == " " else dict(dev=f"sd{letter.lower()}")))
+                for bay, letter in enumerate(rows)])]
         if platform == "quantastor":
             raw.systems = [dict(id="node", name="Node")]
             raw.hw_enclosures = [dict(id=name, name=name, logicalId=name, storageSystemId="node") for name in (SHELF, "shelf-b")]
@@ -196,13 +205,14 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([entry for entry in noticed if entry[1] in {"none", "right", "disk gone"}])
 
     async def test_the_notice_goes_by_the_reading_behind_the_light_in_use(self) -> None:
-        # SES and the page agree that bay 1 holds B. The API calls the place of disk A bay 1.
+        # SES and the page agree that bay 1 holds B. The API calls the place of disk A bay 1, and the notice says only that.
+        disagree = "Bay 01: the sources disagree about this bay: disk SER-B or disk SER-A. Check the serial number before you pull a drive."
         setup = dict(api=" AB", bmc=False)
         for platform in ("core", "scale"):
             with self.subTest(platform=platform):
                 slot = self.bays(platform, {1: "SER-B"}, **setup)[1]
                 await self.commands(1)
-                self.assertEqual((slot.serial, self.replies[0].get("warning")), ("SER-B", None))
+                self.assertEqual((slot.serial, self.replies[0].get("warning")), ("SER-B", disagree))
         self.bays("core", {1: "SER-B"}, listed=True, **setup)
         self.assertEqual((await self.commands(1))[0], (SHELF, 2, "IDENTIFY"))
         self.assertIn("reports disk SER-A at this light, but the page shows SER-B", self.replies[0]["warning"])
@@ -215,7 +225,85 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.bays("core", {1: "SER-B"}, listed=True, **setup)
         sent = await self.commands(1, api_fails=True)
         self.assertIn("sesutil locate -u /dev/ses0 11 on", sent[0])
+        self.assertEqual(self.replies[0]["warning"], disagree)
+
+    async def test_the_sources_disagree_and_every_light_stays_where_it_was(self) -> None:
+        """The targets are those of main. Which source is right can't be known, so there is only a notice."""
+        def bmc(bay):
+            return [(2, BMC_INDEX + bay, True), (2, BMC_INDEX + bay, False)]
+
+        def api(bay):
+            return [(SHELF, bay + 1, "IDENTIFY"), (SHELF, bay + 1, "CLEAR")]
+
+        shelf, twice = "the shelf reports disk {} here, but TrueNAS reports disk {}.", "TrueNAS gives two answers for this bay: disk {} and disk {}."
+        page = "the hardware reports disk {} at this light, but the page shows {}."
+        six = dict(ses="ABCDEF", letters="ABCDEF")
+        saved = {bay: f"SER-{letter}" for bay, letter in enumerate("ABCDEF")}
+        for platform in ("core", "scale"):
+            for case, assigned, setup, bay, light, notice in (
+                # TrueNAS numbers the bays one further on, or one less. Then its light is one off too.
+                ("later", {}, dict(rows=" ABCDE", **six), 1, bmc, shelf.format("SER-B", "SER-A")),
+                ("later, assigned", saved, dict(rows=" ABCDE", **six), 1, bmc, shelf.format("SER-B", "SER-A")),
+                ("base 0", {}, dict(rows="BCDEF", **six), 0, bmc, shelf.format("SER-A", "SER-B")),
+                ("swapped", {}, dict(rows="BAC", ses="ABC", letters="ABC"), 0, bmc, shelf.format("SER-A", "SER-B")),
+                ("the page shows neither", {0: "SER-C"}, dict(rows="B C", ses="AB ", letters="ABC"), 0, bmc, page.format("SER-A", "SER-C")),
+                ("no BMC", {}, dict(rows="BAC", ses="ABC", letters="ABC", bmc=False), 0, None, None if platform == "core" else shelf.format("SER-A", "SER-B")),
+                ("only TrueNAS", {}, dict(rows="B", ses=" ", api="A", ssh=False), 0, api, twice.format("SER-B", "SER-A")),
+                # The shelf read nothing in this bay, and TrueNAS lists nothing else for it.
+                ("unread", {}, dict(rows=" A", ses=" B", api="A"), 0, bmc, None),
+                ("they agree", {}, dict(rows="ABC", ses="ABC", letters="ABC"), 0, bmc, None),
+            ):
+                with self.subTest(platform=platform, case=case):
+                    self.bays(platform, assigned, **setup)
+                    sent = await self.commands(bay)
+                    if light:
+                        self.assertEqual(sent, light(bay))
+                    elif platform == "core":
+                        self.assertEqual(sent, api(bay))
+                    else:
+                        self.assertEqual(sent, [f"sudo -n /usr/bin/sg_ses --dev-slot-num=0 --{verb}=ident /dev/sg0" for verb in ("set", "clear")])
+                    if notice:
+                        self.assertEqual(self.replies[0]["warning"], f"Bay {bay:02d}: {notice} Check the serial number before you pull a drive.")
+                    elif case != "no BMC":
+                        self.assertNotIn("warning", self.replies[0])
+                    self.assertNotIn("warning", self.replies[1])
+
+    async def test_a_failed_and_recovered_api_does_not_move_the_light(self) -> None:
+        self.bays("core", rows=" ABCDE", ses="ABCDEF", letters="ABCDEF")
+        for api_fails in (True, False):
+            self.assertEqual(await self.commands(1, api_fails=api_fails), [(2, BMC_INDEX + 1, True), (2, BMC_INDEX + 1, False)])
+
+    async def test_two_names_of_one_disk_are_no_dispute(self) -> None:
+        for platform in ("core", "scale"):
+            self.bays(platform, rows="ZB", twin=True)
+            for bay in (0, 1):
+                self.assertEqual((await self.commands(bay))[0], (2, BMC_INDEX + bay, True))
+                self.assertNotIn("warning", self.replies[0])
+
+    async def test_no_bmc_is_needed_to_say_that_the_sources_disagree(self) -> None:
+        for bmc in (True, False):
+            slot = self.bays("scale", rows="BA", bmc=bmc)[0]
+            self.assertEqual(slot.led_backend, "supermicro_bmc" if bmc else "scale_sg_ses")
+            await self.commands(0)
+            self.assertIn("the shelf reports disk SER-A here, but TrueNAS reports disk SER-B", self.replies[0]["warning"])
+        # The second path to disk A is still disk A.
+        self.bays("scale", rows="ZB", twin=True, bmc=False)
+        await self.commands(0)
         self.assertNotIn("warning", self.replies[0])
+
+    async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
+        for platform, status, assigned, said in [
+            ("core", "Not Installed", {1: "SER-GONE"}, True), ("linux", "nodisk", {1: "SER-GONE"}, True),
+            ("core", "Unknown", {1: "SER-GONE"}, False), ("linux", " ", {1: "SER-GONE"}, False),
+            ("core", "Not Installed", {}, False), ("linux", "nodisk", {}, False),
+        ]:
+            with self.subTest(platform=platform, status=status, assigned=assigned):
+                slot = self.bays(platform, assigned, ses="", bmc=False, listed=platform == "core", bay_1=status)[1]
+                await self.commands(1)
+                self.assertEqual(self.replies[0].get("warning"), (
+                    f"Bay {slot.slot_label}: the hardware reports no disk at this light, but the page shows SER-GONE. "
+                    "Check the serial number before you pull a drive.") if said else None)
+                self.assertNotIn("warning", self.replies[1])
 
     async def test_a_light_at_an_empty_bay_says_so_only_when_the_hardware_does(self) -> None:
         for platform, status, empty in [
