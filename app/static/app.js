@@ -4652,8 +4652,7 @@
         max_concurrency: Math.min(SMART_BATCH_REQUEST_MAX_CONCURRENCY, slots.length),
       }),
     });
-    // A later refresh probes a busy batch once, without another retry budget.
-    if (slots.some((slot) => slot.owner?.wasBusy)) return read();
+    const alreadyBusy = slots.filter((slot) => slot.owner?.wasBusy);
     // One timeout retry per batch, independent of the existing 503 budget.
     let retriedTimeout = false;
     return retryBusyRead(async () => {
@@ -4666,7 +4665,17 @@
         if (!isCurrent()) throw error;
         return read();
       }
-    }, { isCurrent });
+    }, {
+      isCurrent,
+      limit: alreadyBusy.length === slots.length ? 0 : undefined,
+      onRetry(attempt, _delay, error) {
+        // A 503 retries only the new bays. Settle the others under their
+        // original owners so a later reply cannot overwrite another read.
+        if (attempt !== 1 || !alreadyBusy.length) return;
+        applySmartPrefetchError(alreadyBusy, error);
+        slots = slots.filter((slot) => !slot.owner?.wasBusy);
+      },
+    });
   }
 
   function applySmartPrefetchPayload(slots, payload, error = null) {
@@ -4789,12 +4798,35 @@
 
   // The next refresh, a click or a hover reads the disks that were busy. With
   // automatic refresh off there may be none of these, so ask one more time after a longer pause.
-  function readBusySmartLater(entries, isCurrent, read) {
+  function readBusySmartLater(entries, isCurrent, read, kind = "live") {
+    if (!isCurrent()) return;
+    const pending = state.busySmartReads ||= {};
+    if (pending[kind]) window.clearTimeout(pending[kind].timer);
+    delete pending[kind];
     const busyUntil = entries.reduce((latest, entry) => (entry?.transient ? Math.max(latest, entry.retryNotBefore) : latest), 0);
-    if (state.autoRefresh || !busyUntil) return;
-    window.setTimeout(() => {
-      if (!state.autoRefresh && !globalThis.document?.hidden && isCurrent()) read();
-    }, Math.max(SMART_BUSY_PAUSE_MS, busyUntil - Date.now() + 1000));
+    if (!busyUntil) return;
+    // Keep one deadline per source. The existing visibility and refresh
+    // controls resume it without starting a timer per disk or per toggle.
+    const due = Math.max(Date.now() + SMART_BUSY_PAUSE_MS, busyUntil + 1000);
+    const task = { timer: null, resume };
+    pending[kind] = task;
+    function resume() {
+      if (task.timer !== null) window.clearTimeout(task.timer);
+      task.timer = null;
+      if (!isCurrent()) {
+        delete pending[kind];
+        return;
+      }
+      if (state.autoRefresh || globalThis.document?.hidden) return;
+      const remaining = due - Date.now();
+      if (remaining > 0) {
+        task.timer = window.setTimeout(resume, remaining);
+        return;
+      }
+      delete pending[kind];
+      read();
+    }
+    resume();
   }
 
   function smartPrefetchPending() {
@@ -6475,7 +6507,7 @@
       await readNext(); // One slot first; reads finish before follow-ups so three connections stay free.
       await Promise.allSettled(Array.from({ length: Math.min(STORAGE_VIEW_SMART_READS, waiting.length) }, async () => { while (waiting.length && isCurrent()) await readNext(); }));
     } finally { readsDone(); run.done = true; }
-    if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true));
+    if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true), "view");
   }
 
   function buildStorageViewTooltipLines(slot, selectedView, smartEntry, heatmapContext = null) {
@@ -12365,6 +12397,7 @@
 
   function scheduleAutoRefresh(delayMs = state.refreshIntervalSeconds * 1000) {
     cancelAutoRefreshTimer();
+    for (const task of Object.values(state.busySmartReads || {})) task.resume();
     if (state.snapshotMode || !state.autoRefresh) {
       return;
     }

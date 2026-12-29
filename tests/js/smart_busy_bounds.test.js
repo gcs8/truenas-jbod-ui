@@ -26,6 +26,7 @@ function functionSource(name) {
 }
 
 const FUNCTIONS = [
+  "scheduleAutoRefresh", "cancelAutoRefreshTimer", "handleAutoRefreshVisibilityChange", "autoRefreshPauseReason",
   "scheduleSmartPrefetch", "runSmartPrefetch", "currentSmartPrefetchScopeKey", "shouldUseSingleSmartPrefetchRequest",
   "requestSmartBatchForSlots", "applySmartPrefetchPayload", "applySmartPrefetchError", "candidateSlotsForSmartPrefetch",
   "smartEntryNeedsRead", "startSmartRead", "settleSmartRead", "readBusySmartLater", "isSmartEntryCurrent", "isSmartEntryInFlight",
@@ -36,7 +37,7 @@ const FUNCTIONS = [
 const MINUTE = 60_000;
 const TTL_MS = 300_000;
 
-function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Infinity, refreshSeconds = 30, view = null }) {
+function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Infinity, timeoutCalls = [], refreshSeconds = 30, view = null }) {
   const clock = { now: 1_000_000, timers: [], id: 0 };
   const start = clock.now;
   const calls = [];
@@ -46,8 +47,9 @@ function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Inf
     clearTimeout(id) { clock.timers = clock.timers.filter((timer) => timer.id !== id); },
   };
   const answer = async (url, slots) => {
-    calls.push({ at: clock.now - start, url, slots });
+    const attempt = calls.push({ at: clock.now - start, url, slots });
     await new Promise((resolve) => window.setTimeout(resolve, 50));
+    if (timeoutCalls.includes(attempt)) throw Object.assign(new Error("cold read"), { name: "TimeoutError" });
     if (clock.now - start < busyUntil) {
       throw Object.assign(new Error("The inventory is still refreshing. Try again in a moment."), { status: 503, retryAfterSeconds: retryAfter });
     }
@@ -66,6 +68,7 @@ function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Inf
   const nothing = () => {};
   const page = vm.createContext({
     state, window, document: { hidden: false }, console: { debug: nothing, error: nothing }, Date: { now: () => clock.now }, URLSearchParams, encodeURIComponent,
+    renderTimingSurfaces: nothing, ensureTimingTick: nothing, mappingEditorHasUnsavedChanges: () => false, mutationContextIsCurrent: nothing,
     AbortSignal: { timeout: () => null },
     SMART_SUMMARY_CACHE_TTL_MS: TTL_MS, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, SMART_BATCH_REQUEST_TIMEOUT_MS: 60000,
     SMART_BUSY_PAUSE_MS: Number(APP_SOURCE.match(/const SMART_BUSY_PAUSE_MS = (\d+);/)?.[1]),
@@ -96,10 +99,15 @@ function openPage({ strategy = "auto", bays = 3, retryAfter = 1, busyUntil = Inf
   // A heat map also asks for the slots of the open view; before readStorageViewSmart it asked for all at once.
   const readView = page.readStorageViewSmart || ((owner, slots) => slots.forEach((slot) => { void page.ensureStorageViewSmartSummary(owner, slot); }));
   const refresh = () => { page.scheduleSmartPrefetch(); if (view) void readView(view, [...view.slots]); };
+  page.refreshSnapshot = refresh;
+  const visibility = (hidden) => {
+    Object.assign(page.document, { hidden, visibilityState: hidden ? "hidden" : "visible" });
+    page.handleAutoRefreshVisibilityChange();
+  };
   if (refreshSeconds) for (let at = refreshSeconds * 1000; at <= 20 * MINUTE; at += refreshSeconds * 1000) window.setTimeout(refresh, at);
   refresh();
   const total = view ? view.slots.length : bays;
-  return { page, state, calls, readAt, runUntil, refresh, clock, total, allRead: () => Object.keys(readAt).length === total };
+  return { page, state, calls, readAt, runUntil, refresh, visibility, clock, total, allRead: () => Object.keys(readAt).length === total };
 }
 
 const savedView = (size) => ({ id: "view", slots: Array.from({ length: size }, (_, slot_index) => ({ slot_index })) });
@@ -176,8 +184,67 @@ if (process.env.SMART_BUSY_TABLE) {
     });
   }
 
+  test("mixed and all-busy batches keep exactly one timeout retry", async () => {
+    for (const busy of [1, 24]) {
+      for (const timeoutCalls of [[1], [1, 2]]) {
+        const h = openPage({ bays: 24, refreshSeconds: 0, busyUntil: 0, timeoutCalls });
+        for (const slot of h.state.snapshot.slots.slice(0, busy)) {
+          h.state.smartSummaries[slot.serial] = { transient: true, retryNotBefore: 0 };
+        }
+        await h.runUntil(1000);
+        assert.equal(h.calls.length, 1);
+        await h.runUntil(5000);
+        assert.deepEqual(h.calls.map(c => c.slots.length), [24, 24]);
+        assert.equal(h.allRead(), timeoutCalls.length === 1);
+      }
+    }
+  });
+
+  test("a mixed batch retries a busy reply only for previously fresh bays", async () => {
+    const h = openPage({ bays: 24, refreshSeconds: 0, busyUntil: 1000 });
+    h.state.smartSummaries[h.state.snapshot.slots[0].serial] = { transient: true, retryNotBefore: 0 };
+    await h.runUntil(5000);
+    assert.deepEqual(h.calls.map(c => c.slots.length), [24, 23]);
+    assert.equal(h.readAt[0], undefined);
+    await h.runUntil(2 * MINUTE);
+    assert.deepEqual(h.calls.slice(2).map(c => c.slots), [[0]]);
+    assert.ok(h.allRead());
+  });
+
   for (const view of [null, savedView(3)]) {
     const kind = view ? "saved" : "live";
+    for (const mode of ["hidden", "switched off", "automatic", "visible", "click"]) {
+      test(`${kind}: one recovery after a busy reply (${mode})`, async () => {
+        const h = openPage({ view, bays: 24, refreshSeconds: 0, busyUntil: 10_000 });
+        h.state.autoRefresh = mode === "switched off" || mode === "automatic";
+        await h.runUntil(5000);
+        assert.equal(h.calls.length, FULL_RUN);
+        if (mode === "switched off") {
+          h.state.autoRefresh = false;
+          h.page.scheduleAutoRefresh();
+        }
+        if (mode === "click") {
+          await h.runUntil(15_000);
+          if (view) void h.page.ensureStorageViewSmartSummary(view, view.slots[0]);
+          else void h.page.ensureSmartSummaryOnInteraction(h.state.snapshot.slots[0]);
+          await h.runUntil(16_000);
+          assert.equal(h.calls.length, FULL_RUN + 1);
+        }
+        if (mode === "hidden" || mode === "automatic") {
+          h.visibility(true);
+          await h.runUntil(70_000);
+          assert.equal(h.calls.length, FULL_RUN);
+          h.visibility(false);
+          h.visibility(false);
+        }
+        await h.runUntil(3 * MINUTE);
+        assert.equal(h.calls.length, FULL_RUN + (view ? h.total : mode === "click" ? 2 : 1));
+        const recovered = h.calls.slice(FULL_RUN).flatMap(c => c.slots);
+        assert.deepEqual(recovered.sort((a, b) => a - b), Array.from({ length: h.total }, (_, i) => i));
+        assert.ok(h.allRead());
+      });
+    }
+
     test(`${kind}: automatic refresh owns the next attempt, even when hidden`, async () => {
       const h = openPage({ view, refreshSeconds: 0 });
       h.state.autoRefresh = true;
