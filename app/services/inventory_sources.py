@@ -1606,7 +1606,8 @@ class InventorySourceCollectionMixin:
                 pause = self._ssh_budget.refresh_pauses.get(endpoint)
                 assert _facade is not None
                 if pause is not None and _facade.utcnow() < pause[1]:
-                    note = f"SSH inventory paused after a connection failure. Retry after {pause[1].isoformat()}."
+                    retry_at = pause[1].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                    note = f"SSH inventory paused after a connection failure. Retry after {retry_at}."
                     return {}, False, [note], [], SourceStatus(enabled=True, ok=False, required_ok=False, message=note)
                 with ssh_work("refresh"):
                     return await run_inventory_plan()
