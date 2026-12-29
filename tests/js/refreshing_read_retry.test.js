@@ -82,6 +82,7 @@ function load(names, context = {}) {
     SMART_BATCH_REQUEST_TIMEOUT_MS: constantValue("SMART_BATCH_REQUEST_TIMEOUT_MS"),
     ...context,
   });
+  require("./helpers/page_request")(sandbox);
   vm.runInContext(`${[...RETRY_HELPERS, ...names].map(functionSource).join("\n")}
 this.__loaded = { ${[...RETRY_HELPERS, ...names].join(", ")} };`, sandbox);
   return { ...sandbox.__loaded, waits, sandbox };
@@ -532,6 +533,24 @@ test("reopening the dialog cannot revive a cancelled download retry", async () =
   assert.deepEqual(h.downloads, ["snapshot.zip"]);
 });
 
+test("an offline copy can outlast a refresh but a stalled body releases the dialog", async () => {
+  const h = exportDialogHarness([{ ...httpResponse(200, {}), blob: () => new Promise(() => {}) }]);
+  let tick;
+  h.sandbox.setInterval = fn => { tick = fn; return 1; };
+  h.sandbox.clearInterval = () => { tick = null; };
+  const download = h.exportEnclosureSnapshot();
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 3599; i++) tick();
+  assert.equal(h.requests[0].options.signal.aborted, false);
+  tick();
+  await download;
+  assert.equal(h.requests[0].options.signal.aborted, true);
+  assert.equal(h.state.export.running, false);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.downloads.length, 0);
+  assert.equal(tick, null);
+});
+
 test("closing aborts the download and keeps it locked until the body settles", async () => {
   let finishBody;
   const h = exportDialogHarness([{ ...httpResponse(200, {}), blob: () => new Promise(resolve => { finishBody = resolve; }) }]);
@@ -540,6 +559,7 @@ test("closing aborts the download and keeps it locked until the body settles", a
   const signal = h.requests[0].options.signal;
   h.closeSnapshotExportDialog();
   assert.equal(signal?.aborted, true, "Cancel must abort the export POST");
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.statuses.at(-1).text, "Download cancelled.");
   h.dialog.open = true;
   h.syncSnapshotExportDialog();
@@ -675,6 +695,104 @@ test("an enclosure switch answered 'still refreshing' is retried with the wait s
   assert.equal(state.applied.selected_enclosure_id, "enclosure-b");
   assert.ok(statuses.some((message) => /^Loading\.\.\. The inventory is still refreshing\. Trying again in 2 s/.test(message)), statuses);
   assert.equal(statuses.at(-1), "Up to date.");
+});
+
+test("a light always gets its own 120 ticks behind queued reads", async () => {
+  const active = [], controller = new AbortController();
+  let tick;
+  const { fetchJson } = load(["fetchJson"], {
+    readUiAuthenticatedHeaders: () => ({}), setInterval(fn) { tick = fn; }, clearInterval() { tick = null; },
+    fetch: (_, { signal }) => new Promise(() => active.push(signal)),
+  });
+  const reads = Promise.allSettled(Array.from({ length: 8 }, () => fetchJson("/api/inventory", { signal: controller.signal })));
+  const light = fetchJson("/api/slots/0/led?system_id=a", { method: "POST", readUiAuth: true });
+  for (let i = 0; i < 119; i++) tick();
+  assert.equal(active.at(-1).aborted, false);
+  tick();
+  assert.equal(active.at(-1).aborted, true);
+  await assert.rejects(light, e => e.unknown);
+  assert.ok(active.slice(0, -1).every(signal => !signal.aborted));
+  const options = { method: "POST", readUiAuth: true, signal: controller.signal };
+  const sent = fetchJson("/api/slots/1/led", options);
+  controller.abort();
+  await assert.rejects(sent, e => e.unknown);
+  assert.ok((await reads).every(r => r.reason.name === "AbortError"));
+  await assert.rejects(fetchJson("/api/slots/2/led", options), { name: "AbortError" });
+  assert.equal(active.length, 10, "pre-cancelled change never dispatched");
+  assert.equal(tick, null);
+});
+
+test("the queue gets fresh read budgets and a wake-up is only one tick", async () => {
+  const calls = [];
+  let tick;
+  const { fetchJson } = load(["fetchJson"], {
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+    fetch: (_url, { signal }) => new Promise(resolve => calls.push({ signal, resolve })),
+  });
+  const results = Promise.allSettled(Array.from({ length: 10 }, () => fetchJson("/api/inventory")));
+  for (let i = 0; i < 600; i++) tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(call => call.signal.aborted).length, 4);
+  for (let i = 0; i < 580; i++) tick();
+  calls.slice(4).forEach(call => call.resolve(httpResponse(200, { current: true })));
+  const answers = await results;
+  assert.ok(answers.slice(0, 4).every(answer => answer.reason.name === "TimeoutError"));
+  assert.ok(answers.slice(4).every(answer => answer.value.current));
+  assert.equal(tick, null);
+});
+
+test("a forced refresh can outlive a worker and a full source round, then checks without forcing", async () => {
+  const state = refreshState(), calls = [], statuses = [];
+  let tick;
+  const { refreshSnapshot, sandbox } = load(["refreshSnapshot", "checkChange", "fetchJson"], {
+    ...refreshContext(state, null, statuses), statusText: { dataset: {} },
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+    fetch(url) {
+      calls.push(url);
+      return calls.length === 1 ? new Promise(() => {}) : httpResponse(200, { current: true });
+    },
+  });
+  const pending = refreshSnapshot(true);
+  for (let i = 0; i < 30; i++) tick();
+  assert.equal(sandbox.statusText.textContent, "Still waiting for the server...");
+  for (let i = 30; i < 899; i++) tick();
+  assert.equal(calls.length, 1);
+  tick();
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["/api/inventory?force=true", "/api/inventory?force=false"]);
+  assert.equal(state.applied.current, true);
+  assert.match(statuses.at(-1), /result unknown/i);
+  assert.equal(tick, null);
+});
+
+test("the waiting notice never covers an error, a warning or another action's message", async () => {
+  for (const [text, tone, shown] of [
+    ["Refreshing...", "info", "Still waiting for the server..."], ["Locate blocked", "error", "Locate blocked"],
+    ["Light may be on", "warning", "Light may be on"], ["Saved mapping for slot 01.", "info", "Saved mapping for slot 01."],
+  ]) {
+    const line = { textContent: "Refreshing...", dataset: { tone: "info" } };
+    let tick, answer;
+    const context = require("./helpers/page_request")(vm.createContext({
+      setInterval(fn) { tick = fn; return 1; }, clearInterval() {}, fetch: () => new Promise((resolve) => { answer = resolve; }),
+    }));
+    const pending = context.fetchPage("/api/inventory?force=true", { waitStatus: () => line });
+    tick();
+    Object.assign(line, { textContent: text, dataset: { tone } }); // Something else can speak while this one waits.
+    for (let i = 0; i < 40; i++) tick();
+    assert.equal(line.textContent, shown);
+    assert.equal(line.dataset.tone, tone);
+    answer(httpResponse(200, {}));
+    await pending;
+    assert.equal(line.textContent, text);
+  }
+  // An error that was there before a save that shows no text of its own.
+  const line = { textContent: "Topology error", dataset: { tone: "error" } };
+  let tick;
+  const context = require("./helpers/page_request")(vm.createContext({ setInterval(fn) { tick = fn; }, clearInterval() {}, fetch: () => new Promise(() => {}) }));
+  void context.fetchPage("/api/sas-fabric/aliases", { method: "POST", waitStatus: () => line }, { write: true });
+  for (let i = 0; i < 40; i++) tick();
+  assert.equal(line.textContent, "Topology error");
 });
 
 test("a forced Refresh is never sent twice", async () => {
