@@ -63,9 +63,8 @@ class TargetDisks:
             self._save({**seen, key: root})
         elif known and not own_disk:
             raise ConnectionError(
-                "The disk of this target isn't mounted: its folder is now on the app's own disk, and wasn't before. "
-                "Mount the disk and restart the backup scheduler. To keep copies on the app's disk on purpose, "
-                "change the target's folder."
+                "The backup disk isn't mounted. Its folder is now on the app's disk. "
+                "Mount the disk and restart the backup scheduler, or change the folder."
             )
 
     def _load(self) -> dict[str, str]:

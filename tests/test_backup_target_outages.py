@@ -644,6 +644,22 @@ class UnmountedDiskTests(SchedulerTestBase):
         self.assertEqual(len(self.files(self.disk)), 2)
         self.assertTrue(scheduler.library()["targets"][0]["last_run"]["ok"])
 
+    def test_healthz_keeps_the_unmounted_disk_advice_inside_short_detail(self) -> None:
+        from app.services.backup_health import backup_archive_problems
+
+        self.mount(self.disk)
+        scheduler = self.start()
+        self.night(scheduler)
+        self.mount(None)
+        self.night(scheduler)
+        with mock.patch.dict(os.environ, {"BACKUP_ARCHIVE_STATUS_FILE": str(self._paths.status_file)}, clear=True):
+            problems = backup_archive_problems(self._paths.status_file, now=self.now)
+        self.assertEqual(len(problems), 1)
+        self.assertNotIn("…", problems[0])
+        self.assertIn("isn't mounted", problems[0])
+        self.assertIn("Mount the disk", problems[0])
+        self.assertIn("change the folder", problems[0])
+
     def test_a_new_empty_disk_and_another_folder_go_on_working(self) -> None:
         self.mount(self.disk)
         self.night(self.start())
