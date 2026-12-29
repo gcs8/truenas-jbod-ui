@@ -868,9 +868,8 @@ class FtpTarget(_TargetBase):
             try:
                 self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
             except BaseException as exc:
-                # Servers word a missing file differently. A reply about access is never one, whatever the listing says.
                 if (isinstance(exc, ftplib.error_perm) and str(exc).startswith("550") and not download.size
-                        and not re.search(r"permi|denied|access|auth|allow", str(exc), re.I) and self._confirmed_missing(path)):
+                        and not re.search(r"permi|denied|access|auth|allow|forbidden", str(exc), re.I) and self._confirmed_missing(path)):
                     raise FileNotFoundError(name) from exc
                 # Any failure but a plain refusal may leave RETR's reply pending or the socket unusable.
                 if not isinstance(exc, (ftplib.error_temp, ftplib.error_perm)) or _ftp_connection_lost(exc):
@@ -894,36 +893,20 @@ class FtpTarget(_TargetBase):
         try:
             self._ftp.delete(path)
         except ftplib.error_perm as exc:
-            if self._confirmed_missing(path):
-                return False
-            raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
+            if not self._confirmed_missing(path):
+                raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
+            return False
 
     def _confirmed_missing(self, path: str) -> bool:
         """Only a complete listing of the parent that lacks the name proves that the object is gone."""
         parent, leaf = posixpath.split(path)
-        count = 0
-        absent = True
-
-        def check(line: str) -> None:
-            nonlocal count, absent
-            count += 1
-            facts, _, entry = line.partition(" ")
-            if count > 10_000 or not entry.strip() or "/" in entry or not re.fullmatch(r"(?:[\w.-]+=[^;]*;)+", facts):
-                raise ValueError("Incomplete FTP listing")
-            if entry.strip().casefold() == leaf.casefold():
-                absent = False
-
         try:
-            # ftplib.mlsd buffers the entire folder before yielding the first name.
-            complete = self._ftp.retrlines(f"MLSD {parent}", check)
-        except ftplib.error_perm:
-            return False
+            return not any(entry == leaf for entry, _facts in self._ftp.mlsd(parent, facts=["type"]))
         except (*ftplib.all_errors, ValueError) as exc:
-            self._invalidate_connection()
             if _ftp_connection_lost(exc):
+                self._invalidate_connection()
                 raise ConnectionError("FTP archive connection was lost.") from exc
             return False
-        return absent and complete.startswith(("226 ", "250 "))
 
 
 @contextmanager

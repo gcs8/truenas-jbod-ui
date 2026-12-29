@@ -1805,6 +1805,8 @@ class _MiniFtpServer:
                         break
                     if cmd in ("USER", "PASS", "TYPE", "SYST", "NOOP"):
                         reply = "331 ok" if cmd == "USER" else ("230 ok" if cmd == "PASS" else "200 ok")
+                    elif cmd == "OPTS" and arg == "MLST type;":
+                        reply = "200 type selected"
                     elif cmd == "PWD":
                         reply = f'257 "{cwd}"'
                     elif cmd == "CWD":
@@ -1884,8 +1886,8 @@ class _MiniFtpServer:
                                 for c in sorted(p.iterdir())
                             ]
                             with accept_data() as conn:
-                                conn.sendall("".join(rows).encode())
-                            reply = "226 done"
+                                conn.sendall(f"type=cdir; {arg}\r\n".encode() + "".join(rows).encode())
+                            reply = "226-Options: -a -l\r\n226 done"
                     elif cmd == "QUIT":
                         self.wfile.write(b"221 bye\r\n")
                         self.wfile.flush()

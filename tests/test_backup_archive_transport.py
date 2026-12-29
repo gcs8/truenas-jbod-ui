@@ -851,13 +851,6 @@ class FakeFTP:
             raise ftplib.error_perm("550 not found")
         del self.files[path]
 
-    def retrlines(self, command, callback):
-        verb, path = command.split(" ", 1)
-        assert verb == "MLSD"
-        for entry, facts in self.mlsd(path):
-            callback(f"type={facts['type']}; {entry}")
-        return "226 done"
-
     def mlsd(self, path, facts=()):
         if path not in self.dirs:
             raise ftplib.error_perm("550 not found")
@@ -935,7 +928,7 @@ class FtpTargetTests(_TempCase):
         with open_target(self.settings()) as target:
             target.put(self.source(b"x"), "full/a.bin")
             ftp = FakeFTP.instances[0]
-            for reply in ("530 sign in", "550 permission denied", "550 File unavailable, no access.", "553 not allowed"):
+            for reply in ("530 sign in", "550 permission denied", "550 File unavailable, no access.", "550 Forbidden", "553 not allowed"):
                 with self.subTest(reply=reply), mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm(reply)):
                     with self.assertRaises(ftplib.error_perm):
                         target.get("full/b.bin", self.tmp / "out")
@@ -944,27 +937,22 @@ class FtpTargetTests(_TempCase):
             with mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm("550 missing")):
                 with self.assertRaises(ftplib.error_perm):
                     target.get("full/a.bin", self.tmp / "out")
-            with mock.patch.object(ftp, "retrlines", return_value="200 unrelated reply"):
+            # vsftpd and IIS lack MLSD. Without a parent listing, absence stays unconfirmed.
+            with mock.patch.object(ftp, "mlsd", side_effect=ftplib.error_perm("500 unsupported")):
                 with self.assertRaises(ftplib.error_perm):
                     target.get("full/b.bin", self.tmp / "out")
+            ftp.files["/pub/jbod-ui/full/B.bin"] = b"other name"
             with self.assertRaises(FileNotFoundError):
                 target.get("full/b.bin", self.tmp / "out")
             self.assertFalse((self.tmp / "out").exists())
-            # What vsftpd, ProFTPD, Pure-FTPd and IIS say about a file that isn't there.
+            # Servers with MLSD use different wording for a file that isn't there.
             for reply in ("550 Failed to open file.", "550 full/b.bin: No such file or directory",
                           "550 Can't open full/b.bin: No such file or directory", "550 The system cannot find the file specified. "):
                 with self.subTest(reply=reply), mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm(reply)):
                     with self.assertRaises(FileNotFoundError):
                         target.get("full/b.bin", self.tmp / "out")
-            listing = ftp.retrlines
-
-            def without_permissions(command, callback):  # A server may leave a fact empty.
-                return listing(command, lambda line: callback("perm=;" + line))
-
             with mock.patch.object(ftp, "delete", side_effect=ftplib.error_perm("550 Delete operation failed.")):
                 self.assertIs(target.delete("full/b.bin"), False)
-                with mock.patch.object(ftp, "retrlines", side_effect=without_permissions):
-                    self.assertIs(target.delete("full/b.bin"), False)
 
     def test_denied_delete_of_existing_file_is_not_reported_as_success(self) -> None:
         with open_target(self.settings()) as target:
