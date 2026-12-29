@@ -471,7 +471,6 @@ test("a newer server version asks for a reload once and never nags", () => {
     bootstrap: { appVersion: "0.23.0" },
     state,
     appVersionNote: note,
-    statusText: textNode("Up to date."),
     setTextIfChanged(node, text) { node.textContent = text; },
     setStatus(message, tone) { statuses.push({ message, tone }); },
   });

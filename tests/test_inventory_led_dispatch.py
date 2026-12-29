@@ -138,3 +138,23 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
                     if action == LedAction.clear and warning:
                         warning = warning.removeprefix("Synthetic notice. ")
                     self.assertEqual((reply.get("warning"), reply.get("page_outdated", False)), (warning or None, warning is not None))
+
+    async def test_the_disk_is_the_one_read_before_the_command_not_one_that_arrives_meanwhile(self) -> None:
+        def bay(serial: str) -> SlotView:
+            return SlotView(
+                slot=0, slot_label="00", row_index=0, column_index=0, enclosure_id="shelf-a",
+                led_supported=True, led_backend="api", present=True, serial=serial,
+            )
+
+        for shown, warning in (("SER-B", None), ("SER-A", "it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B")):
+            with self.subTest(shown=shown):
+                service = self.led_service("core", bay("SER-B"))
+
+                async def newer_reading(*_: object, service=service) -> None:
+                    service._resolve_led_slot = Mock(return_value=bay("SER-C"))
+
+                service.truenas_client.set_slot_status.side_effect = newer_reading
+                reply = await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False, shown_serial=shown)
+                self.assertEqual(reply.get("page_outdated"), True if warning else None)
+                self.assertIn(warning or "", reply.get("warning", ""))
+                self.assertNotIn("SER-C", str(reply))

@@ -3268,9 +3268,7 @@
     state.appUpdated = updated;
     renderAppVersionNote();
     if (updated) {
-      // An action's warning or error stays in front of it. A failed read's message is out of date now.
-      const kept = ["warning", "error"].includes(statusText.dataset.tone) && !state.refreshErrorShown ? `${statusText.textContent} ` : "";
-      setStatus(`${kept}The app was updated. Reload this page.`, "error");
+      setStatus("The app was updated. Reload this page.", "error");
     }
   }
 
@@ -3735,8 +3733,6 @@
         return "System LED Verify";
       case "enclosure-switch-led-verify":
         return "Enclosure LED Verify";
-      case "locate-led-verify":
-        return "Locate LED Verify";
       case "manual-refresh":
         return "Manual Refresh";
       case "auto-refresh":
@@ -11352,10 +11348,10 @@
   }
 
   async function refreshSnapshot(force = false, reason = force ? "manual-refresh" : "auto-refresh", completionIsCurrent = null) {
-    const followsAction = reason === "check-change" || reason === "locate-led-verify";
+    const followsAction = reason === "check-change";
     const setStatus = readStatus(followsAction);
     const lightAtStart = state.lightUpdate;
-    if (followsAction && state.mappingReadback) reason = "mapping-readback";
+    if (followsAction) reason = state.mappingReadback ? "mapping-readback" : "check-change";
     if (state.snapshotMode) {
       setStatus("Offline snapshot export. Live refresh is disabled.", "error");
       return;
@@ -11658,10 +11654,11 @@
         }
       }
     }
-    // The page shows a disk that is gone. A draft or another write goes first; the next refresh follows it.
-    if (pageOutdated && mutation.scope === currentUiScopeKey() && !state.mappingFormDirty
-      && !Object.values(state.mutationsInFlight).some(mutationContextIsCurrent)) {
-      void refreshSnapshot(false, "locate-led-verify");
+    // The page may still show a disk that is gone. Only a note: a read of its own could overtake one that the page needs.
+    const shown = state.snapshot?.slots?.find((item) => Number(item.slot) === Number(slot.slot))?.serial;
+    if (pageOutdated && mutation.scope === currentUiScopeKey() && (shown || null) === (slot.serial || null)) {
+      state.inventoryCheckMissed = true;
+      renderStorageViewRuntimeStatus();
     }
   }
 

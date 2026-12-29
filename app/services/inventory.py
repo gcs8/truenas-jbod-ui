@@ -6093,6 +6093,7 @@ class InventoryService(
         selected_enclosure_id: str | None = None,
         *,
         invalidate_snapshot: bool = True,
+        shown_serial: str | None = None,
     ) -> dict[str, Any]:
         retired_at = self._led_targets_retired_at_sequence
         slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
@@ -6122,6 +6123,9 @@ class InventoryService(
                 slot_view.led_reason
                 or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
+
+        # Compared now: a newer reading can arrive while the command runs.
+        disk_notice = self.changed_disk_notice(slot_view, shown_serial)
 
         async def dispatch_sudo_led() -> dict[str, Any]:
             if action != LedAction.clear:
@@ -6241,12 +6245,14 @@ class InventoryService(
                 invalidate_source_bundle=True,
             )
         notice = slot_view.led_notices.get(reading or "") if requested_active else None
+        warning = " ".join(filter(None, (notice or confirmation.get("warning"), disk_notice)))
         return {
             "slot": slot_view.slot,
             "slot_label": slot_view.slot_label,
             "requested_active": requested_active,
             **confirmation,
-            **({"warning": notice} if notice else {}),
+            **({"page_outdated": True} if disk_notice is not None else {}),
+            **({"warning": warning} if warning else {}),
         }
 
     @staticmethod

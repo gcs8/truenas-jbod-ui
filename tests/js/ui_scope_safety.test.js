@@ -968,7 +968,7 @@ function lightNoticeFixture() {
     setStatus: (message, tone) => status.push([message, tone]), locateLightSourceLabel: () => "synthetic enclosure",
     sendScopedRequest: async (_path, {body}) => { sent.push(JSON.parse(body)); if (reply instanceof Error) throw reply; return reply; },
     applySnapshot() {}, invalidateHistoryCaches() {}, invalidateSmartRequests() {}, resetSasFabricData() {}, renderScopeAvailability() {},
-    fetchStorageViewRuntime() {}, scheduleSmartPrefetch() {},
+    fetchStorageViewRuntime() {}, scheduleSmartPrefetch() {}, renderStorageViewRuntimeStatus() {},
   });
   detailLightNotice.scrollIntoView = () => scrolls.push("notice");
   const light = (action, fields = {}) => {
@@ -1002,27 +1002,27 @@ test("a light reply shows its warning once in the status line and below the butt
   assert.match(f.shown(), /Could not change/);
 });
 
-test("a light tells the server which disk the page shows, and reads the bays again when another one is there", async () => {
-  for (const [name, changes, fields, refreshes] of [
-    ["another disk", {}, {warning: NOTICE, page_outdated: true}, 1],
-    ["the same disk", {}, {}, 0],
-    ["another disk, with unsaved changes in the bay form", {mappingFormDirty: true}, {warning: NOTICE, page_outdated: true}, 0],
-    ["another disk, while another write runs", {otherWrite: true}, {warning: NOTICE, page_outdated: true}, 0],
-    ["another disk, on a shelf the page has left", {left: true}, {warning: NOTICE, page_outdated: true}, 0],
+test("a light tells the server which disk the page shows, and an outdated page only says so", async () => {
+  for (const [name, changes, fields, noted] of [
+    ["another disk", {}, {warning: NOTICE, page_outdated: true}, true],
+    ["perhaps another disk", {}, {page_outdated: true}, true],
+    ["the same disk", {}, {}, false],
+    ["another disk, with unsaved changes in the bay form", {mappingFormDirty: true}, {warning: NOTICE, page_outdated: true}, true],
+    ["another disk, on a shelf the page has left", {left: true}, {warning: NOTICE, page_outdated: true}, false],
+    ["another disk that the page has read meanwhile", {read: true}, {warning: NOTICE, page_outdated: true}, false],
   ]) {
     const f = lightNoticeFixture();
     f.slot.serial = "SER-A";
+    f.state.snapshot.slots = [f.slot];
     f.state.mappingFormDirty = Boolean(changes.mappingFormDirty);
-    if (changes.otherWrite) f.c.captureMutationContext("saveMapping");
     const press = f.light("IDENTIFY", fields);
     if (changes.left) f.state.selectedEnclosureId = "two";
+    if (changes.read) f.state.snapshot = {...f.state.snapshot, slots: [{...f.slot, serial: "SER-B"}]};
     await press;
     assert.deepEqual(f.sent, [{action: "IDENTIFY", shown_serial: "SER-A"}], name);
-    assert.equal(f.refreshes.length, refreshes, name);
-    if (refreshes) {
-      assert.deepEqual(f.refreshes[0], [false, "locate-led-verify"], "a quiet refresh keeps the status line");
-      assert.equal(f.shown(), NOTICE);
-    }
+    assert.equal(Boolean(f.state.inventoryCheckMissed), noted, name);
+    assert.deepEqual(f.refreshes, [], "no read of its own, which could overtake one that the page needs");
+    if (noted && fields.warning) assert.equal(f.shown(), NOTICE);
   }
   const f = lightNoticeFixture();
   await f.light("CLEAR");

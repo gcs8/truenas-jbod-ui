@@ -214,20 +214,20 @@ class InventoryLedDispatchMixin:
             request_scope = snapshot.selected_enclosure_id or request_scope
         return self._led_slot_targets.get((request_scope, slot))
 
-    def changed_disk_notice(self, slot: int, selected_enclosure_id: str | None, shown_serial: str) -> str | None:
-        """Name the disk that the snapshot at the press has for a bay when a page showed another one (#1961).
+    @staticmethod
+    def changed_disk_notice(view: SlotView, shown_serial: str | None) -> str | None:
+        """Name the disk that the reading behind this press has for a bay when the page showed another one (#1961).
 
         None: the same disk, or nothing to compare. An empty text: perhaps
-        another one, so the page only reads the bays again.
+        another one, so the page only says that it may be out of date.
 
-        The light belongs to the bay, so this only informs. The snapshot's disk
-        can come from a saved assignment, so the text never says that it is in
-        the bay. A bay that was not read, or a disk without a serial, is no
-        proof of a change.
+        The light belongs to the bay, so this only informs. The disk can come
+        from a saved assignment, so the text never says that it is in the bay.
+        A bay that was not read, or a disk without a serial, is no proof of a
+        change.
         """
-        view = self._resolve_led_slot(slot, selected_enclosure_id)
         shown = normalize_text(shown_serial)
-        if view is None or not shown:
+        if not shown:
             return None
         serial = normalize_text(view.serial)
         if serial:
