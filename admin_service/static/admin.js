@@ -997,7 +997,9 @@
     elements.runtimeBehaviorDetail.textContent = behavior.override_file
       ? `Override file: ${behavior.override_file}`
       : "";
-    elements.runtimeBehaviorFields.innerHTML = fields
+    elements.runtimeBehaviorFields.innerHTML = !fields.length
+      ? '<p class="subtle">No editable timing or Admin address settings are available.</p>'
+      : fields
       .map((field) => {
         const key = String(field.key || "");
         const disabled = !field.writable;
@@ -1029,8 +1031,12 @@
         `;
       })
       .join("");
+    const writable = !state.sessionStopped && fields.some((field) => field.writable);
     if (elements.runtimeBehaviorSaveButton) {
-      elements.runtimeBehaviorSaveButton.disabled = Boolean(state.sessionStopped) || !fields.some((field) => field.writable);
+      elements.runtimeBehaviorSaveButton.disabled = !writable;
+    }
+    if (elements.runtimeBehaviorDiscardButton) {
+      elements.runtimeBehaviorDiscardButton.disabled = !writable;
     }
   }
 
@@ -4669,8 +4675,7 @@
       return;
     }
     const options = state.sshKeys.map((key) => {
-      const source = key.source === "external" ? " · Provided by the platform" : "";
-      const label = `${key.name} (${key.algorithm || "ssh"})${source}`;
+      const label = `${key.name} (${key.algorithm || "ssh"})`;
       return `<option value="${escapeHtml(sshKeyOption(key))}">${escapeHtml(label)}</option>`;
     });
     // Preserve an explicit blank selection across re-renders and refreshes.
@@ -4732,13 +4737,18 @@
       elements.setupBootstrapKeyProblem.hidden = !problem || mode !== "generate";
       if (problem) elements.setupBootstrapButton.disabled = true;
     }
+    if (elements.setupSshExistingKey) {
+      elements.setupSshExistingKey.title = selectedKey
+        ? `${selectedKey.name} (${selectedKey.algorithm || "ssh"})${selectedKey.source === "external" ? " · Provided by the platform" : ""}`
+        : "";
+    }
     if (mode === "reuse") {
       if (!selectedKey) {
         elements.setupSshKeyHelp.textContent = problem;
         return;
       }
       if (selectedKey.source === "external") badge?.classList.remove("hidden");
-      const label = selectedKey.source === "external" ? selectedKey.name : selectedKey.runtime_private_path || selectedKey.private_path;
+      const label = selectedKey.name || selectedKey.runtime_private_path || selectedKey.private_path;
       elements.setupSshKeyHelp.textContent = `Using ${label} (${selectedKey.fingerprint}).`;
       return;
     }
@@ -4752,7 +4762,7 @@
       return;
     }
     const path = elements.setupSshKeyPath?.value.trim();
-    elements.setupSshKeyHelp.textContent = path ? `Key path: ${path}.` : problem;
+    elements.setupSshKeyHelp.textContent = path ? "" : problem;
   }
 
   function syncKeyMode() {

@@ -77,3 +77,55 @@ test("edit, refresh, manual setup and New system preserve key ownership", async 
     assert.equal(elements.setupSshKeyPath.value, managed.runtime_private_path);
   });
 });
+
+test("key picker drops repeated platform suffix and path repetition in reuse and manual modes (#1882)", () => {
+  const badgeClasses = new Set(["hidden"]);
+  const elements = {
+    setupSshExistingKey: { innerHTML: "", value: "", title: "" },
+    setupPlatformKeyBadge: {
+      classList: {
+        add: (c) => badgeClasses.add(c),
+        remove: (c) => badgeClasses.delete(c),
+      },
+    },
+    setupSshKeyMode: { value: "reuse" },
+    setupSshEnabled: { checked: true },
+    setupSshKeyPath: { value: "" },
+    setupSshKeyHelp: { textContent: "" },
+  };
+  const externalKey = {
+    name: "fixture-reader", source: "external", algorithm: "ssh-ed25519",
+    fingerprint: "SHA256:fixture", runtime_private_path: "/run/fixture-private/fixture-reader",
+  };
+  const managedKey = {
+    name: "nas-key", source: "managed", algorithm: "ssh-ed25519",
+    fingerprint: "SHA256:managed", runtime_private_path: "/app/data/ssh/nas-key",
+  };
+  const state = { sshKeys: [externalKey, managedKey] };
+  const ctx = vm.createContext({ state, elements, escapeHtml: String });
+  vm.runInContext(["sshKeyOption", "renderSshKeyOptions", "getSshKeyByName", "normalizeKeyMode", "applySelectedKey", "syncKeyHelp"].map(fn).join("\n"), ctx);
+
+  ctx.renderSshKeyOptions("external:fixture-reader");
+  assert.doesNotMatch(elements.setupSshExistingKey.innerHTML, /Provided by the platform/);
+  ctx.applySelectedKey();
+  ctx.syncKeyHelp();
+  assert.equal(badgeClasses.has("hidden"), false);
+  assert.match(elements.setupSshExistingKey.title, /fixture-reader \(ssh-ed25519\)/);
+  assert.equal(elements.setupSshKeyHelp.textContent, "Using fixture-reader (SHA256:fixture).");
+
+  elements.setupSshExistingKey.value = "nas-key";
+  ctx.applySelectedKey();
+  ctx.syncKeyHelp();
+  assert.equal(badgeClasses.has("hidden"), true);
+  assert.equal(elements.setupSshKeyHelp.textContent, "Using nas-key (SHA256:managed).");
+  assert.doesNotMatch(elements.setupSshKeyHelp.textContent, /\/app\/data\/ssh\/nas-key/);
+
+  elements.setupSshKeyMode.value = "manual";
+  elements.setupSshKeyPath.value = "/run/ssh/custom";
+  ctx.syncKeyHelp();
+  assert.equal(elements.setupSshKeyHelp.textContent, "");
+
+  elements.setupSshKeyPath.value = "";
+  ctx.syncKeyHelp();
+  assert.match(elements.setupSshKeyHelp.textContent, /No key selected/);
+});
