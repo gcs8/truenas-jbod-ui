@@ -297,6 +297,7 @@ class HistoryCollector:
         self._smart_failure_by_disk: dict[str, str] = {}
         self._smart_temperature_by_disk: dict[str, tuple[float, str]] = {}
         self._scope_enumeration_complete = True
+        self._trusted_fleet_scopes: set[tuple[str, str | None]] = set()
         self._scope_collection_degraded_reason: str | None = None
         # Bays whose SMART metric read failed, by scope and then bay, with the
         # metric kinds ("fast", "slow") each still owes. They are retried on
@@ -919,17 +920,27 @@ class HistoryCollector:
             )
         self._enter_failure_stage("completion")
         remembered = self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()
-        # A pass over one system keeps the last full pass's reason. A failed disk is named even if remembered.
-        if not (root_only and self._scope_collection_degraded_reason):
-            if not root_only and not has_trusted_scopes and untrusted_scopes:
-                self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
-            elif unread := storcli_unread if storcli_unread & failed_at.keys() else storcli_unread - remembered:
-                other = f"{self._scope_collection_degraded_reason} " if enumeration_failed else ""
-                self._scope_collection_degraded_reason = other + storcli_unread_text(
-                    self.store, zip(scopes, skip_reasons, strict=True), unread, self._smart_evidence_disk_key, run_started,
-                )
-            elif not enumeration_failed:
-                self._scope_collection_degraded_reason = None
+        # A quick refresh can add evidence of a gap, but cannot clear a fleet warning
+        # or conclude that no other system was readable.
+        skipped = {(scope.system_id, scope.enclosure_id) for scope in untrusted_scopes}
+        newly_skipped = skipped & self._trusted_fleet_scopes
+        if root_only:
+            self._trusted_fleet_scopes -= skipped
+        else:
+            self._trusted_fleet_scopes = {(scope.system_id, scope.enclosure_id) for scope in scopes} - skipped
+        previous = self._scope_collection_degraded_reason if root_only or enumeration_failed else None
+        unread = storcli_unread if storcli_unread & failed_at.keys() else storcli_unread - remembered
+        if not root_only and not has_trusted_scopes and untrusted_scopes:
+            self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
+        elif unread and (not root_only or not previous or newly_skipped):
+            detail = storcli_unread_text(
+                self.store, zip(scopes, skip_reasons, strict=True), unread, self._smart_evidence_disk_key, run_started,
+            )
+            self._scope_collection_degraded_reason = f"{previous} {detail}" if previous else detail
+        elif root_only and not previous and not self._trusted_fleet_scopes and "storcli_missing" in skip_reasons:
+            self._scope_collection_degraded_reason = "The quick refresh could not read the ESXi bay map without StorCLI."
+        else:
+            self._scope_collection_degraded_reason = previous
         self.last_success_at = observed_at
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
@@ -1320,6 +1331,7 @@ class HistoryCollector:
             self.clear_failure_diagnostics()
             self._clear_background_failure_backoff()
             self.next_collection_at = None
+            self._trusted_fleet_scopes.clear()
             self._scope_collection_degraded_reason = self._smart_metric_degraded_reason = None
             self._pending_smart_metric_bays = {}
             self.last_retention_error = self.last_retention_error_kind = self.last_retention_skip_until = None

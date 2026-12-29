@@ -2022,6 +2022,7 @@ class BackupScheduler:
                     "enabled": full.enabled,
                     "include_keys": full.include_keys,
                     "schedule": full.schedule,
+                    "tz": getattr(self._local_tz, "key", None) or self._clock().astimezone().tzname(),
                     "next_run_at": _iso(self.next_full_at),
                     "local_keep": full.local_keep,
                     "remote_keep": full.remote_keep,

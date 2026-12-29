@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
+import threading
 from contextlib import ExitStack
 from datetime import timedelta
 from time import monotonic
 
 from history_service.domain import history_utc_instant, slot_occupancy
+
+logger = logging.getLogger(__name__)
+_LOOKUPS = threading.BoundedSemaphore(2)
 
 
 class _Uncertain(Exception):
@@ -156,17 +161,18 @@ def _home(row):
     return row["system_id"], row["enclosure_key"], row["slot"]
 
 
-def _previous(dbs, current, limits, budget):
-    # Use the same rollup projection as the slot reader (last for counters).
-    from history_service.store import ROLLUP_TO_SAMPLE_PROJECTION
-
-    serial, key = current["serial"], current["disk_identity_key"]
+def _provable(current):
+    """The drive ID to look for, or None if this disk has no serial number or no drive ID of a known form."""
+    serial = current["serial"]
     if not isinstance(serial, str) or not serial.isprintable() or not serial.strip(" 0") or serial != serial.strip():
-        return []
+        return None
     if serial.lower() in {"unknown", "none", "n/a", "null", "unavailable", "na", "invalid", "-", "unset", "default", "empty"}:
-        return []
-    if not (drive := _drive(current)):
-        return []
+        return None
+    return _drive(current)
+
+
+def _previous(dbs, current, drive, limits, budget):
+    serial, key = current["serial"], current["disk_identity_key"]
     bounds = serial.casefold() + "|", serial.casefold() + "}"
     keys = [(db, k) for db in dbs for k in _keys(db, bounds, budget)]
     indexed = {db for db in dbs if db.execute(
@@ -177,6 +183,18 @@ def _previous(dbs, current, limits, budget):
         k != key for db in indexed for k in _keys(db, bounds, budget, events=True)
     ):
         return []  # No other key: no veto scan or summary lookup.
+    # Only a disk that moved gets here. Many at once must not keep every reader of History busy.
+    if not _LOOKUPS.acquire(timeout=1):
+        raise _Uncertain
+    try:
+        return _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budget)
+    finally:
+        _LOOKUPS.release()
+
+
+def _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budget):
+    # Use the same rollup projection as the slot reader (last for counters).
+    from history_service.store import ROLLUP_TO_SAMPLE_PROJECTION
 
     def matches(row):
         if row["serial"] != serial:
@@ -242,6 +260,8 @@ def _merge(bundle, current, extra, limits, since, budget):
     start = history_utc_instant(since)
     history = bundle["disk_history"]
     homes = {_home(h): dict(h) for h in history["homes"]}
+    if not all(history_utc_instant(h.get(name)) for h in homes.values() for name in ("first_seen_at", "last_seen_at")):
+        raise _Uncertain
     changes = {}
     for name, limit in limits.items():
         original = bundle["metrics"][name]
@@ -292,8 +312,10 @@ def _merge(bundle, current, extra, limits, since, budget):
 def add_previous(bundle, current, limits, since, sources):
     if not limits or slot_occupancy(current) != "present" or current.get("state") in ("unknown", "unmapped"):
         return
-    budget = _Budget()
     try:
+        if not (drive := _provable(current)):
+            return
+        budget = _Budget()
         with ExitStack() as stack:
             dbs = []
             for source in sources:
@@ -302,14 +324,11 @@ def add_previous(bundle, current, limits, since, sources):
                 dbs.append(db)
                 db.set_progress_handler(lambda: monotonic() >= budget.deadline, 1000)
                 stack.callback(db.set_progress_handler, None, 0)
-            try:
-                extra = _previous(dbs, current, limits, budget)
-            except sqlite3.OperationalError as exc:
-                # Interrupted query or a legacy file missing an optional index/table.
-                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or str(exc).startswith("no such "):
-                    return
-                raise
+            extra = _previous(dbs, current, drive, limits, budget)
         if extra:
             _merge(bundle, current, extra, limits, since, budget)
-    except (_Uncertain, OverflowError, json.JSONDecodeError, RecursionError):
+    except (_Uncertain, OverflowError, RecursionError):
         return
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        # An interrupted query, a file without an optional index, an old file that is gone. The usual answer is complete.
+        logger.info("Earlier readings of a disk could not be added (%s).", type(exc).__name__)

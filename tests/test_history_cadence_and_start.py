@@ -15,10 +15,10 @@ import http.server
 import itertools
 import json
 import os
+import signal
 import sqlite3
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -157,6 +157,8 @@ class FirstPassTests(_TempFolder):
     def test_the_first_pass_waits_for_smart_readings_that_nothing_has_saved(self) -> None:
         """The main UI restarted too, so a cached read has to ask the disks first."""
 
+        ready = threading.Event()
+
         class MainUI(http.server.BaseHTTPRequestHandler):
             def answer(self, payload: dict) -> None:
                 body = json.dumps(payload).encode()
@@ -176,7 +178,7 @@ class FirstPassTests(_TempFolder):
 
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers["Content-Length"]))
-                time.sleep(0.6)
+                ready.wait(30)  # Short requests time out before the test releases the reply.
                 self.answer({"summaries": [{"slot": 0, "summary": {"available": True, "temperature_c": 31}}]})
 
             def log_message(self, *_: object) -> None:
@@ -185,6 +187,7 @@ class FirstPassTests(_TempFolder):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MainUI)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        self.addCleanup(ready.set)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         settings = self.settings(source_base_url=f"http://127.0.0.1:{server.server_port}")
         store = HistoryStore(settings.sqlite_path)
@@ -198,7 +201,12 @@ class FirstPassTests(_TempFolder):
         with patch.object(collector_module, "CACHED_SMART_REQUEST_TIMEOUT_SECONDS", 0.1):
             with self.assertRaisesRegex(Exception, "every SMART request failed"):
                 asyncio.run(first_pass("manual"))  # A person waits for this one, so it stays short.
-            asyncio.run(first_pass("background"))
+            ready.set()
+            with patch.object(collector._opener, "open", wraps=collector._opener.open) as requests:
+                asyncio.run(first_pass("background"))
+            smart = [call for call in requests.call_args_list if call.args[0].get_method() == "POST"]
+            self.assertEqual([call.kwargs["timeout"] for call in smart], [settings.request_timeout_seconds])
+            ready.clear()
             self.assertIsNotNone(collector.last_success_at)
             self.assertEqual(store.counts()["metric_sample_count"], 1)
             # Later passes keep the short limit: by then the readings are saved.
@@ -241,6 +249,18 @@ class SecondCopyStartTests(_TempFolder):
         self.assertIsNotNone(store)
         self.assertIsNone(reason)
         self.assertEqual(len(waits), 3)
+
+    def test_stop_ends_the_lock_wait_and_restores_the_handler(self) -> None:
+        database = self.folder / "history.db"
+        HistoryStore(str(database))
+        before = database.read_bytes()
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)  # Like PID 1 with no handler.
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with history_write_lock(database, blocking=False), self.assertRaises(SystemExit) as stopped:
+            self.load(sleep=lambda _: signal.raise_signal(signal.SIGTERM))
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        self.assertEqual(database.read_bytes(), before)
 
     def test_a_folder_that_stays_locked_ends_the_start_with_one_sentence(self) -> None:
         database = self.folder / "history.db"
