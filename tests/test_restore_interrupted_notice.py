@@ -213,6 +213,7 @@ class KilledRestoreTests(unittest.TestCase):
 
     def killed(
         self, target: Deployment, kind: str, step: int | str, *, calls: tuple[str, ...] = CHANGES, fail: bool = False,
+        recover: bool = False,
     ) -> str | None:
         """Restore in a child and kill it before change ``step``, a number or a part of its file name.
 
@@ -224,7 +225,7 @@ class KilledRestoreTests(unittest.TestCase):
             code = REFUSED
             try:
                 seen = 0
-                started = False
+                started = recover
 
                 def wrap(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
                     def call(*args: Any, **kwargs: Any) -> Any:
@@ -256,7 +257,10 @@ class KilledRestoreTests(unittest.TestCase):
                         _ImportActivationTransaction, "commit", side_effect=RuntimeError("made-up failure")))
                 for active in patches:
                     active.start()
-                self.restore(target, kind)
+                if recover:
+                    self.recover_prior(target)
+                else:
+                    self.restore(target, kind)
                 code = FINISHED
             except Exception:
                 if not fail:
@@ -877,6 +881,61 @@ os._exit(0)
         self.restore(target, "segmented settings")
         self.assertNotEqual(contents(target.config), before)
         self.assertTrue(journal.exists())
+
+    def recover_prior(self, target: Deployment) -> None:
+        from history_service.segment_rotation import recover_pending_rotation
+
+        result = recover_pending_rotation(source=target.database, segments_directory=target.segments, apply=True)
+        self.assertEqual(result["recovery_state"], "prior-generation-restored")
+
+    def test_killed_recovery_does_not_block_the_next_one(self) -> None:
+        for damaged in (False, True):
+            for step in range(1, 200):
+                target = self.install("segmented")
+                self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+                seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+                change = self.killed(target, "segmented", step, calls=CHANGES, recover=True)
+                if change is None:
+                    break
+                with self.subTest(step=step, change=change, damaged=damaged):
+                    if damaged:
+                        self.spoil_markers(target, b"")
+                    if activation_pending_path(target.database).exists():
+                        self.recover_prior(target)
+                    elif seal.exists():
+                        self.assertEqual(json.loads(seal.read_bytes())["decision"], "rollback")
+                    self.restore(target, "segmented")
+                    self.assertFalse(seal.exists())
+                    self.assertIsNotNone(self.killed(target, "segmented", "/history/segments", calls=("replace",)))
+                    self.recover_prior(target)
+            else:
+                self.fail("Recovery never finished")
+
+    def test_only_successful_retry_retires_a_legacy_pending_seal(self) -> None:
+        from history_service.segmented_restore import remove_settled_seals
+
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments"))
+        seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+        self.assertEqual(json.loads(seal.read_bytes())["decision"], "pending")
+        seal.write_text(json.dumps({**json.loads(seal.read_bytes()), "decision": "rollback"}))
+        with self.subTest(journal="still present"):
+            remove_settled_seals({target.config, target.data / "own"}, target.database)
+            self.assertTrue(seal.exists())
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments"))
+        seal, = target.config.glob(".truenas-jbod-ui-import-seal-*")
+        self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",), recover=True))
+        self.assertFalse(activation_pending_path(target.database).exists())
+        seal.write_text(json.dumps({**json.loads(seal.read_bytes()), "decision": "pending"}))
+        self.spoil_markers(target, b"")
+        with patch.object(_ImportActivationTransaction, "commit", side_effect=RuntimeError("failed retry")):
+            self.assertRaisesRegex(RuntimeError, "failed retry", self.restore, target, "segmented")
+        self.assertTrue(seal.exists())
+        self.restore(target, "segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "/history/segments"))
+        self.recover_prior(target)
+        self.assertFalse(seal.exists())
 
     def test_interrupted_retries_do_not_hide_a_seal_after_marker_damage(self) -> None:
         target = self.install("segmented")

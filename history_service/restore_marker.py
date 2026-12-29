@@ -582,7 +582,7 @@ class RestoreMarker:
 
         with suppress(OSError, ValueError):
             return read_activation_journal(activation_pending_path(self.history))[0].get("operation") == "segmented-restore"
-        return False
+        return False  # As before, an unreadable journal alone does not block a settings-only restore.
 
     def _require_repairable(self) -> None:
         steps = recovery_steps(self.history, self.segments)
@@ -639,10 +639,6 @@ class RestoreMarker:
             except ValueError:
                 self.undone()
                 raise
-        if self.interrupted:
-            from history_service.segmented_restore import remove_settled_seals
-
-            remove_settled_seals({target.parent for target in self.targets}, self.history)
         for target in self.targets:
             _separate(target)
             if self.segments is not None and self.history in self.targets:
@@ -675,6 +671,10 @@ class RestoreMarker:
 
     def finished(self) -> None:
         """Every file is in place, also for the earlier interrupted restores."""
+        if self.interrupted and self.history in self.targets:
+            from history_service.segmented_restore import remove_settled_seals
+
+            remove_settled_seals({target.parent for target in self.targets}, self.history)
         for attempt in self.earlier:
             self._discard_leftovers(attempt)
         self._remove_own()
