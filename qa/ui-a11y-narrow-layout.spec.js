@@ -948,6 +948,59 @@ test("admin draft survives a refused Admin restart", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("after a stop from its own page Admin asks again once it answers or a person goes on typing", async ({ page }) => {
+  const errors = await openAdmin(page, DESKTOP[0]);
+  const current = JSON.parse(JSON.stringify(fixture.admin.api["/api/admin/state"]));
+  const { runtime } = current;
+  const admin = runtime.containers.find((container) => container.key === "admin");
+  admin.can_stop = true;
+  await page.route("**/api/admin/state", route => route.fulfill({ json: current }));
+  await page.locator("#refresh-state-button").click();
+  await expect(page.locator('[data-container-key=admin][data-runtime-action=stop]')).toBeEnabled();
+  await page.route("**/api/admin/runtime/containers/admin/stop", route => { admin.running = false; return route.fulfill({ json: { ok: true, runtime } }); });
+  await page.route("**/api/admin/runtime", route => route.fulfill({ json: { ok: true, runtime } }));
+  const label = page.locator("#setup-system-label");
+  await label.fill("Draft");
+  const stop = async () => {
+    await page.locator('[data-container-key=admin][data-runtime-action=stop]').click();
+    await page.locator("#backup-unpaused-restore-confirm").click();
+    await expect(page.locator("#admin-status-banner")).toContainText("stopped");
+  };
+  await stop();
+  expect(await beforeUnload(page), "nothing can be saved any more").toBe(false);
+  await label.fill("Draft, continued");
+  expect(await beforeUnload(page), "new work").toBe(true);
+  admin.running = true;
+  await page.locator("#refresh-state-button").click();
+  await expect(page.locator('[data-container-key=admin][data-runtime-action=stop]')).toBeEnabled();
+  await stop();
+  expect(await beforeUnload(page)).toBe(false);
+  admin.running = true; // Started from elsewhere, and the page reads the state again.
+  await page.locator("#refresh-state-button").click();
+  await expect.poll(() => beforeUnload(page)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("turning SSH off clears a host the page filled in, never one a person typed", async ({ page }) => {
+  const errors = await openAdmin(page, DESKTOP[0]);
+  const toggle = (on) => page.evaluate((checked) => { const box = document.getElementById("setup-ssh-enabled"); if (box.checked !== checked) box.click(); }, on);
+  const host = page.locator("#setup-ssh-host");
+  await page.locator("#setup-truenas-host").fill("box.example.test");
+  await toggle(false);
+  await host.evaluate((field) => { field.value = ""; });
+  await toggle(true);
+  const suggested = await host.inputValue();
+  expect(suggested).not.toBe("");
+  await toggle(false);
+  await expect(host).toHaveValue("");
+  await toggle(true);
+  await host.fill("other.example.test");
+  await host.fill(suggested);
+  await toggle(false);
+  await expect(host).toHaveValue(suggested);
+  expect(errors).toEqual([]);
+});
+
 test("admin field messages follow the missing value without a request", async ({ page }) => {
   const errors = await openAdmin(page, DESKTOP[0]);
   const requests = [];

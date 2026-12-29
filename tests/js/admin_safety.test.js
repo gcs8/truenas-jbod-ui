@@ -676,3 +676,27 @@ test("explicit discard drops the timing draft; failure does not", async () => {
   assert.equal(field.value, "15");
   assert.match(elements.runtimeBehaviorResult.textContent, /discarded/);
 });
+
+test("empty timing settings show an empty-state message and disable Save and Discard (#1882)", () => {
+  const holder = { innerHTML: "", querySelectorAll: () => [] };
+  const state = { runtimeBehavior: { fields: [] }, sessionStopped: false };
+  const elements = {
+    runtimeBehaviorFields: holder,
+    runtimeBehaviorDetail: { textContent: "" },
+    runtimeBehaviorSaveButton: { disabled: false },
+    runtimeBehaviorDiscardButton: { disabled: false },
+  };
+  const api = load(["hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings"], {
+    state, elements, escapeHtml: String, runtimeBehaviorOwnerLabel: () => "",
+  });
+
+  api.renderRuntimeBehaviorSettings();
+  assert.match(holder.innerHTML, /No editable timing/);
+  assert.equal(elements.runtimeBehaviorSaveButton.disabled, true);
+  assert.equal(elements.runtimeBehaviorDiscardButton.disabled, true);
+
+  state.runtimeBehavior = { fields: [{ key: "interval", value: 30, writable: true }] };
+  api.renderRuntimeBehaviorSettings();
+  assert.equal(elements.runtimeBehaviorSaveButton.disabled, false);
+  assert.equal(elements.runtimeBehaviorDiscardButton.disabled, false);
+});
