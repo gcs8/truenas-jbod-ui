@@ -155,7 +155,7 @@ class ArchiveTarget(Protocol):
 
     def list(self, prefix: str = "") -> list[RemoteObject]: ...
 
-    def delete(self, name: str) -> None: ...
+    def delete(self, name: str) -> bool | None: ...
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]: ...
 
@@ -667,7 +667,7 @@ class LocalDirectoryTarget(_TargetBase):
                 self._read_files[name] = version
                 return result
 
-    def _delete(self, name: str, keepers: dict[str, tuple[int, str]]) -> None:
+    def _delete(self, name: str, keepers: dict[str, tuple[int, str]]) -> bool:
         self.before_mutation()
         parts = validate_object_name(name)
         with suppress(FileNotFoundError), self._folder(parts[:-1]) as (parent, identity):
@@ -689,10 +689,12 @@ class LocalDirectoryTarget(_TargetBase):
                     self._read_files[keeper] = current
             self._recheck(parts[:-1], parent, identity)
             os.unlink(parts[-1], dir_fd=parent)
+            return True
+        return False
 
-    def delete(self, name: str, *, keepers: dict[str, tuple[int, str]] | None = None) -> None:
+    def delete(self, name: str, *, keepers: dict[str, tuple[int, str]] | None = None) -> bool:
         try:
-            self._delete(name, keepers or {})
+            return self._delete(name, keepers or {})
         except OSError as exc:
             if exc.errno in _STORAGE_GONE_ERRNOS:
                 raise ConnectionError(f"{self.provider} archive location is unavailable.") from exc
@@ -1093,7 +1095,7 @@ class SftpTarget(_TargetBase):
         with self._sftp.open(path, "rb") as remote, _download_destination(local_path) as target:
             return _copy_stream(remote, target.write, limit)
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str) -> bool | None:
         parts = validate_object_name(name)
         try:
             self._sftp.remove(self._path(*parts))
@@ -1102,6 +1104,7 @@ class SftpTarget(_TargetBase):
                 raise ConnectionError("SFTP archive connection was lost.") from exc
             if not _is_missing(exc):
                 raise
+            return False
 
     def _connection_lost(self, exc: BaseException) -> bool:
         if not isinstance(exc, OSError):
@@ -1305,7 +1308,7 @@ class SmbTarget(_TargetBase):
         with self._client.open_file(path, mode="rb", **self._smb_kwargs()) as remote, _download_destination(local_path) as target:
             return _copy_stream(remote, target.write, limit)
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str) -> bool | None:
         parts = validate_object_name(name)
         try:
             self._client.remove(self._path(*parts), **self._smb_kwargs())
@@ -1316,6 +1319,7 @@ class SmbTarget(_TargetBase):
                 raise ConnectionError("SMB archive connection was lost.") from exc
             if not isinstance(exc, OSError) or not _is_missing(exc):
                 raise
+            return False
 
     def _connection_lost(self, exc: Exception) -> bool:
         """True when the session this target signed in with is gone.

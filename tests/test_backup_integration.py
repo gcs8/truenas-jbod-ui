@@ -682,6 +682,8 @@ class SchedulerPreservationTests(SchedulerTestBase):
     def test_remote_alias_rechecked_at_each_delete_in_cached_target(self):
         from dataclasses import replace
 
+        from history_service.backup_archive.catalog import APP_KEEP_ACTOR
+
         first, second, alias, targets = self.remote_pair()
         scheduler = self.real_scheduler(targets).service
         scheduler.policy = replace(scheduler.policy, full=scheduler.policy.full.model_copy(update={"remote_keep": 3}))
@@ -690,7 +692,8 @@ class SchedulerPreservationTests(SchedulerTestBase):
             records.append(scheduler.run_now("full"))
             self.now += timedelta(hours=1)
         for record in scheduler.catalog.list(location="second"):
-            scheduler.preserve(record.artifact_id, reason="retain physical copy", actor="test")
+            # The app's own marks don't protect other destinations, so here the check of the folder has to.
+            scheduler.preserve(record.artifact_id, reason="retain physical copy", actor=APP_KEEP_ACTOR)
         scheduler.policy = replace(scheduler.policy, full=scheduler.policy.full.model_copy(update={"remote_keep": 1}))
         token, _, _ = scheduler.plan()
         original = scheduler.catalog.record_deletion
@@ -3077,7 +3080,7 @@ class SchedulerTests(SchedulerTestBase):
             "enabled", "schedule", "next_run_at", "local_keep", "remote_keep", "remote_max_age_days", "last_run", "include_keys"})
         self.assertEqual(set(library["targets"][0]), {"id", "label", "provider", "transport_encrypted", "enabled", "last_run"})
         artifact_keys = {"id", "backup_class", "location", "created_at", "size", "sha256", "verified", "restorable",
-                         "state", "preserved", "preserve_reason", "preserved_by", "change_count", "app_version",
+                         "state", "preserved", "preserve_reason", "preserved_by", "kept_elsewhere", "change_count", "app_version",
                          "upload_check", "last_verify", "key_groups"}
         for artifact in library["artifacts"]:
             self.assertEqual(set(artifact), artifact_keys)
