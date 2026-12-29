@@ -3905,7 +3905,7 @@
       return {
         chipTone: "partial",
         suffix: "STALE",
-        statusTone: "error",
+        statusTone: "warning",
         message: `Showing retained ${statusBase.toLowerCase()} evidence from ${retainedReasons.join(" and ")}, ${ageNote}. Loaded ${traceLabel} for ${selectionLabel}.${details.map((detail) => ` ${detail}`).join("")}`,
       };
     }
@@ -3924,7 +3924,7 @@
       return {
         chipTone: "partial",
         suffix: "PARTIAL",
-        statusTone: "error",
+        statusTone: "warning",
         refreshingForSeconds,
         message: `Loaded ${traceLabel} for ${selectionLabel} with partial evidence. ${details.join(" ")}${refreshNote}`,
       };
@@ -3985,7 +3985,7 @@
       className += " partial";
       text = `${copy.statusBase} OFF`;
       elements.statusText.textContent = list(fabric.warnings)[0] || "Storage Fabric is not available for this system.";
-      elements.statusText.dataset.tone = "error";
+      elements.statusText.dataset.tone = "warning";
     } else if (fabric) {
       const trustStatus = fabricTrustStatus(fabric, copy.statusBase, fabricEvidenceContext());
       className += ` ${trustStatus.chipTone}`;

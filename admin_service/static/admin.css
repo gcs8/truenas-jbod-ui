@@ -2037,7 +2037,7 @@ h3 {
   font-weight: 600;
 }
 
-.backup-artifact-table tr.is-not-restorable td {
+.backup-artifact-table tr.is-not-restorable td:not(.backup-state) {
   color: var(--muted);
 }
 
@@ -2066,16 +2066,23 @@ h3 {
 .backup-run-status.is-bad,
 .backup-test-result.is-bad,
 .backup-dialog-result.is-bad,
-.backup-state.is-incomplete,
-.backup-state.is-unsupported,
 .backup-state.is-missing {
   color: var(--danger);
 }
 
-/* A late backup (#1968) or clean-up whose state is not known (#1188), as the banner's warning tone. */
+/* A late backup (#1968), incomplete copy, or clean-up whose state is not known (#1188), as the banner's warning tone. */
 .backup-run-status.is-warning,
-.backup-dialog-result.is-warning {
+.backup-dialog-result.is-warning,
+.backup-state.is-incomplete {
   color: var(--warning);
+}
+
+.backup-state.is-unsupported {
+  color: var(--muted);
+}
+
+.backup-state.is-unknown {
+  color: var(--accent);
 }
 
 .backup-change-list {

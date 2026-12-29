@@ -839,13 +839,18 @@ textarea {
   color: #9be7bc;
 }
 
-.capability-card[data-status="partial"] .capability-status {
+.capability-card[data-status="partial"] .capability-status,
+.capability-card[data-status="unavailable"] .capability-status {
   color: #ffe49b;
 }
 
-.capability-card[data-status="unavailable"] .capability-status,
-.capability-card[data-status="unsupported"] .capability-status {
-  color: #ffadad;
+.capability-card[data-status="unknown"] .capability-status {
+  color: #9fc4ff;
+}
+
+.capability-card[data-status="unsupported"] .capability-status,
+.capability-card[data-status="disabled"] .capability-status {
+  color: var(--muted);
 }
 
 .capability-card p {
@@ -1003,7 +1008,7 @@ textarea {
   display: none;
 }
 
-.read-only-display .write-policy-notice[data-tone="error"] {
+.read-only-display .write-policy-notice {
   color: inherit;
 }
 
@@ -1389,7 +1394,9 @@ textarea {
 }
 
 .sas-fabric-item.is-related:not(.is-selected) {
-  border-color: rgba(76, 216, 164, 0.46);
+  border-top-color: rgba(105, 195, 255, 0.55);
+  border-right-color: rgba(105, 195, 255, 0.55);
+  border-bottom-color: rgba(105, 195, 255, 0.55);
 }
 
 .sas-fabric-item-label {
@@ -1466,8 +1473,10 @@ textarea {
 }
 
 .sas-fabric-path-card.status-passive,
-.sas-fabric-path-card.status-standby {
-  border-left: 3px solid rgba(215, 182, 43, 0.88);
+.sas-fabric-path-card.status-standby,
+.sas-fabric-item.status-unknown,
+.sas-fabric-item.status-not-read {
+  border-left: 3px solid var(--history-write);
 }
 
 .sas-fabric-path-card.status-fail,
@@ -1707,7 +1716,7 @@ textarea {
 
 .sas-fabric-state-row.status-passive,
 .sas-fabric-state-row.status-standby {
-  border-left-color: rgba(215, 182, 43, 0.88);
+  border-left-color: var(--history-write);
 }
 
 .sas-fabric-state-row.status-fail,
@@ -2020,7 +2029,9 @@ textarea {
 
 .fabric-node-card.is-related:not(.is-selected),
 .fabric-path-card.is-related:not(.is-selected) {
-  border-color: rgba(76, 216, 164, 0.46);
+  border-top-color: rgba(105, 195, 255, 0.55);
+  border-right-color: rgba(105, 195, 255, 0.55);
+  border-bottom-color: rgba(105, 195, 255, 0.55);
 }
 
 .fabric-node-card strong,
@@ -2093,8 +2104,12 @@ textarea {
 }
 
 .fabric-path-card.status-passive,
-.fabric-path-card.status-standby {
-  border-left: 3px solid rgba(215, 182, 43, 0.88);
+.fabric-path-card.status-standby,
+.fabric-path-card.status-unknown,
+.fabric-path-card.status-not-read,
+.fabric-node-card.status-unknown,
+.fabric-node-card.status-not-read {
+  border-left: 3px solid var(--history-write);
 }
 
 .fabric-path-card.status-fail,
@@ -2334,7 +2349,7 @@ textarea {
 
 .disk-path-branch.status-passive,
 .disk-path-branch.status-standby {
-  border-color: rgba(215, 182, 43, 0.34);
+  border-color: rgba(105, 195, 255, 0.55);
 }
 
 .disk-path-branch.status-fail,
@@ -2421,7 +2436,7 @@ button.disk-path-card:hover,
 
 .disk-path-card.status-passive,
 .disk-path-card.status-standby {
-  border-left: 3px solid rgba(215, 182, 43, 0.88);
+  border-left: 3px solid var(--history-write);
 }
 
 .disk-path-card.status-unknown,
@@ -3286,12 +3301,20 @@ button.fabric-trace-crumb:hover {
   background: rgba(255, 255, 255, 0.035);
 }
 
-.fabric-path-member-card.status-fail,
-.fabric-path-member-card.status-failed,
-.fabric-path-member-card.status-degraded,
-.fabric-path-member-card.status-missing,
-.fabric-path-member-card.status-offline {
+.fabric-path-member-card:is(.status-passive, .status-standby, .status-unknown) {
+  border-left-color: var(--history-write);
+}
+
+.fabric-path-member-card:is(.status-passive, .status-standby, .status-unknown) > div span {
+  color: #9fc4ff;
+}
+
+.fabric-path-member-card:is(.status-fail, .status-failed, .status-degraded, .status-missing, .status-offline) {
   border-left-color: rgba(232, 92, 92, 0.9);
+}
+
+.fabric-path-member-card:is(.status-fail, .status-failed, .status-degraded, .status-missing, .status-offline) > div span {
+  color: #ffadad;
 }
 
 .fabric-path-member-card > div {
@@ -3478,7 +3501,7 @@ button.fabric-trace-crumb:hover {
 
 .fabric-state-row.status-passive,
 .fabric-state-row.status-standby {
-  border-left-color: rgba(215, 182, 43, 0.88);
+  border-left-color: var(--history-write);
 }
 
 .fabric-state-row.status-fail,
@@ -6810,7 +6833,7 @@ button.fabric-trace-crumb:hover {
 .state-pill.state-identify { color: #ffe49b; }
 .state-pill.state-fault { color: #ffadad; }
 .state-pill.state-unknown { color: #9fc4ff; }
-.state-pill.state-unmapped { color: #d0c2ff; }
+.state-pill.state-unmapped { color: #f3b579; }
 
 .kv-grid {
   display: grid;
