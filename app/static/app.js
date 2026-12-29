@@ -2575,6 +2575,13 @@
 
   function renderSasFabricLane(controllerRecord, fabric, nodeMap, claimedSlots = null) {
     const storagePayload = isStorageFabricPayload(fabric);
+    const linuxSas = fabric.raw?.fabric_kind === "linux_ses" && fabric.raw.sas_transport_available === true;
+    // Twins of laneStages on the Storage Fabric page.
+    const [controllerTitle, pathsTitle, expandersTitle, enclosuresTitle, baysTitle] = linuxSas
+      ? ["HBA", "SAS Paths", "Expanders", "SG Enclosures", "Mapped Bays"]
+      : storagePayload
+        ? ["Source", "Storage Paths", "Transport Detail", "Enclosures / Views", "Mapped Bays"]
+        : ["Controller", "Paths", "Expanders", "SES / MPR Enclosures", "Impacted Bays"];
     const controllerId = controllerRecord.id || `controller:${controllerRecord.name}`;
     const controllerNode = nodeMap.get(controllerId) || {
       id: controllerId,
@@ -2595,41 +2602,45 @@
       .filter((node) => node.kind === "expander" && node.controller_id === controllerId)
       .sort((left, right) => String(left.label).localeCompare(String(right.label)));
     const enclosures = sasFabricList(fabric.nodes)
-      .filter((node) => ["mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node.kind) && node.controller_id === controllerId)
+      .filter((node) => ["mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node.kind)
+        && (node.controller_id === controllerId || (linuxSas && sasFabricList(node.raw?.controller_ids).includes(controllerId))))
       .sort((left, right) => String(left.label).localeCompare(String(right.label)));
     const slotSet = new Set(sasFabricSortedSlots(controllerRecord.related_slots || controllerNode.related_slots));
     paths.forEach((path) => sasFabricSortedSlots(path.slots).forEach((slot) => slotSet.add(slot)));
     expanders.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
-    enclosures.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
+    // A shelf that several HBAs reach lists the bays of all of them. This lane keeps the ones its own HBA reaches.
+    const ownSlots = slotSet.size > 0;
+    enclosures.filter((node) => node.controller_id === controllerId || !ownSlots)
+      .forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
     const laneSlots = Array.from(slotSet).sort((left, right) => left - right);
     laneSlots.forEach((slot) => claimedSlots?.add(slot));
     const laneRelated = sasFabricSelectionTouchesNode(controllerId) || sasFabricSelectionTouchesSlots(laneSlots);
     return `
       <section class="sas-fabric-lane${laneRelated ? " is-related" : ""}">
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Source" : "Controller"}</div>
+          <div class="sas-fabric-stage-title">${controllerTitle}</div>
           ${renderSasFabricNodeButton(controllerNode, {
             label: sasFabricDisplayLabel(controllerNode) || controllerName,
-            meta: sasFabricNodeMeta(controllerNode, controllerRecord) || controllerRecord.device || (storagePayload ? "storage source" : "HBA"),
+            meta: sasFabricNodeMeta(controllerNode, controllerRecord) || controllerRecord.device || (storagePayload && !linuxSas ? "storage source" : "HBA"),
             extra: "sas-fabric-controller-card",
           })}
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Storage Paths" : "Paths"}</div>
+          <div class="sas-fabric-stage-title">${pathsTitle}</div>
           <div class="sas-fabric-path-list">
             ${paths.length ? paths.map(renderSasFabricPathButton).join("") : `<span class="sas-fabric-empty-note">${storagePayload ? "No storage paths reported" : "No multipath states reported"}</span>`}
           </div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Transport Detail" : "Expanders"}</div>
+          <div class="sas-fabric-stage-title">${expandersTitle}</div>
           <div class="sas-fabric-compact-list">${renderSasFabricCompactNodes(expanders, 6, `expanders:${controllerId}`, sasFabricLaneListEmptyText(fabric, controllerName, "expanders"))}</div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Enclosures / Views" : "SES / MPR Enclosures"}</div>
+          <div class="sas-fabric-stage-title">${enclosuresTitle}</div>
           <div class="sas-fabric-compact-list">${renderSasFabricCompactNodes(enclosures, 6, `enclosures:${controllerId}`, sasFabricLaneListEmptyText(fabric, controllerName, "enclosures"))}</div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Mapped Bays" : "Impacted Bays"}</div>
+          <div class="sas-fabric-stage-title">${baysTitle}</div>
           <div class="sas-fabric-bay-list">${renderSasFabricBayChips(laneSlots, 72, `bays:${controllerId}`)}</div>
         </div>
       </section>

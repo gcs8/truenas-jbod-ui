@@ -1705,7 +1705,10 @@
       const laneSlots = new Set(sortedSlots(controller.related_slots || controllerNode?.related_slots));
       paths.forEach((path) => sortedSlots(path.slots).forEach((slot) => laneSlots.add(slot)));
       expanders.forEach((node) => sortedSlots(node.related_slots).forEach((slot) => laneSlots.add(slot)));
-      enclosures.forEach((node) => sortedSlots(node.related_slots).forEach((slot) => laneSlots.add(slot)));
+      // A shelf that several HBAs reach lists the bays of all of them. This lane keeps the ones its own HBA reaches.
+      const ownSlots = laneSlots.size > 0;
+      enclosures.filter((node) => node.controller_id === controllerId || !ownSlots)
+        .forEach((node) => sortedSlots(node.related_slots).forEach((slot) => laneSlots.add(slot)));
       const slots = Array.from(laneSlots).sort((left, right) => left - right);
       slots.forEach((slot) => claimedSlots.add(slot));
       const related = selectionTouchesNode(controllerId) || selectionTouchesSlots(slots);

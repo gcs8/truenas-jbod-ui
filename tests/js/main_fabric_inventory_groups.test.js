@@ -167,3 +167,33 @@ test("control: no bays in the inventory and storage payloads keep the plain noti
   assert.deepEqual(storage.chips, []);
   assert.match(storage.text, /No storage source rows are available yet\./);
 });
+
+test("a Linux shelf reached by two HBAs is in both lanes, under the labels of the Storage Fabric page (#1951)", () => {
+  const node = (id, kind, extra = {}) => ({ id, kind, label: id, metrics: {}, raw: {}, related_slots: [], ...extra });
+  const shelf = node("ses:sg9", "ses-enclosure", { controller_id: null, related_slots: [0, 1], raw: { controller_ids: ["controller:host2", "controller:host3"] } });
+  const fabric = {
+    platform: "scale",
+    raw: { fabric_kind: "linux_ses", sas_transport_available: true },
+    controllers: [],
+    nodes: ["host2", "host3", "host4"].map((name) => node(`controller:${name}`, "controller")).concat(shelf),
+  };
+  const lanes = () => render(fabric, []).html.split('<section class="sas-fabric-lane').slice(1);
+  assert.deepEqual(lanes().map((lane) => lane.includes('data-sas-fabric-node="ses:sg9"')), [true, true, false]);
+  assert.deepEqual(lanes().map((lane) => (lane.match(/data-sas-fabric-slot=/g) || []).length), [2, 2, 0]);
+
+  const page = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view_copy.js"), "utf8"), page);
+  const { laneStages } = page.SasFabricViewCopy.buildFabricViewCopy(fabric, "TrueNAS SCALE", () => "linux_ses", {}, {});
+  const titles = [...lanes()[0].matchAll(/sas-fabric-stage-title">([^<]*)</g)].map((match) => match[1]);
+  assert.deepEqual(titles, [...Object.values(laneStages)]);
+
+  // Each HBA reaches one of the two bays: the shelf is in both lanes, each bay only in the lane of its HBA.
+  fabric.nodes[0].related_slots = [0];
+  fabric.nodes[1].related_slots = [1];
+  assert.deepEqual(lanes().map((lane) => lane.includes('data-sas-fabric-node="ses:sg9"')), [true, true, false]);
+  assert.deepEqual(lanes().map((lane) => [...lane.matchAll(/data-sas-fabric-slot="(\d+)"/g)].map((match) => match[1])), [["0"], ["1"], []]);
+
+  // A shelf that one HBA reaches stays in the lane of that one.
+  Object.assign(shelf, { controller_id: "controller:host3", raw: { controller_ids: ["controller:host3"] } });
+  assert.deepEqual(lanes().map((lane) => lane.includes('data-sas-fabric-node="ses:sg9"')), [false, true, false]);
+});
