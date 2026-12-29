@@ -98,7 +98,7 @@ function raceSandbox(context) {
 
 function loadFunction(source, name, context = {}) {
   const sandbox = raceSandbox(context);
-  vm.runInContext(`${smartDeadlineHelpers(source)}\n${mappingChangeHelpers(source, [name])}${functionSource(source, name)}\nthis.__loaded = ${name};`, sandbox, {
+  vm.runInContext(`${functionSource(APP_SOURCE, "readStatus")}\n${smartDeadlineHelpers(source)}\n${mappingChangeHelpers(source, [name])}${functionSource(source, name)}\nthis.__loaded = ${name};`, sandbox, {
     filename: `${name}.behavior.js`,
   });
   return { fn: sandbox.__loaded, context: sandbox };

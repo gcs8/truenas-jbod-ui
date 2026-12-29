@@ -83,7 +83,7 @@ function load(names, context = {}) {
     ...context,
   });
   require("./helpers/page_request")(sandbox);
-  vm.runInContext(`${[...RETRY_HELPERS, ...names].map(functionSource).join("\n")}
+  vm.runInContext(`${["readStatus", ...RETRY_HELPERS, ...names].map(functionSource).join("\n")}
 this.__loaded = { ${[...RETRY_HELPERS, ...names].join(", ")} };`, sandbox);
   return { ...sandbox.__loaded, waits, sandbox };
 }
@@ -916,73 +916,115 @@ for (const first of [true, false]) {
     });
   }
 
-  test(`a saved assignment keeps its readback (lost reply first: ${first})`, async () => {
+  test(`a saved assignment still gets a busy retry (lost reply first: ${first})`, async () => {
     const h = actionPage();
     if (first) h.check();
     h.applyMappingChangeSnapshot({ scope: "scope" }, { snapshot: {} });
-    assert.ok(h.state.mappingReadback);
-    const required = h.calls.at(-1);
-    if (!first) {
-      h.check();
-      h.check();
-      assert.equal(h.calls.length, 1, "no extra read with the grid hidden");
-    }
-    for (const call of h.calls) if (call !== required) call.reject(busy(1));
+    if (!first) h.check();
+    assert.equal(h.calls.length, 2);
+    h.calls[1].reject(busy(1));
     await settled();
-    required.resolve({ saved: true });
+    h.calls[0].resolve({ old: true });
+    assert.ok(h.state.mappingReadback);
+    h.calls[2].resolve({ saved: true });
     await settled();
     assert.equal(h.state.mappingReadback, null);
     assert.equal(h.state.applied.saved, true);
-    const inventory = h.calls.filter(c => c.url.includes("/inventory"));
-    assert.equal(inventory.length, 2, "one check plus one readback, in either order");
-    if (!first) {
-      inventory[1].resolve({ saved: true, checked: true });
-      await settled();
-      assert.equal(h.state.applied.checked, true);
-      assert.equal(h.statusText.textContent, "Result unknown.");
-    }
     assert.equal(h.state.refreshesInFlight, 0);
+    if (!first) assert.equal(h.statusText.textContent, "Result unknown.");
   });
 }
 
-test("a successful assignment retry started after the lost reply covers the check", async () => {
+for (const [reason, error] of [["manual-refresh", false], ["auto-refresh", true], ["system-switch", false], ["enclosure-switch", true]]) {
+  test(`a lost reply supersedes ${reason} immediately`, async () => {
+    const h = actionPage();
+    const old = h.refreshSnapshot(reason === "manual-refresh", reason);
+    h.check();
+    if (error) h.calls[0].reject(new Error("Old failure"));
+    else h.calls[0].resolve({ old: true });
+    await old;
+    assert.equal(h.statusText.textContent, "Result unknown.");
+    assert.equal(h.state.applied, undefined);
+    h.calls[1].resolve({ current: true });
+    await settled();
+    assert.equal(h.state.applied.current, true);
+    assert.equal(h.statusText.textContent, "Result unknown.");
+  });
+}
+
+test("a timeout on manual recovery starts a readback even after the previous one failed", async () => {
   const h = actionPage();
   h.applyMappingChangeSnapshot({ scope: "scope" }, { snapshot: {} });
-  h.check();
-  h.calls[0].reject(busy(1));
+  h.calls[0].reject(new Error("offline"));
   await settled();
-  h.calls[1].resolve({ saved: true });
+  assert.ok(h.state.mappingReadback);
+  const retry = h.refreshSnapshot(true);
+  h.calls[1].reject(Object.assign(new Error("Result unknown."), {unknown: true}));
+  await retry;
+  assert.equal(h.calls.length, 3);
+  assert.match(h.calls[2].url, /force=false/);
+  h.calls[2].resolve({ current: true });
   await settled();
   assert.equal(h.state.mappingReadback, null);
-  assert.equal(h.calls.filter(c => c.url.includes("/inventory")).length, 2);
+  assert.equal(h.statusText.textContent, "Result unknown.");
 });
 
-for (const newer of ["none", "success", "failure"]) {
-  test(`lost answers share one check after an older refresh; newer refresh: ${newer}`, async () => {
+for (const during of [false, true]) {
+  test(`a saved snapshot cannot swallow a lost light check (during save: ${during})`, async () => {
     const h = actionPage();
-    const first = h.refreshSnapshot(false, "auto-refresh");
-    h.check();
-    h.check();
-    assert.equal(h.calls.length, 1);
-    const later = newer !== "none" && h.refreshSnapshot(true);
-    h.calls[0].resolve({ old: true });
-    await first;
-    if (later) {
-      if (newer === "success") h.calls[1].resolve({ current: true });
-      else h.calls[1].reject(new Error("No inventory"));
-      await later;
-    }
+    if (!during) void h.refreshSnapshot(false);
+    const mutation = {scope: "scope", epoch: h.state.latestRefreshToken};
+    h.sandbox.mutationContextIsCurrent = m => m.epoch === h.state.latestRefreshToken;
+    if (during) h.check();
+    h.applyMappingChangeSnapshot(mutation, { snapshot: { old: true } });
+    if (!during) h.check();
     const reads = h.calls.filter(c => c.url.startsWith("/api/inventory"));
-    assert.equal(reads.length, newer === "failure" ? 3 : 2);
-    if (newer !== "success") {
-      assert.match(reads.at(-1).url, /force=false/);
-      reads.at(-1).resolve({ current: true });
-      await settled();
-    }
-    assert.equal(h.state.applied.current, true);
-    assert.equal(h.state.refreshesInFlight, 0);
+    assert.equal(reads.length, 2);
+    reads[1].resolve({ lit: true });
+    reads[0].resolve({ old: true });
+    await settled();
+    assert.equal(h.state.applied.lit, true);
+    assert.equal(h.statusText.textContent, "Result unknown.");
+    assert.equal(h.state.mappingReadback, null);
   });
 }
+
+for (const first of [false, true]) {
+  test(`a routine view failure cannot erase a later result (check finished: ${first})`, async () => {
+    const h = actionPage();
+    const views = h.fetchStorageViewRuntime();
+    h.check();
+    if (first) { h.calls[1].resolve({}); await settled(); }
+    h.calls[0].reject(new Error("Views down"));
+    await views;
+    assert.equal(h.statusText.textContent, "Result unknown.");
+    if (!first) h.calls[1].resolve({});
+    await settled();
+    h.calls[2].reject(new Error("Still down"));
+    await settled();
+    assert.equal(h.state.storageViewsRuntimeError, "Still down");
+    assert.equal(h.statusText.textContent, "Result unknown.");
+  });
+}
+
+test("a read that predates a light refusal cannot report progress, failure or success over it", async () => {
+  const h = actionPage();
+  const read = h.refreshSnapshot(false, "system-switch");
+  h.setStatus("Off refused.", "error");
+  h.calls[0].reject(busy(1));
+  await settled();
+  assert.equal(h.statusText.textContent, "Off refused.");
+  h.calls[1].resolve({});
+  await read;
+  h.calls[2].reject(new Error("Views down"));
+  await settled();
+  assert.equal(h.statusText.textContent, "Off refused.");
+  const next = h.refreshSnapshot(true);
+  assert.equal(h.statusText.textContent, "Loading...");
+  h.calls[3].resolve({});
+  await next;
+  assert.equal(h.statusText.textContent, "Up to date.");
+});
 
 test("a confirmed light replaces an older check of a different bay, not its result", async () => {
   const { state, sandbox, check, calls } = actionPage();
@@ -1009,38 +1051,6 @@ test("a confirmed light replaces an older check of a different bay, not its resu
   assert.equal(state.applied.checkedBoth, true);
   assert.equal(state.refreshesInFlight, 0);
 });
-
-test("a check leaves another action and an active view read in charge", async () => {
-  const h = actionPage();
-  const epoch = h.state.latestRefreshToken;
-  const pending = h.fetchStorageViewRuntime(false, true);
-  h.check();
-  h.calls[1].resolve({});
-  await settled();
-  h.calls[0].resolve({ system_id: "system-a", views: [] });
-  await pending;
-  assert.equal(h.state.latestRefreshToken, epoch, "a pending save still owns its reply");
-  assert.equal(h.calls.length, 2);
-  assert.equal(h.state.storageViewsRuntimeLoading, false);
-  assert.equal(h.statusText.textContent, "Result unknown.");
-});
-
-for (const first of [true, false]) {
-  test(`a shelf switch owns its inventory in either order (check first: ${first})`, async () => {
-    const h = actionPage();
-    if (first) h.check();
-    const switching = h.refreshSnapshot(false, "enclosure-switch");
-    const shelf = h.calls.at(-1);
-    if (!first) h.check();
-    h.sandbox.currentUiScopeKey = () => "new shelf";
-    shelf.resolve({ shelf: "new" });
-    await switching;
-    for (const call of h.calls) if (call !== shelf) call.reject(busy(1));
-    await settled();
-    assert.equal(h.state.applied?.shelf, "new");
-    assert.equal(h.calls.filter(c => c.url.includes("/inventory")).length, first ? 2 : 1);
-  });
-}
 
 test("a storage-view load answered 'still refreshing' is retried; a forced one is not", async () => {
   for (const force of [false, true]) {

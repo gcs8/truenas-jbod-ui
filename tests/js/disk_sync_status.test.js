@@ -290,6 +290,7 @@ test("the real inventory refresh cannot hide a superseding job failure", async t
           return syncFetch(url, options);
         },
       });
+      vm.runInContext(source.slice(source.indexOf("  function readStatus("), source.indexOf("  function setStatus(")), h.context);
       vm.runInContext(source.slice(source.indexOf("  async function refreshSnapshot("), source.indexOf("  async function sendLedAction(")), h.context);
       const older = h.context.run("full", "system-a");
       await refreshing;

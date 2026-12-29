@@ -284,7 +284,7 @@ test("storage view refresh error status joins sentences with a single full stop 
     storageViewsOutdated: false,
     pendingDefaultSelection: false,
   };
-  const { fetchStorageViewRuntime } = loadFunctions(["fetchStorageViewRuntime"], {
+  const { fetchStorageViewRuntime } = loadFunctions(["readStatus", "fetchStorageViewRuntime"], {
     Promise,
     String,
     URLSearchParams,

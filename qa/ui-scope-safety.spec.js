@@ -582,7 +582,7 @@ for (const {name, lightBay = 0, lightWhen = "during the save", clears = true, wa
   {name: "another bay's save whose readback ends with a light warning", lightBay: 1, warning: CLEAR_FAILED, reads: [200], last: CLEAR_FAILED},
   {name: "another bay's save whose readback fails", lightBay: 1, reads: [500], last: "Refresh failed"},
   {name: "another bay's save whose readback is busy first", lightBay: 1, reads: [503, 200], last: "Up to date."},
-  {name: "a readback that was running when the light replied", lightBay: 1, lightWhen: "during the readback", reads: [200], last: "Up to date."},
+  {name: "a readback that was running when the light replied", lightBay: 1, lightWhen: "during the readback", reads: [200], last: "Locate light on for slot 01"},
 ]) {
   test(`light notice and ${name}: ${stays ? "stays" : "goes"}, without scrolling`, async ({page}) => {
     await page.addInitScript(() => {
@@ -656,6 +656,10 @@ for (const {name, lightBay = 0, lightWhen = "during the save", clears = true, wa
       await lightReply();
     }
     for (const code of reads) await answer("read", code === 200 ? after : {detail: "Synthetic read failure"}, code);
+    if (lightWhen === "during the readback") {
+      await expect(page.locator("#inventory-scope-note")).toBeHidden();
+      await expect(status).toContainText(notice);
+    }
     await expect(status).toContainText(last);
     if (reads.at(-1) === 500) await expect(page.locator("#inventory-scope-note")).toBeVisible();
     else if (stays) await expect(panel).toBeVisible();

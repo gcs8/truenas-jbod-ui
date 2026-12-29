@@ -15,7 +15,7 @@ function load(names, context) {
   context.detailLedControls ||= {getBoundingClientRect: () => ({top: -1})};
   context.showLightNotice ||= () => {};
   vm.createContext(context);
-  vm.runInContext(names.map(name => helpers.functionSource(source, name)).join("\n"), context);
+  vm.runInContext(["readStatus", ...names].map(name => helpers.functionSource(source, name)).join("\n"), context);
   return context;
 }
 function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; }
