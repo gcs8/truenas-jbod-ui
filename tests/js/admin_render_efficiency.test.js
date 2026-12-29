@@ -705,7 +705,7 @@ test("syncSshFields looks the SSH fields up once and toggles them on every call"
 
 test("step 3 marks every SSH settings block so it can be hidden while SSH is off (#435)", () => {
   const template = fs.readFileSync(path.join(__dirname, "../../admin_service/templates/index.html"), "utf8");
-  const step = template.slice(template.indexOf("<h3>SSH (optional)</h3>"), template.indexOf('<span class="step-index">4</span>'));
+  const step = template.slice(template.indexOf('<h3 id="setup-ssh-heading">SSH (optional)</h3>'), template.indexOf('<span class="step-index">4</span>'));
   for (const marker of [
     'class="form-grid setup-ssh-body"',
     'class="key-manager setup-ssh-body"',

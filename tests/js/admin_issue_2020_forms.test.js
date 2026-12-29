@@ -1,0 +1,285 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const ROOT = path.resolve(__dirname, "../..");
+const ADMIN_SOURCE = [
+  "admin_service/static/admin_profile_model.js",
+  "admin_service/static/admin.js",
+].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");
+const ADMIN_TEMPLATE = fs.readFileSync(path.join(ROOT, "admin_service/templates/index.html"), "utf8");
+const FIXTURE_SCRIPT = fs.readFileSync(path.join(ROOT, "scripts/build_ui_crawl_fixture.py"), "utf8");
+
+function functionSource(source, name) {
+  const patterns = [`async function ${name}(`, `function ${name}(`];
+  const start = patterns.reduce((found, pattern) => {
+    const index = source.indexOf(pattern);
+    return found === -1 || (index !== -1 && index < found) ? index : found;
+  }, -1);
+  assert.notEqual(start, -1, `function ${name} must exist`);
+  let parametersEnd = source.indexOf("(", start);
+  let parenDepth = 0;
+  for (; parametersEnd < source.length; parametersEnd += 1) {
+    if (source[parametersEnd] === "(") parenDepth += 1;
+    else if (source[parametersEnd] === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) break;
+    }
+  }
+  const bodyStart = source.indexOf("{", parametersEnd);
+  let depth = 0;
+  let quote = null;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = bodyStart; index < source.length; index += 1) {
+    const ch = source[index];
+    const next = source[index + 1];
+    if (lineComment) {
+      lineComment = ch !== "\n";
+      continue;
+    }
+    if (blockComment) {
+      if (ch === "*" && next === "/") {
+        blockComment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") index += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      lineComment = true;
+      index += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockComment = true;
+      index += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, index + 1);
+    }
+  }
+  assert.fail(`function ${name} must have a complete body`);
+}
+
+function classList() {
+  const set = new Set();
+  return {
+    add: (...names) => names.forEach((n) => set.add(n)),
+    remove: (...names) => names.forEach((n) => set.delete(n)),
+    toggle: (name, force) => (force === undefined ? (set.has(name) ? set.delete(name) : set.add(name)) : (force ? set.add(name) : set.delete(name))),
+    contains: (name) => set.has(name),
+  };
+}
+
+function loadAdmin(names, bindings = {}) {
+  const context = vm.createContext({
+    Array,
+    Boolean,
+    Error,
+    Map,
+    Math,
+    Number,
+    Object,
+    RegExp,
+    Set,
+    String,
+    ...bindings,
+  });
+  vm.runInContext(
+    `${names.map((name) => functionSource(ADMIN_SOURCE, name)).join("\n")}\nglobalThis.__api = { ${names.join(", ")} };`,
+    context,
+    { filename: "admin.js" }
+  );
+  return context.__api;
+}
+
+test("2020-1: SSH heading and existing-system summary mark SSH required on Linux and ESXi", () => {
+  assert.match(ADMIN_TEMPLATE, /<h3 id="setup-ssh-heading">SSH \(optional\)<\/h3>/);
+  const setupSshHeading = { textContent: "SSH (optional)" };
+  const elements = {
+    setupPlatform: { value: "linux" },
+    setupSshHeading,
+    setupSshSudoPasswordField: { classList: classList() },
+    setupSshSudoPassword: { value: "" },
+    setupBootstrapPanel: { classList: classList() },
+    setupBootstrapCopy: { textContent: "" },
+    setupSshCommandsNote: { innerHTML: "" },
+    setupSshCommands: { value: "" },
+    existingSystemSummary: { innerHTML: "" },
+    currentSystemsList: { innerHTML: "" },
+    currentDefaultSystem: { textContent: "" },
+    existingSystemSelect: { innerHTML: "", value: "linux-box" },
+    existingSystemDeleteButton: { disabled: false },
+    existingSystemDeleteHistoryToggle: { disabled: false, checked: false },
+    existingSystemDeleteHistoryLabel: { textContent: "" },
+    existingSystemResetButton: { disabled: false },
+    existingSystemHelp: { textContent: "" },
+  };
+  const state = {
+    systems: [
+      { id: "linux-box", label: "Linux Box", platform: "linux", ssh_enabled: false, storage_views: [] },
+      { id: "esxi-box", label: "ESXi Box", platform: "esxi", ssh_enabled: false, storage_views: [] },
+      { id: "core-box", label: "CORE Box", platform: "core", ssh_enabled: false, storage_views: [] },
+    ],
+    defaultSystemId: "linux-box",
+    selectedExistingSystemId: "linux-box",
+    loadedSystemId: null,
+    sessionStopped: false,
+  };
+  const api = loadAdmin([
+    "escapeHtml",
+    "currentSetupPlatform",
+    "platformSupportsBootstrap",
+    "platformSupportsSavedSudo",
+    "setupPlatformUsesSshOnlyHost",
+    "sshStatusLabel",
+    "syncPlatformSpecificSetupFields",
+    "renderExistingSystemCatalog",
+  ], {
+    elements,
+    state,
+    unchangedRedactedSshCommands: () => false,
+  });
+
+  elements.setupPlatform.value = "linux";
+  api.syncPlatformSpecificSetupFields();
+  assert.equal(setupSshHeading.textContent, "SSH (required)");
+
+  elements.setupPlatform.value = "esxi";
+  api.syncPlatformSpecificSetupFields();
+  assert.equal(setupSshHeading.textContent, "SSH (required)");
+
+  elements.setupPlatform.value = "core";
+  api.syncPlatformSpecificSetupFields();
+  assert.equal(setupSshHeading.textContent, "SSH (optional)");
+
+  api.renderExistingSystemCatalog();
+  assert.match(elements.currentSystemsList.innerHTML, /Linux Box.*SSH required/);
+  assert.match(elements.currentSystemsList.innerHTML, /ESXi Box.*SSH required/);
+  assert.match(elements.currentSystemsList.innerHTML, /CORE Box.*SSH optional/);
+});
+
+test("2020-4: existing-system dropdown is labelled System to delete", () => {
+  assert.match(
+    ADMIN_TEMPLATE,
+    /<span>System to delete<\/span>\s*<select id="existing-system-select"><\/select>/
+  );
+  assert.doesNotMatch(ADMIN_TEMPLATE, /<span>Selected system<\/span>/);
+});
+
+test("2020-5: Detect automatically renders no layout as if it were detected", () => {
+  const elements = {
+    setupProfile: { value: "" },
+    profilePreviewBadge: { textContent: "" },
+    profilePreviewSummary: { textContent: "" },
+    profilePreviewGrid: { innerHTML: "stale", style: {}, dataset: {}, classList: classList() },
+    profilePreviewMeta: { innerHTML: "stale" },
+  };
+  const state = {
+    selectedProfileId: "",
+    profiles: [
+      { id: "first-layout", label: "First Layout", summary: "First Layout summary", rows: 2, columns: 2, slot_count: 4 },
+    ],
+  };
+  let cleared = 0;
+  const api = loadAdmin([
+    "currentPinnedProfileId",
+    "currentPinnedProfile",
+    "renderProfilePreview",
+  ], {
+    elements,
+    state,
+    clearProfilePreviewGeometry: () => { cleared += 1; },
+    buildProfileRows: () => [[0, 1], [2, 3]],
+    applyProfilePreviewGeometry: () => {},
+    buildProfilePreviewGeometry: () => ({}),
+    renderProfilePreviewCells: () => '<div class="profile-preview-cell">0</div>',
+    countSlots: () => 4,
+    escapeHtml: (value) => String(value),
+  });
+
+  api.renderProfilePreview();
+  assert.equal(elements.profilePreviewGrid.innerHTML, "");
+  assert.equal(elements.profilePreviewMeta.innerHTML, "");
+  assert.doesNotMatch(elements.profilePreviewSummary.textContent, /First Layout summary/);
+  assert.notEqual(elements.profilePreviewBadge.textContent, "Auto Preview");
+  assert.equal(cleared, 1);
+
+  elements.setupProfile.value = "first-layout";
+  api.renderProfilePreview();
+  assert.equal(elements.profilePreviewSummary.textContent, "First Layout summary");
+  assert.match(elements.profilePreviewGrid.innerHTML, /profile-preview-cell/);
+});
+
+test("2020-6: unknown binding mode falls back to auto instead of blanking Match drives by", () => {
+  const options = ["auto", "pool", "serial", "hybrid"];
+  const select = {
+    options: options.map((value) => ({ value })),
+    _value: "auto",
+    get value() { return this._value; },
+    set value(next) { this._value = options.includes(next) ? next : ""; },
+  };
+  const elements = {
+    setupStorageViewEditor: { classList: classList(), querySelectorAll: () => [] },
+    setupStorageViewEmpty: { classList: classList() },
+    setupStorageViewTemplateBadge: { textContent: "" },
+    setupStorageViewBindingMode: select,
+    setupPlatform: { value: "core" },
+  };
+  const view = {
+    id: "manual-view",
+    label: "Manual View",
+    kind: "manual",
+    template_id: "synthetic-manual",
+    binding: { mode: "manual" },
+    render: {},
+  };
+  const state = {
+    selectedStorageViewId: "manual-view",
+    setupEditorGeneration: 1,
+    profiles: [],
+    storageViewTemplates: [{ id: "synthetic-manual", label: "Manual" }],
+  };
+  const api = loadAdmin([
+    "currentSetupPlatform",
+    "syncStorageViewEditorFromState",
+  ], {
+    elements,
+    state,
+    ensureStorageViewSelection: () => view,
+    getStorageViewTemplate: () => state.storageViewTemplates[0],
+    storageViewProfile: () => null,
+    haTargetOptions: () => [],
+    syncStorageViewFieldVisibility: () => {},
+    storageViewFirstBay: () => 1,
+    setNote: () => {},
+    describeBaysOutsideView: () => "",
+    orderedStorageViewSlotIndices: () => [],
+    storageViewAddHelpText: () => "",
+    liveEnclosureMatchesForProfile: () => [],
+    renderStorageViewList: () => {},
+    renderStorageViewCandidates: () => {},
+    renderStorageViewPreview: () => {},
+    storageViewEditorValues: () => new Map(),
+  });
+
+  api.syncStorageViewEditorFromState();
+  assert.equal(select.value, "auto");
+  assert.doesNotMatch(FIXTURE_SCRIPT, /"binding":\s*\{"mode":\s*"manual"/);
+});

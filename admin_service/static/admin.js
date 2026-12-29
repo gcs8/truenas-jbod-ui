@@ -1338,6 +1338,10 @@
     return normalized === "linux" || normalized === "esxi";
   }
 
+  function sshStatusLabel(system) {
+    return system?.ssh_enabled ? "SSH enabled" : (setupPlatformUsesSshOnlyHost(system?.platform) ? "SSH required" : "SSH optional");
+  }
+
   function setupPlatformUsesBmcOnlyHost(platform = currentSetupPlatform()) {
     return String(platform || "").toLowerCase() === "ipmi";
   }
@@ -1812,7 +1816,7 @@
             selectedSystem.tls_server_name ? `Verify as: ${selectedSystem.tls_server_name}` : null,
             selectedSystem.tls_pin_leaf ? "Server certificate pinned"
               : selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
-            selectedSystem.ssh_enabled ? "SSH enabled" : "SSH optional",
+            sshStatusLabel(selectedSystem),
           ].filter(Boolean)
         : [];
       elements.existingSystemSummary.innerHTML = summaryChips
@@ -1832,7 +1836,7 @@
               system.platform,
               `${Array.isArray(system.storage_views) ? system.storage_views.length : 0} views`,
               system.ha_enabled ? `${Array.isArray(system.ha_nodes) ? system.ha_nodes.length : 0} HA nodes` : null,
-              system.ssh_enabled ? "SSH enabled" : "SSH optional",
+              sshStatusLabel(system),
             ].filter(Boolean).join(" / ");
             const classes = ["pill"];
             if (system.id === state.defaultSystemId) {
@@ -2480,13 +2484,15 @@
   }
 
   function renderProfilePreview() {
-    const profile = previewProfile();
     if (!elements.profilePreviewSummary || !elements.profilePreviewGrid || !elements.profilePreviewMeta || !elements.profilePreviewBadge) {
       return;
     }
-    if (!profile) {
-      elements.profilePreviewBadge.textContent = "No profiles";
-      elements.profilePreviewSummary.textContent = "No enclosure profiles are loaded right now.";
+    const profile = currentPinnedProfile();
+    if (!state.profiles.length || !profile) {
+      elements.profilePreviewBadge.textContent = state.profiles.length ? "Automatic" : "No profiles";
+      elements.profilePreviewSummary.textContent = state.profiles.length
+        ? "Layout will be detected from the system. Pick a layout to preview or pin one."
+        : "No enclosure profiles are loaded right now.";
       elements.profilePreviewGrid.innerHTML = "";
       elements.profilePreviewMeta.innerHTML = "";
       clearProfilePreviewGeometry(elements.profilePreviewGrid);
@@ -2498,7 +2504,7 @@
       1,
       ...previewRows.map((row) => (Array.isArray(row) ? row.length : 0))
     );
-    elements.profilePreviewBadge.textContent = elements.setupProfile?.value ? "Pinned Profile" : "Auto Preview";
+    elements.profilePreviewBadge.textContent = "Pinned Profile";
     elements.profilePreviewSummary.textContent = profile.summary
       || "Profile preview for the currently selected enclosure layout.";
     elements.profilePreviewGrid.style.gridTemplateColumns = "";
@@ -3295,7 +3301,8 @@
     }
     syncStorageViewFieldVisibility(storageView.kind, { haTargetsAvailable });
     if (elements.setupStorageViewBindingMode) {
-      elements.setupStorageViewBindingMode.value = storageView.binding?.mode || "auto";
+      const mode = storageView.binding?.mode || "auto";
+      elements.setupStorageViewBindingMode.value = ["auto", "pool", "serial", "hybrid"].includes(mode) ? mode : "auto";
     }
     if (elements.setupStorageViewOrder) {
       elements.setupStorageViewOrder.value = String(Number(storageView.order) || 10);
@@ -4164,6 +4171,9 @@
     const bootstrapSupported = platformSupportsBootstrap(platform);
     const savedSudoSupported = platformSupportsSavedSudo(platform);
     const ipmiOnly = platform === "ipmi";
+    if (elements.setupSshHeading) {
+      elements.setupSshHeading.textContent = setupPlatformUsesSshOnlyHost(platform) ? "SSH (required)" : "SSH (optional)";
+    }
     if (elements.setupSshSudoPasswordField) {
       elements.setupSshSudoPasswordField.classList.toggle("hidden", !savedSudoSupported);
     }
