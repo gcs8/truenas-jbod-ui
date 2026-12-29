@@ -97,14 +97,6 @@ def reported_instead(reported: DiskRecord | None, shown: DiskRecord | None) -> s
     return f"Reported here: {reported.serial}. This page shows {shown.serial}."
 
 
-def warning_without_names(slot: SlotView) -> str:
-    """The assignment warning for a redacted copy: which kind it is, and no value of any disk."""
-    said = ("This bay is shown as empty, but has a saved assignment." if slot.non_identify_state == "empty" else
-            "This bay reads another disk than the one assigned." if slot.raw_status.get("assignment_readings") else
-            "The saved assignment doesn't match what this page shows, or couldn't be checked.")
-    return f"Bay {slot.slot_label}: {said}"
-
-
 def named_in_empty_bay(view: SlotView, mapping: ManualMapping | None, disk: DiskRecord | None) -> bool:
     return bool(disk is None and view.non_identify_state == "empty" and mapping
                 and (mapping.serial or mapping.gptid or mapping.device_name))

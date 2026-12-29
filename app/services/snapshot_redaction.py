@@ -9,9 +9,8 @@ from ipaddress import ip_address
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.models.domain import InventorySnapshot
+from app.models.domain import InventorySnapshot, SlotView
 import app.services.profile_registry as profile_registry
-from app.services.bay_assignments import warning_without_names
 from app.services.identifier_search import _KERNEL_NAME, _PLACEHOLDERS, IdentifierSearch, _lower
 
 
@@ -73,6 +72,14 @@ def _item_path(owner: dict[Any, Any], key: Any, path: tuple[Any, ...]) -> tuple[
     """The path of an entry. A row of {"label": "Serial Number", "value": ...} counts as a field of that name."""
     label = owner.get("label") if key == "value" else None
     return path + (label if isinstance(label, str) else key,)
+
+
+def warning_without_names(slot: SlotView) -> str:
+    """The assignment warning for a redacted copy: which kind it is, and no value of any disk."""
+    said = ("This bay is shown as empty, but has a saved assignment." if slot.non_identify_state == "empty" else
+            "This bay reads another disk than the one assigned." if slot.raw_status.get("assignment_readings") else
+            "The saved assignment doesn't match what this page shows, or couldn't be checked.")
+    return f"Bay {slot.slot_label}: {said}"
 
 
 class SnapshotRedactor(IdentifierSearch):
