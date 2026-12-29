@@ -553,6 +553,9 @@ test("neutral ready export estimate does not render with error tone (#2019)", ()
   };
   renderSnapshotExportEstimate();
   assert.match(exportSnapshotEstimate.innerHTML, /snapshot-export-estimate-message error/);
+  delete state.export.estimate.data.selected_within_limit; // "Too large" is never neutral.
+  renderSnapshotExportEstimate();
+  assert.match(exportSnapshotEstimate.innerHTML, /snapshot-export-estimate-message error/);
 });
 
 test("initially selected bay scrolls into view once on open, never after user selection (#2019)", () => {

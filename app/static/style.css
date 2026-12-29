@@ -360,6 +360,7 @@ textarea {
   width: min(680px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
   overflow: auto;
+  scroll-padding-bottom: 110px; /* A control that gets the focus stops above the buttons. */
   padding: 0;
   border: 1px solid var(--panel-border);
   border-radius: 18px;
@@ -388,6 +389,16 @@ textarea {
   padding: 14px 20px 20px;
   border-top: 1px solid var(--panel-border);
   background: rgba(21, 27, 34, 0.98);
+}
+
+@media (max-height: 480px) {
+  .snapshot-export-dialog {
+    scroll-padding-bottom: 0;
+  }
+
+  .snapshot-export-form > .button-row {
+    position: static;
+  }
 }
 
 .snapshot-export-grid {

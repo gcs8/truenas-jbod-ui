@@ -7301,16 +7301,16 @@
   }
 
   function clearSlotNumberFromLed() {
-    const tiles = Array.from(grid.querySelectorAll(".slot-tile[data-slot]"));
-    if (!tiles.length) {
-      return;
-    }
-    tiles.forEach((tile) => tile.classList?.remove("slot-number-below-led"));
+    // Only labels of four or more characters. A lowered number leaves less room for the state sign,
+    // so a faulty or blinking bay and the heat map keep their place for it.
+    const tiles = Array.from(grid.querySelectorAll(".slot-tile[data-slot]"))
+      .map((tile) => [tile, tile.querySelector(":scope > .slot-number"), tile.querySelector(":scope > .slot-status-led")])
+      .filter(([tile, num, led]) => num && led && num.textContent.trim().length > 3
+        && !["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].some((name) => tile.classList.contains(name)));
+    tiles.forEach(([tile]) => tile.classList.remove("slot-number-below-led"));
     const colliding = [];
-    tiles.forEach((tile) => {
-      const num = tile.querySelector?.(":scope > .slot-number");
-      const led = tile.querySelector?.(":scope > .slot-status-led");
-      if (!num || !led || !num.clientWidth || !led.clientWidth) {
+    tiles.forEach(([tile, num, led]) => {
+      if (!num.clientWidth || !led.clientWidth) {
         return;
       }
       const nr = num.getBoundingClientRect();
@@ -7319,7 +7319,7 @@
         colliding.push(tile);
       }
     });
-    colliding.forEach((tile) => tile.classList?.add("slot-number-below-led"));
+    colliding.forEach((tile) => tile.classList.add("slot-number-below-led"));
   }
 
   function placeStateChips() {
@@ -8073,9 +8073,9 @@
       exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
       return;
     }
-    const selectedTone = estimate.selected_within_limit === false
-      ? (estimate.selected_allowed ? "warning" : "error")
-      : "ok";
+    const selectedTone = !estimate.selected_packaging || estimate.selected_within_limit
+      ? "ok"
+      : estimate.selected_allowed ? "warning" : "error";
     const adviceClass = selectedTone === "ok"
       ? "snapshot-export-estimate-message"
       : `snapshot-export-estimate-message ${selectedTone}`;

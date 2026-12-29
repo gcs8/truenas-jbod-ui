@@ -413,8 +413,8 @@ test("fitHeatmapBadges and placeStateChips preserve exact output while batching 
 });
 
 test("clearSlotNumberFromLed drops long bay labels below the status light only when they collide (#2019)", () => {
-  const makeTile = (numRect, ledRect) => {
-    const classes = new Set(["slot-tile"]);
+  const makeTile = (numRect, ledRect, label = "1024", ...states) => {
+    const classes = new Set(["slot-tile", ...states]);
     return {
       classList: {
         add: (name) => classes.add(name),
@@ -422,7 +422,7 @@ test("clearSlotNumberFromLed drops long bay labels below the status light only w
         contains: (name) => classes.has(name),
       },
       querySelector(selector) {
-        if (selector.includes(".slot-number")) return { clientWidth: numRect.width, getBoundingClientRect: () => numRect };
+        if (selector.includes(".slot-number")) return { textContent: label, clientWidth: numRect.width, getBoundingClientRect: () => numRect };
         if (selector.includes(".slot-status-led")) return { clientWidth: ledRect.width, getBoundingClientRect: () => ledRect };
         return null;
       },
@@ -436,12 +436,16 @@ test("clearSlotNumberFromLed drops long bay labels below the status light only w
     { left: 89, top: 10, right: 118, bottom: 32, width: 29, height: 22 },
     { left: 123, top: 13, right: 133, bottom: 23, width: 10, height: 10 },
   );
+  // A short label, and every bay that needs the room for its state sign, stay as they are.
+  const rects = [{ left: 89, top: 10, right: 136, bottom: 32, width: 47, height: 22 }, { left: 123, top: 13, right: 133, bottom: 23, width: 10, height: 10 }];
+  const untouched = [makeTile(...rects, "01"), ...["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].map((name) => makeTile(...rects, "1024", name))];
   const sandbox = vm.createContext({
     Array,
-    grid: { querySelectorAll: () => [colliding, clear] },
+    grid: { querySelectorAll: () => [colliding, clear, ...untouched] },
   });
   vm.runInContext(`${functionSource("clearSlotNumberFromLed")}\nthis.run = clearSlotNumberFromLed;`, sandbox);
   sandbox.run();
   assert.equal(colliding.classList.contains("slot-number-below-led"), true);
   assert.equal(clear.classList.contains("slot-number-below-led"), false);
+  for (const tile of untouched) assert.equal(tile.classList.contains("slot-number-below-led"), false);
 });

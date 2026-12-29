@@ -989,6 +989,21 @@ test("offline-copy dialog keeps Cancel and Download copy inside a 720 px viewpor
     const box = await page.locator(id).boundingBox();
     expect(box.y + box.height, `${id} inside viewport`).toBeLessThanOrEqual(720);
   }
+  // No control that gets the focus may be hidden behind the buttons.
+  for (const height of [720, 560, 400]) {
+    await page.setViewportSize({ width: 1280, height });
+    await page.locator("#export-snapshot-dialog").evaluate((dialog) => dialog.querySelector("input, select, button").focus());
+    for (let step = 0; step < 12; step += 1) {
+      const hidden = await page.evaluate(() => {
+        const focused = document.activeElement;
+        const box = focused.getBoundingClientRect();
+        const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return !focused.closest(".button-row") && Boolean(top?.closest(".button-row")) ? focused.id || focused.outerHTML.slice(0, 80) : "";
+      });
+      expect(hidden, `focus at ${height} px`).toBe("");
+      await page.keyboard.press("Tab");
+    }
+  }
   expect(errors).toEqual([]);
 });
 

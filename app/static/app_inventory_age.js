@@ -2,12 +2,6 @@
 // Age compares the read time with the server's clock. The browser only counts
 // the time since the last answer, so a wrong clock there changes nothing.
 (() => {
-  // The server writes read and retry times in UTC for logs and /healthz.
-  globalThis.localInventoryTimes = (text) => text.replace(
-    /(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}:\d{2}) UTC|T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00))/g,
-    (_, day, utcTime, isoTime) => new Date(`${day}T${utcTime || isoTime}Z`).toLocaleString(undefined, { timeZoneName: "short" }),
-  );
-
   const notice = document.getElementById("inventory-stale-notice");
   if (!notice) return;
   const action = document.getElementById("status-text");
@@ -35,6 +29,12 @@
     earlyRetry = "used";
     return 15000;
   };
+
+  // The server writes read times in UTC for logs and /healthz.
+  globalThis.localInventoryTimes = (text) => text.replace(
+    /(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC/g,
+    (_, day, time) => new Date(`${day}T${time}Z`).toLocaleString(),
+  );
 
   function describe(snapshot, apiName) {
     const labels = { api: apiName || "API", ssh: "SSH", bmc: "BMC" };

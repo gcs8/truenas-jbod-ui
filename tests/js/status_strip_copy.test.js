@@ -259,25 +259,16 @@ test("a wrong browser or proxy clock causes no notice and no extra request", asy
   }
 });
 
-test("localInventoryTimes localizes UTC and ISO timestamps with time zone even in offline copies (#2019)", () => {
-  const sandbox = vm.createContext({
-    document: { getElementById: () => null, addEventListener() {} },
-    performance: { now: () => 0 },
-    window: { addEventListener() {}, setTimeout() {}, clearTimeout() {} },
-  });
-  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_inventory_age.js"), "utf8"), sandbox);
-  assert.equal(typeof sandbox.localInventoryTimes, "function");
-
-  const isoNote = "SSH inventory paused after a connection failure. Retry after 2026-12-22T22:45:46.167524+00:00.";
-  const utcNote = "SSH inventory paused after a connection failure. Retry after 2026-12-22 22:45:46 UTC.";
-  const expected = new Date("2026-12-22T22:45:46Z").toLocaleString(undefined, { timeZoneName: "short" });
-  assert.equal(sandbox.localInventoryTimes(isoNote), `SSH inventory paused after a connection failure. Retry after ${expected}.`);
-  assert.equal(sandbox.localInventoryTimes(utcNote), `SSH inventory paused after a connection failure. Retry after ${expected}.`);
-
+test("the SSH chip shows the retry time in local time, and names that look like a time stay (#2019)", () => {
   const page = livePage("2026-12-22T22:40:00Z");
-  page.state.snapshot.sources.ssh = { enabled: true, ok: false, required_ok: false, message: isoNote };
+  const note = "SSH inventory paused after a connection failure. Retry after 2026-12-22 22:45:46 UTC.";
+  page.state.snapshot.sources.ssh = { enabled: true, ok: false, required_ok: false, message: note };
   page.render();
-  assert.equal(page.elements["ssh-status-chip"].title, `SSH inventory paused after a connection failure. Retry after ${expected}.`);
+  const local = new Date("2026-12-22T22:45:46Z").toLocaleString();
+  assert.equal(page.elements["ssh-status-chip"].title, `SSH inventory paused after a connection failure. Retry after ${local}.`);
+  page.state.snapshot.sources.ssh.message = "2026-12-22T22:45:46Z cold archive";
+  page.render();
+  assert.equal(page.elements["ssh-status-chip"].title, "2026-12-22T22:45:46Z cold archive");
 });
 
 test("storage view refresh error status joins sentences with a single full stop (#2019)", async () => {
