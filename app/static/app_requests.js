@@ -2,25 +2,23 @@
 // Dispatch immediately (especially lights), but give queued requests a full
 // budget as earlier requests free connections. SMART owns its own deadlines.
 (() => {
+  const WAITING = "Still waiting for the server...";
   const pending = new Set();
   let clock;
   function tick() {
     if (document.hidden) return;
     let slots = 4;
     for (const request of pending) {
-      if (++request.elapsed === 30) {
-        const line = request.waitStatus?.();
-        if (line) {
-          const previous = line.textContent, tone = line.dataset.tone;
-          const message = "Still waiting for the server...";
-          line.textContent = message;
-          line.dataset.tone = "info";
-          request.restore = () => {
-            if (line.textContent !== message) return;
-            line.textContent = previous;
-            line.dataset.tone = tone;
-          };
-        }
+      if (++request.elapsed === 1) {
+        request.line = request.waitStatus?.();
+        request.text = request.line?.textContent;
+      }
+      const { line, text } = request;
+      // Only in place of the text from when this request began. Another message, an error or a warning stays.
+      if (request.elapsed === 30 && line && request.waitStatus() && line.textContent === text
+        && !["error", "warning"].includes(line.dataset.tone)) {
+        line.textContent = WAITING;
+        request.restore = () => { if (line.textContent === WAITING) line.textContent = text; };
       }
       if (!request.light && slots-- <= 0) continue;
       if (--request.seconds === 0) request.stop(new DOMException("No answer from the server.", "TimeoutError"));

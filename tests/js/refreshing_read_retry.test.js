@@ -766,6 +766,35 @@ test("a forced refresh can outlive a worker and a full source round, then checks
   assert.equal(tick, null);
 });
 
+test("the waiting notice never covers an error, a warning or another action's message", async () => {
+  for (const [text, tone, shown] of [
+    ["Refreshing...", "info", "Still waiting for the server..."], ["Locate blocked", "error", "Locate blocked"],
+    ["Light may be on", "warning", "Light may be on"], ["Saved mapping for slot 01.", "info", "Saved mapping for slot 01."],
+  ]) {
+    const line = { textContent: "Refreshing...", dataset: { tone: "info" } };
+    let tick, answer;
+    const context = require("./helpers/page_request")(vm.createContext({
+      setInterval(fn) { tick = fn; return 1; }, clearInterval() {}, fetch: () => new Promise((resolve) => { answer = resolve; }),
+    }));
+    const pending = context.fetchPage("/api/inventory?force=true", { waitStatus: () => line });
+    tick();
+    Object.assign(line, { textContent: text, dataset: { tone } }); // Something else can speak while this one waits.
+    for (let i = 0; i < 40; i++) tick();
+    assert.equal(line.textContent, shown);
+    assert.equal(line.dataset.tone, tone);
+    answer(httpResponse(200, {}));
+    await pending;
+    assert.equal(line.textContent, text);
+  }
+  // An error that was there before a save that shows no text of its own.
+  const line = { textContent: "Topology error", dataset: { tone: "error" } };
+  let tick;
+  const context = require("./helpers/page_request")(vm.createContext({ setInterval(fn) { tick = fn; }, clearInterval() {}, fetch: () => new Promise(() => {}) }));
+  void context.fetchPage("/api/sas-fabric/aliases", { method: "POST", waitStatus: () => line }, { write: true });
+  for (let i = 0; i < 40; i++) tick();
+  assert.equal(line.textContent, "Topology error");
+});
+
 test("a forced Refresh is never sent twice", async () => {
   const state = refreshState();
   const statuses = [];
