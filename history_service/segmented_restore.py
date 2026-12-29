@@ -17,7 +17,6 @@ from history_service.rename_noreplace import rename_noreplace_in
 from history_service.restore_damaged_history import finish_pending
 from history_service.segment_catalog import (
     PublicationLink,
-    activation_pending_path,
     hash_descriptor,
     open_regular_file,
     path_entry_exists,
@@ -577,9 +576,6 @@ def replace_restore_journal(
         # Recovery cannot read a larger journal, so refuse before activation.
         raise ValueError("The restore touches too many files to record for crash recovery.")
     update_path = _journal_update_path(path, transaction_id)
-    if payload.get("decision") == "rollback" and path_entry_exists(update_path):
-        # An interrupted update may have left even a partial file. Never overwrite it.
-        update_path = _journal_update_path(path, os.urandom(16).hex())
     _write_private_json(update_path, payload)
     os.replace(update_path, path)
     _fsync_directory(path.parent)
@@ -1042,7 +1038,7 @@ def _unnamed_first_record(
         except SegmentedRestoreRecoveryRefused:
             continue
         payload = found["payload"]
-        if payload["anchor"] != item["folder"] or payload["targets"] or payload["decision"] == "commit":
+        if payload["anchor"] != item["folder"] or payload["targets"] or payload["decision"] != "pending":
             continue
         if [entry["path"] for entry in payload["folders"]] == [item["folder"]]:
             return [found]
@@ -1258,41 +1254,6 @@ def _remove_journal_update(journal_path: Path, transaction_id: str) -> None:
         return
     if payload.get("transaction_id") == transaction_id:
         remove_recorded_file(update_path, record, label="activation journal update")
-
-
-def remove_settled_seals(folders: set[Path], history: Path) -> None:
-    """After a retry overwrote a damaged marker, only the seals still know the old restore ID."""
-    for folder in folders:
-        try:
-            names = scan_folder(folder, role="configuration folder", matches=lambda n: bool(_IMPORT_SEAL_NAME.fullmatch(n)))
-        except (OSError, ValueError):
-            continue
-        for name in names:
-            key = name.removeprefix(".truenas-jbod-ui-import-seal-")
-            try:
-                anchor = _load_folder_record(folder, key)
-                root = anchor["payload"]
-                if root["anchor"] != str(folder) or not any(
-                    isinstance(item, dict) and item.get("path") == str(history) for item in root["history"]
-                ):
-                    continue
-                _require_configuration_folder(folder, root["folders"][0])
-                records = [anchor]
-                for identity in root["folders"][1:]:
-                    parent = Path(identity["path"])
-                    if parent not in folders:
-                        break
-                    _require_configuration_folder(parent, identity)
-                    if path_entry_exists(import_seal_path(parent, key)):
-                        record = _load_folder_record(parent, key)
-                        if record["payload"]["anchor"] != str(folder):
-                            break
-                        records.append(record)
-                else:
-                    if not path_entry_exists(activation_pending_path(history)):
-                        _remove_import_seals(records, key)
-            except (OSError, ValueError, TypeError):
-                continue  # No proof this record belongs to the interrupted restore.
 
 
 def _remove_import_seals(folder_records: list[dict[str, Any]], transaction_id: str) -> None:
@@ -1592,11 +1553,6 @@ def recover_segmented_restore(
             matcher=target["matcher"],
             record=target["candidate"],
             label="staged configuration",
-        )
-    if folder_records and folder_records[0]["payload"]["decision"] == "pending":
-        anchor = folder_records[0]
-        anchor["record"] = replace_restore_journal(
-            anchor["path"], {**anchor["payload"], "decision": "rollback"}, current_record=anchor["record"],
         )
     _remove_journal_update(journal_path, journal["transaction_id"])
     _remove_if_present(

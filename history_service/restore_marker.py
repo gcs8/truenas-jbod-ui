@@ -472,8 +472,6 @@ def _remove_named(
         # The recovery command only reports those; a complete new restore replaces them.
         places = ("", f"{restore_remainders.PREFIX}*/") if retired else ("",)
         for path in [found for place in places for found in folder.glob(f"{place}.*{attempt_id}*")]:
-            if path.parent == folder and "-import-seal-" in path.name:
-                continue  # Only remove_settled_seals may retire a live folder record.
             if not any(part in path.name for part in parts):
                 continue
             try:
@@ -639,6 +637,9 @@ class RestoreMarker:
             except ValueError:
                 self.undone()
                 raise
+        # Without a journal these only stand in the way of the next recovery. A damaged marker has no ID.
+        for key in [earlier.id for earlier in self.earlier] or (["-import-seal-"] if self.interrupted else []):
+            _remove_named({target.parent for target in self.targets}, key, ("-import-seal-",))
         for target in self.targets:
             _separate(target)
             if self.segments is not None and self.history in self.targets:
@@ -671,10 +672,12 @@ class RestoreMarker:
 
     def finished(self) -> None:
         """Every file is in place, also for the earlier interrupted restores."""
-        if self.interrupted and self.history in self.targets:
-            from history_service.segmented_restore import remove_settled_seals
-
-            remove_settled_seals({target.parent for target in self.targets}, self.history)
+        # A retry can overwrite a damaged marker and lose the first ID. Our seals are gone; History is still locked.
+        if self.interrupted and self.segments is not None and self.history in self.targets:
+            prefix = ".truenas-jbod-ui-import-seal-"
+            with suppress(OSError):
+                if not path_entry_exists(activation_pending_path(self.history)) and not any(prefix in t.name for t in self.targets):
+                    _remove_named({t.parent for t in self.targets}, "-import-seal-", (prefix,))
         for attempt in self.earlier:
             self._discard_leftovers(attempt)
         self._remove_own()
