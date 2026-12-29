@@ -591,7 +591,7 @@ test("admin view-order editor shows the automatic order and waits for it", () =>
 
 test("renaming a storage view rewrites its saved view-order key in place", () => {
   const saveSource = sourceBetween(
-    "  function saveStorageViewEditorToState() {",
+    "  function storageViewEdits() {",
     "\n  function currentStorageViewSystemId"
   );
   const storageView = {

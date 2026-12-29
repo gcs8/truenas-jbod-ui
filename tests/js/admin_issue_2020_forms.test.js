@@ -235,9 +235,10 @@ test("the unload comparison reads current timing fields and keeps credentials ou
   const input = { dataset: { runtimeBehaviorKey: "interval" }, value: "20" };
   const elements = { runtimeBehaviorFields: { querySelectorAll: () => [input] }, setupApiKey: { value: "" } };
   const state = { runtimeBehaviorBaseline: [{ key: "interval", value: 20 }] };
+  let commands = ["synthetic-command"], typed = [];
   const api = loadAdmin(["handleBeforeUnload", "setupValues", "builderValues", "secretFields", "hasUnsavedRuntimeBehaviorChanges"], {
     elements, state, currentSetupPlatform: () => "core", backupLibrary: null,
-    collectSetupPayload: () => ({ label: "Example", api_key: elements.setupApiKey.value, ssh_commands: ["synthetic-command"] }),
+    collectSetupPayload: () => ({ label: "Example", api_key: elements.setupApiKey.value, ssh_commands: commands }), storageViewEdits: () => typed,
   });
   state.setupBaseline = api.setupValues();
   state.builderBaseline = api.builderValues();
@@ -253,5 +254,12 @@ test("the unload comparison reads current timing fields and keeps credentials ou
   assert.equal(warns(), false);
   elements.setupApiKey.value = "synthetic";
   assert.equal(warns(), true);
-  assert.deepEqual(JSON.parse(api.setupValues()), { label: "Example" });
+  assert.doesNotMatch(api.setupValues(), /synthetic/);
+  elements.setupApiKey.value = "";
+  commands = ["synthetic-commane"];
+  assert.equal(warns(), true);
+  commands = ["synthetic-command"];
+  assert.equal(warns(), false);
+  typed = [["a field with the focus", "text"]];
+  assert.equal(warns(), true);
 });

@@ -1759,7 +1759,8 @@
   function setupValues() {
     const values = collectSetupPayload();
     for (const [, , key] of secretFields()) delete values[key];
-    delete values.ssh_commands; // Free-form commands can contain credentials.
+    // Free-form commands can contain credentials, so keep only a number that changes with the text.
+    values.ssh_commands = [...JSON.stringify(values.ssh_commands ?? null)].reduce((mark, letter) => (Math.imul(mark, 31) + letter.codePointAt(0)) | 0, 0);
     return JSON.stringify(values);
   }
 
@@ -1771,7 +1772,7 @@
   function handleBeforeUnload(event) {
     if (state.sessionStopped || state.adminDeparting) return;
     if (setupValues() === state.setupBaseline && builderValues() === state.builderBaseline
-      && !secretFields().some(([field]) => field?.value)
+      && !secretFields().some(([field]) => field?.value) && !storageViewEdits().length
       && !hasUnsavedRuntimeBehaviorChanges() && !backupLibrary?.hasUnsavedChanges()) return;
     event.preventDefault();
     event.returnValue = "";
@@ -3591,16 +3592,21 @@
     renderStorageViews();
   }
 
+  // What a person typed and the draft doesn't have yet: a text field reports its change only when it loses the focus.
+  function storageViewEdits() {
+    const sameEditor = state.storageViewEditorId === state.selectedStorageViewId
+      && state.storageViewEditorGeneration === state.setupEditorGeneration;
+    return sameEditor ? Array.from(storageViewEditorValues()).filter(
+      ([field, value]) => state.storageViewEditorValues?.has(field)
+        && state.storageViewEditorValues.get(field) !== value
+    ) : [];
+  }
+
   function saveStorageViewEditorToState() {
     // Preserve only fresh DOM edits, not stale fields awaiting a model paint
     // (candidate additions and platform bindings can update this same owner).
     // A genuine view/system switch still replaces all of the old owner's DOM.
-    const sameEditor = state.storageViewEditorId === state.selectedStorageViewId
-      && state.storageViewEditorGeneration === state.setupEditorGeneration;
-    const edits = sameEditor ? Array.from(storageViewEditorValues()).filter(
-      ([field, value]) => state.storageViewEditorValues?.has(field)
-        && state.storageViewEditorValues.get(field) !== value
-    ) : [];
+    const edits = storageViewEdits();
     const typedFirstBay = state.storageViewEditorFirstBay;
     flushStorageViewRender();
     // The pending paint can bring another first bay number; the typed lines follow it.

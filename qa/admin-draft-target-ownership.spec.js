@@ -682,6 +682,16 @@ test("unload follows the current system values even after reverting an edit", as
   expect(await warns(page)).toBe(true);
   await secret.fill("");
   expect(await warns(page)).toBe(false);
+  // Text that still has the focus, and commands, which are never kept a second time.
+  for (const id of ["#setup-storage-view-label", "#setup-ssh-commands"]) {
+    const field = page.locator(id), before = await field.inputValue();
+    // The commands are hidden while SSH is off, so type without looking.
+    const type = (text) => field.evaluate((box, value) => { box.value = value; box.dispatchEvent(new Event("input", { bubbles: true })); }, text);
+    await type(`${before} typed`);
+    expect(await warns(page), id).toBe(true);
+    await type(before);
+    expect(await warns(page), id).toBe(false);
+  }
   clean(p);
 });
 
