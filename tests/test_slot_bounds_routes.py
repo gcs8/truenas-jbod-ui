@@ -985,7 +985,7 @@ class DegradedReadSlotBoundsTests(unittest.TestCase):
             "paths": [],
         }
         self.service.set_slot_led = AsyncMock(return_value=result)
-        payload = Mock(action="on")
+        payload = Mock(action="on", shown_serial=None)
 
         with (
             patch.object(app_routes, "get_inventory_registry", return_value=self.registry),

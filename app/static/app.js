@@ -3694,6 +3694,8 @@
         return "System LED Verify";
       case "enclosure-switch-led-verify":
         return "Enclosure LED Verify";
+      case "locate-led-verify":
+        return "Locate LED Verify";
       case "manual-refresh":
         return "Manual Refresh";
       case "auto-refresh":
@@ -11472,16 +11474,18 @@
     };
     let retainedSnapshot = null;
     let succeeded = false;
+    let diskChanged = false;
     try {
       setStatus(`${action === "IDENTIFY" ? "Turning on" : "Turning off"} the locate light for slot ${slot.slot_label}...`);
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/led`, {
         waitStatus: () => isSelectedBay(mutation) && statusText,
         method: "POST",
         readUiAuth: true,
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, shown_serial: slot.serial || null }),
       });
       succeeded = true;
       notice = payload.warning || "";
+      diskChanged = payload.disk_changed === true;
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
@@ -11590,6 +11594,11 @@
           state.snapshotReuseCache[autoKey] = autoBeforeFinish;
         }
       }
+    }
+    // The page shows a disk that is gone. A draft or another write goes first; the next refresh follows it.
+    if (diskChanged && mutation.scope === currentUiScopeKey() && !state.mappingFormDirty
+      && !Object.values(state.mutationsInFlight).some(mutationContextIsCurrent)) {
+      void refreshSnapshot(false, "locate-led-verify");
     }
   }
 
