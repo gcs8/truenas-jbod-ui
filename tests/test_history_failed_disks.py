@@ -1173,6 +1173,56 @@ class FailedDiskTests(unittest.TestCase):
         self.assertEqual(fleet.said(), (0, None))
         self.assertEqual(fleet.step(restart=True), (1, None))
 
+    def test_a_disk_on_two_shelves_can_be_read_without_its_lun_later(self) -> None:
+        for first in (bad, good):
+            with self.subTest(first=first):
+                fleet = Fleet(self)
+                fleet.show(s1(first(B), s2=[first(B)]))
+                fleet.step()
+                if first is good:  # Only the previous pass saw both paths.
+                    fleet.show(s1(bB))
+                    self.assertEqual(fleet.step(restart=True), (1, None))
+                fleet.show(s1(UNREAD, good(WEAK)))
+                self.assertEqual(fleet.step(restart=True), (0, None))
+
+    def test_old_twins_do_not_bind_new_failures_to_their_bays(self) -> None:
+        fleet = Fleet(self)
+        fleet.show(s1(gC, old=[good(DUP), good(DUP)]))
+        fleet.step()
+        for disk in (good(DUP), bad(DUP)):
+            fleet.show(s1(gC, new=[disk]))
+            fleet.step(restart=True)
+        fleet.show(s1(gC, new=[UNREAD, good(DUP)]))
+        self.assertEqual(fleet.step(restart=True), (0, None))
+
+    def test_a_missing_shelf_does_not_erase_a_failed_twin(self) -> None:
+        fleet = Fleet(self)
+        for layout in (s1(gC, old=[bad(DUP), good(DUP)]), s1(gC), s1(gC, new=[good(DUP)])):
+            fleet.show(layout)
+            said = fleet.step(restart=True)
+        self.assert_old(said)
+
+    def test_quick_refresh_with_no_storcli_before_the_first_fleet_read(self) -> None:
+        fleet = Fleet(self, "esxi")
+        fleet.show(s1(gA))
+        fleet.sources = {"s": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                       "unavailable_reason": "storcli_missing"}}}
+        self.assertIn("StorCLI", fleet.step(startup=True)[1] or "OK")
+        fleet.systems["other"] = {"s2": {0: gC}}
+        self.assertEqual(fleet.step(), (0, None))
+        self.assertEqual(fleet.step(startup=True), (0, None))
+
+    def test_a_quick_refresh_names_newly_unread_disks_beside_a_partial_pass(self) -> None:
+        fleet = Fleet(self, "esxi")
+        fleet.show({**s1(bB), "other": OFF})
+        self.assertIn("partial", fleet.step()[1] or "OK")
+        fleet.sources = {"s": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                       "unavailable_reason": "storcli_missing"}}}
+        detail = fleet.step(startup=True)[1] or "OK"
+        self.assertIn("partial", detail)
+        self.assertIn("StorCLI", detail)
+        self.assertEqual(fleet.step(startup=True)[1], detail)
+
     def test_the_quick_refresh_keeps_the_storcli_reason(self) -> None:
         fleet = Fleet(self, "esxi")
         fleet.systems, fleet.failed = {"s": {"s1": {0: A}}}, set()
