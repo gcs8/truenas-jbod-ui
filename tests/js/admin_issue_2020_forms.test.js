@@ -433,3 +433,31 @@ test("2020-9: beforeunload warns only for real unsaved edits and never after Sav
   assert.equal(fire().prevented, false, "Admin-initiated restart suppresses unload warning");
 });
 
+test("2020-8: schedules show plain words only for certain daily, weekly, and monthly times", () => {
+  const backupModel = require("../../admin_service/static/admin_backup_model.js");
+  assert.equal(typeof backupModel.describeSchedule, "function");
+  assert.equal(backupModel.describeSchedule("0 4 * * *"), "Every day at 04:00 (0 4 * * *)");
+  assert.equal(backupModel.describeSchedule("30 2 * * 0"), "Every Sunday at 02:30 (30 2 * * 0)");
+  assert.equal(backupModel.describeSchedule("30 2 * * 7"), "Every Sunday at 02:30 (30 2 * * 7)");
+  assert.equal(backupModel.describeSchedule("15 14 * * 1"), "Every Monday at 14:15 (15 14 * * 1)");
+  assert.equal(backupModel.describeSchedule("0 3 1 * *"), "Monthly on the 1st at 03:00 (0 3 1 * *)");
+  assert.equal(backupModel.describeSchedule("5 6 22 * *"), "Monthly on the 22nd at 06:05 (5 6 22 * *)");
+  assert.equal(backupModel.describeSchedule("@daily"), "Every day at 00:00 (@daily)");
+  assert.equal(backupModel.describeSchedule("@weekly"), "Every Sunday at 00:00 (@weekly)");
+  assert.equal(backupModel.describeSchedule("@monthly"), "Monthly on the 1st at 00:00 (@monthly)");
+  for (const complex of ["*/15 * * * *", "0 4 31 * *", "0 4 1 * 1", "0 4 * 1 *", "0 4 * * 1-5", "@hourly", "0,30 4 * * *"]) {
+    assert.equal(backupModel.describeSchedule(complex), complex);
+  }
+  const rows = backupModel.describePolicy({ enabled: true, schedule: "0 4 * * *" }, []);
+  assert.deepEqual(rows.find(([k]) => k === "Schedule"), ["Schedule", "Every day at 04:00 (0 4 * * *)"]);
+});
+
+test("2020-10: History template puts live checks require JavaScript inside noscript", () => {
+  const historyTemplate = fs.readFileSync(path.join(ROOT, "history_service/templates/dashboard.html"), "utf8");
+  assert.match(historyTemplate, /id="history-collector-freshness"[^>]*>Last checked: page load\. Collector status snapshot\.<noscript>[^<]*JavaScript[^<]*<\/noscript><\/p>/);
+  assert.match(historyTemplate, /id="history-overview-freshness"[^>]*>Last checked: page load\. Overview snapshot\.<noscript>[^<]*JavaScript[^<]*<\/noscript><\/p>/);
+  const withoutNoscript = historyTemplate.replace(/<noscript>[\s\S]*?<\/noscript>/g, "");
+  assert.doesNotMatch(withoutNoscript, /live checks require JavaScript/i);
+});
+
+

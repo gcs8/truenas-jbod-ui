@@ -60,7 +60,7 @@
 
   const {
     CLASSES, STATE_LABELS, scrubText, validId, providerLabel, locationLabel, isRestorable, canDownload, stateLabel,
-    groupArtifacts, humanKey, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
+    groupArtifacts, humanKey, describeSchedule, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
     lastCheckSummary, cleanupSummary, shortHash, SECRET_LABELS, BOOLEAN_TARGET_FIELDS, NUMBER_TARGET_FIELDS,
     NULLABLE_CLASS_FIELDS, secretStateText, buildPolicyPayload,
   } = backupModel;
@@ -660,7 +660,7 @@
       if (!available() || state.loadError || typeof full?.enabled !== "boolean") {
         return "Scheduler settings unavailable. Reload the backup list to check them.";
       }
-      const schedule = full.enabled ? `on (${scrubText(full.schedule) || "schedule unknown"})` : "off";
+      const schedule = full.enabled ? `on: ${full.schedule ? describeSchedule(full.schedule) : "schedule unknown"}` : "off";
       const names = targets()
         .filter((target) => target.enabled !== false)
         .map((target) => scrubText(target.label || target.id));

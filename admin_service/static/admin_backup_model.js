@@ -136,6 +136,36 @@
     return scrubText(value);
   }
 
+  const SCHEDULE_SHORTCUTS = { "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *" };
+  const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+  function ordinalDay(day) {
+    const mod100 = day % 100;
+    const suffix = mod100 >= 11 && mod100 <= 13 ? "th" : (["th", "st", "nd", "rd"][day % 10] || "th");
+    return `${day}${suffix}`;
+  }
+
+  function describeSchedule(expression) {
+    const raw = scrubText(expression);
+    if (!raw) return "";
+    const expanded = SCHEDULE_SHORTCUTS[raw.toLowerCase()] || raw;
+    const parts = expanded.split(/\s+/);
+    if (parts.length !== 5 || parts[3] !== "*") return raw;
+    const [minStr, hourStr, domStr, , dowStr] = parts;
+    if (!/^\d+$/.test(minStr) || !/^\d+$/.test(hourStr)) return raw;
+    const minute = Number(minStr), hour = Number(hourStr);
+    if (minute > 59 || hour > 23) return raw;
+    const atTime = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+    if (domStr === "*" && dowStr === "*") return `Every day at ${atTime} (${raw})`;
+    if (domStr === "*" && /^\d+$/.test(dowStr) && Number(dowStr) <= 7) {
+      return `Every ${WEEKDAY_NAMES[Number(dowStr) % 7]} at ${atTime} (${raw})`;
+    }
+    if (dowStr === "*" && /^\d+$/.test(domStr) && Number(domStr) >= 1 && Number(domStr) <= 28) {
+      return `Monthly on the ${ordinalDay(Number(domStr))} at ${atTime} (${raw})`;
+    }
+    return raw;
+  }
+
   // Read-only policy summary. Unknown keys render generically, but anything
   // that could name a path or credential is dropped rather than shown.
   function describePolicy(policy, targets, formatTime = (value) => String(value)) {
@@ -153,6 +183,10 @@
       }
       if (key === "enabled") {
         rows.push(["Turned on", value ? "Yes" : "No"]);
+        return;
+      }
+      if (key === "schedule") {
+        rows.push([humanKey(key), value ? describeSchedule(value) : "Not set"]);
         return;
       }
       if (key === "last_run") {
@@ -362,7 +396,7 @@
 
   return {
     CLASSES, STATE_LABELS, scrubText, validId, providerLabel, locationLabel, isRestorable, canDownload, stateLabel,
-    groupArtifacts, humanKey, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
+    groupArtifacts, humanKey, describeSchedule, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
     lastCheckSummary, cleanupSummary, shortHash, SECRET_LABELS, BOOLEAN_TARGET_FIELDS, NUMBER_TARGET_FIELDS,
     NULLABLE_CLASS_FIELDS, secretStateText, buildPolicyPayload,
   };

@@ -977,6 +977,16 @@ for (const viewport of [NARROW, ...DESKTOP]) {
       const box = button.getBoundingClientRect();
       return document.elementFromPoint(box.left + (box.width / 2), box.top + (box.height / 2)) === button;
     }), "Load selected is the topmost element at its centre").toBe(true);
+    await page.locator("[data-admin-view-button=backups]").click();
+    await expect(page.locator("#backup-library")).toBeVisible();
+    expect(await page.locator("#backup-library").evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft))).toBeGreaterThanOrEqual(18);
+    await page.locator("#backup-library-edit-button").click();
+    await expect(page.locator("#backup-library-dialog[open]")).toBeVisible();
+    expect(await page.locator("#backup-library-dialog").evaluate((d) => {
+      d.scrollTop = 0;
+      const dr = d.getBoundingClientRect(), ar = d.querySelector(".backup-dialog-actions").getBoundingClientRect();
+      return ar.bottom <= dr.bottom + 1 && ar.bottom <= window.innerHeight + 1;
+    }), "Backup settings dialog actions stay in view").toBe(true);
     expect(errors).toEqual([]);
   });
 }

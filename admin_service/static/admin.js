@@ -8902,7 +8902,6 @@
     const clearUnloadSuppression = () => { state.unloadWarningSuppressed = false; };
     elements.runtimeBehaviorFields?.addEventListener("input", clearUnloadSuppression);
     elements.runtimeBehaviorFields?.addEventListener("change", clearUnloadSuppression);
-    window.addEventListener("beforeunload", handleBeforeUnload);
 
     elements.backupPathList?.addEventListener("click", (event) => {
       const button = event.target.closest("[data-path-key][data-bundle-type='backup']");
@@ -9581,6 +9580,7 @@
     collectSetupPayload, captureAdminEditorOperation, fetchJson,
   });
   bindEvents();
+  window.addEventListener("beforeunload", handleBeforeUnload);
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });
   maybeLoadRecommendedCommands();

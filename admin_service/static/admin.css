@@ -382,6 +382,7 @@ h3 {
 
 .runtime-panel,
 .backup-panel,
+.backup-library-panel,
 .setup-panel,
 .builder-panel {
   padding: 24px;
@@ -1917,6 +1918,7 @@ h3 {
   .hero,
   .runtime-panel,
   .backup-panel,
+  .backup-library-panel,
   .setup-panel,
   .builder-panel {
     padding: 18px;
@@ -2101,12 +2103,18 @@ h3 {
   box-shadow: var(--shadow);
 }
 
-/* #1188: a long clean-up plan scrolls inside its list, so the introduction,
-   the result and the buttons stay in view. Without :has() the whole dialog
-   scrolls, as before. */
+/* Keep dialog headings, status, and actions in view while long bodies scroll. */
+.backup-dialog[open],
 .backup-dialog[open]:has(.backup-cleanup-list) {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.backup-dialog-body {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
 }
 
 .backup-dialog-body:has(> .backup-cleanup-list) {
@@ -2114,6 +2122,11 @@ h3 {
   flex-direction: column;
   gap: 12px;
   min-height: 0;
+  overflow: hidden;
+}
+
+.backup-dialog-actions {
+  flex-shrink: 0;
 }
 
 .backup-dialog-body:has(> .backup-cleanup-list) > * {
