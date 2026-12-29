@@ -156,9 +156,17 @@ def _sources_answered(scope: ScopeSnapshot) -> bool:
     )
 
 
-def _are_two_disks(bays: Iterable[Bay]) -> bool:
-    """Whether these places of one system, all with one serial number, hold two disks. A bay and a view can show one."""
-    return any(not _in_view(one) and not _in_view(two) or one[:2] == two[:2] for one, two in combinations(bays, 2))
+def _are_two_disks(bays: Iterable[Bay], records: Mapping[Bay, FailedDisk | SlotStateRecord]) -> bool:
+    """Two shelves can show the same hardware. A view can repeat a bay without a hardware ID."""
+    for one, two in combinations(bays, 2):
+        if one[:2] == two[:2]:
+            return True
+        if _in_view(one) or _in_view(two):
+            continue
+        a, b = records[one], records[two]
+        if not (_ids(a).keys() & _ids(b).keys() & _HARDWARE_IDS) or _compare(a, b) != "same":
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -193,7 +201,7 @@ class PassReading:
             if slot_occupancy(record) == "present":
                 for key in (*_ids(record).items(), *((bay[0], number) for number in _numbers(record))):
                     self.by_key.setdefault(key, []).append(bay)
-        self.shared |= {key for key, bays in self.by_key.items() if _are_two_disks(bays)}
+        self.shared |= {key for key, bays in self.by_key.items() if _are_two_disks(bays, self.bays)}
         self.shared |= {(disk.system_id, number) for disk in disks if disk.by_bay for number in _numbers(disk)}
         disks = [self._reread(disk) for disk in sorted(disks, key=lambda disk: not disk.has_a_name)]
         disks += [self._reread(self._first_reading(bay)) for bay in self.failed if bay not in self.claimed]
@@ -314,15 +322,21 @@ class FailedDiskMemory:
         if full:
             self._current = set()
         together: dict[tuple[str, str, str], list[Bay]] = {}  # By system, serial number and time.
+        records: dict[Bay, FailedDisk] = {}
         with self._store._read_connection() as connection:
             # A bay that a pass could not read keeps its disk and gets the new time, but its state says so.
-            for *bay, read_at, serial, model, label, gptid in connection.execute(
-                "SELECT system_id, enclosure_key, slot, last_seen_at, serial, model, persistent_id_label, gptid "
-                "FROM slot_state_current WHERE present AND state NOT IN ('unknown', 'unmapped')",
+            for system, shelf, slot, read_at, *ids in connection.execute(
+                "SELECT system_id, enclosure_key, slot, last_seen_at, serial, model, persistent_id_label, gptid, "
+                "logical_unit_id, sas_address FROM slot_state_current "
+                "WHERE present AND state NOT IN ('unknown', 'unmapped')",
             ).fetchall():
-                for number in _numbers(FailedDisk((), read_at, serial, model, label, gptid)):
-                    together.setdefault((bay[0], number, read_at), []).append(tuple(bay))
-        return PassReading(observed_at, {key[:2] for key, bays in together.items() if _are_two_disks(bays)})
+                bay = (system, shelf, slot)
+                records[bay] = FailedDisk((bay,), read_at, *ids)
+                for number in _numbers(records[bay]):
+                    together.setdefault((system, number, read_at), []).append(bay)
+        # Two disks of a shelf that is gone still count: a shelf can also be missing for a moment, or get a new ID,
+        # and a failed disk must not end with the healthy reading of its twin.
+        return PassReading(observed_at, {key[:2] for key, bays in together.items() if _are_two_disks(bays, records)})
 
     def end_pass(self, reading: PassReading, scopes: list[ScopeSnapshot], skip_reasons: list[str | None],
                  unreadable: list[dict[str, Any]], *, configured: set[str | None] | None, root_only: bool) -> None:

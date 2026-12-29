@@ -141,12 +141,19 @@ def evaluate_backup_health(
             findings.append(BackupFinding("lost_history", "error", describe(lost)))
         elif not restore_paused and archive.get("no_usable_history") is True:
             findings.append(BackupFinding("no_usable_history", "error", NO_USABLE_HISTORY_MESSAGE))
+        elif not restore_paused and isinstance(dates := archive.get("damaged_recent_full"), list) and any(
+            (made := parse_utc(date)) and timedelta(0) <= current - made <= timedelta(days=1) for date in dates
+        ):
+            findings.append(BackupFinding("damaged_recent_full", "warning", "A recent full backup failed its check."))
 
     error_code = scheduled.get("last_error_code") if isinstance(scheduled, dict) else None
     # The scheduler's full class and the one-shot job write the same file, each run with its
     # start time. The scheduler's own failure is reported above, or ended by switching it off.
     failed_at = parse_utc(scheduled.get("last_failure_at")) if isinstance(scheduled, dict) else None
     own = own_run_at is not None and failed_at is not None and abs(failed_at - own_run_at) <= timedelta(minutes=2)
+    if error_code == "BackupDiskNotMounted":
+        from history_service.backup_archive.target_disk import BackupDiskNotMounted
+        error_code = BackupDiskNotMounted.job_message
     if isinstance(error_code, str) and error_code and not own:
         findings.append(BackupFinding("scheduled_failed", "error", f"Scheduled full backup failed: {short_detail(error_code)}"))
     return findings

@@ -666,8 +666,19 @@ class ScheduledBackupRunner:
         return absent
 
     def run_once(self) -> dict[str, Any]:
-        self._ensure_directories()
+        self._ensure_shared_status_directory(self.status_file.parent, app_gid=self.app_gid)
         attempted_at = self._now()
+        check_disk = getattr(self._rotation_factory, "require_disk", None) if self.apply_retention else None
+        if check_disk:
+            try:
+                check_disk(self.status_file, self.destination_dir)
+            except ConnectionError as exc:
+                status = self._read_status()
+                status.update(last_attempt_at=attempted_at.isoformat(), last_failure_at=attempted_at.isoformat(),
+                              failure_count=status["failure_count"] + 1, last_error_code=type(exc).__name__)
+                self._write_status(status)
+                raise
+        self._ensure_private_directory(self.destination_dir, label="destination")
         artifact = None
         with self._destination_lock():
             status = self._read_status()
@@ -684,6 +695,8 @@ class ScheduledBackupRunner:
                     included_paths=list(self.included_groups),
                     archive_format=self.archive_format,
                 )
+                if check_disk:
+                    check_disk(self.status_file, self.destination_dir)
                 archive_suffix = ".7z" if artifact.filename.endswith(".7z") else _ARCHIVE_SUFFIX
                 filename = (
                     f"{_ARCHIVE_PREFIX}{attempted_at.strftime('%Y%m%dT%H%M%SZ')}-"

@@ -77,9 +77,15 @@ class SetupBuilderTests(unittest.TestCase):
             self.assertEqual(env['ADMIN_AUTO_STOP_SECONDS'], '0')  # released Compose files may default to an hour
             self.assertEqual(env['ADMIN_PUBLIC_ORIGIN'], 'http://' + ('docker-host.invalid' if mask == 7 else '127.0.0.1') + ':8082')
         expected = {'enclosure-ui'} | {f'enclosure-{p}' for i, p in enumerate(('history','admin','backup-scheduler')) if mask & (1 << i)}
-        self.assertEqual(set(compose['services']), expected)
+        self.assertEqual(set(compose['services']), set(model['compose']['services']))
+        profiles = set(env['COMPOSE_PROFILES'].split(','))
+        self.assertEqual({n for n, svc in compose['services'].items()
+                          if not svc.get('profiles') or profiles.intersection(svc['profiles'])}, expected)
         for svc in compose['services'].values():
-            self.assertEqual(svc['image'], expected_image)
+            self.assertEqual(svc['image'], '${JBOD_UI_IMAGE:-' + expected_image + '}')
+        self.assertEqual(compose['volumes'], model['compose']['volumes'])
+        for name in ('enclosure-ui', 'enclosure-history'):
+            self.assertIn('history_refresh_token', compose['services'][name]['secrets'])
         ui = compose['services']['enclosure-ui']
         active = None
         if os.environ.get('SETUP_BUILDER_COMPOSE') == '1':
@@ -88,6 +94,13 @@ class SetupBuilderTests(unittest.TestCase):
             active = json.loads(subprocess.check_output([*cli, '-p', 'sample', 'config', '--format', 'json'],
                                                          cwd=root, env=env_cmd))['services']
             self.assertEqual(set(active), expected)
+            self.assertTrue(all(s['image'] == expected_image for s in active.values()))
+            if not mask and row['platform'] == 'core':
+                updated = {**env_cmd, 'JBOD_UI_IMAGE': 'example.test/ui:v2', 'COMPOSE_PROFILES': 'history,admin'}
+                later = json.loads(subprocess.check_output([*cli, '-p', 'sample', 'config', '--format', 'json'],
+                                                           cwd=root, env=updated))['services']
+                self.assertEqual(set(later), {'enclosure-ui', 'enclosure-history', 'enclosure-admin'})
+                self.assertTrue(all(s['image'] == updated['JBOD_UI_IMAGE'] for s in later.values()))
             effective = active
             self.assertEqual(set(effective), expected)
             env = effective['enclosure-ui']['environment']

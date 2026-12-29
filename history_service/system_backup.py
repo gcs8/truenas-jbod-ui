@@ -98,7 +98,7 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock
+from history_service.migration_lock import HistoryWriteLockBusy, RestoreUndone, history_snapshot_lock
 from history_service.recovery import end_pause_after_restore
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
@@ -3482,7 +3482,7 @@ class SystemBackupService:
                                 restore_destinations,
                             )
                             transaction.commit()
-                    except Exception:
+                    except Exception as exc:
                         if marker is not None:
                             if transaction.rollback_completed:
                                 self._remove_segmented_activation_marker(
@@ -3499,6 +3499,8 @@ class SystemBackupService:
                                     raise
                                 transaction.damage.rollback()
                             notice.undone()
+                            if not segmented_restore and isinstance(exc, HistoryWriteLockBusy):
+                                raise RestoreUndone("The restore was undone. Inspect the backup again.") from exc
                         raise
                     if marker is not None:
                         # The journal may have been rewritten with each target

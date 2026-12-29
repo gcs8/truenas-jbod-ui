@@ -5,10 +5,12 @@ from __future__ import annotations
 import itertools
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
+from app.services.bay_lights import certainly_different, note_disk_name
 from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, UNIFI_UNVR_FRONT_4_PROFILE_ID
 from app.services.ssh_probe import SSHCommandResult
@@ -337,6 +339,30 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.bays("core", ses="", bmc=False, listed=True, bay_1="Not Installed")
         await self.commands(1)
         self.assertNotIn("warning", self.replies[0])
+
+    def test_a_missing_name_in_common_does_not_make_two_disks_one(self) -> None:
+        def disk(serial, lunid):
+            return SimpleNamespace(serial=serial, lunid=lunid, identifier=f"synthetic-{serial}-{lunid}")
+
+        zeros, a, b = "0" * 16, naa("A"), naa("B")
+        for one, other, different in (
+            (disk("SER-A1", zeros), disk("SER-B2", zeros), True),
+            (disk("SER-A1", zeros), disk("SER-B2", None), True),
+            (disk("N/A", a), disk("N/A", b), True),
+            (disk("unknown", a), disk("unknown", b), True),
+            (disk("SER-A1", a), disk("SER-A1", b), False),
+            (disk("SER-A1", a), disk("SER-B2", a), False),
+            (disk("N/A", zeros), disk("N/A", zeros), False),
+            (disk("N/A", a), disk("SER-B2", None), False),
+            # No drive has such a name. Every bay would compare it and keep it in its notices.
+            (disk("SER-A1" * 99, a), disk("SER-B2" * 99, b), False),
+        ):
+            with self.subTest(one=one, other=other):
+                self.assertIs(bool(certainly_different(one, other)), different)
+                self.assertIs(bool(certainly_different(other, one)), different)
+        view = SimpleNamespace(slot_label="00", led_notices={}, serial=None, gptid=None)
+        note_disk_name(view, "api", "no disk", disk("S" * 50_000, None))
+        self.assertLess(len(view.led_notices["api"]), 300)
 
     def test_notices_stay_out_of_snapshots(self) -> None:
         slot = self.bays("core", ASSIGNMENTS["disks swapped"])[0]
