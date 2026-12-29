@@ -129,7 +129,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service.get_snapshot = AsyncMock(return_value=self.snapshot)
         return slots
 
-    async def commands(self, slot: int, *, api_fails: bool = False) -> list:
+    async def commands(self, slot: int, *, api_fails: bool = False, actions=(LedAction.identify, LedAction.clear),
+                       readback="", sudo_denied=False) -> list:
         """Run Identify and Clear for real and return what each one sent."""
         service, sent = self.service, []
         self.replies = []
@@ -142,7 +143,9 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 text = "".join(f"  Primary enclosure logical identifier (hex): {shelf}\n" for shelf in known.values()) \
                     if "sg_ses" in command else "".join(
                         f"{device[5:]}:\n\tEnclosure Name: Synthetic\n"
-                        + (f"\tEnclosure ID: {shelf}\n" if shelf else "") for device, shelf in shelves.items())
+                        + (f"\tEnclosure ID: {shelf}\n" if shelf else "") + readback for device, shelf in shelves.items())
+                if sudo_denied and "locate" in command:
+                    return SSHCommandResult(command=command, ok=False, stderr="sudo: a password is required", exit_code=1)
                 return SSHCommandResult(command=command, ok=True, stdout=text, exit_code=0)
 
             results = [(answer(command), 0.0) for command in commands]
@@ -157,9 +160,81 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service.truenas_client.set_slot_status.side_effect = lambda shelf, number, action: sent.append((shelf, number, action))
         if api_fails:
             service.truenas_client.set_slot_status.side_effect = TrueNASAPIError("synthetic API failure")
-        for action in (LedAction.identify, LedAction.clear):
+        for action in actions:
             self.replies.append(await service.set_slot_led(slot, action, self.shelf, invalidate_snapshot=False))
         return sent
+
+    OFF = ("  Element 10, Type: Array Device Slot\n"
+           "    Status: Not Installed (0x05 0x00 0x00 0x00)\n    Description: Slot00\n")
+
+    async def test_core_clear_reaches_only_the_element_used_by_identify_after_api_recovery(self):
+        # TrueNAS numbers the bays one later than the shelf.
+        self.bays("core", bmc=False, listed=True, api=" AB")
+        self.assertEqual(await self.commands(0, api_fails=True, actions=[LedAction.identify]),
+                         ["sudo -n /usr/sbin/sesutil locate -u /dev/ses0 10 on"])
+        self.service._remember_led_snapshot(SHELF, self.snapshot.model_copy(deep=True))
+        self.service.require_bootstrap_writes.side_effect = AssertionError("Clear needs no sudo grant check")
+        self.assertEqual(await self.commands(1, actions=[LedAction.clear]), [(SHELF, 2, "CLEAR")])
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]),
+                         [(SHELF, 1, "CLEAR"), "sudo -n /usr/sbin/sesutil locate -u /dev/ses0 10 off"])
+        self.assertFalse(self.replies[0]["confirmed"])
+        self.assertIn("may still be on", self.replies[0]["warning"])
+
+        self.assertEqual(len(await self.commands(0, actions=[LedAction.clear], readback=self.OFF)), 2)
+        self.assertTrue(self.replies[0]["confirmed"])
+        self.assertNotIn("warning", self.replies[0])
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertNotIn("warning", self.replies[0])
+        self.assertIsNone(self.replies[0]["confirmed"])
+
+    async def test_no_warning_where_the_api_never_switches_lights_and_the_shelf_says_off(self):
+        # Many CORE systems: every press falls back to the shelf. Also after a restart, when nothing is remembered.
+        for actions in ([LedAction.identify], []):
+            self.bays("core", bmc=False, listed=True)
+            await self.commands(0, api_fails=True, actions=actions)
+            await self.commands(0, api_fails=True, actions=[LedAction.clear], readback=self.OFF)
+            self.assertTrue(self.replies[0]["confirmed"])
+            self.assertNotIn("warning", self.replies[0])
+            await self.commands(0, api_fails=True, actions=[LedAction.clear])  # No fallback left to verify.
+            self.assertNotIn("warning", self.replies[0])
+
+    async def test_core_clear_follows_the_same_element_across_paths(self):
+        for paths, api_fails in (([1, 0], False), ([1], True)):
+            slot = self.bays("core", bmc=False, listed=True)[0]
+            targets = [dict(ses_device=f"/dev/ses{i}", ses_element_id=10, enclosure_id=SHELF) for i in (0, 1)]
+            slot.ssh_ses_targets = targets
+            self.service._remember_led_snapshot(SHELF, self.snapshot)
+            await self.commands(0, api_fails=True, actions=[LedAction.identify])
+            slot.ssh_ses_targets = [targets[i] for i in paths]
+            self.service._remember_led_snapshot(SHELF, self.snapshot)
+            sent = await self.commands(0, api_fails=api_fails, actions=[LedAction.clear], readback=self.OFF)
+            self.assertIn("sesutil locate -u /dev/ses1 10 off", sent[-1])
+            self.assertNotIn("warning", self.replies[0])
+            self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+
+    async def test_sudo_refusal_does_not_create_a_second_clear(self):
+        self.bays("core", bmc=False, listed=True)
+        with self.assertRaises(TrueNASAPIError):
+            await self.commands(0, api_fails=True, actions=[LedAction.identify], sudo_denied=True)
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertNotIn("warning", self.replies[0])
+
+    async def test_core_clear_does_not_guess_after_a_target_change_or_restart(self):
+        slot = self.bays("core", bmc=False, listed=True)[0]
+        await self.commands(0, api_fails=True, actions=[LedAction.identify])
+        slot.ssh_ses_targets[0]["ses_element_id"] = slot.ssh_ses_element_id = 11
+        self.service._remember_led_snapshot(SHELF, self.snapshot)
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertIn("may still be on", self.replies[0]["warning"])
+        # The ordinary fallback still clears today's bay, never yesterday's element.
+        sent = await self.commands(0, api_fails=True, actions=[LedAction.clear])
+        self.assertIn("sesutil locate -u /dev/ses0 11 off", sent[0])
+        self.assertIn("may still be on", self.replies[0]["warning"])
+
+        self.bays("core", bmc=False, listed=True)
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+        self.assertNotIn("warning", self.replies[0])
+        self.assertIsNone(self.replies[0]["confirmed"])
 
     async def test_every_light_names_its_own_bay_whatever_is_assigned(self) -> None:
         def bmc(bay):
