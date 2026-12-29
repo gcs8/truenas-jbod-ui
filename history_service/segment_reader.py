@@ -25,6 +25,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
+from history_service.disk_history import add_previous
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
@@ -1529,13 +1530,20 @@ class SegmentedHistoryReader:
                 1 for home in homes if home_scope_key(home) != current_home_key
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
-        return apply_observations({
+        bundle = {
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }, current.get("metric_observations_json") if current else None)
+        }
+        if current and disk_identity_key and len(self.segment_paths) <= self.max_segments_per_query:
+            for field in ("present", "identify_active"):
+                current[field] = current[field] == 1
+            paths = (self.hot_path, *self._selected_segment_paths(since=None))
+            sources = (self._query_connection(path, hot_connection) for path in paths)
+            add_previous(bundle, current, metric_limits, since, sources)
+        return apply_observations(bundle, current.get("metric_observations_json") if current else None)
 
     def list_scope_history(
         self,

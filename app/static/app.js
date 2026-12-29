@@ -4223,7 +4223,10 @@
     if (options.includeWindow === false) {
       return `${systemPart}|${enclosurePart}|${slot.slot}`;
     }
-    const identityPart = slot?.serial || slot?.gptid || slot?.sas_address || slot?.device_name || "empty";
+    const identityPart = JSON.stringify([
+      slot?.serial, slot?.logical_unit_id, slot?.multipath?.lunid, slot?.persistent_id_label,
+      slot?.gptid, slot?.sas_address, slot?.device_name,
+    ]);
     const kindPart = options.kind || "bundle";
     const windowPart = currentHistoryWindowHours() === null ? "all" : String(currentHistoryWindowHours());
     const generationPart = state.snapshotMode ? "snapshot" : `generation-${state.history.generation || 0}`;
@@ -4428,6 +4431,9 @@
       slot_label: slot.slot_label,
       device_name: identitySlot.device_name || null,
       serial: identitySlot.serial || null,
+      logical_unit_id: identitySlot.logical_unit_id || identitySlot.multipath?.lunid || null,
+      persistent_id_label: identitySlot.persistent_id_label || null,
+      gptid: identitySlot.gptid || null,
       enclosure_id: usesLiveSlotHistory
         ? (liveEnclosureId || `${view.id}`)
         : `storage-view:${view.id}`,
@@ -8543,17 +8549,19 @@
     const diskHistory = payload?.disk_history;
     const historyHomes = Array.isArray(diskHistory?.homes) ? diskHistory.homes : [];
     if (diskHistory?.followed && historyHomes.length) {
+      const placeOf = (home) => JSON.stringify([home?.system_id, home?.enclosure_key, home?.slot]);
       const priorHomes = historyHomes
-        .filter((home) => home && home.sample_count)
+        .filter((home) => home?.sample_count && placeOf(home) !== placeOf(diskHistory.current_home))
         .map((home) => {
           const systemLabel = home.system_label || home.system_id || "unknown system";
           const enclosureLabel = home.enclosure_label || home.enclosure_id || "unknown enclosure";
           const slotLabel = home.slot_label || home.slot;
-          const lastSeenAt = home.last_seen_at ? formatTimestamp(home.last_seen_at) : null;
-          return `${systemLabel} / ${enclosureLabel} / slot ${slotLabel}${lastSeenAt ? ` through ${lastSeenAt}` : ""}`;
+          const last = new Date(home.last_seen_at || "");
+          const until = Number.isNaN(last.getTime()) ? "" : ` until ${last.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`;
+          return `${systemLabel} / ${enclosureLabel} / bay ${slotLabel}${until}`;
         });
       if (priorHomes.length) {
-        notes.push(`Disk metrics in this window follow the same disk across homes: ${priorHomes.join("; ")}. Slot-change events below still belong only to the currently selected slot.`);
+        notes.push(`Includes readings from before this disk moved: ${priorHomes.join("; ")}.`);
       }
     }
 

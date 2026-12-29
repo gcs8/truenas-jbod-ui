@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -28,6 +28,7 @@ from history_service.hot_summary_counts import (
     sqlite_max,
     sqlite_order,
 )
+from history_service.disk_history import add_previous
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -4209,13 +4210,16 @@ class HistoryStore:
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
 
-        return apply_observations({
+        bundle = {
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }, current.metric_observations_json if current else None)
+        }
+        if current and current.disk_identity_key:
+            add_previous(bundle, asdict(current), metric_limits, since, (nullcontext(connection),))
+        return apply_observations(bundle, current.metric_observations_json if current else None)
 
     @staticmethod
     def _metric_rows_to_payload(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
