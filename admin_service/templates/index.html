@@ -699,7 +699,8 @@
                 </label>
                 <label class="field">
                   <span>Or a key file</span>
-                  <input id="setup-bootstrap-key-path" data-ssh-field data-bootstrap-field type="text" placeholder="Optional instead of a password, for example /run/ssh/id_installer">
+                  <input id="setup-bootstrap-key-path" data-ssh-field data-bootstrap-field type="text" placeholder="/run/ssh/id_installer" aria-describedby="setup-bootstrap-key-path-help">
+                  <small id="setup-bootstrap-key-path-help" class="subtle">Optional instead of a password.</small>
                 </label>
                 <label id="setup-bootstrap-service-home-field" class="field">
                   <span>Home directory</span>

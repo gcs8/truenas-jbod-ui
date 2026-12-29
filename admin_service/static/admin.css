@@ -145,6 +145,13 @@ h3 {
   margin-top: 20px;
 }
 
+#admin-origin-link {
+  padding: 8px 18px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  border-radius: 22px;
+}
+
 .hero-view-switcher {
   display: inline-flex;
   flex-wrap: wrap;
@@ -396,6 +403,14 @@ h3 {
   margin-bottom: 18px;
 }
 
+.panel-header .panel-copy {
+  margin: 8px 0 0;
+}
+
+.runtime-panel .panel-header {
+  margin-bottom: 10px;
+}
+
 .runtime-cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -522,6 +537,18 @@ h3 {
   justify-content: space-between;
   gap: 12px;
   align-items: start;
+}
+
+.runtime-card-header {
+  align-items: center;
+}
+
+.runtime-card-header .runtime-card-copy {
+  margin: 4px 0 0;
+}
+
+.runtime-card-header .runtime-card-copy:empty {
+  display: none;
 }
 
 .runtime-card-title {
@@ -714,6 +741,7 @@ h3 {
 .field {
   display: grid;
   gap: 8px;
+  align-content: start; /* A note under one field must not move the input beside it. */
 }
 
 .field-span {
@@ -764,6 +792,13 @@ h3 {
   opacity: 0.55;
 }
 
+.field input[readonly] {
+  background: rgba(255, 255, 255, 0.03);
+  border-style: dashed;
+  color: var(--muted);
+  cursor: default;
+}
+
 .toggle {
   display: inline-flex;
   align-items: center;
@@ -784,6 +819,14 @@ h3 {
   flex-wrap: wrap;
   gap: 12px;
   align-items: center;
+}
+
+.inline-grid {
+  align-items: end;
+}
+
+.inline-grid > .button.small {
+  min-height: 44px;
 }
 
 .inline-grid .field {
@@ -893,6 +936,16 @@ h3 {
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.03);
   padding: 14px;
+}
+
+.key-mode-panel > p {
+  margin: 0;
+}
+
+#setup-manual-key-panel {
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .setup-step > .key-mode-panel {
@@ -1941,6 +1994,23 @@ h3 {
 
   .hero-view-switcher {
     width: 100%;
+    border-radius: var(--radius-sm);
+    padding: 6px;
+  }
+
+  .view-order-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .view-order-label strong,
+  .view-order-label small {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .view-order-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
   }
 
   .field-span {
