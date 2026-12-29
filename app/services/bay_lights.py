@@ -8,6 +8,7 @@ only while nothing contradicts that assignment.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -198,9 +199,10 @@ def _other_serial(reported: str | None, serial: str | None) -> bool:
 
 def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
     """Not one disk with two names, and not a record with nothing to compare. A LUN ID in place of a serial is no serial."""
-    if _same_disk(one, other) or (one.identifier and one.identifier == other.identifier):
+    # Sources spell one LUN ID in several ways: 0X..., naa...., wwn-0x..., with or without leading zeros.
+    luns = [re.sub(r"^(?:wwn|naa|eui)?(?:0x)?0*", "", _plain(disk.lunid)) for disk in (one, other)]
+    if _same_disk(one, other) or (luns[0] and luns[0] == luns[1]) or (one.identifier and one.identifier == other.identifier):
         return False
-    luns = [normalize_hex_identifier(disk.lunid) for disk in (one, other)]
     serials = [None if lun and lun in _plain(disk.serial) else disk.serial for disk, lun in zip((one, other), luns, strict=True)]
     return _other_serial(*serials) if all(serials) else all(luns)
 

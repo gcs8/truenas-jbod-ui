@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock
@@ -100,8 +101,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         if listed or (platform == "core" and not ses.strip()):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
         if twin:  # The second path to disk A, read without a serial number.
-            raw.disks[0]["lunid"] = sas("A")
-            raw.disks.append(dict(name="sdz", lunid=sas("A")))
+            raw.disks[0]["lunid"], second = twin if isinstance(twin, tuple) else (sas("A"), sas("A"))
+            raw.disks.append(dict(name="sdz", lunid=second))
         if rows:  # TrueNAS's own bay list. `disk.query` can leave the shelf out all the same.
             raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[
                 dict(slot=bay + 1, status="OK", **({} if letter == " " else dict(dev=f"sd{letter.lower()}")))
@@ -286,10 +287,16 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(slot.led_backend, "supermicro_bmc" if bmc else "scale_sg_ses")
             await self.commands(0)
             self.assertIn("the shelf reports disk SER-A here, but TrueNAS reports disk SER-B", self.replies[0]["warning"])
-        # The second path to disk A is still disk A.
-        self.bays("scale", rows="ZB", twin=True, bmc=False)
+        # The second path to disk A is still disk A, however each source spells the LUN ID.
+        lun = "5000c500a1b2c3d4"
+        for spelled in (True, *itertools.product((lun, f"0X{lun.upper()}", f"naa.{lun}", f"wwn-0x{lun}", f"0x{lun}"), repeat=2)):
+            with self.subTest(spelled=spelled):
+                self.bays("scale", rows="ZB", twin=spelled, bmc=False)
+                await self.commands(0)
+                self.assertNotIn("warning", self.replies[0])
+        self.bays("scale", rows="ZB", twin=(f"naa.{lun}", f"naa.{lun[:-1]}5"), bmc=False)
         await self.commands(0)
-        self.assertNotIn("warning", self.replies[0])
+        self.assertIn("the shelf reports disk SER-A here", self.replies[0]["warning"])
 
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
