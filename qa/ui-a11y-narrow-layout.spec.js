@@ -980,3 +980,60 @@ for (const viewport of [NARROW, ...DESKTOP]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("offline-copy dialog keeps Cancel and Download copy inside a 720 px viewport (#2019)", async ({ page }) => {
+  const errors = await openMain(page, "demo", { width: 1280, height: 720 });
+  await page.locator("#export-snapshot-button").click();
+  await expect(page.locator("#export-snapshot-dialog")).toBeVisible();
+  for (const id of ["#export-snapshot-cancel", "#export-snapshot-confirm"]) {
+    const box = await page.locator(id).boundingBox();
+    expect(box.y + box.height, `${id} inside viewport`).toBeLessThanOrEqual(720);
+  }
+  // No control that gets the focus may be hidden behind the buttons.
+  for (const height of [720, 560, 400]) {
+    await page.setViewportSize({ width: 1280, height });
+    await page.locator("#export-snapshot-dialog").evaluate((dialog) => dialog.querySelector("input, select, button").focus());
+    for (let step = 0; step < 12; step += 1) {
+      const hidden = await page.evaluate(() => {
+        const focused = document.activeElement;
+        const box = focused.getBoundingClientRect();
+        const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return !focused.closest(".button-row") && Boolean(top?.closest(".button-row")) ? focused.id || focused.outerHTML.slice(0, 80) : "";
+      });
+      expect(hidden, `focus at ${height} px`).toBe("");
+      await page.keyboard.press("Tab");
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
+test("long bay labels clear the status light on narrow bays (#2019)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const data = fixture.main.demo;
+  const errors = await routeSynthetic(page, data.html.replace('"slot_label": "01"', '"slot_label": "1024"'), data);
+  await page.goto(`${ORIGIN}/`);
+  await expect(page.locator('#slot-grid .slot-tile .slot-number', { hasText: "1024" })).toBeVisible();
+  await stateChips(page);
+  const overlap = await page.locator('#slot-grid .slot-tile:has(.slot-number:text("1024"))').evaluate((tile) => {
+    const nr = tile.querySelector(".slot-number").getBoundingClientRect();
+    const lr = tile.querySelector(".slot-status-led").getBoundingClientRect();
+    return Math.max(0, Math.min(nr.right, lr.right) - Math.max(nr.left, lr.left)) * Math.max(0, Math.min(nr.bottom, lr.bottom) - Math.max(nr.top, lr.top));
+  });
+  expect(overlap).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("refresh strip fits at 390 px, 860 px avoids sideways scroll, and initial selection scrolls into view (#2019)", async ({ page }) => {
+  const errors = await openMain(page, "demo", { width: 390, height: 720 });
+  expect((await page.locator("#refresh-timing-strip").boundingBox()).height).toBeLessThan(100);
+  await page.setViewportSize({ width: 860, height: 720 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+  const data = fixture.main.demo;
+  await routeSynthetic(page, data.html.replace(/initialSelectedSlot:\s*null/, "initialSelectedSlot: 59"), data);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${ORIGIN}/`);
+  await expect(page.locator('#slot-grid .slot-tile.selected[data-slot="59"]')).toBeVisible();
+  const box = await page.locator('#slot-grid .slot-tile.selected[data-slot="59"]').boundingBox();
+  expect(box.y >= 0 && box.y + box.height <= 720).toBe(true);
+  expect(errors).toEqual([]);
+});
