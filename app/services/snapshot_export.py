@@ -1877,6 +1877,7 @@ class SnapshotExportService:
     ) -> list[dict[str, Any]]:
         """Read the scopes in batches; bays of a batch that History refuses are marked unavailable."""
         scope_payloads: list[dict[str, Any]] = []
+        unavailable = False
         for batch in self._history_scope_batches(
             scopes=scopes,
             window_hours=window_hours,
@@ -1884,6 +1885,9 @@ class SnapshotExportService:
             event_limit=event_limit,
             metric_limit=metric_limit,
         ):
+            if unavailable:
+                scope_payloads.extend(self._unavailable_scope_payload(scope) for scope in batch)
+                continue
             try:
                 response = await self.history_backend.get_scopes_history(
                     scopes=batch,
@@ -1896,6 +1900,9 @@ class SnapshotExportService:
                 self._log_history_read_failure(exc)
                 scope_payloads.extend(self._unavailable_scope_payload(scope) for scope in batch)
                 continue
+            # A transport timeout marks the whole backend unavailable. A
+            # refused batch above, or a missing bay, says nothing about others.
+            unavailable = response.get("available") is False
             response_scopes = response.get("scopes", [])
             if isinstance(response_scopes, list):
                 scope_payloads.extend(

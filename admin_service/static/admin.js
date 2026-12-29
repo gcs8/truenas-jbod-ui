@@ -338,7 +338,7 @@
     if (Number.isNaN(date.getTime())) {
       return String(value);
     }
-    return date.toLocaleString();
+    return date.toLocaleString(undefined, { timeZoneName: "short" });
   }
 
   function safeHttpUrl(value) {
@@ -977,6 +977,14 @@
     return labels[field?.owner] || field?.owner || "Admin";
   }
 
+  function hasUnsavedRuntimeBehaviorChanges(fields = state.runtimeBehavior?.fields || []) {
+    const inputs = Array.from(elements.runtimeBehaviorFields.querySelectorAll("input[data-runtime-behavior-key]"));
+    return inputs.some((input) => {
+      const baseline = (state.runtimeBehaviorBaseline || fields).find((field) => field.key === input.dataset.runtimeBehaviorKey);
+      return baseline && input.value !== String(baseline.value ?? "");
+    }) || Boolean(elements.runtimeBehaviorFields.querySelector?.("[data-remove-address]:checked"));
+  }
+
   function renderRuntimeBehaviorSettings({ discardDraft = false } = {}) {
     if (!elements.runtimeBehaviorFields || !elements.runtimeBehaviorDetail) {
       return;
@@ -984,12 +992,7 @@
     const behavior = state.runtimeBehavior || {};
     const fields = Array.isArray(behavior.fields) ? behavior.fields : [];
     // Preserve the actual DOM nodes, focus and drafts during unrelated refreshes.
-    const inputs = Array.from(elements.runtimeBehaviorFields.querySelectorAll("input[data-runtime-behavior-key]"));
-    const dirty = inputs.some((input) => {
-      const baseline = (state.runtimeBehaviorBaseline || fields).find((field) => field.key === input.dataset.runtimeBehaviorKey);
-      return baseline && input.value !== String(baseline.value ?? "");
-    }) || Boolean(elements.runtimeBehaviorFields.querySelector?.("[data-remove-address]:checked"));
-    if (state.runtimeBehaviorSaving || (dirty && !discardDraft)) return;
+    if (state.runtimeBehaviorSaving || (!discardDraft && hasUnsavedRuntimeBehaviorChanges(fields))) return;
     state.runtimeBehaviorBaseline = fields;
     elements.runtimeBehaviorDetail.textContent = behavior.override_file
       ? `Override file: ${behavior.override_file}`
@@ -1336,6 +1339,10 @@
   function setupPlatformUsesSshOnlyHost(platform = currentSetupPlatform()) {
     const normalized = String(platform || "").toLowerCase();
     return normalized === "linux" || normalized === "esxi";
+  }
+
+  function sshStatusLabel(system) {
+    return system?.ssh_enabled ? "SSH enabled" : (setupPlatformUsesSshOnlyHost(system?.platform) ? "SSH required" : "SSH optional");
   }
 
   function setupPlatformUsesBmcOnlyHost(platform = currentSetupPlatform()) {
@@ -1748,6 +1755,55 @@
     return Boolean(state.setupDirty);
   }
 
+  // Compare submitted values, not event revisions. Never retain a second copy of a secret.
+  function setupValues() {
+    const values = collectSetupPayload();
+    for (const [, , key] of secretFields()) delete values[key];
+    // Free-form commands can contain credentials, so keep only a number that changes with the text.
+    values.ssh_commands = [...JSON.stringify(values.ssh_commands ?? null)].reduce((mark, letter) => (Math.imul(mark, 31) + letter.codePointAt(0)) | 0, 0);
+    return JSON.stringify(values);
+  }
+
+  function builderValues() {
+    return JSON.stringify(Object.entries(elements).filter(([key, field]) => key.startsWith("profileBuilder")
+      && field && "value" in field).map(([, field]) => field.value));
+  }
+
+  function handleBeforeUnload(event) {
+    if (state.sessionStopped || state.adminDeparting) return;
+    if (setupValues() === state.setupBaseline && builderValues() === state.builderBaseline
+      && !secretFields().some(([field]) => field?.value) && !storageViewEdits().length
+      && !hasUnsavedRuntimeBehaviorChanges() && !backupLibrary?.hasUnsavedChanges()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  }
+
+  function clearFieldError(result, stillMissing) {
+    const error = result?.fieldError;
+    if (!error || error.field === stillMissing) return;
+    error.field.removeAttribute("aria-invalid");
+    error.field.removeAttribute("aria-errormessage");
+    error.note.remove();
+    if (result.textContent === error.message) result.textContent = "";
+    if (elements.banner?.textContent === error.message) setBanner("");
+    delete result.fieldError;
+  }
+
+  function showFieldError(result, field, message) {
+    clearFieldError(result);
+    setBanner(message, "error");
+    result.textContent = message;
+    const note = document.createElement("small");
+    note.className = "field-error";
+    note.setAttribute("role", "alert");
+    field.parentElement.appendChild(note);
+    field.setAttribute("aria-errormessage", result.id);
+    result.fieldError = { field, note, message };
+    note.textContent = message;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  }
+
   async function confirmDiscardSetupChanges(trigger = null) {
     if (!hasUnsavedSetupChanges()) return true;
     const loadedSystem = getSystemById(state.loadedSystemId);
@@ -1812,7 +1868,7 @@
             selectedSystem.tls_server_name ? `Verify as: ${selectedSystem.tls_server_name}` : null,
             selectedSystem.tls_pin_leaf ? "Server certificate pinned"
               : selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
-            selectedSystem.ssh_enabled ? "SSH enabled" : "SSH optional",
+            sshStatusLabel(selectedSystem),
           ].filter(Boolean)
         : [];
       elements.existingSystemSummary.innerHTML = summaryChips
@@ -1832,7 +1888,7 @@
               system.platform,
               `${Array.isArray(system.storage_views) ? system.storage_views.length : 0} views`,
               system.ha_enabled ? `${Array.isArray(system.ha_nodes) ? system.ha_nodes.length : 0} HA nodes` : null,
-              system.ssh_enabled ? "SSH enabled" : "SSH optional",
+              sshStatusLabel(system),
             ].filter(Boolean).join(" / ");
             const classes = ["pill"];
             if (system.id === state.defaultSystemId) {
@@ -2269,6 +2325,7 @@
   }
 
   function resetProfileBuilder({ keepResult = false } = {}) {
+    if (elements.profileBuilderResult?.fieldError) clearFieldError(elements.profileBuilderResult);
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
@@ -2324,6 +2381,7 @@
       elements.profileBuilderResult.textContent = "Pick a layout on the left, change it, then save.";
     }
     renderProfileBuilder();
+    state.builderBaseline = builderValues();
   }
 
   function loadProfileIntoBuilder(profile = previewProfile()) {
@@ -2331,6 +2389,7 @@
       setBanner("Choose a profile first so the builder has a source to clone.", "error");
       return;
     }
+    if (elements.profileBuilderResult?.fieldError) clearFieldError(elements.profileBuilderResult);
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
     state.profileBuilderSourceId = profile.id;
     state.profileBuilderFirstBay = firstBayOf(profile);
@@ -2392,6 +2451,7 @@
         : `Loaded the built-in layout ${profile.label || profile.id}. Give it a new ID and save.`;
     }
     renderProfileBuilder();
+    state.builderBaseline = builderValues();
   }
 
   function renderProfileBuilder() {
@@ -2410,6 +2470,9 @@
 
     const sourceProfile = currentBuilderSourceProfile();
     const draft = readProfileBuilderDraft({ allowFallback: true });
+    if (elements.profileBuilderResult?.fieldError) {
+      clearFieldError(elements.profileBuilderResult, sourceProfile && layoutProblem(readProfileBuilderDraft())?.[0]);
+    }
     if (!draft || !sourceProfile) {
       elements.profileBuilderBadge.textContent = "Layout";
       elements.profileBuilderPreviewBadge.textContent = "Draft";
@@ -2480,13 +2543,15 @@
   }
 
   function renderProfilePreview() {
-    const profile = previewProfile();
     if (!elements.profilePreviewSummary || !elements.profilePreviewGrid || !elements.profilePreviewMeta || !elements.profilePreviewBadge) {
       return;
     }
+    const profile = currentPinnedProfile();
     if (!profile) {
-      elements.profilePreviewBadge.textContent = "No profiles";
-      elements.profilePreviewSummary.textContent = "No enclosure profiles are loaded right now.";
+      elements.profilePreviewBadge.textContent = state.profiles.length ? "Automatic" : "No profiles";
+      elements.profilePreviewSummary.textContent = state.profiles.length
+        ? "Layout will be detected from the system. Pick a layout to preview or pin one."
+        : "No enclosure profiles are loaded right now.";
       elements.profilePreviewGrid.innerHTML = "";
       elements.profilePreviewMeta.innerHTML = "";
       clearProfilePreviewGeometry(elements.profilePreviewGrid);
@@ -2498,7 +2563,7 @@
       1,
       ...previewRows.map((row) => (Array.isArray(row) ? row.length : 0))
     );
-    elements.profilePreviewBadge.textContent = elements.setupProfile?.value ? "Pinned Profile" : "Auto Preview";
+    elements.profilePreviewBadge.textContent = "Pinned Profile";
     elements.profilePreviewSummary.textContent = profile.summary
       || "Profile preview for the currently selected enclosure layout.";
     elements.profilePreviewGrid.style.gridTemplateColumns = "";
@@ -3295,7 +3360,8 @@
     }
     syncStorageViewFieldVisibility(storageView.kind, { haTargetsAvailable });
     if (elements.setupStorageViewBindingMode) {
-      elements.setupStorageViewBindingMode.value = storageView.binding?.mode || "auto";
+      const mode = storageView.binding?.mode || "auto";
+      elements.setupStorageViewBindingMode.value = ["auto", "pool", "serial", "hybrid"].includes(mode) ? mode : "auto";
     }
     if (elements.setupStorageViewOrder) {
       elements.setupStorageViewOrder.value = String(Number(storageView.order) || 10);
@@ -3396,9 +3462,9 @@
     elements.setupStorageViewKindBadge.textContent = storageViewKindLabel(storageView);
     elements.setupStorageViewPreviewSummary.textContent =
       storageView.kind === "ses_enclosure" && selectedProfile
-        ? (storageView.profile_id
+        ? (storageView.profile_id === selectedProfile.id
           ? `Using the saved chassis layout ${selectedProfile.label} as the preview shape for this saved chassis view.`
-          : `Using the current live profile ${selectedProfile.label} as the preview shape until this saved chassis view pins its own layout.`)
+          : `${selectedProfile.label} is an example. This saved view has no layout of its own.`)
         : template?.summary || "Storage view preview for the selected template.";
     elements.setupStorageViewPreviewGrid.classList.toggle("is-nvme-carrier", storageView.kind === "nvme_carrier");
     elements.setupStorageViewPreviewGrid.classList.toggle("is-boot-device", storageView.kind === "boot_devices");
@@ -3526,16 +3592,21 @@
     renderStorageViews();
   }
 
+  // What a person typed and the draft doesn't have yet: a text field reports its change only when it loses the focus.
+  function storageViewEdits() {
+    const sameEditor = state.storageViewEditorId === state.selectedStorageViewId
+      && state.storageViewEditorGeneration === state.setupEditorGeneration;
+    return sameEditor ? Array.from(storageViewEditorValues()).filter(
+      ([field, value]) => state.storageViewEditorValues?.has(field)
+        && state.storageViewEditorValues.get(field) !== value
+    ) : [];
+  }
+
   function saveStorageViewEditorToState() {
     // Preserve only fresh DOM edits, not stale fields awaiting a model paint
     // (candidate additions and platform bindings can update this same owner).
     // A genuine view/system switch still replaces all of the old owner's DOM.
-    const sameEditor = state.storageViewEditorId === state.selectedStorageViewId
-      && state.storageViewEditorGeneration === state.setupEditorGeneration;
-    const edits = sameEditor ? Array.from(storageViewEditorValues()).filter(
-      ([field, value]) => state.storageViewEditorValues?.has(field)
-        && state.storageViewEditorValues.get(field) !== value
-    ) : [];
+    const edits = storageViewEdits();
     const typedFirstBay = state.storageViewEditorFirstBay;
     flushStorageViewRender();
     // The pending paint can bring another first bay number; the typed lines follow it.
@@ -4164,6 +4235,9 @@
     const bootstrapSupported = platformSupportsBootstrap(platform);
     const savedSudoSupported = platformSupportsSavedSudo(platform);
     const ipmiOnly = platform === "ipmi";
+    if (elements.setupSshHeading) {
+      elements.setupSshHeading.textContent = setupPlatformUsesSshOnlyHost(platform) ? "SSH (required)" : "SSH (optional)";
+    }
     if (elements.setupSshSudoPasswordField) {
       elements.setupSshSudoPasswordField.classList.toggle("hidden", !savedSudoSupported);
     }
@@ -5334,6 +5408,7 @@
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
     state.setupDirty = false;
+    clearFieldError(elements.setupResult);
     if (elements.setupResult) {
       elements.setupResult.textContent = "Saved systems appear after the main UI next handles a page or API request.";
     }
@@ -5354,6 +5429,7 @@
     updateCreateButton();
     renderExistingSystems();
     scheduleSudoersPreviewRefresh(0);
+    state.setupBaseline = setupValues();
   }
 
   function loadSystemIntoForm(system) {
@@ -5363,6 +5439,7 @@
     retireAdminEditorControls();
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.setupDirty = false;
+    clearFieldError(elements.setupResult);
     state.loadedSystemId = system.id || null;
     state.trustedLeafPath = null;
     state.selectedExistingSystemId = system.id || state.selectedExistingSystemId;
@@ -5532,6 +5609,7 @@
     }
     void fetchLiveEnclosures({ quiet: true });
     void fetchStorageViewCandidates({ quiet: true });
+    state.setupBaseline = setupValues();
   }
 
   function collectSetupPayload({ preserveRedactedSecrets = false } = {}) {
@@ -5707,9 +5785,7 @@
     ]);
     // Use raw builder fields, not readProfileBuilderDraft's catalog-dependent
     // fallbacks: a refreshed/deleted source profile is not a user edit.
-    const builderDraft = () => JSON.stringify([state.loadedBuilderProfileId,
-      ...Object.entries(elements).filter(([key, field]) => key.startsWith("profileBuilder")
-        && field && "value" in field).map(([key, field]) => [key, field.value])]);
+    const builderDraft = () => JSON.stringify([state.loadedBuilderProfileId, builderValues()]);
     const snapshot = () => ({ generation: state.setupEditorGeneration, revision: state.setupDraftRevision,
       target: target(), builderGeneration: state.profileBuilderGeneration,
       builderRevision: state.profileBuilderRevision,
@@ -6444,9 +6520,12 @@
   }
 
   async function fetchBackupRestore(url, options) {
+    const generation = state.setupEditorGeneration;
+    const before = setupValues();
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
+      if (generation === state.setupEditorGeneration) state.setupBaseline = before;
       const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
       const detail = [kept.length && `Set aside damaged history files: ${kept.join(", ")}.`, payload.history_follow_up, payload.key_notice].filter(Boolean).map((note) => ` ${note}`).join("");
       return { ...payload, restoreDetail: detail };
@@ -7262,6 +7341,7 @@
         state.runtime = payload.runtime;
         renderRuntimeCards();
       }
+      if (containerKey === "admin" && action !== "start" && payload?.ok === true) state.adminDeparting = true;
       const observation = await waitForRuntimeConvergence(containerKey, action, options);
       const health = String(observation.container?.health || "").trim().toLowerCase();
       if (action === "stop") {
@@ -7284,6 +7364,8 @@
         setBanner(`${actionLabel} of ${label} failed: ${error.message || error}`, "error");
       }
       return false;
+    } finally {
+      if (containerKey === "admin") state.adminDeparting = false;
     }
   }
 
@@ -7615,9 +7697,10 @@
     const file = readSelectedImportFile();
     const passphrase = readOptionalSecretValue(elements.backupImportPassphrase);
     if (!file) {
-      setBanner("Choose a backup file before importing.", "error");
+      showFieldError(elements.backupImportResult, elements.backupImportPickButton, "Choose a backup file before importing.");
       return;
     }
+    clearFieldError(elements.backupImportResult);
     if (elements.backupImportButton) {
       elements.backupImportButton.disabled = true;
     }
@@ -8084,6 +8167,7 @@
         elements.setupSshExistingKey.value = payload.key.name;
       }
       applySelectedKey();
+      if (elements.setupResult?.fieldError) clearFieldError(elements.setupResult, setupProblem()?.[0]);
       recordSetupDraftChange(draftBefore);
       setBanner(`SSH key pair ${desiredName} generated.`, "success");
     } catch (error) {
@@ -8288,20 +8372,17 @@
     }
   }
 
-  async function createSystem() {
-    elements.bmcBays?.sync();
-    if (elements.bmcBays && !elements.bmcBays.field.reportValidity()) {
-      setBanner("Confirm the first BMC bay number in the management controller settings.", "error");
-      return;
+  function setupProblem(payload = collectSetupPayload({ preserveRedactedSecrets: true })) {
+    if (!payload.label) return [elements.setupSystemLabel, "Enter a system name."];
+    if (!payload.truenas_host && setupPlatformUsesSshOnlyHost(payload.platform)) {
+      return payload.ssh_enabled ? [elements.setupSshHost, "Enter an SSH host."] : [elements.setupSshEnabled, "Turn on SSH and enter a host."];
     }
-    const payload = collectSetupPayload({ preserveRedactedSecrets: true });
-    if (!payload.label || !payload.truenas_host) {
-      setBanner("System label and host are required before saving.", "error");
-      return;
-    }
+    if (payload.bmc_enabled && !payload.bmc_host) return [elements.setupBmcHost, "Enter a BMC host."];
+    if (!payload.truenas_host) return [elements.setupTruenasHost, "Enter a host address."];
+    if (payload.bmc_enabled && !payload.bmc_username) return [elements.setupBmcUsername, "Enter a BMC username."];
+    if (payload.bmc_enabled && !payload.bmc_password) return [elements.setupBmcPassword, "Enter a BMC password."];
     if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
-      setBanner("Press Create key first, or choose another SSH key source.", "error");
-      return;
+      return [elements.setupGenerateKeyButton, "Press Create key first, or choose another SSH key source."];
     }
     if (
       payload.ssh_enabled
@@ -8309,9 +8390,20 @@
       && normalizeKeyMode(elements.setupSshKeyMode?.value) === "reuse"
       && !getSshKeyByName(elements.setupSshExistingKey?.value)
     ) {
-      setBanner("Choose or create an SSH key first.", "error");
+      return [elements.setupSshExistingKey, "Choose or create an SSH key first."];
+    }
+  }
+
+  async function createSystem() {
+    elements.bmcBays?.sync();
+    if (elements.bmcBays && !elements.bmcBays.field.reportValidity()) {
+      setBanner("Confirm the first BMC bay number in the management controller settings.", "error");
       return;
     }
+    const payload = collectSetupPayload({ preserveRedactedSecrets: true });
+    const problem = setupProblem(payload);
+    if (problem) return showFieldError(elements.setupResult, ...problem);
+    const submitted = setupValues();
     // Acknowledgement belongs to this visit and revision, not whichever form is
     // visible when the request finishes. Keep the saved-list refresh independent.
     const editorGeneration = state.setupEditorGeneration;
@@ -8352,6 +8444,7 @@
       const savedThisDraft = ownsDraft();
       // The next Save reads from this list which secrets are kept, also if the refresh below fails.
       state.systems = result.systems;
+      if (ownsEditor()) state.setupBaseline = submitted;
       if (savedThisDraft) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
@@ -8360,6 +8453,7 @@
         state.viewOrder = payload.view_order;
         redactSecretFields(getSystemById(state.loadedSystemId));
         state.trustedLeafPath = null;
+        state.setupBaseline = setupValues();
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
         }
@@ -8518,6 +8612,14 @@
     }
   }
 
+  function layoutProblem(draft) {
+    if (!draft?.label) return [elements.profileBuilderLabel, "Enter a layout name."];
+    if (!draft.id) return [elements.profileBuilderId, "Enter a layout ID."];
+    if (Number(draft.slot_count) > Number(draft.rows) * Number(draft.columns)) {
+      return [elements.profileBuilderSlotCount, "Bay count can't be more than rows x columns."];
+    }
+  }
+
   async function saveCustomProfile() {
     const sourceProfile = currentBuilderSourceProfile();
     const draft = readProfileBuilderDraft();
@@ -8525,14 +8627,8 @@
       setBanner(missingBuilderSourceText(), "error");
       return;
     }
-    if (!draft?.label || !draft?.id) {
-      setBanner("Enter both a custom profile label and id before saving.", "error");
-      return;
-    }
-    if (Number(draft.slot_count) > Number(draft.rows) * Number(draft.columns)) {
-      setBanner("Bay count can't be more than rows x columns.", "error");
-      return;
-    }
+    const problem = layoutProblem(draft);
+    if (problem) return showFieldError(elements.profileBuilderResult, ...problem);
     const layoutResolution = resolveBuilderDraftLayout(draft, sourceProfile);
     if (layoutResolution.error) {
       setBanner(`Builder layout needs fixes before save: ${layoutResolution.error}`, "error");
@@ -8564,6 +8660,8 @@
     }
 
     const owner = captureAdminEditorOperation("profile-save", { builder: true });
+    const generation = state.profileBuilderGeneration;
+    const submitted = builderValues();
     if (elements.profileBuilderSaveButton) {
       elements.profileBuilderSaveButton.disabled = true;
     }
@@ -8578,6 +8676,7 @@
         body: JSON.stringify(payloadBody),
       });
       requireMutationResult(validProfileSaveResult(payload), "custom profile save");
+      if (generation === state.profileBuilderGeneration) state.builderBaseline = submitted;
       recordAdminEditorOutcome("profile-save", draft.id, "success");
       const savedProfileId = payload.profile.id;
       const refreshed = await refreshState({ quiet: true, canPublish: owner.owns, catalogOnly: true, catalogOwner: owner });
@@ -8863,6 +8962,7 @@
     });
     elements.backupImportFile?.addEventListener("change", () => {
       const file = readSelectedImportFile();
+      clearFieldError(elements.backupImportResult);
       if (elements.backupImportFileLabel) {
         elements.backupImportFileLabel.textContent = file ? file.name : "No file selected";
       }
@@ -9185,6 +9285,7 @@
       if (event.target?.closest?.("[data-runtime-behavior-key], .setup-preview-column")) {
         return;
       }
+      if (elements.setupResult?.fieldError) clearFieldError(elements.setupResult, setupProblem()?.[0]);
       state.setupDirty = true;
       state.setupDraftRevision = (state.setupDraftRevision || 0) + 1;
       retireAdminEditorControls();
@@ -9474,9 +9575,12 @@
     collectSetupPayload, captureAdminEditorOperation, fetchJson,
   });
   bindEvents();
+  window.addEventListener("beforeunload", handleBeforeUnload);
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });
   maybeLoadRecommendedCommands();
+  state.setupBaseline = setupValues();
+  state.builderBaseline = builderValues();
   startCountdownTimer();
   if (state.currentAdminView === "backups") {
     void backupLibrary?.load();

@@ -3314,7 +3314,9 @@ class HistoryResponseContractTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.client, "_send_json", side_effect=HistoryBackendUnavailableError("offline")) as sent,
         ):
             histories = await exporter._collect_slot_histories(snapshot, history_window_hours=24)
-        self.assertEqual(sent.await_count, 2)
+        sent.assert_awaited_once()
+        first_batch = sent.await_args.args[1]["scopes"]
+        self.assertLess(sum(len(scope["slots"]) for scope in first_batch), 400)
         self.assertEqual(len(histories), 400)
         self.assertTrue(all(not history["available"] for history in histories.values()))
 

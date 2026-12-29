@@ -61,6 +61,7 @@ class CrawlDriver {
     this.dialogsSeen = 0;
     this.dialogTexts = [];
     this.acceptNextDialog = false;
+    this.acceptBeforeUnload = false;
     this.downloads = [];
     // Scope of the target page: writes are bound to it (#1120).
     this.bind = {};
@@ -68,8 +69,9 @@ class CrawlDriver {
     page.on("dialog", async (dialog) => {
       this.dialogsSeen += 1;
       this.dialogTexts.push(`${dialog.type()}: ${dialog.message().slice(0, 160)}`);
-      const accept = this.acceptNextDialog && dialog.type() === "confirm";
-      this.acceptNextDialog = false;
+      const isUnload = dialog.type() === "beforeunload";
+      const accept = isUnload ? Boolean(this.acceptBeforeUnload) : (this.acceptNextDialog && dialog.type() === "confirm");
+      if (!isUnload) this.acceptNextDialog = false;
       try {
         if (accept) await dialog.accept();
         else await dialog.dismiss();

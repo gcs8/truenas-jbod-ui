@@ -136,6 +136,25 @@
     return scrubText(value);
   }
 
+  const SCHEDULE_SHORTCUTS = { "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *" };
+  const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+  function describeSchedule(expression, zone) {
+    const raw = scrubText(expression);
+    const cron = SCHEDULE_SHORTCUTS[raw.toLowerCase()] || raw;
+    const match = /^(\d+)\s+(\d+)\s+(\d+|\*)\s+\*\s+(\d+|\*)$/.exec(cron);
+    if (!match) return raw;
+    const [, minute, hour, day, weekday] = match;
+    if (minute > 59 || hour > 23) return raw;
+    let when;
+    if (day === "*" && weekday === "*") when = "Every day";
+    else if (day === "*" && weekday <= 7) when = `Every ${WEEKDAY_NAMES[weekday % 7]}`;
+    else if (weekday === "*" && day >= 1 && day <= 28) when = `Monthly on day ${Number(day)}`;
+    else return raw;
+    const clock = [hour, minute].map(n => String(Number(n)).padStart(2, "0")).join(":");
+    return `${when} at ${clock} ${scrubText(zone) || "scheduler local time"} (${raw})`;
+  }
+
   // Read-only policy summary. Unknown keys render generically, but anything
   // that could name a path or credential is dropped rather than shown.
   function describePolicy(policy, targets, formatTime = (value) => String(value)) {
@@ -144,7 +163,7 @@
       return rows;
     }
     Object.keys(policy).forEach((key) => {
-      if (SENSITIVE_KEY.test(key)) {
+      if (key === "tz" || SENSITIVE_KEY.test(key)) {
         return;
       }
       const value = policy[key];
@@ -153,6 +172,10 @@
       }
       if (key === "enabled") {
         rows.push(["Turned on", value ? "Yes" : "No"]);
+        return;
+      }
+      if (key === "schedule") {
+        rows.push([humanKey(key), value ? describeSchedule(value, policy.tz) : "Not set"]);
         return;
       }
       if (key === "last_run") {
@@ -362,6 +385,7 @@
 
   return {
     CLASSES, STATE_LABELS, scrubText, validId, providerLabel, locationLabel, isRestorable, canDownload, stateLabel,
+    describeSchedule,
     groupArtifacts, humanKey, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
     lastCheckSummary, cleanupSummary, shortHash, SECRET_LABELS, BOOLEAN_TARGET_FIELDS, NUMBER_TARGET_FIELDS,
     NULLABLE_CLASS_FIELDS, secretStateText, buildPolicyPayload,
