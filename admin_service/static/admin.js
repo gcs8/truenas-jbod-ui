@@ -997,7 +997,9 @@
     elements.runtimeBehaviorDetail.textContent = behavior.override_file
       ? `Override file: ${behavior.override_file}`
       : "";
-    elements.runtimeBehaviorFields.innerHTML = fields
+    elements.runtimeBehaviorFields.innerHTML = !fields.length
+      ? '<p class="subtle">No editable timing or Admin address settings are available.</p>'
+      : fields
       .map((field) => {
         const key = String(field.key || "");
         const disabled = !field.writable;
@@ -1029,8 +1031,12 @@
         `;
       })
       .join("");
+    const writable = !state.sessionStopped && fields.some((field) => field.writable);
     if (elements.runtimeBehaviorSaveButton) {
-      elements.runtimeBehaviorSaveButton.disabled = Boolean(state.sessionStopped) || !fields.some((field) => field.writable);
+      elements.runtimeBehaviorSaveButton.disabled = !writable;
+    }
+    if (elements.runtimeBehaviorDiscardButton) {
+      elements.runtimeBehaviorDiscardButton.disabled = !writable;
     }
   }
 
@@ -1233,7 +1239,7 @@
         field.placeholder = `Enter the ${label} again before saving`;
         pending.push(label);
       } else if (system || wasMarked) {
-        field.removeAttribute("aria-invalid");
+        if (elements.setupResult?.fieldError?.field !== field) field.removeAttribute("aria-invalid");
         field.placeholder = copying && saved ? "" : savedSecretPlaceholder(saved);
       }
     });
@@ -1770,7 +1776,7 @@
   }
 
   function handleBeforeUnload(event) {
-    if (state.sessionStopped || state.adminDeparting) return;
+    if (state.sessionStopped || state.adminDeparting || state.adminStopped) return;
     if (setupValues() === state.setupBaseline && builderValues() === state.builderBaseline
       && !secretFields().some(([field]) => field?.value) && !storageViewEdits().length
       && !hasUnsavedRuntimeBehaviorChanges() && !backupLibrary?.hasUnsavedChanges()) return;
@@ -3321,6 +3327,7 @@
     state.storageViewEditorId = state.selectedStorageViewId;
     state.storageViewEditorGeneration = state.setupEditorGeneration;
     if (!storageView) {
+      state.storageViewEditorValues = null;
       elements.setupStorageViewEditor.classList.add("hidden");
       elements.setupStorageViewEmpty.classList.remove("hidden");
       elements.setupStorageViewTemplateBadge.textContent = "No view selected";
@@ -3594,7 +3601,8 @@
 
   // What a person typed and the draft doesn't have yet: a text field reports its change only when it loses the focus.
   function storageViewEdits() {
-    const sameEditor = state.storageViewEditorId === state.selectedStorageViewId
+    const sameEditor = Boolean(state.selectedStorageViewId)
+      && state.storageViewEditorId === state.selectedStorageViewId
       && state.storageViewEditorGeneration === state.setupEditorGeneration;
     return sameEditor ? Array.from(storageViewEditorValues()).filter(
       ([field, value]) => state.storageViewEditorValues?.has(field)
@@ -4307,6 +4315,15 @@
     setRecommendedCommands(platform);
   }
 
+  function syncSshCommandsForToggle() {
+    if (elements.setupSshEnabled?.checked) {
+      maybeLoadRecommendedCommands();
+    } else if (elements.setupSshCommands?.dataset?.sshCommandsLoaded === "true" && state.sshCommandsAutoPlatform) {
+      elements.setupSshCommands.value = "";
+      state.sshCommandsAutoPlatform = null;
+    }
+  }
+
   function maybeLoadRecommendedSshUser(force = false) {
     if (!elements.setupSshUser || !elements.setupPlatform) {
       return;
@@ -4669,8 +4686,7 @@
       return;
     }
     const options = state.sshKeys.map((key) => {
-      const source = key.source === "external" ? " · Provided by the platform" : "";
-      const label = `${key.name} (${key.algorithm || "ssh"})${source}`;
+      const label = `${key.name} (${key.algorithm || "ssh"})`;
       return `<option value="${escapeHtml(sshKeyOption(key))}">${escapeHtml(label)}</option>`;
     });
     // Preserve an explicit blank selection across re-renders and refreshes.
@@ -4732,13 +4748,18 @@
       elements.setupBootstrapKeyProblem.hidden = !problem || mode !== "generate";
       if (problem) elements.setupBootstrapButton.disabled = true;
     }
+    if (elements.setupSshExistingKey) {
+      elements.setupSshExistingKey.title = selectedKey
+        ? `${selectedKey.name} (${selectedKey.algorithm || "ssh"})${selectedKey.source === "external" ? " · Provided by the platform" : ""}`
+        : "";
+    }
     if (mode === "reuse") {
       if (!selectedKey) {
         elements.setupSshKeyHelp.textContent = problem;
         return;
       }
       if (selectedKey.source === "external") badge?.classList.remove("hidden");
-      const label = selectedKey.source === "external" ? selectedKey.name : selectedKey.runtime_private_path || selectedKey.private_path;
+      const label = selectedKey.name || selectedKey.runtime_private_path || selectedKey.private_path;
       elements.setupSshKeyHelp.textContent = `Using ${label} (${selectedKey.fingerprint}).`;
       return;
     }
@@ -4752,7 +4773,7 @@
       return;
     }
     const path = elements.setupSshKeyPath?.value.trim();
-    elements.setupSshKeyHelp.textContent = path ? `Key path: ${path}.` : problem;
+    elements.setupSshKeyHelp.textContent = path ? "" : problem;
   }
 
   function syncKeyMode() {
@@ -4822,7 +4843,10 @@
       elements.setupLoadRecommendedButton.disabled = !enabled;
     }
     if (enabled && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
-      elements.setupSshHost.value = suggestedConnectionHost();
+      elements.setupSshHost.value = state.sshHostAutoFilled = suggestedConnectionHost();
+    } else if (!enabled && state.sshHostAutoFilled && elements.setupSshHost?.value === state.sshHostAutoFilled) {
+      elements.setupSshHost.value = "";
+      state.sshHostAutoFilled = "";
     }
     if (enabled) {
       maybeLoadRecommendedSshUser();
@@ -5339,6 +5363,7 @@
     }
     if (elements.setupSshHost) {
       elements.setupSshHost.value = "";
+      state.sshHostAutoFilled = "";
     }
     if (elements.setupSshUser) {
       elements.setupSshUser.value = "";
@@ -5517,6 +5542,7 @@
     }
     if (elements.setupSshHost) {
       elements.setupSshHost.value = system.ssh_host || "";
+      state.sshHostAutoFilled = "";
     }
     if (elements.setupSshUser) {
       elements.setupSshUser.value = system.ssh_user || "";
@@ -7121,6 +7147,7 @@
         state.selectedEsxiHostPrepToken = currentStagedEsxiHostPrepPackages()[0]?.token || "";
       }
       state.runtime = payload.runtime || { available: false, detail: null, containers: [] };
+      if (state.runtime.containers?.find((container) => container?.key === "admin")?.running !== false) state.adminStopped = false;
       state.runtimeBehavior = payload.runtime_behavior || state.runtimeBehavior;
       state.backupDefaults = payload.backup_defaults || state.backupDefaults;
       if (!state.selectedBackupPaths.length && Array.isArray(state.backupDefaults?.included_paths)) {
@@ -7302,6 +7329,7 @@
     const signal = options.signal;
     const containers = Array.isArray(state.runtime?.containers) ? state.runtime.containers : [];
     const label = containers.find((container) => container?.key === containerKey)?.label || containerKey;
+    let adminStopped = false;
     setBanner(`${verb} ${label}...`);
     try {
       if (signal?.aborted) {
@@ -7345,6 +7373,7 @@
       const observation = await waitForRuntimeConvergence(containerKey, action, options);
       const health = String(observation.container?.health || "").trim().toLowerCase();
       if (action === "stop") {
+        if (containerKey === "admin") adminStopped = true;
         setBanner(`${label} stopped.`, "success");
       } else if (health && health !== "unavailable") {
         setBanner(`${label} is running and healthy.`, "success");
@@ -7365,7 +7394,10 @@
       }
       return false;
     } finally {
-      if (containerKey === "admin") state.adminDeparting = false;
+      if (containerKey === "admin") {
+        state.adminDeparting = false;
+        state.adminStopped = adminStopped; // Until it answers again, or a person goes on editing.
+      }
     }
   }
 
@@ -8689,6 +8721,8 @@
       }
       {
         const draftBefore = setupDraftSnapshot();
+        const setupUntouched = !state.setupDirty && setupValues() === state.setupBaseline
+          && !secretFields().some(([field]) => field?.value) && !storageViewEdits().length;
         renderProfileOptions();
         state.loadedBuilderProfileId = savedProfileId;
         state.selectedProfileId = savedProfileId;
@@ -8699,6 +8733,10 @@
           renderProfileOptions();
         }
         recordSetupDraftChange(draftBefore);
+        if (setupUntouched) {
+          state.setupDirty = false;
+          state.setupBaseline = setupValues();
+        }
         owner.advance();
       }
       const refreshedProfile = getProfileById(savedProfileId);
@@ -9318,9 +9356,7 @@
       if (elements.setupSshEnabled?.checked && !state.sshKeys.length) {
         void loadSshKeys({ quiet: true });
       }
-      if (elements.setupSshEnabled?.checked) {
-        maybeLoadRecommendedCommands();
-      }
+      syncSshCommandsForToggle();
       syncBmcFields();
       syncSshFields();
       scheduleSudoersPreviewRefresh();
@@ -9412,6 +9448,7 @@
       syncKeyHelp();
     });
     const handleSshHostEdit = () => {
+      state.sshHostAutoFilled = ""; // Typed by a person, even if it equals the suggestion.
       if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost) {
         syncBootstrapHost();
       }
@@ -9576,6 +9613,7 @@
   });
   bindEvents();
   window.addEventListener("beforeunload", handleBeforeUnload);
+  document.addEventListener("input", () => { state.adminStopped = false; });
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });
   maybeLoadRecommendedCommands();

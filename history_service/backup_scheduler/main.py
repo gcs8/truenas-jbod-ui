@@ -92,7 +92,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
         SystemBackupService,
     )
 
-    passphrase = (os.getenv("BACKUP_ARCHIVE_PASSPHRASE_FILE") or os.getenv("SCHEDULED_BACKUP_PASSPHRASE_FILE") or "").strip()
+    passphrase = env_text("BACKUP_ARCHIVE_PASSPHRASE_FILE", env_text("SCHEDULED_BACKUP_PASSPHRASE_FILE", ""))
     if not passphrase and policy.any_enabled:
         raise ConfigurationError(
             ["BACKUP_ARCHIVE_PASSPHRASE_FILE in .env must be set when a backup class is enabled."]

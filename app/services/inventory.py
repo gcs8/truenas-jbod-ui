@@ -997,8 +997,9 @@ def _warn_unmatched_mapping(
     disk: DiskRecord | None,
     slot_label: str,
     target: str,
+    view: SlotView | None = None,
 ) -> None:
-    if mapping and not disk:
+    if mapping and not disk and not (view and bay_assignments.named_in_empty_bay(view, mapping, disk)):
         warnings.append(f"Manual mapping for slot {slot_label} did not match any current {target}.")
 
 
@@ -8638,6 +8639,8 @@ class InventoryService(
                 bmc_context = self._build_bmc_platform_context(bmc_inventory)
             if self.system.truenas.platform == "ipmi":
                 platform_context = bmc_context
+                if bmc_inventory.drive_list_gap:
+                    platform_context["disk_census"] = "partial"
             else:
                 platform_context["bmc"] = bmc_context
 
@@ -8990,7 +8993,7 @@ class InventoryService(
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
                 bay_peer_devices=_bay_peer_devices(candidate, disk, disks_by_key),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk", slot_view)
             if slot_view.raw_status.get("pool_membership_conflict") is True:
                 conflict_warning = _CORE_POOL_MEMBERSHIP_CONFLICT_WARNING.format(slot_label=slot_view.slot_label)
                 if conflict_warning not in warnings:
@@ -9520,7 +9523,7 @@ class InventoryService(
                 api_topology_members=linux_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Linux device")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Linux device", slot_view)
             note_bay_readings(slot_view, bay.readings, disk)
             if raw_slot_status.get("present") is False:
                 note_empty_bay(slot_view, "api", disk)
@@ -9777,8 +9780,10 @@ class InventoryService(
                 api_enclosure_ids=set(),
             )
             note_card_drive(slot_view, disk)
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member")
-            bay_assignments.warn(warnings, slot_view, mapping, disk)
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member", slot_view)
+            # StorCLI left this bay out, and the BMC reads another disk here than the page shows for the assignment.
+            reported = bmc_disk if bmc_disk is not None and bmc_bay_known else None
+            bay_assignments.warn(warnings, slot_view, mapping, disk, bay_assignments.reported_instead(reported, disk))
             if bmc_disk is not None:
                 note_other_disk(slot_view, "bmc", [bmc_disk], disk)
             slot_views.append(slot_view)
@@ -9908,7 +9913,7 @@ class InventoryService(
             if first is not None and mapping:
                 slot_view.notes = mapping.notes  # The bay keeps its note, never the saved disk's identity.
                 slot_view.search_text += f" {mapping.notes.lower()}" if mapping.notes else ""
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk", slot_view)
             no_serial = first is not None and mapping and mapping.serial and disk and not disk.serial
             bay_assignments.warn(warnings, slot_view, mapping, disk, "No serial read here." if no_serial else "")
             slot_views.append(slot_view)
@@ -10045,7 +10050,7 @@ class InventoryService(
                 api_enclosure_ids=api_enclosure_ids,
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk", slot_view)
             slot_views.append(slot_view)
 
         bay_assignments.warn_shelf(warnings, slot_views, bays)
@@ -10229,7 +10234,7 @@ class InventoryService(
                 api_topology_members=api_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Quantastor disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Quantastor disk", slot_view)
             slot_views.append(slot_view)
 
         bay_assignments.warn_shelf(warnings, slot_views, bays)

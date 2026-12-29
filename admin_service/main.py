@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -184,7 +184,7 @@ def create_app() -> FastAPI:
     # unknown admin path, 405 for a wrong method) carry a correlation id too;
     # fastapi.HTTPException is a subclass, so one handler covers both.
     @app.exception_handler(StarletteHTTPException)
-    async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
+    async def http_exception_handler(_: Request, exc: HTTPException) -> Response:
         return admin_error_response(
             exc.detail,
             exc.status_code,

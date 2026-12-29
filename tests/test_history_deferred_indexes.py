@@ -52,6 +52,47 @@ def _legacy_database(path: Path, samples: int) -> None:
 
 
 class DeferredChronologicalIndexTests(unittest.TestCase):
+    def test_event_home_index_is_optional_even_on_a_small_hot_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.db"
+            store = HistoryStore(str(path))
+            collector = HistoryCollector(HistorySettings(sqlite_path=str(path)), store)
+
+            def built():
+                with closing(sqlite3.connect(path)) as db:
+                    return any(row[1] == "idx_slot_events_disk_home" for row in db.execute("PRAGMA index_list(slot_events)"))
+
+            self.assertFalse(built())
+            with patch.object(store, "build_chronological_index", side_effect=sqlite3.OperationalError("readonly")):
+                collector._build_event_index()
+            self.assertFalse(built())
+            self.assertFalse(collector.collection_pause()[0])
+            with patch.object(store, "build_chronological_index") as build:
+                collector._build_event_index()  # Not again at once for the same file.
+                build.assert_not_called()
+                collector._event_index_retry = (0, 0), collector._event_index_retry[1]  # A restore brought another file.
+                collector._pause_for_damage(sqlite3.DatabaseError("database disk image is malformed"))
+                collector._build_event_index()  # Damaged: nothing is written, whoever found it.
+                build.assert_not_called()
+            store.clear_collection_pause()
+            collector._paused_in_memory_at = None
+            self.assertFalse(collector.collection_pause()[0])
+            calls = []
+
+            async def collect(**kwargs):
+                calls.append(built())
+                if len(calls) == 2:
+                    collector._stopping.set()
+
+            async def no_delay(_):
+                pass
+
+            with patch.object(collector, "run_once", collect), patch.object(collector, "_wait_stopping", no_delay):
+                asyncio.run(asyncio.wait_for(collector._run_loop(), timeout=5))
+            self.assertEqual(calls, [False, True])
+            self.assertTrue(built())
+            self.assertEqual(store.pending_chronological_indexes(), ())
+
     def test_large_upgraded_database_defers_its_index_build(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "history.sqlite3"

@@ -306,6 +306,9 @@ test("editing a disputed bay note starts with the saved identity, not the displa
   h.sync({ ...h.first, serial: "REPORTED", device_name: "sda", gptid: "new-id",
     raw_status: { saved_assignment: { serial: "ASSIGNED", device_name: null, gptid: null } } });
   assert.deepEqual(h.values, { serial: "ASSIGNED", device_name: "", gptid: "", notes: "Original" });
+  h.sync({ ...h.first, slot: 9, notes: "Mine\nThis bay is assigned by hand, but the enclosure reports it empty.",
+    raw_status: { saved_assignment: { serial: "ASSIGNED", device_name: null, gptid: null, notes: "Mine" } } });
+  assert.equal(h.values.notes, "Mine");
 });
 
 test("synchronizing a saved mapping restarts polling after dirty state clears", () => {

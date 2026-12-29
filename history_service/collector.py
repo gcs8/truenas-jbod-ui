@@ -21,6 +21,7 @@ from typing import Any
 from history_service import store_retention_pass
 from history_service.collection_schedule import interval_due, seconds_until_next_pass
 from history_service.config import HistorySettings
+from history_service.event_index import EventIndexMixin
 from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.scope_enumeration import (
@@ -218,7 +219,7 @@ def _is_missing_route(exc: HistorySourceError) -> bool:
     return exc.kind == "source_rejected" and exc.status_code in {404, 405}
 
 
-class HistoryCollector:
+class HistoryCollector(EventIndexMixin):
     def __init__(self, settings: HistorySettings, store: HistoryStore) -> None:
         self.settings = settings
         self.store = store
@@ -1396,6 +1397,8 @@ class HistoryCollector:
                     status=await asyncio.to_thread(self.status),
                     counts=await asyncio.to_thread(self.store.estimated_counts),
                 )
+                if not self._stopping.is_set() and not self._index_build_failures:
+                    await asyncio.to_thread(self._build_event_index)
             except HistoryCollectionAlreadyRunning:
                 logger.info("Skipping scheduled history collection because another collection pass is already running.")
             except HistoryCollectionPaused:

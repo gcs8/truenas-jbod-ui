@@ -2443,6 +2443,17 @@
     return `<span class="sas-fabric-bay-chip ${populated ? "is-outside" : "is-empty"}" title="${label}">${label}</span>`;
   }
 
+  function sasFabricEnclosureLabel(fabric) {
+    const id = fabric?.selected_enclosure_id || state.snapshot.selected_enclosure_id || "";
+    const match = sasFabricList(state.snapshot.enclosures).find((entry) => entry?.id === id);
+    return fabric?.selected_enclosure_label || match?.label || state.snapshot.selected_enclosure_label || id || "";
+  }
+
+  // Without bay data, a slot number only counts the disks of the system.
+  function sasFabricBaysAreVirtual() {
+    return sasFabricList(state.snapshot.slots).some((slot) => slot?.physical_location_known === false);
+  }
+
   // The enclosure grid with affected bays lit: same rows, groups and gaps as
   // the Enclosure tab. `limit` caps only the flat no-layout fallback.
   function renderSasFabricBayChips(slots, limit = 60, expandKey = null) {
@@ -2496,7 +2507,9 @@
       maxRowMin = Math.max(maxRowMin, rowMin);
     });
     const laneMin = Math.max(250, maxRowMin + 26);
-    const edgeLabel = viewProfile?.edgeLabel || viewProfile?.edge_label || "System front";
+    const rawEdgeLabel = viewProfile?.edgeLabel || viewProfile?.edge_label || "System front";
+    const enclosureName = storageView && !sasFabricBaysAreVirtual() ? sasFabricEnclosureLabel(state.sasFabric?.data) : "";
+    const edgeLabel = enclosureName ? `${enclosureName} — ${rawEdgeLabel}` : rawEdgeLabel;
     return `
       <div class="sas-fabric-bay-layout" data-layout-mode="${escapeHtml(geometry.layoutMode)}" data-latch-edge="${escapeHtml(geometry.latchEdge)}" data-bay-columns="${maxColumns}" style="--sas-chip-min: ${chipMin}px; --sas-lane-min: ${laneMin}px">
         ${rowsMarkup}
@@ -2562,6 +2575,13 @@
 
   function renderSasFabricLane(controllerRecord, fabric, nodeMap, claimedSlots = null) {
     const storagePayload = isStorageFabricPayload(fabric);
+    const linuxSas = fabric.raw?.fabric_kind === "linux_ses" && fabric.raw.sas_transport_available === true;
+    // Twins of laneStages on the Storage Fabric page.
+    const [controllerTitle, pathsTitle, expandersTitle, enclosuresTitle, baysTitle] = linuxSas
+      ? ["HBA", "SAS Paths", "Expanders", "SG Enclosures", "Mapped Bays"]
+      : storagePayload
+        ? ["Source", "Storage Paths", "Transport Detail", "Enclosures / Views", "Mapped Bays"]
+        : ["Controller", "Paths", "Expanders", "SES / MPR Enclosures", "Impacted Bays"];
     const controllerId = controllerRecord.id || `controller:${controllerRecord.name}`;
     const controllerNode = nodeMap.get(controllerId) || {
       id: controllerId,
@@ -2582,41 +2602,45 @@
       .filter((node) => node.kind === "expander" && node.controller_id === controllerId)
       .sort((left, right) => String(left.label).localeCompare(String(right.label)));
     const enclosures = sasFabricList(fabric.nodes)
-      .filter((node) => ["mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node.kind) && node.controller_id === controllerId)
+      .filter((node) => ["mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node.kind)
+        && (node.controller_id === controllerId || (linuxSas && sasFabricList(node.raw?.controller_ids).includes(controllerId))))
       .sort((left, right) => String(left.label).localeCompare(String(right.label)));
     const slotSet = new Set(sasFabricSortedSlots(controllerRecord.related_slots || controllerNode.related_slots));
     paths.forEach((path) => sasFabricSortedSlots(path.slots).forEach((slot) => slotSet.add(slot)));
     expanders.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
-    enclosures.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
+    // A shelf that several HBAs reach lists the bays of all of them. This lane keeps the ones its own HBA reaches.
+    const ownSlots = slotSet.size > 0;
+    enclosures.filter((node) => node.controller_id === controllerId || !ownSlots)
+      .forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
     const laneSlots = Array.from(slotSet).sort((left, right) => left - right);
     laneSlots.forEach((slot) => claimedSlots?.add(slot));
     const laneRelated = sasFabricSelectionTouchesNode(controllerId) || sasFabricSelectionTouchesSlots(laneSlots);
     return `
       <section class="sas-fabric-lane${laneRelated ? " is-related" : ""}">
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Source" : "Controller"}</div>
+          <div class="sas-fabric-stage-title">${controllerTitle}</div>
           ${renderSasFabricNodeButton(controllerNode, {
             label: sasFabricDisplayLabel(controllerNode) || controllerName,
-            meta: sasFabricNodeMeta(controllerNode, controllerRecord) || controllerRecord.device || (storagePayload ? "storage source" : "HBA"),
+            meta: sasFabricNodeMeta(controllerNode, controllerRecord) || controllerRecord.device || (storagePayload && !linuxSas ? "storage source" : "HBA"),
             extra: "sas-fabric-controller-card",
           })}
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Storage Paths" : "Paths"}</div>
+          <div class="sas-fabric-stage-title">${pathsTitle}</div>
           <div class="sas-fabric-path-list">
             ${paths.length ? paths.map(renderSasFabricPathButton).join("") : `<span class="sas-fabric-empty-note">${storagePayload ? "No storage paths reported" : "No multipath states reported"}</span>`}
           </div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Transport Detail" : "Expanders"}</div>
+          <div class="sas-fabric-stage-title">${expandersTitle}</div>
           <div class="sas-fabric-compact-list">${renderSasFabricCompactNodes(expanders, 6, `expanders:${controllerId}`, sasFabricLaneListEmptyText(fabric, controllerName, "expanders"))}</div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Enclosures / Views" : "SES / MPR Enclosures"}</div>
+          <div class="sas-fabric-stage-title">${enclosuresTitle}</div>
           <div class="sas-fabric-compact-list">${renderSasFabricCompactNodes(enclosures, 6, `enclosures:${controllerId}`, sasFabricLaneListEmptyText(fabric, controllerName, "enclosures"))}</div>
         </div>
         <div class="sas-fabric-stage">
-          <div class="sas-fabric-stage-title">${storagePayload ? "Mapped Bays" : "Impacted Bays"}</div>
+          <div class="sas-fabric-stage-title">${baysTitle}</div>
           <div class="sas-fabric-bay-list">${renderSasFabricBayChips(laneSlots, 72, `bays:${controllerId}`)}</div>
         </div>
       </section>
@@ -2641,6 +2665,11 @@
         alias: node.alias,
         related_slots: node.related_slots,
       }));
+    const storageView = getSelectedStorageViewRuntime();
+    const scopeEnclosure = storageView ? sasFabricEnclosureLabel(fabric) : "";
+    const scopeNote = storageView
+      ? `<div class="warning-item muted compact sas-fabric-enclosure-scope-note">${escapeHtml(`Showing ${sasFabricBaysAreVirtual() ? "the disks, not their bays, of" : "the bays of"} "${scopeEnclosure || "the enclosure behind it"}" while viewing "${storageView.label || storageView.id}".`)}</div>`
+      : "";
     // CORE bays the inventory knows stay drawn when no controller read
     // claims them (same rule as the Storage Fabric page).
     const coreInventory = !storagePayload && fabric.platform === "core";
@@ -2648,6 +2677,7 @@
       const { meta, message } = sasFabricNoControllerText(fabric, storagePayload);
       const inventorySlots = coreInventory ? sasFabricInventoryBaySlots(fabric) : [];
       return `
+        ${scopeNote}
         <div class="sas-fabric-host-row">${renderSasFabricNodeButton(hostNode, { meta })}</div>
         <div class="warning-item muted compact">${message}</div>
         ${inventorySlots.length ? `<div class="sas-fabric-lane-grid">${renderSasFabricInventoryGroup(inventorySlots, "Not attached to a controller. Controller data could not be read, so these come from the inventory.")}</div>` : ""}
@@ -2665,6 +2695,7 @@
       ? renderSasFabricInventoryGroup(unattachedSlots, `Not attached to a read controller. ${unattachedReason}, so these come from the inventory.`)
       : "";
     return `
+      ${scopeNote}
       <div class="sas-fabric-host-row">
         ${renderSasFabricNodeButton(hostNode, {
           label: sasFabricDisplayLabel(hostNode) || "Host",
@@ -4208,7 +4239,10 @@
     if (options.includeWindow === false) {
       return `${systemPart}|${enclosurePart}|${slot.slot}`;
     }
-    const identityPart = slot?.serial || slot?.gptid || slot?.sas_address || slot?.device_name || "empty";
+    const identityPart = JSON.stringify([
+      slot?.serial, slot?.logical_unit_id, slot?.multipath?.lunid, slot?.persistent_id_label,
+      slot?.gptid, slot?.sas_address, slot?.device_name,
+    ]);
     const kindPart = options.kind || "bundle";
     const windowPart = currentHistoryWindowHours() === null ? "all" : String(currentHistoryWindowHours());
     const generationPart = state.snapshotMode ? "snapshot" : `generation-${state.history.generation || 0}`;
@@ -4413,6 +4447,9 @@
       slot_label: slot.slot_label,
       device_name: identitySlot.device_name || null,
       serial: identitySlot.serial || null,
+      logical_unit_id: identitySlot.logical_unit_id || identitySlot.multipath?.lunid || null,
+      persistent_id_label: identitySlot.persistent_id_label || null,
+      gptid: identitySlot.gptid || null,
       enclosure_id: usesLiveSlotHistory
         ? (liveEnclosureId || `${view.id}`)
         : `storage-view:${view.id}`,
@@ -8528,17 +8565,19 @@
     const diskHistory = payload?.disk_history;
     const historyHomes = Array.isArray(diskHistory?.homes) ? diskHistory.homes : [];
     if (diskHistory?.followed && historyHomes.length) {
+      const placeOf = (home) => JSON.stringify([home?.system_id, home?.enclosure_key, home?.slot]);
       const priorHomes = historyHomes
-        .filter((home) => home && home.sample_count)
+        .filter((home) => home?.sample_count && placeOf(home) !== placeOf(diskHistory.current_home))
         .map((home) => {
           const systemLabel = home.system_label || home.system_id || "unknown system";
           const enclosureLabel = home.enclosure_label || home.enclosure_id || "unknown enclosure";
           const slotLabel = home.slot_label || home.slot;
-          const lastSeenAt = home.last_seen_at ? formatTimestamp(home.last_seen_at) : null;
-          return `${systemLabel} / ${enclosureLabel} / slot ${slotLabel}${lastSeenAt ? ` through ${lastSeenAt}` : ""}`;
+          const last = new Date(home.last_seen_at || "");
+          const until = Number.isNaN(last.getTime()) ? "" : ` until ${last.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`;
+          return `${systemLabel} / ${enclosureLabel} / bay ${slotLabel}${until}`;
         });
       if (priorHomes.length) {
-        notes.push(`Disk metrics in this window follow the same disk across homes: ${priorHomes.join("; ")}. Slot-change events below still belong only to the currently selected slot.`);
+        notes.push(`Includes readings from before this disk moved: ${priorHomes.join("; ")}.`);
       }
     }
 
@@ -9315,6 +9354,7 @@
     showBayHealth(slot, diskHealthView(slot, smartEntry?.data, state.snapshotExportMeta?.generated_at));
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
+        + kvRowIfMeaningful("Assignment warning", slot.raw_status?.assignment_warning)
       : [
         kvRow("Device", slot.device_name),
         kvRow("Serial", slot.serial, true),
