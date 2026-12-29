@@ -162,6 +162,9 @@ def prepare(parent, name, owner, group, mode, directory=True):
     st = os.fstat(fd)
     if ((not directory and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1)) or st.st_dev != root.st_dev):
         sys.exit('Backup setup refused an unexpected file or mount.')
+    # Admin replaces the file as root. Verify its type above, but keep its owner.
+    if name == 'config.yaml' and st.st_uid == 0 and not st.st_mode & 0o022:
+        return fd
     if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (owner, group, mode):
         if st.st_uid != uid or st.st_mode & 0o022:
             sys.exit('Backup setup refused to change an existing owner or writable path.')
@@ -223,6 +226,27 @@ def lan_settings(output, plan):
     return plan['url'].replace('http://docker-host.invalid:', f'http://{ip}:')
 
 
+def check_saved_file(name, target):
+    # Admin can save a root-owned file that the Docker user cannot open.
+    info = target.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in {0, os.getuid()}
+            or info.st_mode & (0o077 if name.startswith('secrets/') or name == SSH_KEY else 0o022)):
+        refuse('Check the owner and permissions of ' + name + '. Use a regular file, not a link.')
+    if name != 'config/config.yaml' and info.st_size > 1024 * 1024:
+        refuse('A setup file is too large.')
+    if not info.st_size:
+        refuse(name + ' is empty. Restore your saved copy before starting.')
+
+
+def deployment_choices(original, installed):
+    # Accept just these two choices, not extra Docker settings or another file.
+    for field, pattern in ((b'JBOD_UI_IMAGE', rb'[a-zA-Z0-9._:/@-]+'), (b'COMPOSE_PROFILES', rb'[a-z0-9,-]*')):
+        match = re.search(rb'^' + field + b'=' + pattern + rb'$', installed, re.M)
+        if match:
+            original = re.sub(rb'^' + field + b'=.*$', match[0], original, flags=re.M)
+    return original
+
+
 def prepare(force):
     folders = validate_root()
     identity, files, plan = validate_package()
@@ -260,11 +284,11 @@ def prepare(force):
     for n in ('config', 'config/ssh', 'secrets'):
         ensure_directory(DEST / n)
     reconfirmed_leaf = False
-    base_config = unpinned_config = None
+    base_config = unpinned_config = factory_config = None
     storage_leaf = None
     storage_pinned = False
     managed_ca = DEST / '.managed-storage-ca.sha256'
-    managed_ca_digest = None
+    managed_ca_digest = leaf_digest = None
     if plan['trust'] == 'first':
         spec = importlib.util.spec_from_file_location('storage_trust', ROOT / 'setup/storage_trust.py')
         if not spec or not spec.loader:
@@ -280,6 +304,8 @@ def prepare(force):
             if line.strip() != b'tls_pin_leaf: true'
         )
         pins_leaf = base_config != unpinned_config
+        factory_config = base_config.replace(
+            b'  tls_pin_leaf: true\n', b'  tls_pin_leaf: true\n  tls_server_name: localhost\n', 1)
 
         def prompt_answer():
             if not sys.stdin.isatty():
@@ -287,8 +313,9 @@ def prepare(force):
             return input()
 
         try:
-            storage_leaf, storage_pinned = trust.confirm_leaf(
+            storage_leaf, storage_pinned, server_name = trust.confirm_leaf(
                 plan['storage'], cached, prompt_answer, sys.stderr, pins_leaf=pins_leaf,
+                truenas=plan.get('platform') in ('core', 'scale'),
             )
         except ValueError as exc:
             if cached is not None:
@@ -296,9 +323,13 @@ def prepare(force):
                        'installation/.accepted-storage.pem and rerun ./install.sh to review the new fingerprint.')
             raise
         reconfirmed_leaf = cached is None
+        leaf_digest = hashlib.sha256(storage_leaf).hexdigest().encode('ascii')
         output['config/storage-ca.pem'] = storage_leaf
         if storage_pinned:
             output[witness.name] = storage_leaf
+            if server_name:
+                say('The certificate names localhost. The app will check that name and the fingerprint at your storage address.')
+                output['config/config.yaml'] = factory_config
         else:
             output['config/config.yaml'] = unpinned_config
     # Decide all conflicts before changing any managed file. Never replace state or a backup passphrase.
@@ -306,13 +337,25 @@ def prepare(force):
     for name, data in output.items():
         target = DEST / name
         if os.path.lexists(target):
-            previous = regular(target, private=name.startswith('secrets/') or name == SSH_KEY)
-            if (data is None and previous) or previous == data:
+            if name.startswith(('secrets/', 'config/ssh/')) or name == 'config/config.yaml':
+                check_saved_file(name, target)
+                if name != 'config/config.yaml':
+                    continue
+                # Only a certificate rotation can require changing the original
+                # pin setting. Never restore the template over an Admin save.
+                if not reconfirmed_leaf or (not storage_pinned and leaf_digest == managed_ca_digest):
+                    continue
+            previous = regular(target)
+            if name == '.env':
+                data = deployment_choices(data, previous)
+            if previous == data:
                 continue
             installer_config_change = (
                 name == 'config/config.yaml' and reconfirmed_leaf
-                and previous == (base_config if managed_ca_digest is None else unpinned_config)
+                and previous in ((base_config, factory_config) if managed_ca_digest is None else (unpinned_config,))
             )
+            if name == 'config/config.yaml' and not installer_config_change:
+                refuse('An installed file has changed. Review the new storage certificate in Admin. Your settings were kept.')
             installer_ca_change = (
                 name == 'config/storage-ca.pem' and reconfirmed_leaf
                 and (managed_ca_digest is None or hashlib.sha256(previous).hexdigest().encode('ascii') == managed_ca_digest)
@@ -328,10 +371,16 @@ def prepare(force):
     if plan['trust'] == 'first':
         if storage_pinned:
             managed_ca.unlink(missing_ok=True)
-        else:
-            digest = hashlib.sha256(storage_leaf).hexdigest().encode('ascii')
-            if managed_ca_digest != digest:
-                publish(managed_ca, digest)
+        elif managed_ca_digest != leaf_digest:
+            publish(managed_ca, leaf_digest)
+    if plan['ssh']:
+        key = (DEST / SSH_KEY).lstat()
+        ids = dict(re.findall(rb'^(APP_UID|APP_GID)=([0-9]+)$', output['.env'], re.M))
+        uid, gid = int(ids[b'APP_UID']), int(ids[b'APP_GID'])
+        if (key.st_uid, key.st_gid) != (uid, gid):
+            refuse(f"The SSH key belongs to user {key.st_uid}, group {key.st_gid}. The app expects APP_UID={uid}, APP_GID={gid}. "
+                   f'In Advanced settings, set App user ID to {key.st_uid} and Shared group ID to {key.st_gid}. '
+                   'Download a new package and unpack it in a new folder. Nothing was started.')
     if plan['backup']:
         backups(plan['gid'])
     print(f'Your enclosure UI is ready. Open {url} and look for your disks.')

@@ -44,15 +44,49 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   assert.equal(fs.readFileSync(config,'utf8'),files['config/config.yaml']);
   assert.equal(fs.readFileSync(path.join(runtime,'secrets/truenas_api_key'),'utf8'),'synthetic replacement');
   assert.equal(run().status,0); // no duplicate prompts or file replacement
-  fs.appendFileSync(config,'# operator change\n');
-  const before=calls().length; assert.notEqual(run().status,0); assert.equal(calls().length,before);
-  assert.equal(run('--force').status,0); assert.equal(fs.readFileSync(config,'utf8'),files['config/config.yaml']);
+  const saved = 'systems:\n  - id: added\n    truenas:\n      host: https://second.example.test\n      api_key: synthetic\n';
+  fs.writeFileSync(config,saved);
+  const key = path.join(runtime,'secrets/truenas_api_key');
+  fs.writeFileSync(key,'rotated fixture');
+  const dotenv = path.join(runtime,'.env');
+  const updated = files['.env'].replace(/^JBOD_UI_IMAGE=.*$/m,'JBOD_UI_IMAGE=example.test/ui:v2')
+    .replace('COMPOSE_PROFILES=admin','COMPOSE_PROFILES=admin,history');
+  fs.writeFileSync(dotenv,updated);
+  for (const args of [[],['--force']]) {
+    const rerun = run(...args);
+    assert.equal(rerun.status,0,rerun.stderr);
+    assert.equal(fs.readFileSync(config,'utf8'),saved);
+    assert.equal(fs.readFileSync(key,'utf8'),'rotated fixture');
+    assert.equal(fs.readFileSync(dotenv,'utf8'),updated);
+  }
   fs.writeFileSync(path.join(tmp,'stop'),''); fs.writeFileSync(log,'');
   const failed=run(); assert.notEqual(failed.status,0); assert.match(failed.stderr,/pull|download/i);
   assert.ok(!calls().some(l=>l.includes('up -d'))); assert.ok(!failed.stdout.includes('Open http'));
-  fs.unlinkSync(path.join(tmp,'stop')); fs.writeFileSync(log,''); fs.appendFileSync(path.join(pkg,'.env'),'# edited\n');
+  fs.unlinkSync(path.join(tmp,'stop')); fs.writeFileSync(log,'');
+  fs.appendFileSync(dotenv, 'COMPOSE_FILE=other.yml\n');
+  assert.notEqual(run().status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
+  fs.writeFileSync(dotenv,updated);
+  fs.unlinkSync(config); fs.symlinkSync(key,config);
+  assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
+  fs.unlinkSync(config); fs.writeFileSync(config,saved);
+  fs.appendFileSync(path.join(pkg,'.env'),'# edited\n');
   assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
 });
+
+test('an SSH key owned by a different user stops setup before Docker',
+  {skip: !process.env.SETUP_INSTALLER_MANIFEST}, async t => {
+    const m = JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'jbod-owner-'));
+    t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
+    const opts = {...defaults(m),platform:'linux',host:'nas.example.test',sshUser:'reader',uid:String(process.getuid()+1)};
+    fs.writeFileSync(path.join(tmp,'setup.zip'),zip(await seal(build(m,opts,'fixture').files,m)));
+    execFileSync('unzip',['-q','setup.zip'],{cwd:tmp});
+    for (const name of ['id_truenas','known_hosts']) fs.writeFileSync(path.join(tmp,'config/ssh',name),'fixture',{mode:0o600});
+    fs.writeFileSync(path.join(tmp,'docker'),'#!/bin/sh\ntouch "${0%/*}/called"\n',{mode:0o700});
+    const result = spawnSync('./install.sh',[],{cwd:tmp,env:{HOME:path.join(tmp,'home'),PATH:tmp+':/usr/bin:/bin'},encoding:'utf8'});
+    assert.notEqual(result.status,0); assert.match(result.stderr,/APP_UID.*APP_GID/);
+    assert.ok(!fs.existsSync(path.join(tmp,'called')));
+  });
 
 test('advanced package asks only for missing human inputs and keeps the recovery key on replay',
   {skip: !process.env.SETUP_INSTALLER_MANIFEST}, async t => {
@@ -72,8 +106,8 @@ test('advanced package asks only for missing human inputs and keeps the recovery
     });
     fs.writeFileSync(path.join(bin,'docker'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${tmp}/calls'\n`,{mode:0o700});
     fs.writeFileSync(path.join(bin,'ip'), `#!/bin/sh\nprintf '%s\\n' '[{"prefsrc":"192.0.2.25"}]'\n`, {mode:0o700});
-    if (!realOwnership) fs.writeFileSync(path.join(bin,'sudo'), `#!/usr/bin/python3\nimport os,stat,sys\nassert sys.argv[1:6]==['--','/usr/bin/python3','-I','-S','-c']\nassert os.stat('.').st_ino == int(sys.argv[-1]) and sys.argv[-3]=='10001'\n`,{mode:0o700});
-    const opts = {...defaults(m), host:'nas.example.test', key:'synthetic-only', ssh:true, sshUser:'reader', trust:'file', backup:true, access:'lan', basic:true, login:'reader', password:'synthetic-only'};
+    if (!realOwnership) fs.writeFileSync(path.join(bin,'sudo'), `#!/usr/bin/python3\nimport os,stat,sys\nassert sys.argv[1:6]==['--','/usr/bin/python3','-I','-S','-c']\nassert os.stat('.').st_ino == int(sys.argv[-1]) and int(sys.argv[-3])==os.getgid()\n`,{mode:0o700});
+    const opts = {...defaults(m), uid:String(process.getuid()), gid:String(process.getgid()), host:'nas.example.test', key:'synthetic-only', ssh:true, sshUser:'reader', trust:'file', backup:true, access:'lan', basic:true, login:'reader', password:'synthetic-only'};
     const {files, instructions} = build(m, opts, 'synthetic-token'); assert.equal(instructions.length,6);
     fs.writeFileSync(path.join(tmp,'setup.zip'),zip(await seal(files,m)));
     execFileSync('unzip',['-q','../setup.zip'],{cwd:pkg});
@@ -86,11 +120,13 @@ test('advanced package asks only for missing human inputs and keeps the recovery
     execFileSync('/usr/bin/python3',['-I',tty,'2'],{cwd:pkg,env,timeout:30000});
     execFileSync('/usr/bin/python3',['-I',tty,'0'],{cwd:pkg,env,timeout:30000});
     const runtime=path.join(pkg,'installation');
+    const key = fs.statSync(path.join(runtime,'config/ssh/id_truenas'));
+    assert.deepEqual([key.uid,key.gid,key.mode & 0o777],[process.getuid(),process.getgid(),0o600]);
     assert.match(fs.readFileSync(path.join(runtime,'.env'),'utf8'), /^APP_PUBLIC_ORIGIN=http:\/\/192\.0\.2\.25:8080$/m);
     assert.match(fs.readFileSync(path.join(runtime,'config/config.yaml'),'utf8'), /public_origin: "http:\/\/192\.0\.2\.25:8080"/);
     if (realOwnership) {
       for (const [name,mode,gid] of [['backups',0o700,0],['config/backup-secrets',0o700,0],
-        ['backup-status',0o2750,10001],['backup-api',0o2770,10001],['backup-journal',0o2770,10001]]) {
+        ['backup-status',0o2750,process.getgid()],['backup-api',0o2770,process.getgid()],['backup-journal',0o2770,process.getgid()]]) {
         const s=fs.statSync(path.join(runtime,name)); assert.deepEqual([s.uid,s.gid,s.mode & 0o7777],[0,gid,mode]);
       }
       const metadata=execFileSync('/usr/bin/sudo',['-n','/usr/bin/stat','-c','%u:%g:%a',

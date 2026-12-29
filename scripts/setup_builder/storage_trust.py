@@ -1,4 +1,4 @@
-"""Credential-free inspection; return a verified PEM leaf and whether it must be pinned."""
+"""Return the verified leaf, pin choice and any required TLS name without sending credentials."""
 import hashlib
 import socket
 import ssl
@@ -6,16 +6,16 @@ import subprocess
 from urllib.parse import urlsplit
 
 
-def confirm_leaf(address, cached, answer, output, *, pins_leaf=False):
+def confirm_leaf(address, cached, answer, output, *, pins_leaf=False, truenas=False):
     url = urlsplit(address)
     if (url.scheme != 'https' or not url.hostname or url.username is not None or url.password is not None
             or url.query or url.fragment or url.path not in ('', '/') or url.port == 0):
         raise ValueError('Use the HTTPS name and port of your storage box.')
 
-    def peer(context):
+    def peer(context, name=url.hostname):
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         with socket.create_connection((url.hostname, url.port or 443), timeout=8) as raw:
-            with context.wrap_socket(raw, server_hostname=url.hostname) as conn:
+            with context.wrap_socket(raw, server_hostname=name) as conn:
                 return conn.getpeercert(binary_form=True)
 
     def describe(der):
@@ -65,8 +65,18 @@ def confirm_leaf(address, cached, answer, output, *, pins_leaf=False):
     actions = 'Replace saved certificate or Add for other controller' if pins_leaf else "Trust this server's certificate"
     changed = (f'The storage certificate changed. Compare the new fingerprint on the box itself. '
                f'If it matches, use {actions} in Admin, or rerun the installer. Nothing was started.')
+    server_name = None
     try:
-        if leaf != peer(verify):
+        try:
+            checked = peer(verify)
+        except ssl.SSLCertVerificationError as exc:
+            # Only a name mismatch on a user-accepted TrueNAS leaf. OpenSSL must
+            # verify localhost on that same leaf; the app must enforce the pin.
+            if not (truenas and pins_leaf and pinned and exc.verify_code in {62, 64}):
+                raise
+            server_name = 'localhost'
+            checked = peer(verify, server_name)
+        if leaf != checked:
             if not pinned:
                 raise ValueError('The storage certificate changed during setup. Rerun the installer. Nothing was started.')
             raise ValueError(changed)
@@ -87,4 +97,4 @@ def confirm_leaf(address, cached, answer, output, *, pins_leaf=False):
             file=output,
             flush=True,
         )
-    return pem, pinned
+    return pem, pinned, server_name

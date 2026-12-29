@@ -16,11 +16,11 @@ import threading
 from unittest.mock import patch
 
 
-def certificate(root, n, *, ca=None):
+def certificate(root, n, *, ca=None, san='IP:127.0.0.1'):
     pem, key = root / f'public-{n}.pem', root / f'private-{n}.pem'
     if ca is None:
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-                        '-nodes', '-days', '2', '-subj', f'/CN=Example fixture {n}', '-addext', 'subjectAltName=IP:127.0.0.1',
+                        '-nodes', '-days', '2', '-subj', f'/CN=Example fixture {n}', '-addext', f'subjectAltName={san}',
                         '-addext', 'basicConstraints=critical,CA:FALSE', '-keyout', str(key), '-out', str(pem)],
                        check=True, capture_output=True)
     else:
@@ -86,7 +86,7 @@ def check_certificate_confirmation(test, helper):
         b, _ = certificate(root, 2)
         shown = io.StringIO()
         with server([a, a, a]) as host:
-            saved, pinned = tool.confirm_leaf(host, None, lambda: 'yes', shown)
+            saved, pinned, _ = tool.confirm_leaf(host, None, lambda: 'yes', shown)
         test.assertTrue(pinned)
         test.assertEqual(ssl.PEM_cert_to_DER_cert(saved.decode()), ssl.PEM_cert_to_DER_cert(pem.decode()))
         digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode())).hexdigest().upper()
@@ -104,6 +104,12 @@ def check_certificate_confirmation(test, helper):
             tool.confirm_leaf(host, None, lambda: 'no', shown)
         with server([b]) as host, test.assertRaisesRegex(ValueError, 'changed|verify'):
             tool.confirm_leaf(host, saved, lambda: test.fail('must not reprompt'), shown)
+        factory, _ = certificate(root, 'local', san='DNS:localhost')
+        other, _ = certificate(root, 'other', san='DNS:other.example.test')
+        for contexts, truenas, pins in [([factory] * 3, False, True), ([factory] * 3, True, False),
+                                        ([other] * 4, True, True), ([factory] * 3 + [other], True, True)]:
+            with server(contexts) as host, test.assertRaisesRegex(ValueError, 'verify|changed'):
+                tool.confirm_leaf(host, None, lambda: 'yes', shown, pins_leaf=pins, truenas=truenas)
         ca = ca_pair(root)
         ca_leaf, ca_pem = certificate(root, 3, ca=ca)
         ca_other, _ = certificate(root, 4, ca=ca)
@@ -112,7 +118,7 @@ def check_certificate_confirmation(test, helper):
         ca_out = io.StringIO()
         with patch.dict(os.environ, {'SSL_CERT_FILE': str(ca[0]), 'SSL_CERT_DIR': str(empty_dir)}):
             with server([ca_leaf, ca_leaf]) as host:
-                ca_saved, ca_pinned = tool.confirm_leaf(
+                ca_saved, ca_pinned, _ = tool.confirm_leaf(
                     host, None, lambda: test.fail('must not prompt for CA-trusted cert'), ca_out, pins_leaf=True,
                 )
             test.assertFalse(ca_pinned)
@@ -188,14 +194,14 @@ def _app_connects(install_dir, server_ctx, container_ca, empty_dir):
         port = int(origin.rsplit(':', 1)[1])
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
-                with ctx.wrap_socket(raw, server_hostname='127.0.0.1'):
+                with ctx.wrap_socket(raw, server_hostname=tls_context.resolve_tls_server_name(cfg)):
                     sock_ok = True
         except ssl.SSLError:
             sock_ok = False
 
         async def connect_ssl_object():
             try:
-                _reader, writer = await asyncio.open_connection('127.0.0.1', port, ssl=ctx, server_hostname='127.0.0.1')
+                _reader, writer = await asyncio.open_connection('127.0.0.1', port, ssl=ctx, server_hostname=tls_context.resolve_tls_server_name(cfg))
             except ssl.SSLError:
                 return False
             writer.close()
@@ -356,6 +362,26 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                     assert _der((install / '.accepted-storage.pem').read_bytes()) == _der(ss_1_pem)
                     assert _app_connects(install, ss_1, container_bundle, empty_dir)
                     assert not _app_connects(install, ss_2, container_bundle, empty_dir)
+
+        factory, _ = certificate(root, 'factory', san='DNS:localhost')
+        folder, home, binary = _setup_pkg(root, 'factory')
+        env = make_env(home, binary)
+        with server([factory] * 6 + [ss_1] * 3) as origin:
+            build_and_unpack(folder, root / 'contract-pin.json', origin, 'factory.zip')
+            first = _run_install(folder, env, tty=True)
+            assert first.returncode == 0, _out(first)
+            install = folder / 'installation'
+            cfg = install / 'config/config.yaml'
+            saved = cfg.read_text()
+            assert 'tls_server_name: localhost' in saved and 'tls_pin_leaf: true' in saved
+            cfg.write_text(saved + '# saved in Admin\n')
+            assert _app_connects(install, factory, container_bundle, empty_dir)
+            assert _run_install(folder, env).returncode == 0
+            assert cfg.read_text() == saved + '# saved in Admin\n'
+            cfg.write_text(saved)
+            (install / '.accepted-storage.pem').unlink()
+            assert _run_install(folder, env, tty=True).returncode == 0
+            assert 'tls_server_name' not in cfg.read_text()
 
         # 5. Person-edited files stay protected without --force.
         pin_manifest = root / 'contract-pin.json'
