@@ -592,13 +592,13 @@ class MaintenanceQuiesceTests(unittest.TestCase):
         )
 
         before_import, late, imported = (f"2024-01-0{day}T00:00:00+00:00" for day in (1, 2, 3))
-        nothing = "History was busy, nothing was changed. Try again."
+        rolled_back = "The restore was undone. Inspect the backup again."
         undone = "History was busy and the restore was undone. Readings saved while it ran can be missing. Try again."
         partial = "History was busy and the restore could not be fully undone."
         # (lock taken after the rollback copy, lock free again for the rollback, error after the swap, answer)
         cases = (
-            (True, True, None, nothing),
-            (True, False, None, nothing),
+            (True, True, None, rolled_back),
+            (True, False, None, rolled_back),
             (False, True, "database is locked", undone),
             (False, False, "database is locked", partial),
             (False, True, "disk I/O error", None),

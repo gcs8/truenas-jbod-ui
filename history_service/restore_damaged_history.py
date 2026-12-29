@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from history_service import restore_marker
-from history_service.segment_catalog import path_entry_exists
+from history_service.segment_catalog import file_identity, open_regular_file, path_entry_exists
 from history_service.startup import HistoryStartupError
 
 if TYPE_CHECKING:
@@ -295,6 +295,19 @@ class DamagedHistory:
     def _aside(self, live: Path) -> Path:
         return Path(self.stem + live.name[len(self.main.name):])
 
+    def _prior_metadata(self) -> os.stat_result | None:
+        # Only one pending move, with the same file (rename changes ctime).
+        try:
+            record, = (p for p in self.main.parent.iterdir() if _is_record(self.main, p.name))
+            with open_regular_file(record, private=True, invalid="Invalid restore record") as (fd, _):
+                info = record.with_suffix("").lstat()
+                expected = repr(file_identity(info)[:-1]).encode()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.read(fd, len(expected) + 1) == expected:
+                    return info
+        except (OSError, ValueError):
+            pass
+        return None
+
     def publish(
         self, path: Path, descriptor: int, content: tuple[int, str],
         seeds: tuple[tuple[str, int], ...] | None,
@@ -311,13 +324,13 @@ class DamagedHistory:
         private = HistoryStore(str(path), initialize=False)
         finish_restore(private, seeds, initialize=store._initialize_enabled, validated=True)
         store._refuse_private_copy_side_files(path)
-        owner = self.checked or self.main.parent.stat()
+        prior = self.checked or self._prior_metadata()
+        owner = prior or self.main.parent.stat()
         os.fchown(descriptor, owner.st_uid, owner.st_gid)
-        if self.checked is not None:
-            os.fchmod(descriptor, stat.S_IMODE(owner.st_mode))
+        os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else 0o600)
         prepared = store._hash_private_publication_descriptor(descriptor)
         self.set_aside(os.fstat(descriptor), lambda: store._publish_replacement(
-            path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
+            path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared, keep_mode=True,
         ))
 
     def set_aside(self, candidate: os.stat_result, publish: Callable[[], None] | None = None) -> None:
@@ -357,7 +370,8 @@ class DamagedHistory:
 
     def _record_intent(self) -> None:
         try:
-            self.store._publish_quarantine_intent(self.intent)
+            identity = file_identity(self.checked)[:-1] if self.checked else None
+            self.store._publish_quarantine_intent(self.intent, repr(identity).encode())
         except OSError as error:
             if not self.cleared and not self.moved and not isinstance(error, FileExistsError):
                 self.intent.unlink(missing_ok=True)

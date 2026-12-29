@@ -1754,6 +1754,7 @@ class InventoryService(
         # published, identity-checked target for each enclosure view while a
         # post-write background refresh replaces the main cache.
         self._led_slot_targets: dict[tuple[str, int], SlotView] = {}
+        self._core_light_fallbacks: dict[tuple[str | None, int], tuple[str | None, str | None, int]] = {}
         self._led_slot_target_sequences: dict[str, int] = {}
         # Request sequence of the latest trusted retirement. A build that began
         # before it cannot remember a key the newer topology no longer lists.
@@ -6092,6 +6093,7 @@ class InventoryService(
         *,
         invalidate_snapshot: bool = True,
     ) -> dict[str, Any]:
+        retired_at = self._led_targets_retired_at_sequence
         slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
         if (slot_view is None and selected_enclosure_id is None and self.peek_cached_snapshot(exact=True) is None) or (
             slot_view is not None and self._led_target_needs_snapshot_reread(slot_view)
@@ -6134,6 +6136,17 @@ class InventoryService(
             "paths": [],
         }
         reading = LED_READING_SOURCES.get(slot_view.led_backend)
+        bay = (slot_view.enclosure_id, slot)
+        fallback = self._core_light_fallbacks.get(bay) if action == LedAction.clear else None
+        element = None
+        if fallback or (requested_active and slot_view.led_backend == "api" and self.system.truenas.platform == "core"):
+            # Expander paths may swap order. Without a shelf ID only trust the same device.
+            target = _core_identify_target(slot_view.ssh_ses_targets or [{
+                "ses_device": slot_view.ssh_ses_device, "ses_element_id": slot_view.ssh_ses_element_id,
+            }])
+            if target:
+                shelf = normalize_text(target.get("enclosure_id"))
+                element = (shelf, None if shelf else normalize_text(target["ses_device"]), target["ses_element_id"])
         if slot_view.led_backend == "api":
             api_slot_number = slot + self.settings.layout.api_slot_number_base
             started = time.perf_counter()
@@ -6148,6 +6161,8 @@ class InventoryService(
                     reading = "ses"
                     try:
                         confirmation = await dispatch_sudo_led()
+                        if requested_active and element and retired_at == self._led_targets_retired_at_sequence:
+                            self._core_light_fallbacks[bay] = element
                     except BootstrapWritesUnavailable as exc:
                         raise BootstrapWritesUnavailable(
                             f"The TrueNAS API attempt failed. SSH fallback unavailable: {exc}", not_dispatched=False,
@@ -6162,6 +6177,10 @@ class InventoryService(
                     slot_view, device="truenas-api", element=api_slot_number,
                     action=action, exit_status=0, started=started,
                 )
+                # API recovery must not strand a light switched on through SES.
+                if fallback and fallback == element and self._core_light_fallbacks.get(bay) is fallback:
+                    with suppress(TrueNASAPIError):
+                        confirmation = await dispatch_sudo_led()
         elif slot_view.led_backend in self.SUDO_LED_BACKENDS:
             try:
                 confirmation = await dispatch_sudo_led()
@@ -6206,6 +6225,14 @@ class InventoryService(
                 slot_view.led_reason
                 or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot_view.slot_label}."
             )
+        if fallback:
+            if element == fallback and confirmation.get("confirmed") and confirmation.get("identify_active") is False:
+                # A later Identify owns a new record even at the same address.
+                if self._core_light_fallbacks.get(bay) is fallback:
+                    del self._core_light_fallbacks[bay]
+            else:
+                confirmation["warning"] = f"Bay {slot_view.slot_label}: the locate light may still be on."
+
         if invalidate_snapshot:
             self.invalidate_physical_enclosure_snapshot_cache(
                 reason="set_slot_led",
