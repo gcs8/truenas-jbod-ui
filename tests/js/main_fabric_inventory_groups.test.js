@@ -187,6 +187,12 @@ test("a Linux shelf reached by two HBAs is in both lanes, under the labels of th
   const titles = [...lanes()[0].matchAll(/sas-fabric-stage-title">([^<]*)</g)].map((match) => match[1]);
   assert.deepEqual(titles, [...Object.values(laneStages)]);
 
+  // Each HBA reaches one of the two bays: the shelf is in both lanes, each bay only in the lane of its HBA.
+  fabric.nodes[0].related_slots = [0];
+  fabric.nodes[1].related_slots = [1];
+  assert.deepEqual(lanes().map((lane) => lane.includes('data-sas-fabric-node="ses:sg9"')), [true, true, false]);
+  assert.deepEqual(lanes().map((lane) => [...lane.matchAll(/data-sas-fabric-slot="(\d+)"/g)].map((match) => match[1])), [["0"], ["1"], []]);
+
   // A shelf that one HBA reaches stays in the lane of that one.
   Object.assign(shelf, { controller_id: "controller:host3", raw: { controller_ids: ["controller:host3"] } });
   assert.deepEqual(lanes().map((lane) => lane.includes('data-sas-fabric-node="ses:sg9"')), [false, true, false]);

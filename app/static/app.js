@@ -2595,7 +2595,10 @@
     const slotSet = new Set(sasFabricSortedSlots(controllerRecord.related_slots || controllerNode.related_slots));
     paths.forEach((path) => sasFabricSortedSlots(path.slots).forEach((slot) => slotSet.add(slot)));
     expanders.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
-    enclosures.forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
+    // A shelf that several HBAs reach lists the bays of all of them. This lane keeps the ones its own HBA reaches.
+    const ownSlots = slotSet.size > 0;
+    enclosures.filter((node) => node.controller_id === controllerId || !ownSlots)
+      .forEach((node) => sasFabricSortedSlots(node.related_slots).forEach((slot) => slotSet.add(slot)));
     const laneSlots = Array.from(slotSet).sort((left, right) => left - right);
     laneSlots.forEach((slot) => claimedSlots?.add(slot));
     const laneRelated = sasFabricSelectionTouchesNode(controllerId) || sasFabricSelectionTouchesSlots(laneSlots);
