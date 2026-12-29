@@ -436,9 +436,15 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
 
     await page.locator("#setup-system-id").fill("a2");
     const posts = p.posts.length;
+    // The server never saves a BMC without its password, so that one is asked for at its field first.
+    await page.locator("#setup-create-button").click();
+    await expect(boxes[4]).toHaveAttribute("aria-invalid", "true");
+    await expect(confirmDialog).toBeHidden();
+    expect(p.posts.length).toBe(posts);
+    await boxes[4].fill("synthetic-bmc-for-a2");
     await page.locator("#setup-create-button").click();
     await expect(confirmDialog).toBeVisible();
-    await expect(page.locator("#backup-unpaused-restore-risk")).toContainText("API key, SSH password, sudo password and BMC password");
+    await expect(page.locator("#backup-unpaused-restore-risk")).toContainText("API key, SSH password and sudo password");
     await page.keyboard.press("Escape");
     await expect(confirmDialog).toBeHidden();
     expect(p.posts.length).toBe(posts);

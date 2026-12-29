@@ -153,6 +153,7 @@ test("saved-view selection protects and then rebinds the real mapping form", asy
       await route.fulfill({ status: 200, contentType: "text/html", body: fixture.html });
       return;
     }
+    if (url.pathname === "/static/app_requests.js") return route.fulfill({ path: path.join(repoRoot, "app/static/app_requests.js") });
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: inventoryAgeSource });
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: smartFormattersSource });
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: storageViewTilesSource });
@@ -256,6 +257,7 @@ test("effective order is flat, opens first, and explicit URL selection wins", as
       await route.fulfill({ status: 200, contentType: "text/html", body: orderedFixture.html });
       return;
     }
+    if (url.pathname === "/static/app_requests.js") return route.fulfill({ path: path.join(repoRoot, "app/static/app_requests.js") });
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: inventoryAgeSource });
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: smartFormattersSource });
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: storageViewTilesSource });
@@ -314,6 +316,7 @@ test("selected enclosure B cannot supply live actions to the owner-backed Primar
       await route.fulfill({ status: 200, contentType: "text/html", body: ownerBackedFixture.html });
       return;
     }
+    if (url.pathname === "/static/app_requests.js") return route.fulfill({ path: path.join(repoRoot, "app/static/app_requests.js") });
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: inventoryAgeSource });
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: smartFormattersSource });
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({ status: 200, contentType: "text/javascript", body: storageViewTilesSource });

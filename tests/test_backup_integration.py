@@ -2286,6 +2286,7 @@ class SchedulerTests(SchedulerTestBase):
             self.skipTest("America/New_York time zone data is not available")
         self.now = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
         scheduler = self.make({"full": {"enabled": True, "schedule": "30 1 * * *"}}, local_tz=new_york)
+        self.assertEqual(scheduler.library()["classes"]["full"].get("tz"), "America/New_York")
         self.assertEqual(scheduler.next_full_at, datetime(2026, 11, 1, 5, 30, tzinfo=UTC))  # 01:30 EDT
         self.now = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
         scheduler.tick()
@@ -3077,7 +3078,7 @@ class SchedulerTests(SchedulerTestBase):
             "enabled", "debounce_seconds", "max_delay_seconds", "local_keep", "remote_keep",
             "remote_max_age_days", "pending_changes", "last_run"})
         self.assertEqual(set(library["classes"]["full"]), {
-            "enabled", "schedule", "next_run_at", "local_keep", "remote_keep", "remote_max_age_days", "last_run", "include_keys"})
+            "enabled", "schedule", "tz", "next_run_at", "local_keep", "remote_keep", "remote_max_age_days", "last_run", "include_keys"})
         self.assertEqual(set(library["targets"][0]), {"id", "label", "provider", "transport_encrypted", "enabled", "last_run"})
         artifact_keys = {"id", "backup_class", "location", "created_at", "size", "sha256", "verified", "restorable",
                          "state", "preserved", "preserve_reason", "preserved_by", "kept_elsewhere", "change_count", "app_version",

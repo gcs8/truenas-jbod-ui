@@ -551,7 +551,7 @@ class LifecycleManager:
                     )
             else:
                 run.reads[artifact_id] = _MISMATCH
-                marked = self.catalog.mark_unverified(artifact_id)
+                marked = self.catalog.mark_unverified(artifact_id, mismatch=True)
                 if record.verified:
                     run.downgraded.append(marked)
 
