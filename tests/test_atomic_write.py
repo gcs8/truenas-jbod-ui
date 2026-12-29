@@ -6,6 +6,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from app.models.domain import SasFabricAlias
 from app.services.atomic_write import temporary_path_for, write_atomically
-from app.services.sas_fabric_alias_store import SasFabricAliasStore
+from app.services.sas_fabric_alias_store import SasFabricAliasStore, SasFabricAliasStoreBusy
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services import upgrade_notice
@@ -247,10 +248,19 @@ class ConcurrentStoreWriterTests(unittest.TestCase):
 
             def writer(index: int):
                 def write(iteration: int) -> None:
-                    stores[index].save_alias(SasFabricAlias(
+                    alias = SasFabricAlias(
                         system_id=f"synthetic-{index}", object_id=f"enclosure-{iteration % 4}",
                         object_kind="enclosure", label=f"Shelf {iteration}",
-                    ))
+                    )
+                    deadline = time.monotonic() + 30
+                    while True:
+                        try:
+                            stores[index].save_alias(alias)
+                            break
+                        except SasFabricAliasStoreBusy:
+                            # A slow machine can use up the wait for the lock: try again, as the page tells the user.
+                            if time.monotonic() > deadline:
+                                raise
                     json.loads(path.read_text(encoding="utf-8"))
                 return write
 
@@ -259,7 +269,15 @@ class ConcurrentStoreWriterTests(unittest.TestCase):
             with patch("app.services.sas_fabric_alias_store.record_config_change"):
                 errors = self._hammer([writer(0), writer(1)])
             self.assertEqual(errors, [])
-            self.assertIn("sas_fabric_aliases", json.loads(path.read_text(encoding="utf-8")))
+            saved = json.loads(path.read_text(encoding="utf-8"))["sas_fabric_aliases"].values()
+            self.assertEqual(
+                {(alias["system_id"], alias["object_id"]): alias["label"] for alias in saved},
+                {
+                    (f"synthetic-{index}", f"enclosure-{iteration % 4}"): f"Shelf {iteration}"
+                    for index in range(2)
+                    for iteration in range(ITERATIONS - 4, ITERATIONS)
+                },
+            )
             self.assertEqual(_temporaries(Path(raw)), [])
 
 
