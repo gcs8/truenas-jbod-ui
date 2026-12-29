@@ -697,6 +697,31 @@ test("an enclosure switch answered 'still refreshing' is retried with the wait s
   assert.equal(statuses.at(-1), "Up to date.");
 });
 
+test("a light always gets its own 120 ticks behind queued reads", async () => {
+  const active = [], controller = new AbortController();
+  let tick;
+  const { fetchJson } = load(["fetchJson"], {
+    readUiAuthenticatedHeaders: () => ({}), setInterval(fn) { tick = fn; }, clearInterval() { tick = null; },
+    fetch: (_, { signal }) => new Promise(() => active.push(signal)),
+  });
+  const reads = Promise.allSettled(Array.from({ length: 8 }, () => fetchJson("/api/inventory", { signal: controller.signal })));
+  const light = fetchJson("/api/slots/0/led?system_id=a", { method: "POST", readUiAuth: true });
+  for (let i = 0; i < 119; i++) tick();
+  assert.equal(active.at(-1).aborted, false);
+  tick();
+  assert.equal(active.at(-1).aborted, true);
+  await assert.rejects(light, e => e.unknown);
+  assert.ok(active.slice(0, -1).every(signal => !signal.aborted));
+  const options = { method: "POST", readUiAuth: true, signal: controller.signal };
+  const sent = fetchJson("/api/slots/1/led", options);
+  controller.abort();
+  await assert.rejects(sent, e => e.unknown);
+  assert.ok((await reads).every(r => r.reason.name === "AbortError"));
+  await assert.rejects(fetchJson("/api/slots/2/led", options), { name: "AbortError" });
+  assert.equal(active.length, 10, "pre-cancelled change never dispatched");
+  assert.equal(tick, null);
+});
+
 test("the queue gets fresh read budgets and a wake-up is only one tick", async () => {
   const calls = [];
   let tick;
@@ -719,8 +744,8 @@ test("the queue gets fresh read budgets and a wake-up is only one tick", async (
 test("a forced refresh can outlive a worker and a full source round, then checks without forcing", async () => {
   const state = refreshState(), calls = [], statuses = [];
   let tick;
-  const { refreshSnapshot } = load(["refreshSnapshot", "checkChange", "fetchJson"], {
-    ...refreshContext(state, null, statuses),
+  const { refreshSnapshot, sandbox } = load(["refreshSnapshot", "checkChange", "fetchJson"], {
+    ...refreshContext(state, null, statuses), statusText: { dataset: {} },
     setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
     fetch(url) {
       calls.push(url);
@@ -728,7 +753,9 @@ test("a forced refresh can outlive a worker and a full source round, then checks
     },
   });
   const pending = refreshSnapshot(true);
-  for (let i = 0; i < 899; i++) tick();
+  for (let i = 0; i < 30; i++) tick();
+  assert.equal(sandbox.statusText.textContent, "Still waiting for the server...");
+  for (let i = 30; i < 899; i++) tick();
   assert.equal(calls.length, 1);
   tick();
   await pending;

@@ -94,6 +94,35 @@ test("batch pickups repaint Heat Map once, with every new measurement, only whil
   assert.equal(paints.length, 1);
 });
 
+test("Smart-Pickup owns the recursive fetchJson deadline, even after the first signal expires", async () => {
+  for (const batch of [false, true]) {
+    const first = new AbortController(), pickup = new AbortController(), calls = [], deadlines = [];
+    const stale = { refresh_pending: true, temperature_c: 31 };
+    const page = load(["fetchJson"], {
+      AbortSignal: { any: AbortSignal.any, timeout(ms) { deadlines.push(ms); return pickup.signal; } },
+      setInterval: assert.fail,
+      fetch: async (url, options) => {
+        calls.push(options);
+        if (options.headers["Smart-Pickup"]) return new Promise(() => {});
+        return { ok: true, json: async () => batch ? { summaries: [{ slot: 0, summary: stale }] } : stale };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_smart_formatters.js"), "utf8"), page);
+    await page.fetchJson(batch ? "/api/slots/smart-batch" : "/api/slots/0/smart", {
+      method: batch ? "POST" : "GET", signal: first.signal,
+    });
+    assert.deepEqual(deadlines, [batch ? 30000 : 15000]);
+    assert.equal(calls[1].headers["Smart-Pickup"], "true");
+    first.abort(timeoutError());
+    assert.equal(calls[1].signal.aborted, false);
+    pickup.abort(timeoutError());
+    assert.equal(calls[1].signal.reason.name, "TimeoutError");
+    assert.equal(await stale.pickup, batch ? undefined : null);
+    assert.equal(stale.temperature_c, 31);
+    assert.equal(calls.length, 2);
+  }
+});
+
 test("816 bays share two pickup connections and leave Locate independent", async () => {
   const document = { hidden: false };
   let release, open = 0, peak = 0, started = 0, located = false;

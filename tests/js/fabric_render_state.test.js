@@ -693,7 +693,10 @@ test("a timed-out rename checks the saved name once and keeps the draft", async 
   page.requests.length = 0;
   submitFabricAlias(page, form);
   const post = page.requests.at(-1);
-  page.advance(900);
+  page.advance(30);
+  assert.equal(page.elements.get("fabric-status-text").textContent, "Still waiting for the server...");
+  assert.equal(page.requests.length, 1);
+  page.advance(870);
   await drainFabricTasks();
   assert.equal(post.options.signal.aborted, true);
   assert.equal(page.requests.length, 2);

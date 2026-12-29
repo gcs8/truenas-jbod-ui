@@ -23,8 +23,9 @@ const guardNames = ["currentUiScopeKey", "isSelectedBay", "inventoryScopeMatches
 
 // A lost response can follow a successful write. Exercise the real action,
 // request and inventory readback, including a body that ignores cancellation.
-for (const action of ["sendLedAction", "saveMapping"]) {
-  test(`${action}: a lost answer is not a refusal and never replays the write`, async () => {
+for (const [action, failure] of [["sendLedAction"], ["saveMapping"],
+  ["sendLedAction", new DOMException("Connection closed", "AbortError")], ["saveMapping", new TypeError("Failed to fetch")]]) {
+  test(`${action} ${failure?.name || "timeout"}: a lost answer is not a refusal and never replays the write`, async () => {
     const slot = { slot: 0, slot_label: "00", led_supported: true, identify_active: false };
     const state = {
       snapshot: { selected_system_id: "a", selected_enclosure_id: "one", slots: [slot] },
@@ -37,7 +38,7 @@ for (const action of ["sendLedAction", "saveMapping"]) {
     const current = { ...state.snapshot, slots: [{ ...slot, identify_active: true }] };
     const c = load([...guardNames, "cloneJsonValue", "mappingFormScopeKey", action,
       "sendScopedRequest", "fetchJson", "refreshSnapshot", "checkChange", "retryBusyRead"], {
-      state, URLSearchParams, AbortController, document: { hidden: false },
+      state, URLSearchParams, AbortController, document: { hidden: false }, statusText: { dataset: {} },
       setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
       getSlotById: () => slot, mappingForm: {}, FormData: class { get() { return "draft"; } },
       writeBlockedByPolicy: () => false, handleWriteRejection() {}, readUiAuthenticatedHeaders: () => ({}),
@@ -52,23 +53,31 @@ for (const action of ["sendLedAction", "saveMapping"]) {
         calls.push([options.method || "GET", url]);
         if (!options.method) return { ok: true, json: async () => current };
         signal = options.signal;
+        if (failure) throw failure;
         return { ok: true, json: () => new Promise(() => {}) };
       },
     });
     require("./helpers/page_request")(c);
     const work = c[action](action === "saveMapping" ? { preventDefault() {} } : "IDENTIFY");
     await new Promise(resolve => setImmediate(resolve));
-    c.document.hidden = true;
-    for (let i = 0; i < 1800; i++) tick?.();
-    c.document.hidden = false;
-    for (let i = 0; i < 899; i++) tick?.();
-    assert.equal(calls.length, 1);
-    tick?.();
-    await new Promise(resolve => setImmediate(resolve));
+    if (!failure) {
+      c.document.hidden = true;
+      for (let i = 0; i < 1800; i++) tick();
+      c.document.hidden = false;
+      for (let i = 0; i < 29; i++) tick();
+      assert.doesNotMatch(c.statusText.textContent || "", /Still waiting/);
+      tick();
+      assert.equal(c.statusText.textContent, "Still waiting for the server...");
+      const limit = action === "sendLedAction" ? 120 : 900;
+      for (let i = 30; i < limit - 1; i++) tick();
+      assert.equal(calls.length, 1);
+      tick();
+      await new Promise(resolve => setImmediate(resolve));
+    }
     assert.match(status.at(-1), /result unknown/i);
     assert.doesNotMatch(status.at(-1), /failed|could not change/i);
     await work;
-    assert.equal(signal.aborted, true);
+    if (!failure) assert.equal(signal.aborted, true);
     assert.equal(tick, null);
     assert.equal(calls.length, 2);
     assert.equal(calls[0][0], "POST");
