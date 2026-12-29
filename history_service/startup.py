@@ -118,7 +118,7 @@ def _call_when_unlocked(factory: Callable[[], T], sleep: Callable[[float], None]
     finally:
         if handle:
             signal.signal(signal.SIGTERM, previous)
-    check_stop()
+        check_stop()  # Also instead of an error that would be retried.
     return store
 
 

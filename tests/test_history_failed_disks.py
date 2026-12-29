@@ -1185,15 +1185,24 @@ class FailedDiskTests(unittest.TestCase):
                 fleet.show(s1(UNREAD, good(WEAK)))
                 self.assertEqual(fleet.step(restart=True), (0, None))
 
-    def test_old_twins_do_not_bind_new_failures_to_their_bays(self) -> None:
-        fleet = Fleet(self)
-        fleet.show(s1(gC, old=[good(DUP), good(DUP)]))
-        fleet.step()
-        for disk in (good(DUP), bad(DUP)):
-            fleet.show(s1(gC, new=[disk]))
-            fleet.step(restart=True)
-        fleet.show(s1(gC, new=[UNREAD, good(DUP)]))
-        self.assertEqual(fleet.step(restart=True), (0, None))
+    def test_a_healthy_twin_never_ends_a_failure_after_its_shelf_was_not_read_for_a_while(self) -> None:
+        """A quick refresh, a shelf that is off for one pass, and a clock set back all leave the pair with an older time."""
+        twins = [good(DUP), good(DUP)]
+        for between in ("quick", "off", "clock"):
+            with self.subTest(between=between):
+                fleet = Fleet(self)
+                fleet.show(s1(gC, s2=twins))
+                fleet.step()
+                if between == "off":
+                    fleet.show(s1(gC, s2=OFF))
+                if between == "clock":
+                    fleet.now -= timedelta(hours=1)
+                    fleet.show({"s": {"s0": [gA], "s1": OFF, "s2": twins}})
+                fleet.step(startup=between == "quick")
+                fleet.show(s1(gC, new=[bad(DUP), UNREAD]))
+                fleet.step(restart=True)
+                fleet.show(s1(gC, new=[UNREAD, good(DUP)]))
+                self.assertEqual(fleet.step(restart=True)[0], 1)
 
     def test_a_missing_shelf_does_not_erase_a_failed_twin(self) -> None:
         fleet = Fleet(self)
