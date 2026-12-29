@@ -2967,7 +2967,7 @@ button.disk-path-card:hover,
 
 .fabric-diagnostic-table th:first-child,
 .fabric-diagnostic-table td:first-child {
-  width: 88px;
+  width: 80px;
   overflow-wrap: anywhere; /* "Dec 28 12:40:07" takes two lines, and never runs under the next column. */
 }
 
@@ -2978,7 +2978,7 @@ button.disk-path-card:hover,
 
 .fabric-diagnostic-table th:nth-child(3),
 .fabric-diagnostic-table td:nth-child(3) {
-  width: 124px;
+  width: 116px;
 }
 
 .fabric-diagnostic-table th:nth-child(5),
