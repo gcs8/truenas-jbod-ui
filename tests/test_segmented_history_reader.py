@@ -99,6 +99,34 @@ def _write_covering_catalog(catalog_path: Path, segment_paths: list[Path]) -> No
 
 
 class HistoryReadConsistencyTests(unittest.TestCase):
+    def test_drive_history_refuses_unindexed_or_incomplete_evidence(self) -> None:
+        from history_service.domain import SlotStateRecord
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hot.db"
+            store = HistoryStore(str(path))
+            current = SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
+                "slot": 1, "present": True, "serial": "SANITIZED-GUARD", "logical_unit_id": "5" + "a" * 15,
+            })
+            store.upsert_slot_state(current, "2026-01-01T00:00:00+00:00")
+
+            def available():
+                return store.get_slot_history_bundle("new", None, 1, by_drive=True)["disk_history"]["identity_available"]
+
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("""INSERT INTO slot_events(observed_at,system_id,enclosure_key,slot,slot_label,event_type,
+                           details_json,serial,logical_unit_id) VALUES ('2025-01-01T00:00:00+00:00', 'other', '', 1,
+                           '1', 'identity', '{}', ?, ?)""", (current.serial, "5" + "b" * 15))
+                db.commit()
+                self.assertFalse(available())
+                db.execute("UPDATE slot_events SET serial='SANITIZED-OTHER'")
+                db.commit()
+                self.assertTrue(available())
+                with patch("history_service.disk_history.MAX_EVENTS", 0):
+                    self.assertFalse(available())
+                db.execute("DROP INDEX idx_metric_samples_disk_identity")
+                self.assertFalse(available())
+
     def test_drive_history_never_promotes_ambiguous_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "hot.sqlite3"
@@ -111,10 +139,11 @@ class HistoryReadConsistencyTests(unittest.TestCase):
                            identify_active, last_seen_at, serial, gptid, persistent_id_label)
                            VALUES ('here', '', 0, '0', 1, 0, '2026-01-02T00:00:00+00:00', 'SANITIZED-A', ?, 'EUI64')""", (eui,))
                 db.execute("""UPDATE metric_rollups SET serial='SANITIZED-A', persistent_id_label='EUI64',
-                           gptid=?, sample_count=2""", (eui,))
+                           gptid=?, sample_count=2""", ("eui." + "cd" * 8,))  # No rollup veto.
                 for serial, drive, expected in (("SANITIZED-A", eui, [1]), ("SANITIZED-A0000C9", eui, []),
                                                 ("SANITIZED-A", "eui." + "0" * 16, []), ("SANITIZED-A", None, [])):
-                    db.execute("UPDATE metric_samples SET serial=?, gptid=?, persistent_id_label='EUI64'", (serial, drive))
+                    db.execute("""UPDATE metric_samples SET serial=?, gptid=?, persistent_id_label='EUI64',
+                               disk_identity_key=lower(? || '|eui64|' || ?)""", (serial, drive, serial, drive))
                     db.commit()
                     bundle = store.get_slot_history_bundle("here", None, 0, by_drive=True, metric_limits={"temperature_c": 10})
                     self.assertEqual([p["value"] for p in bundle["metrics"]["temperature_c"]], expected)
@@ -162,10 +191,19 @@ class HistoryReadConsistencyTests(unittest.TestCase):
                     )
                     return [p["value"] for p in bundle["metrics"]["temperature_c"]], bundle["disk_history"]["homes"]
 
+                # Missing keys are not recoverable from the serial range.
+                with closing(sqlite3.connect(hot)) as db, db:
+                    db.execute("""INSERT INTO metric_samples(observed_at,system_id,enclosure_key,slot,slot_label,
+                               metric_name,value_integer,serial,logical_unit_id) VALUES
+                               ('2026-01-08T00:00:00+00:00','new','',0,'0','temperature_c',8,?,?)""", (serial, lun))
                 values, homes = readings()
                 self.assertEqual(values, [7, 5, 4, 3, 2])
                 self.assertEqual([(h["system_id"], h["sample_count"]) for h in homes], [("old", 4), ("new", 1)])
                 self.assertEqual(readings(2)[0], [7, 5])
+                with patch("history_service.disk_history.MAX_DRIVE_ROWS", 5):
+                    self.assertEqual(readings(1), ([], []))  # Even the last, unproved row costs a visit.
+                with patch("history_service.disk_history.DRIVE_SECONDS", 0):
+                    self.assertEqual(readings(), ([], []))
                 if segmented:
                     # A new catalog generation has the only contrary evidence, outside the window.
                     conflict = root / "older.sqlite3"

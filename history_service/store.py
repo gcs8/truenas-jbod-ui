@@ -28,7 +28,7 @@ from history_service.hot_summary_counts import (
     sqlite_max,
     sqlite_order,
 )
-from history_service.disk_history import drive_bundle
+from history_service.disk_history import DriveBudget, drive_bundle
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -4133,6 +4133,7 @@ class HistoryStore:
         metric_limits: dict[str, int],
         since: str | None,
     ) -> dict[str, Any]:
+        budget = DriveBudget() if by_drive else None
         current = self.get_slot_state(system_id, enclosure_id, slot, connection=connection)
         events = self.list_slot_events(
             system_id,
@@ -4142,9 +4143,9 @@ class HistoryStore:
             connection=connection,
         )
 
-        if by_drive:
+        if budget is not None:
             return drive_bundle(asdict(current) if current else {}, events, metric_limits, since,
-                                (nullcontext(connection),), MAX_HISTORY_QUERY_LIMIT)
+                                (nullcontext(connection),), MAX_HISTORY_QUERY_LIMIT, budget)
         metrics: dict[str, list[dict[str, Any]]] = {}
         latest_values: dict[str, Any] = {}
         sample_counts: dict[str, int] = {}

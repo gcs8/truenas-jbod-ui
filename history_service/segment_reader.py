@@ -25,7 +25,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
-from history_service.disk_history import drive_bundle
+from history_service.disk_history import DriveBudget, drive_bundle
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
@@ -1440,6 +1440,7 @@ class SegmentedHistoryReader:
         metric_limits: dict[str, int] | None,
         since: str | None,
     ) -> dict[str, Any]:
+        budget = DriveBudget() if by_drive else None
         enclosure_key = enclosure_id or ""
         current_row = hot_connection.execute(
             """
@@ -1458,10 +1459,15 @@ class SegmentedHistoryReader:
             hot_connection=hot_connection,
         )
         metric_limits = metric_limits or {}
-        if by_drive:
+        if budget is not None:
+            if current is not None:
+                # Decode SQLite flags before calling the shared occupancy reader,
+                # as HistoryStore._row_to_slot_state does on a single file.
+                for field in ("present", "identify_active"):
+                    current[field] = current[field] == 1
             paths = (self.hot_path, *self._selected_segment_paths(since=None))
             sources = (self._query_connection(path, hot_connection) for path in paths)
-            return drive_bundle(current or {}, events, metric_limits, since, sources, MAX_HISTORY_QUERY_LIMIT)
+            return drive_bundle(current or {}, events, metric_limits, since, sources, MAX_HISTORY_QUERY_LIMIT, budget)
         metrics: dict[str, list[dict[str, Any]]] = {}
         latest_values: dict[str, Any] = {}
         sample_counts: dict[str, int] = {}
