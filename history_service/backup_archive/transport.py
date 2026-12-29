@@ -41,6 +41,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -918,8 +919,23 @@ class FtpTarget(_TargetBase):
 class _BoundedListings:
     """For ftplib's classes: a listing without an end is a lost connection, and proves nothing about a file."""
 
+    _listing: Any = None
+
+    def ntransfercmd(self, *args: Any, **kwargs: Any) -> tuple[Any, int | None]:
+        self._listing, size = super().ntransfercmd(*args, **kwargs)
+        return self._listing, size
+
     def retrlines(self, cmd: str, callback: Callable[[str], Any] | None = None) -> str:
         count, end = 0, time.monotonic() + MAX_LISTING_SECONDS
+        late = threading.Event()
+
+        def cut() -> None:
+            # A server that sends one byte at a time never finishes a line, so only closing the connection ends the read.
+            late.set()
+            for connection in (self._listing, getattr(self, "sock", None)):
+                if connection is not None:
+                    with suppress(OSError):
+                        socket.socket.shutdown(connection, socket.SHUT_RDWR)
 
         def keep(line: str) -> None:
             nonlocal count
@@ -928,7 +944,22 @@ class _BoundedListings:
                 raise ConnectionError("The FTP server's folder listing is too long.")
             (callback or print)(line)
 
-        return super().retrlines(cmd, keep)
+        self._listing = None
+        timer = threading.Timer(max(0, MAX_LISTING_SECONDS), cut)
+        timer.daemon = True
+        timer.start()
+        try:
+            reply = super().retrlines(cmd, keep)
+        except Exception as exc:
+            if late.is_set():
+                raise ConnectionError("The FTP server's folder listing took too long.") from exc
+            raise
+        finally:
+            timer.cancel()
+            self._listing = None
+        if late.is_set():
+            raise ConnectionError("The FTP server's folder listing took too long.")
+        return reply
 
 
 @contextmanager

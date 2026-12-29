@@ -7,6 +7,7 @@ real temporary directory that stands in for the mounted export.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import ftplib
 import hashlib
@@ -873,6 +874,7 @@ class FtpTargetTests(_TempCase):
     def setUp(self) -> None:
         super().setUp()
         FakeFTP.instances = []
+        self.real_ftp = transport.ftplib.FTP
         patcher_ftp = mock.patch.object(transport.ftplib, "FTP", FakeFTP)
         patcher_tls = mock.patch.object(transport.ftplib, "FTP_TLS", FakeFTPTLS)
         patcher_ftp.start()
@@ -978,6 +980,39 @@ class FtpTargetTests(_TempCase):
                             self.assertTrue(target._needs_reconnect)
             target.put(self.source(b"x"), "full/a.bin")
             self.assertIs(target.delete("full/b.bin"), False)
+
+    def test_a_listing_that_trickles_without_a_line_end_is_cut(self) -> None:
+        control, control_far = socket.socketpair()
+        data, data_far = socket.socketpair()
+        stop = threading.Event()
+
+        def trickle() -> None:
+            with contextlib.suppress(OSError):
+                while not stop.wait(0.02):
+                    data_far.sendall(b"x")
+
+        class Ftp(transport._BoundedListings, self.real_ftp):
+            def transfercmd(self, *_: object) -> socket.socket:
+                return self.ntransfercmd()[0]
+
+        with mock.patch.object(self.real_ftp, "ntransfercmd", lambda *_a, **_k: (data, None)), \
+                mock.patch.object(self.real_ftp, "sendcmd", lambda *_a: "200 ok"), \
+                mock.patch.object(transport, "MAX_LISTING_SECONDS", 0.2):
+            ftp = Ftp()
+            ftp.sock, ftp.file = control, control.makefile("r", encoding="utf-8")
+            sender = threading.Thread(target=trickle, daemon=True)
+            sender.start()
+            started = time.monotonic()
+            try:
+                with self.assertRaisesRegex(ConnectionError, "too long"):
+                    ftp.retrlines("MLSD /x", lambda _line: None)
+                self.assertLess(time.monotonic() - started, 5)
+            finally:
+                stop.set()
+                sender.join(5)
+                ftp.file.close()
+                for end in (control, control_far, data, data_far):
+                    end.close()
 
     def test_denied_delete_of_existing_file_is_not_reported_as_success(self) -> None:
         with open_target(self.settings()) as target:
