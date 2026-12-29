@@ -196,6 +196,15 @@ def _other_serial(reported: str | None, serial: str | None) -> bool:
     return bool(one and other) and one not in other and other not in one
 
 
+def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
+    """Not one disk with two names, and not a record with nothing to compare. A LUN ID in place of a serial is no serial."""
+    if _same_disk(one, other) or (one.identifier and one.identifier == other.identifier):
+        return False
+    luns = [normalize_hex_identifier(disk.lunid) for disk in (one, other)]
+    serials = [None if lun and lun in _plain(disk.serial) else disk.serial for disk, lun in zip((one, other), luns, strict=True)]
+    return _other_serial(*serials) if all(serials) else all(luns)
+
+
 def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], shown: DiskRecord | None) -> None:
     """Remember what to say when this light is turned on at a bay that holds another disk than the page shows."""
     disks = list(read)
@@ -224,7 +233,6 @@ def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: Dis
 
 def note_empty_bay(view: SlotView, source: str, shown: DiskRecord | None) -> None:
     """For a bay that this light's own source calls empty, not for one it didn't read."""
-    # Without a known disk, the page still shows the serial number or ID of an assignment.
     if view.led_supported and (shown is not None or view.serial or view.gptid):
         note_disk_name(view, source, "no disk", shown)
 
@@ -274,8 +282,10 @@ class BayLights:
             slot: disk for slot, disk in clearly_placed_disks(self.readings).items()
             if any(reading.mapping_source != SERIAL_TEXT for reading in self.readings[slot])
         }
+        self.drives = {slot: bmc_drive_of(disk) for slot, disk in self.placed.items()}
         self.shown: dict[int, DiskRecord | None] = {}
         self.replaced: list[DiskRecord] = []
+        self._shelf_names = {slot: bool(bay.get("device_names_source")) for slot, bay in bays.items() if platform in {"core", "scale"}}
         self._api_empty = {slot for slot, bay in (api_bays or {}).items() if _api_row_says_empty(bay)}
         for slot, bay in (api_bays or {}).items():
             # The merged bay keeps the stronger SES name, or fills in the API's when SES has none.
@@ -286,17 +296,6 @@ class BayLights:
                     reading for reading in self.readings[slot]
                     if from_ses or reading.disk is not disk or reading.mapping_source not in {"device-name", "device-hint"}
                 ] + [BayReading(disk, API_ROW)]
-        # TrueNAS's own list can name another disk. Then the BMC position isn't clear, and the bay's own light goes first.
-        # Two paths to one disk have two names, which is no dispute.
-        clear = clearly_placed_disks({slot: [
-            reading for reading in bay
-            if reading.mapping_source != API_ROW or slot not in self.placed or reading.disk is self.placed[slot]
-            or not _same_disk(reading.disk, self.placed[slot])
-        ] for slot, bay in self.readings.items()})
-        self.disputed = {slot: disk for slot, disk in self.placed.items() if clear.get(slot) is not disk and bmc_drive_of(disk)}
-        for slot in self.disputed:
-            del self.placed[slot]
-        self.drives = {slot: bmc_drive_of(disk) for slot, disk in self.placed.items()}
 
     def _named(self, device: Any) -> DiskRecord | None:
         name = normalize_device_name(device) if isinstance(device, str) else None
@@ -342,12 +341,6 @@ class BayLights:
         unlit: list[tuple[SlotView, DiskRecord]] = []
         for view in views:
             shown = self.shown.get(view.slot)
-            if view.slot in self.disputed and view.slot in self.shown:
-                drive = self._bmc_drive_of(self.disputed[view.slot])
-                if bmc_available and drive and None not in _position(drive) and (
-                    not view.led_supported or drive.raw.get("bmc_identify_active")
-                ):
-                    _light_by_bmc(view, drive)  # No other light, or this one is on and has to go off again.
             if view.led_supported:
                 self._note(view, shown)
             elif shown is not None and bmc_available and not self.readings.get(view.slot, True):
@@ -370,7 +363,11 @@ class BayLights:
                 or _other_serial(hint, shown.serial)
             ):
                 continue
-            _light_by_bmc(view, drive)
+            point_light_at(view.raw_status, drive, identify_active=view.identify_active)
+            view.identify_active = view.raw_status["identify_active"]
+            if view.identify_active:
+                view.state = SlotState.identify
+            view.led_supported, view.led_backend, view.led_reason = True, "supermicro_bmc", None
             view.led_notices["bmc"] = (
                 f"Bay {view.slot_label} couldn't be read. Its light follows your saved assignment. {CHECK_SERIAL}"
             )
@@ -386,21 +383,17 @@ class BayLights:
             # The bay reported a serial that belongs to no known disk.
             for source in ("api", "ses"):
                 note_disk_name(view, source, f"disk {hint}", shown)
-        if (disk := self.disputed.get(view.slot)) is not None:
-            name = next((r.disk.serial or r.disk.device_name for r in readings
-                         if r.mapping_source == API_ROW and r.disk is not disk), None)
+        # Which source is right can't be known, so this only says that they disagree. The light stays as it is.
+        listed = [reading for reading in readings if view.slot in self._shelf_names and not reading.unscoped]
+        truenas = [reading for reading in listed if reading.mapping_source.startswith("api-")]
+        for other, reading in ((b, a) for a in truenas for b in listed if certainly_different(a.disk, b.disk)):
+            unclear = other.mapping_source.startswith("device-") and not self._shelf_names[view.slot]
+            text = "the sources disagree about this bay: {} or {}" if unclear else "the shelf reports {} here, but TrueNAS reports {}"
+            text = "TrueNAS gives two answers for this bay: {} and {}" if other in truenas else text
+            text = text.format(*(f"disk {item.disk.serial or item.disk.device_name}" for item in (other, reading)))
             for source in ("api", "ses", "bmc"):
-                view.led_notices.setdefault(source, (
-                    f"Bay {view.slot_label}: the enclosure reports disk {disk.serial or disk.device_name} here, but TrueNAS "
-                    f"reports {f'disk {name}' if name else 'it in another bay'}. {CHECK_SERIAL}"))
-
-
-def _light_by_bmc(view: SlotView, drive: DiskRecord) -> None:
-    point_light_at(view.raw_status, drive, identify_active=view.identify_active)
-    view.identify_active = view.raw_status["identify_active"]
-    if view.identify_active:
-        view.state = SlotState.identify
-    view.led_supported, view.led_backend, view.led_reason = True, "supermicro_bmc", None
+                view.led_notices.setdefault(source, f"Bay {view.slot_label}: {text}. {CHECK_SERIAL}")
+            break
 
 
 def _position(drive: DiskRecord) -> tuple[Any, Any]:
