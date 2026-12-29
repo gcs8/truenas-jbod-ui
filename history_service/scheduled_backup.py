@@ -665,9 +665,27 @@ class ScheduledBackupRunner:
             absent.append("history_db")
         return absent
 
+    def _record_failure(self, status: dict[str, Any], attempted_at: datetime, exc: Exception) -> None:
+        status.update(failure_count=int(status.get("failure_count") or 0) + 1,
+                      last_failure_at=attempted_at.isoformat(), last_error_code=type(exc).__name__)
+        self._write_status(status)
+
+    def _require_backup_disk(self) -> None:
+        check = getattr(self._rotation_factory, "require_disk", None) if self.apply_retention else None
+        if callable(check):
+            check(self.status_file.parent, self.status_file.name, self.destination_dir)
+
     def run_once(self) -> dict[str, Any]:
-        self._ensure_directories()
+        self._ensure_shared_status_directory(self.status_file.parent, app_gid=self.app_gid)
         attempted_at = self._now()
+        try:
+            self._require_backup_disk()
+        except Exception as exc:
+            status = self._read_status()
+            status["last_attempt_at"] = attempted_at.isoformat()
+            self._record_failure(status, attempted_at, exc)
+            raise
+        self._ensure_private_directory(self.destination_dir, label="destination")
         artifact = None
         with self._destination_lock():
             status = self._read_status()
@@ -684,6 +702,7 @@ class ScheduledBackupRunner:
                     included_paths=list(self.included_groups),
                     archive_format=self.archive_format,
                 )
+                self._require_backup_disk()
                 archive_suffix = ".7z" if artifact.filename.endswith(".7z") else _ARCHIVE_SUFFIX
                 filename = (
                     f"{_ARCHIVE_PREFIX}{attempted_at.strftime('%Y%m%dT%H%M%SZ')}-"
@@ -724,14 +743,7 @@ class ScheduledBackupRunner:
                         )
                 return status
             except Exception as exc:
-                status.update(
-                    {
-                        "failure_count": int(status.get("failure_count") or 0) + 1,
-                        "last_failure_at": attempted_at.isoformat(),
-                        "last_error_code": type(exc).__name__,
-                    }
-                )
-                self._write_status(status)
+                self._record_failure(status, attempted_at, exc)
                 raise
             finally:
                 if artifact is not None:

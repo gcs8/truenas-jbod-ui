@@ -31,6 +31,7 @@ from history_service.backup_archive.lifecycle import (
     deletion_plan,
     local_payload_digest,
 )
+from history_service.backup_archive.target_disk import TargetDisks
 from history_service.backup_capacity import NoSpaceError
 from history_service.lost_history import GONE, GOOD, Backup, is_another_history, parse_time
 from history_service.scheduled_backup import _MAX_FILES_BYTES, _read_json_object, files_path
@@ -230,6 +231,10 @@ class OneShotRotation:
         """Save what a new archive contains, before its final name exists."""
         self.archives[name] = _entry(name, size, checked, getattr(getattr(self.service, "store", None), "file_path", None))
         self._save()
+
+    @staticmethod
+    def require_disk(state_dir: Path, key: str, folder: Path) -> None:
+        TargetDisks(state_dir).require_folder(key, folder)
 
     def history_counts(self, name: str) -> bool:
         """Whether History in ``name`` counts now, before any older unread archives can hide a loss."""

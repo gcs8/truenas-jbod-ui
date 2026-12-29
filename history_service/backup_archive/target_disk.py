@@ -46,18 +46,21 @@ class TargetDisks:
         """Raise ``ConnectionError`` if this target's own disk is gone."""
         if target.settings.provider != "filesystem":
             return
-        root = target.settings.root
+        self.require_folder(target.target_id, target.settings.root)
+
+    def require_folder(self, key: str, root: str | Path) -> None:
+        root = str(root)
         try:
             seen = self._load()
             own_disk = _device(Path(root)) not in {_device(Path("/")), _device(self._state_dir)}
         except OSError as exc:
             # Opening the target reports a folder that can't be read.
-            logger.warning("The disk of backup target %s could not be checked (%s).", target.target_id, type(exc).__name__)
+            logger.warning("The disk of backup target %s could not be checked (%s).", key, type(exc).__name__)
             return
-        previous = seen.get(target.target_id)
+        previous = seen.get(key)
         known = isinstance(previous, str) and Path(previous.strip()) == Path(root)
         if own_disk and not known:
-            self._save({**seen, target.target_id: root})
+            self._save({**seen, key: root})
         elif known and not own_disk:
             raise ConnectionError(
                 "The disk of this target isn't mounted: its folder is now on the app's own disk, and wasn't before. "
