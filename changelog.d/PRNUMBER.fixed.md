@@ -1,0 +1,2 @@
+Aligned status colours across the main UI, Storage Fabric, Topology, and Admin backups so red marks only faults or failed actions, standby and not-read items use blue, and unmapped pills match the bay colour.
+Fixed the Storage Fabric rename input width, named the backing enclosure in Connections on storage views, showed counts when Related Traces are capped, and improved Diagnostics table fit and scroll cues.

@@ -3326,12 +3326,23 @@
           </div>
           <div class="fabric-link-list">
             <h3>Related Traces</h3>
-            ${relatedTraces.length ? relatedTraces.slice(0, 24).map(renderTraceSummaryButton).join("") : '<span class="fabric-empty-note">No related traces reported.</span>'}
+            ${renderRelatedTracesList(relatedTraces, 24, "No related traces reported.")}
           </div>
         </div>
       `;
     }
     return '<div class="warning-item muted compact">Select a trace or fabric object to render the physical chain.</div>';
+  }
+
+  function renderRelatedTracesList(relatedTraces, limit, emptyText) {
+    if (!relatedTraces.length) {
+      return `<span class="fabric-empty-note">${escapeHtml(emptyText)}</span>`;
+    }
+    const shown = Math.min(relatedTraces.length, limit);
+    const note = relatedTraces.length > limit
+      ? `<span class="fabric-empty-note fabric-trace-limit-note">Showing ${shown} of ${relatedTraces.length} related traces.</span>`
+      : "";
+    return `${note}${relatedTraces.slice(0, limit).map(renderTraceSummaryButton).join("")}`;
   }
 
   function renderTraceSummaryButton(trace) {
@@ -3697,7 +3708,7 @@
         </div>
         <section class="fabric-inspector-section">
           <h4>Related Traces</h4>
-          <div class="fabric-link-list">${relatedTraces.length ? relatedTraces.slice(0, 16).map(renderTraceSummaryButton).join("") : '<span class="fabric-empty-note">No trace rows reported.</span>'}</div>
+          <div class="fabric-link-list">${renderRelatedTracesList(relatedTraces, 16, "No trace rows reported.")}</div>
         </section>
       `;
       return;

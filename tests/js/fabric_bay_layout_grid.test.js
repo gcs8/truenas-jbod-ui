@@ -62,6 +62,7 @@ const RENDER_FUNCTIONS = [
   "sasFabricSortedSlots",
   "storageViewSlotIsManualOnly",
   "sasFabricViewSlotForBay",
+  "sasFabricEnclosureLabel",
   "renderSasFabricFlatBayChips",
   "sasFabricBayGridCell",
   "renderSasFabricBayChips",

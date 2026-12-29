@@ -2908,6 +2908,13 @@ button.disk-path-card:hover,
   display: block;
   margin-top: 8px;
   overflow-x: auto;
+  background:
+    linear-gradient(90deg, rgba(13, 19, 25, 0.96) 30%, rgba(13, 19, 25, 0)) left center / 24px 100% no-repeat local,
+    linear-gradient(270deg, rgba(13, 19, 25, 0.96) 30%, rgba(13, 19, 25, 0)) right center / 24px 100% no-repeat local,
+    linear-gradient(90deg, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) left center / 16px 100% no-repeat scroll,
+    linear-gradient(270deg, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) right center / 16px 100% no-repeat scroll;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 159, 196, 0.55) rgba(7, 15, 24, 0.5);
 }
 
 .fabric-diagnostic-raw .fabric-diagnostic-table-wrap:focus-visible {
@@ -2917,7 +2924,7 @@ button.disk-path-card:hover,
 
 .fabric-diagnostic-table {
   width: 100%;
-  min-width: 1180px;
+  min-width: 900px;
   border-collapse: collapse;
   color: #b9c9da;
   font-family: var(--mono);
@@ -2942,33 +2949,33 @@ button.disk-path-card:hover,
 
 .fabric-diagnostic-table th:first-child,
 .fabric-diagnostic-table td:first-child {
-  width: 104px;
+  width: 88px;
   white-space: nowrap;
 }
 
 .fabric-diagnostic-table th:nth-child(2),
 .fabric-diagnostic-table td:nth-child(2) {
-  width: 132px;
+  width: 106px;
 }
 
 .fabric-diagnostic-table th:nth-child(3),
 .fabric-diagnostic-table td:nth-child(3) {
-  width: 116px;
+  width: 104px;
 }
 
 .fabric-diagnostic-table th:nth-child(5),
 .fabric-diagnostic-table td:nth-child(5) {
-  width: 210px;
+  width: 152px;
 }
 
 .fabric-diagnostic-table th:nth-child(6),
 .fabric-diagnostic-table td:nth-child(6) {
-  width: 126px;
+  width: 100px;
 }
 
 .fabric-diagnostic-table th:nth-child(7),
 .fabric-diagnostic-table td:nth-child(7) {
-  width: 132px;
+  width: 124px;
 }
 
 .fabric-diagnostic-table td:nth-child(2) .fabric-diagnostic-impact,
@@ -3376,6 +3383,10 @@ button.fabric-trace-crumb:hover {
   grid-template-columns: 116px minmax(0, 1fr) auto;
 }
 
+.fabric-alias-row.is-editing {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .fabric-alias-display {
   display: flex;
   min-width: 0;
@@ -3418,7 +3429,7 @@ button.fabric-trace-crumb:hover {
 
 .fabric-alias-editor {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px 8px;
   align-items: center;
 }
