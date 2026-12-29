@@ -166,7 +166,9 @@ def prepare(parent, name, owner, group, mode, directory=True):
     if name == 'config.yaml' and st.st_uid == 0 and not st.st_mode & 0o022:
         return fd
     if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (owner, group, mode):
-        if st.st_uid != uid or st.st_mode & 0o022:
+        regroup = (parent == rootfd and owner == st.st_uid == 0 and group == gid
+                   and mode in (0o2750, 0o2770) and stat.S_IMODE(st.st_mode) == mode)
+        if not regroup and (st.st_uid != uid or st.st_mode & 0o022):
             sys.exit('Backup setup refused to change an existing owner or writable path.')
         os.fchown(fd, owner, group)
         os.fchmod(fd, mode)
@@ -242,15 +244,18 @@ def deployment_choices(data):
     # Compose reads the original bytes. Inspect only simple settings needed for safety and messages.
     env = {}
     for line in data.decode('utf-8-sig').splitlines():
-        key, _, value = line.strip().removeprefix('export ').partition('=')
+        key, _, value = re.sub(r'^export[ \t]+', '', line.strip()).partition('=')
         key = key.strip()
         if key.startswith(('DOCKER_', 'COMPOSE_')) and key != 'COMPOSE_PROFILES':
             refuse('Remove Docker control settings from installation/.env. The installer kept your file.')
-        if key not in {'COMPOSE_PROFILES', 'APP_UID', 'APP_GID', 'ADMIN_PORT', 'ADMIN_AUTH_MODE', 'ADMIN_BIND_ADDRESS', 'JBOD_UI_IMAGE'}:
+        if key not in {'COMPOSE_PROFILES', 'APP_UID', 'APP_GID', 'APP_PORT', 'APP_PUBLIC_ORIGIN',
+                       'ADMIN_PORT', 'ADMIN_AUTH_MODE', 'ADMIN_BIND_ADDRESS', 'JBOD_UI_IMAGE'}:
             continue
-        match = re.fullmatch(r"""(['"]?)([a-zA-Z0-9._:/@,-]*)\1(?:\s+#.*)?""", value.strip())
-        if not match or (key in {'APP_UID', 'APP_GID', 'ADMIN_PORT'} and match[2] and not match[2].isdigit()):
+        match = re.fullmatch(r"""(['"]?)([a-zA-Z0-9._:/@,\[\]-]*)\1(?:\s+#.*)?""", value.strip())
+        if not match or (key in {'APP_UID', 'APP_GID', 'APP_PORT', 'ADMIN_PORT'} and match[2] and not match[2].isdigit()):
             refuse(f'Use a single plain value for {key} in installation/.env. Your file was not changed.')
+        if key == 'APP_PUBLIC_ORIGIN' and match[2] and not re.fullmatch(r'https?://[a-zA-Z0-9.:\[\]-]+', match[2]):
+            refuse('Use an HTTP or HTTPS address without a login for APP_PUBLIC_ORIGIN in installation/.env.')
         env[key] = match[2]
     if ('admin' in env.get('COMPOSE_PROFILES', '').split(',') and env.get('ADMIN_AUTH_MODE') != 'basic'
             and env.get('ADMIN_BIND_ADDRESS') != '127.0.0.1'):
@@ -362,10 +367,10 @@ def prepare(force):
         reconfirmed_leaf = cached is None
         leaf_digest = hashlib.sha256(storage_leaf).hexdigest().encode('ascii')
         # A pin added by hand must not silently follow a CA renewal.
-        if (user_config and not storage_pinned and managed_ca_digest and leaf_digest != managed_ca_digest
-                and saved and b'\n  tls_pin_leaf: true' in saved):
-            say('Check the renewed certificate in Admin. Your saved pin was kept.')
-            leaf_digest = managed_ca_digest
+        if (user_config and reconfirmed_leaf and leaf_digest != managed_ca_digest
+                and (saved is None or re.search(rb'tls_pin_leaf(?!\s*:\s*false\b)', saved, re.I))):
+            say('Check the new certificate in Admin; setup kept the saved certificate.')
+            leaf_digest, storage_pinned = managed_ca_digest, False
         else:
             output['config/storage-ca.pem'] = storage_leaf
         if storage_pinned:
@@ -426,7 +431,10 @@ def prepare(force):
             say('Check the SSH key in Admin. Use the app owner (APP_UID) and limit reading to that user or '
                 'the shared group (APP_GID). Setup kept the key and will continue.')
     if plan['backup']:
-        backups(plan['gid'])
+        backups(int(env.get('APP_GID') or 10001))
+    origin = env.get('APP_PUBLIC_ORIGIN') or url
+    url = (f"http://{urlsplit(url).hostname}:{env['APP_PORT']}"
+           if origin == url and url.startswith('http://') and env.get('APP_PORT') else origin)
     print(f'Your enclosure UI is ready. Open {url} and look for your disks.')
     port = int(env.get('ADMIN_PORT') or 8082)
     if 'admin' in env.get('COMPOSE_PROFILES', '').split(',') and env.get('ADMIN_BIND_ADDRESS') == '127.0.0.1':
@@ -444,5 +452,7 @@ if __name__ == '__main__':
         prepare(sys.argv[1:] == ['--force'])
     except (EOFError, OSError, KeyError, TypeError, subprocess.SubprocessError, getpass.GetPassWarning):
         sys.exit('Could not read or prepare the package. Check the files, permissions and any required sudo access.')
+    except UnicodeDecodeError:
+        sys.exit('Check installation/.env and the setup files. Save them as UTF-8 and run ./install.sh again.')
     except ValueError as exc:
         sys.exit(str(exc))

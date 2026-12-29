@@ -316,7 +316,7 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
             # 3. Host-only CA (absent from container): saved to storage-ca.pem; app connects initially and after rerun.
             folder, home, binary = _setup_pkg(root, f'{tag}-host')
             env = make_env(home, binary)
-            with server([host_1, host_1, host_2, host_2]) as origin:
+            with server([host_1, host_1, host_2, host_2, host_2, host_2]) as origin:
                 build_and_unpack(folder, mpath, origin, f'{tag}-host.zip')
                 first = _run_install(folder, env)
                 assert first.returncode == 0, _out(first)
@@ -335,6 +335,9 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 rerun = _run_install(folder, env, force=True)
                 config.chmod(0o600)
                 assert config.read_text() == cfg + '# Admin save\n'
+                assert rerun.returncode == 0 and 'Admin' in _out(rerun), _out(rerun)
+                assert _der(ca_file.read_bytes()) == _der(host_1_pem)
+                rerun = _run_install(folder, env)
                 assert rerun.returncode == 0, _out(rerun)
                 assert _der(ca_file.read_bytes()) == _der(host_2_pem) and not witness.exists()
                 assert _app_connects(install, host_2, container_bundle, empty_dir)
@@ -404,10 +407,11 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
             assert switched.returncode == 0 and 'Admin' in _out(switched)
             assert _der(witness.read_bytes()) == _der(ss_1_pem)
             witness.unlink()
-            for tty, expected in [(False, host_1_pem), (True, ss_2_pem)]:
+            for tty in (False, True):
                 rerun = _run_install(folder, env, tty=tty)
                 assert rerun.returncode == 0, _out(rerun)
-                assert _der((cfg_path.parent / 'storage-ca.pem').read_bytes()) == _der(expected)
+                assert _der((cfg_path.parent / 'storage-ca.pem').read_bytes()) == _der(ss_1_pem)
+                assert not witness.exists()
                 assert cfg_path.read_bytes() == edited
 
         folder, home, binary = _setup_pkg(root, 'protect-ca')
@@ -437,8 +441,12 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 ca_path = install / 'config/storage-ca.pem'
                 assert 'tls_pin_leaf' not in cfg_path.read_text()
                 cfg_path.write_text(cfg_path.read_text() + '  tls_pin_leaf: true\n')
+                if label == 'n3-host':
+                    import yaml
+                    settings = yaml.safe_load(cfg_path.read_bytes())
+                    settings['systems'] = [{'id': 'default', 'truenas': settings.pop('truenas')}]
+                    cfg_path.write_text(yaml.safe_dump(settings))
                 edited = cfg_path.read_bytes()
-                assert edited == (folder / 'config/config.yaml').read_bytes()
                 assert _app_connects(install, first_ctx, container_bundle, empty_dir)
                 assert not _app_connects(install, second_ctx, container_bundle, empty_dir)
                 kept = _run_install(folder, env)

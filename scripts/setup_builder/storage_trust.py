@@ -92,7 +92,7 @@ def confirm_leaf(address, cached, answer, output, *, pins_leaf=False, truenas=Fa
         describe(leaf)
         pin_note = ' without pinning' if pins_leaf else ''
         print(
-            f"The certificate is valid under this host's trusted CAs; saving it to config/storage-ca.pem{pin_note}. "
+            f"This computer trusts the certificate{pin_note}. Setup will check whether it can update config/storage-ca.pem. "
             'After a renewal, a certificate from a public CA keeps working; one from a CA only this host knows needs a rerun of ./install.sh.',
             file=output,
             flush=True,
