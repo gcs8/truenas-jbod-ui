@@ -795,6 +795,15 @@ test("the waiting notice never covers an error, a warning or another action's me
   assert.equal(line.textContent, "Topology error");
 });
 
+test("a failed extra read after a light leaves the result of the light on screen", async () => {
+  const statuses = ["Could not change the locate light for slot 00: synthetic refusal"];
+  const { refreshSnapshot } = load(["refreshSnapshot"], refreshContext(refreshState(), async () => { throw busy(2); }, statuses));
+  await refreshSnapshot(false, "locate-led-verify");
+  assert.equal(statuses.length, 1);
+  await refreshSnapshot(false, "startup-led-verify");
+  assert.match(statuses.at(-1), /^Refresh failed/, "other reads still say so");
+});
+
 test("a forced Refresh is never sent twice", async () => {
   const state = refreshState();
   const statuses = [];

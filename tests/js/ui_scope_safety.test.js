@@ -1004,11 +1004,11 @@ test("a light reply shows its warning once in the status line and below the butt
 
 test("a light tells the server which disk the page shows, and reads the bays again when another one is there", async () => {
   for (const [name, changes, fields, refreshes] of [
-    ["another disk", {}, {warning: NOTICE, disk_changed: true}, 1],
+    ["another disk", {}, {warning: NOTICE, page_outdated: true}, 1],
     ["the same disk", {}, {}, 0],
-    ["another disk, with unsaved changes in the bay form", {mappingFormDirty: true}, {warning: NOTICE, disk_changed: true}, 0],
-    ["another disk, while another write runs", {otherWrite: true}, {warning: NOTICE, disk_changed: true}, 0],
-    ["another disk, on a shelf the page has left", {left: true}, {warning: NOTICE, disk_changed: true}, 0],
+    ["another disk, with unsaved changes in the bay form", {mappingFormDirty: true}, {warning: NOTICE, page_outdated: true}, 0],
+    ["another disk, while another write runs", {otherWrite: true}, {warning: NOTICE, page_outdated: true}, 0],
+    ["another disk, on a shelf the page has left", {left: true}, {warning: NOTICE, page_outdated: true}, 0],
   ]) {
     const f = lightNoticeFixture();
     f.slot.serial = "SER-A";

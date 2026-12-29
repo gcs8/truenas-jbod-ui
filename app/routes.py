@@ -1298,8 +1298,9 @@ def build_router() -> APIRouter:
             "enclosure_id": enclosure_id,
             **result,
         }
+        if disk_notice is not None:
+            response["page_outdated"] = True
         if disk_notice:
-            response["disk_changed"] = True
             response["warning"] = " ".join(filter(None, (result.get("warning"), disk_notice)))
         if lease_generation is not None:
             response["lease_generation"] = str(lease_generation)

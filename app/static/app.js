@@ -11420,7 +11420,8 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
-        if (reason === "check-change") return;
+        // The status line holds the result of an action. A failed extra read must not take its place.
+        if (reason === "check-change" || reason === "locate-led-verify") return;
         setStatus(`Refresh failed: ${error.message || error}`, "error");
         state.refreshErrorShown = true;
         // The bays are still hidden after a write: go on waiting for the server.
@@ -11477,7 +11478,7 @@
     };
     let retainedSnapshot = null;
     let succeeded = false;
-    let diskChanged = false;
+    let pageOutdated = false;
     try {
       setStatus(`${action === "IDENTIFY" ? "Turning on" : "Turning off"} the locate light for slot ${slot.slot_label}...`);
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/led`, {
@@ -11488,7 +11489,7 @@
       });
       succeeded = true;
       notice = payload.warning || "";
-      diskChanged = payload.disk_changed === true;
+      pageOutdated = payload.page_outdated === true;
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
@@ -11599,7 +11600,7 @@
       }
     }
     // The page shows a disk that is gone. A draft or another write goes first; the next refresh follows it.
-    if (diskChanged && mutation.scope === currentUiScopeKey() && !state.mappingFormDirty
+    if (pageOutdated && mutation.scope === currentUiScopeKey() && !state.mappingFormDirty
       && !Object.values(state.mutationsInFlight).some(mutationContextIsCurrent)) {
       void refreshSnapshot(false, "locate-led-verify");
     }
