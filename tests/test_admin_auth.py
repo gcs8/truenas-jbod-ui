@@ -327,6 +327,12 @@ class AdminManagedConfigTests(unittest.TestCase):
         self.assertIn("managed outside Admin", managed)
         self.assertIn('<body class="settings-managed">', managed)
         self.assertNotIn("press Save", managed)
+        # Only these installs can give the main UI a credential that Admin does not see.
+        with patch.dict("os.environ", ADMIN_RUNTIME="kubernetes"):
+            cluster = page(self.make_app())
+        for name, shown, expected in (("compose", usual, False), ("managed", managed, True), ("kubernetes", cluster, True)):
+            with self.subTest(name):
+                self.assertEqual("are not visible to Admin" in shown, expected)
         # A renamed button must not come back as one that only ever refuses.
         stylesheet = (Path(__file__).parents[1] / "admin_service/static/admin.css").read_text(encoding="utf-8")
         rule = stylesheet.split(".settings-managed :is(", 1)[1].split("{", 1)[0]

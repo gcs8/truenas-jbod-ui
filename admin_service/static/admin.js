@@ -1164,9 +1164,14 @@
     });
   }
 
+  // On Compose, Admin and the main UI share one config: no credential is hidden from Admin (#1913).
+  function credentialsCanBeExternal() {
+    return state.admin?.config_managed === true || state.runtime?.mode === "kubernetes";
+  }
+
   function savedSecretPlaceholder(configured) {
     return configured ? "Saved value retained unless replaced"
-      : state.loadedSystemId ? "Not visible to Admin" : "";
+      : state.loadedSystemId && credentialsCanBeExternal() ? "Not visible to Admin" : "";
   }
 
   // #954: compare hosts the way the server's credential authority does: scheme
@@ -5885,7 +5890,8 @@
     syncHaNodesFromInputs();
     const setupPayload = collectSetupPayload({ preserveRedactedSecrets: true });
     if (!setupPayload.api_password) {
-      setBanner("Enter the QuantaStor API password to load nodes. Admin can't use credentials supplied only to the main UI.", "error");
+      const external = credentialsCanBeExternal() ? " Admin can't use credentials supplied only to the main UI." : "";
+      setBanner(`Enter the QuantaStor API password to load nodes.${external}`, "error");
       elements.setupApiPassword?.focus();
       return;
     }
