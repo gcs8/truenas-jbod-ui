@@ -80,6 +80,7 @@ function loadTrustStatus() {
     functionSource("fabricCountState"),
     functionSource("fabricCountsIncomplete"),
     functionSource("fabricCountsUnvouched"),
+    functionSource("failedFabricSources"),
     functionSource("fabricTrustStatus"),
   ].join("\n");
   vm.runInContext(`${source}\nthis.__loaded = fabricTrustStatus;`, sandbox);
@@ -121,7 +122,7 @@ test("stale and trusted-fallback cache states cannot report Storage Fabric OK", 
     }, "STORAGE");
     assert.equal(status.suffix, "STALE");
     assert.equal(status.chipTone, "partial");
-    assert.equal(status.statusTone, "error");
+    assert.equal(status.statusTone, "warning");
     assert.match(status.message, /retained/i);
   }
 });
@@ -142,7 +143,7 @@ test("an enabled failed source reports partial Storage Fabric evidence", () => {
 
   assert.equal(status.suffix, "PARTIAL");
   assert.equal(status.chipTone, "partial");
-  assert.equal(status.statusTone, "error");
+  assert.equal(status.statusTone, "error"); // A read that failed stays red.
   assert.match(status.message, /2 traces/i);
   assert.match(status.message, /ssh/i);
   assert.doesNotMatch(status.message, /bmc/i);
@@ -299,11 +300,11 @@ test("a stale-hit read under a minute old says so", () => {
   assert.match(status.message, /less than a minute ago/);
 });
 
-test("a stale-hit older than the refreshing window keeps the STALE error tone and names its age", () => {
+test("a stale-hit older than the refreshing window keeps the STALE warning tone and names its age", () => {
   const status = loadTrustStatus()(cachedFabric("stale-hit", "stale-hit"), "STORAGE", evidence(20 * 60));
   assert.equal(status.suffix, "STALE");
   assert.equal(status.chipTone, "partial");
-  assert.equal(status.statusTone, "error");
+  assert.equal(status.statusTone, "warning");
   assert.match(status.message, /retained/i);
   assert.match(status.message, /20 min ago/);
 });
@@ -313,9 +314,9 @@ test("the refreshing window follows the configured refresh interval within bound
   // 3 x 200 s = 600 s window: an 8-minute-old read is still a normal revalidation.
   assert.equal(fabricTrustStatus(cachedFabric("stale-hit", "hit"), "STORAGE", evidence(8 * 60, 200)).statusTone, "info");
   // The default 30 s interval keeps the 300 s floor.
-  assert.equal(fabricTrustStatus(cachedFabric("stale-hit", "hit"), "STORAGE", evidence(8 * 60, 30)).statusTone, "error");
+  assert.equal(fabricTrustStatus(cachedFabric("stale-hit", "hit"), "STORAGE", evidence(8 * 60, 30)).statusTone, "warning");
   // A very long interval is capped at 900 s.
-  assert.equal(fabricTrustStatus(cachedFabric("stale-hit", "hit"), "STORAGE", evidence(16 * 60, 3600)).statusTone, "error");
+  assert.equal(fabricTrustStatus(cachedFabric("stale-hit", "hit"), "STORAGE", evidence(16 * 60, 3600)).statusTone, "warning");
   assert.equal(fabricTrustStatus(cachedFabric("stale-hit", "hit"), "STORAGE", evidence(14 * 60, 3600)).statusTone, "info");
 });
 
@@ -324,7 +325,7 @@ test("trusted-fallback stays STALE even when the snapshot is young", () => {
   for (const [snapshotState, sourceState] of [["trusted-fallback", "hit"], ["trusted-fallback", "stale-hit"], ["stale-hit", "trusted-fallback"]]) {
     const status = fabricTrustStatus(cachedFabric(snapshotState, sourceState), "STORAGE", evidence(30));
     assert.equal(status.suffix, "STALE", `${snapshotState}/${sourceState}`);
-    assert.equal(status.statusTone, "error");
+    assert.equal(status.statusTone, "warning");
     assert.match(status.message, /retained/i);
   }
 });
@@ -349,7 +350,7 @@ test("a stale-hit without a usable evidence timestamp fails toward the STALE ton
   ]) {
     const status = fabricTrustStatus(cachedFabric("stale-hit", "stale-hit"), "STORAGE", context);
     assert.equal(status.suffix, "STALE", label);
-    assert.equal(status.statusTone, "error", label);
+    assert.equal(status.statusTone, "warning", label);
   }
 });
 

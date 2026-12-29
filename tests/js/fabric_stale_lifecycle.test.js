@@ -96,15 +96,15 @@ test("a second young stale-hit ages out with one local timer at the evidence dea
   assert.match(ui.chip.textContent, /DATA LOADED$/);
   ui.tick(1);
   assert.match(ui.chip.textContent, /STALE$/);
-  assert.equal(ui.status.dataset.tone, "error");
+  assert.equal(ui.status.dataset.tone, "warning");
   assert.equal(ui.fired(), 1);
   assert.equal(ui.timers.size, 0);
   assert.equal(ui.reads.length, 0);
 });
 
-for (const [label, fabric, evidence] of [
-  ["a warning", { warnings: ["SES pages were not read."] }, /SES pages were not read\./],
-  ["a failed source", { sources: { ssh: { enabled: true, ok: false } } }, /Failed sources: SSH\./],
+for (const [label, fabric, evidence, tone] of [
+  ["a warning", { warnings: ["SES pages were not read."] }, /SES pages were not read\./, "warning"],
+  ["a failed source", { sources: { ssh: { enabled: true, ok: false } } }, /Failed sources: SSH\./, "error"],
 ]) {
   test(`a partial map with ${label} ages out like a full one and keeps saying why (#2000)`, () => {
     const ui = lifecycle({ fabric });
@@ -118,7 +118,7 @@ for (const [label, fabric, evidence] of [
     ui.tick(1);
     assert.match(ui.chip.textContent, /STALE$/);
     assert.match(ui.status.textContent, evidence);
-    assert.equal(ui.status.dataset.tone, "error");
+    assert.equal(ui.status.dataset.tone, tone);
     assert.equal(ui.fired(), 1);
     assert.equal(ui.timers.size, 0);
     assert.equal(ui.reads.length, 0);
@@ -158,7 +158,7 @@ test("persisted pageshow immediately re-evaluates old evidence and restores one 
   ui.elapse(180_000);
   ui.emit("pageshow");
   assert.match(ui.chip.textContent, /STALE$/);
-  assert.equal(ui.status.dataset.tone, "error");
+  assert.equal(ui.status.dataset.tone, "warning");
   ui.tick(15_000);
   assert.equal(ui.reads.length, 1);
   assert.equal(ui.reads[0][0], false);
