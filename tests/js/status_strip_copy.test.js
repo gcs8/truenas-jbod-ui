@@ -250,9 +250,10 @@ test("a wrong browser or proxy clock causes no notice and no extra request", asy
     page.render();
     const headers = new Map([["Date", new Date(now + 600000).toUTCString()], ["X-Server-Time", new Date(now).toISOString()]]);
     const start = APP_SOURCE.indexOf("  async function fetchJson(");
-    await vm.runInNewContext(`(${APP_SOURCE.slice(start, APP_SOURCE.indexOf("\n  }\n", start) + 4).trim()})`, {
+    const context = require("./helpers/page_request")(vm.createContext({
       noteServerTime: page.noteServerTime, fetch: async () => ({ ok: true, headers, json: async () => ({}) }),
-    })("/api/inventory");
+    }));
+    await vm.runInContext(`(${APP_SOURCE.slice(start, APP_SOURCE.indexOf("\n  }\n", start) + 4).trim()})`, context)("/api/inventory");
     page.render();
     assert.equal(page.elements["inventory-stale-notice"].textContent, "");
     assert.equal(page.nextRefresh(seconds * 1000), seconds * 1000);

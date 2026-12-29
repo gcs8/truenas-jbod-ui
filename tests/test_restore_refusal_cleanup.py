@@ -1086,6 +1086,40 @@ os._exit(0)
         self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
         self.assertFalse(self.store.quarantine_recovery_status()["history_recovery_required"])
 
+    def test_retried_damaged_restore_keeps_shared_group_and_mode(self) -> None:
+        import stat
+
+        self.live.write_bytes(b"damaged history" * 20)
+        group = next((gid for gid in os.getgroups() if gid != self.root.stat().st_gid), os.getgid())
+        os.chown(self.live, -1, group)
+        self.live.chmod(0o660)
+        before = self.live.stat()
+        self._crash(before=True)
+        self.assertFalse(self.live.exists())
+        self._restore()
+        after = self.live.stat()
+        self.assertEqual(
+            (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode)),
+            (before.st_uid, before.st_gid, 0o660),
+        )
+
+    def test_uncertain_set_aside_never_grants_group_access(self) -> None:
+        self.store.permission_repair_enabled = True
+        self.live.unlink()
+        Path(f"{self.live}-wal").write_bytes(b"orphaned log")
+        self._restore()
+        self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
+        self.live.write_bytes(b"damaged history" * 20)
+        self.live.chmod(0o660)
+        self._crash(before=True)
+        record, = self.root.glob("*.pending")
+        aside = record.with_suffix("")
+        aside.rename(self.root / "earlier")
+        aside.write_bytes(b"another file")
+        aside.chmod(0o660)
+        self._restore()
+        self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
+
     def test_only_a_damaged_database_is_set_aside_with_its_journal(self) -> None:
         healthy = self.live.read_bytes()
         with closing(sqlite3.connect(self.live)) as db:

@@ -1206,6 +1206,77 @@ class OneShotRotationTests(unittest.TestCase):
                 self.assertTrue((self.dest / status["last_artifact_name"]).exists())
             self.assertEqual(self.left(), " ".join(["ch"] * (keep + 2)), "the limit of good ones, and these two")
 
+    def test_unmounted_backup_disk_stops_writes_and_keeps_app_disk_folders_working(self) -> None:
+        if not (
+            os.path.isdir("/dev/shm")
+            and os.access("/dev/shm", os.W_OK)
+            and len({os.stat(p).st_dev for p in ("/dev/shm", "/")}) == 2
+            and os.stat("/dev/shm").st_dev != os.stat(self.root).st_dev
+        ):
+            self.skipTest("needs /dev/shm on a filesystem of its own")
+        mount_point = self.root / "usb"
+        disk = Path(tempfile.mkdtemp(prefix="jbod-oneshot-", dir="/dev/shm"))
+        self.addCleanup(shutil.rmtree, disk, True)
+
+        def mount(target: Path | None) -> None:
+            if mount_point.is_symlink():
+                mount_point.unlink()
+            elif mount_point.exists():
+                shutil.rmtree(mount_point)
+            if target is None:
+                mount_point.mkdir()
+            else:
+                mount_point.symlink_to(target, target_is_directory=True)
+
+        self.status_file = self.status_file.with_name("target-disks.json")
+        record = self.status_file.with_name(".target-disks.json.disk")
+        # A folder that was always on the app's disk keeps working and writes no disk record.
+        self.night("ch", 2)
+        self.assertFalse(record.exists())
+
+        # Once seen on its own disk, an unmounted disk stops the job before creating anything there.
+        mount(disk)
+        self.dest = mount_point / "scheduled"
+        self.night("ch", 2)
+        self.assertEqual(len(list(disk.rglob("jbod-*"))), 1)
+
+        mount(None)
+        with self.assertRaisesRegex(ConnectionError, "Mount the disk and run the backup again, or change the folder"):
+            self.night("ch", 2)
+        self.assertEqual(list(mount_point.iterdir()), [], "nothing may be written to the app's disk")
+        self.assertTrue(record.is_file())
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        status = read_scheduled_backup_status(self.status_file)
+        assert status is not None
+        self.assertEqual((status["failure_count"], status["last_error_code"]), (1, "BackupDiskNotMounted"))
+
+        from history_service.backup_health import evaluate_backup_health
+        problem, = evaluate_backup_health(archive=None, scheduled=status, archive_expected=False, scheduled_expected=True)
+        self.assertIn("Mount the disk and run the backup again, or change the folder.", problem.message)
+
+        # Copying the status directory onto the still-mounted device is not an outage.
+        mount(disk)
+        original = self.status_file
+        shutil.copytree(original.parent, disk / "status")
+        self.status_file = disk / "status" / original.name
+        self.night("ch", 2)
+        self.status_file = original
+
+        # A new empty disk works again; a different folder on the app's disk works on purpose.
+        replacement = Path(tempfile.mkdtemp(prefix="jbod-oneshot-", dir="/dev/shm"))
+        self.addCleanup(shutil.rmtree, replacement, True)
+        mount(replacement)
+        self.night("ch", 2)
+        self.assertEqual(len(list(replacement.rglob("jbod-*"))), 1)
+        status = read_scheduled_backup_status(self.status_file)
+        assert status is not None
+        self.assertIsNone(status["last_error_code"])
+
+        mount(None)
+        self.dest = mount_point / "on-purpose"
+        self.night("ch", 2)
+        self.assertEqual(len(list(self.dest.glob("jbod-*"))), 1)
+
     def test_a_run_killed_while_reading_has_recorded_its_backup_and_moves_on(self) -> None:
         bad = self.put(5, self.archive("ch"))
         reading = self.preflight
