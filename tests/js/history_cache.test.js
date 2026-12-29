@@ -103,6 +103,7 @@ test("history cache key includes scope, kind, window, and generation", () => {
   assert.notEqual(getHistoryCacheKey({ ...slot, enclosure_id: "enclosure-b" }), baseline);
   assert.notEqual(getHistoryCacheKey({ ...slot, slot: 8 }), baseline);
   assert.notEqual(getHistoryCacheKey({ ...slot, serial: "SERIAL-B" }), baseline);
+  assert.notEqual(getHistoryCacheKey({ ...slot, logical_unit_id: "LUN-B" }), baseline);
   assert.notEqual(getHistoryCacheKey(slot, { kind: "metrics-only" }), baseline);
   windowHours = 48;
   assert.notEqual(getHistoryCacheKey(slot), baseline);

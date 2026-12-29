@@ -996,6 +996,7 @@ async def slot_history_bundle(
         enclosure_id,
         slot,
         event_limit=event_limit,
+        by_drive="prefer",
         metric_limits=SLOT_HISTORY_METRIC_LIMITS,
         since=_normalized_optional_since(since),
     )

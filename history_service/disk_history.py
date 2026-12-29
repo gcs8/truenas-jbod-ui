@@ -218,7 +218,15 @@ def _readings(db, serial, drive, limits, newest, budget):
                 if budget.raw < 0:
                     raise _Uncertain
                 # Endpoints don't prove the middle of a reused partition key.
-                if row["serial"] == serial and _drive(dict(row)) == drive:
+                if row["serial"] != serial:
+                    continue
+                try:
+                    point_drive = _drive(dict(row))
+                except _Uncertain:
+                    # One malformed point must not switch a proven chart back
+                    # to a legacy series that includes that very point.
+                    continue
+                if point_drive == drive:
                     yield row, True
 
 

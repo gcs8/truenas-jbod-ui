@@ -4184,7 +4184,10 @@
     if (options.includeWindow === false) {
       return `${systemPart}|${enclosurePart}|${slot.slot}`;
     }
-    const identityPart = slot?.serial || slot?.gptid || slot?.sas_address || slot?.device_name || "empty";
+    const identityPart = JSON.stringify([
+      slot?.serial, slot?.logical_unit_id, slot?.multipath?.lunid, slot?.persistent_id_label,
+      slot?.gptid, slot?.sas_address, slot?.device_name,
+    ]);
     const kindPart = options.kind || "bundle";
     const windowPart = currentHistoryWindowHours() === null ? "all" : String(currentHistoryWindowHours());
     const generationPart = state.snapshotMode ? "snapshot" : `generation-${state.history.generation || 0}`;
@@ -4389,6 +4392,9 @@
       slot_label: slot.slot_label,
       device_name: identitySlot.device_name || null,
       serial: identitySlot.serial || null,
+      logical_unit_id: identitySlot.logical_unit_id || identitySlot.multipath?.lunid || null,
+      persistent_id_label: identitySlot.persistent_id_label || null,
+      gptid: identitySlot.gptid || null,
       enclosure_id: usesLiveSlotHistory
         ? (liveEnclosureId || `${view.id}`)
         : `storage-view:${view.id}`,
@@ -8453,7 +8459,12 @@
 
     const diskHistory = payload?.disk_history;
     const historyHomes = Array.isArray(diskHistory?.homes) ? diskHistory.homes : [];
-    if (diskHistory?.followed && historyHomes.length) {
+    if (diskHistory?.unverified) {
+      notes.unshift("Disk identity could not be verified. Showing the usual slot history, which may include other disks.");
+    } else if (diskHistory?.sampled) {
+      notes.push("Only individual readings matched by serial and drive ID are shown. Older hourly and daily summaries are excluded.");
+    }
+    if (!diskHistory?.unverified && diskHistory?.followed && historyHomes.length) {
       const priorHomes = historyHomes
         .filter((home) => home && home.sample_count)
         .map((home) => {
@@ -8464,7 +8475,7 @@
           return `${systemLabel} / ${enclosureLabel} / slot ${slotLabel}${lastSeenAt ? ` through ${lastSeenAt}` : ""}`;
         });
       if (priorHomes.length) {
-        notes.push(`Disk metrics in this window follow the same disk across homes: ${priorHomes.join("; ")}. Slot-change events below still belong only to the currently selected slot.`);
+        notes.push(`Matching readings in this window: ${priorHomes.join("; ")}. Events belong to the selected slot.`);
       }
     }
 
@@ -8794,6 +8805,9 @@
 
     const payload = getCachedHistoryPayload(historyTarget);
     detailHistorySummary.textContent = payload?.available ? buildHistorySummary(payload, windowHours, referenceTimestampMs) : "";
+    if (payload?.disk_history?.sampled && !Object.values(payload.sample_counts || {}).some((count) => count > 0)) {
+      detailHistorySummary.textContent = "No matching raw readings for this disk in this window.";
+    }
 
     if (state.history.panelLoading && !payload) {
       detailHistoryLoading.classList.remove("hidden");

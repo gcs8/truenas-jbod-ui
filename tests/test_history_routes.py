@@ -26,6 +26,40 @@ from history_service import operation_bounds, refresh_auth
 
 
 class SlotHistoryRouteTests(unittest.TestCase):
+    def test_live_bundle_follows_raw_readings_and_marks_legacy_fallback(self) -> None:
+        import tempfile
+
+        from history_service import main as history
+        from history_service.domain import MetricSample, SlotStateRecord
+        from history_service.store import HistoryStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = HistoryStore(str(Path(directory) / "history.db"))
+            serial, lun = "SANITIZED-MOVE", "5" + "c" * 15
+            current = SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
+                "slot": 0, "present": True, "serial": serial, "logical_unit_id": lun,
+                "gptid": "part", "persistent_id_label": "PARTUUID",
+            })
+            store.upsert_slot_state(current, "2026-01-03T00:00:00+00:00")
+            store.insert_metric_samples([
+                MetricSample(f"2026-01-0{day}T00:00:00+00:00", system, None, "", None, None, 0, "0",
+                             "temperature_c", day, None, None, serial, None, None,
+                             gptid=value, persistent_id_label=label, logical_unit_id=lun)
+                for day, system, label, value in ((1, "old", "GPTID", "gptid/part"), (2, "new", "PARTUUID", "part"))
+            ])
+
+            def bundle():
+                with patch.object(history, "store", store):
+                    return asyncio.run(history.slot_history_bundle(0, "new", None, None, 12))
+
+            moved = bundle()
+            self.assertEqual([p["value"] for p in moved["metrics"]["temperature_c"]], [2, 1])
+            self.assertTrue(moved["disk_history"]["followed"])
+            with patch("history_service.disk_history.DRIVE_SECONDS", 0):
+                fallback = bundle()
+            self.assertTrue(fallback["disk_history"]["unverified"])
+            self.assertEqual([p["value"] for p in fallback["metrics"]["temperature_c"]], [2])
+
     def _route(self, path: str):
         return next(route for route in app_main.app.routes if getattr(route, "path", None) == path)
 

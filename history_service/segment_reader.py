@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Literal
 
 from history_service import segment_catalog
 from history_service.segment_catalog import (
@@ -1415,7 +1415,7 @@ class SegmentedHistoryReader:
         slot: int,
         *,
         event_limit: int = 12,
-        by_drive: bool = False,
+        by_drive: bool | Literal["prefer"] = False,
         metric_limits: dict[str, int] | None = None,
         since: str | None = None,
     ) -> dict[str, Any]:
@@ -1436,7 +1436,7 @@ class SegmentedHistoryReader:
         slot: int,
         *,
         event_limit: int,
-        by_drive: bool,
+        by_drive: bool | Literal["prefer"],
         metric_limits: dict[str, int] | None,
         since: str | None,
     ) -> dict[str, Any]:
@@ -1467,7 +1467,10 @@ class SegmentedHistoryReader:
                     current[field] = current[field] == 1
             paths = (self.hot_path, *self._selected_segment_paths(since=None))
             sources = (self._query_connection(path, hot_connection) for path in paths)
-            return drive_bundle(current or {}, events, metric_limits, since, sources, MAX_HISTORY_QUERY_LIMIT, budget)
+            verified = drive_bundle(current or {}, events, metric_limits, since, sources, MAX_HISTORY_QUERY_LIMIT, budget)
+            if by_drive != "prefer" or verified["disk_history"]["identity_available"]:
+                return verified
+            # Fall through on the same read snapshot. Never blend the two series.
         metrics: dict[str, list[dict[str, Any]]] = {}
         latest_values: dict[str, Any] = {}
         sample_counts: dict[str, int] = {}
@@ -1534,6 +1537,9 @@ class SegmentedHistoryReader:
                 1 for home in homes if home_scope_key(home) != current_home_key
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
+        if by_drive == "prefer":
+            disk_history.update(unverified=True, identity_available=False, followed=False)
+
         return apply_observations({
             "events": events,
             "metrics": metrics,

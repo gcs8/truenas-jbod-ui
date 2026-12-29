@@ -115,12 +115,12 @@ class HistoryReadConsistencyTests(unittest.TestCase):
                 MetricSample(f"2026-01-0{day}T00:00:00+00:00", "old", None, "", None, None, 0, "0",
                              "temperature_c", day, None, None, serial, None, None,
                              gptid=current.gptid, persistent_id_label="GPTID", logical_unit_id=drive)
-                for day, drive in enumerate((lun, "5" + "b" * 15, None, lun, lun), 1)
+                for day, drive in enumerate((lun, "5" + "b" * 15, None, "unknown", lun, lun), 1)
             ])
             for reader in (store, SegmentedHistoryReader(hot_path=hot)):
-                for limit, expected in ((2, [5, 4]), (5, [5, 4, 1])):
+                for limit, expected in ((2, [6, 5]), (6, [6, 5, 1])):
                     bundle = reader.get_slot_history_bundle(
-                        "new", None, 0, by_drive=True, metric_limits={"temperature_c": limit},
+                        "new", None, 0, by_drive="prefer", metric_limits={"temperature_c": limit},
                     )
                     self.assertTrue(bundle["disk_history"]["followed"])
                     self.assertEqual([p["value"] for p in bundle["metrics"]["temperature_c"]], expected)
