@@ -106,7 +106,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service.get_snapshot = AsyncMock(return_value=self.snapshot)
         return slots
 
-    async def commands(self, slot: int, *, api_fails: bool = False) -> list:
+    async def commands(self, slot: int, *, api_fails: bool = False, actions=(LedAction.identify, LedAction.clear)) -> list:
         """Run Identify and Clear for real and return what each one sent."""
         service, sent = self.service, []
         self.replies = []
@@ -134,9 +134,33 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service.truenas_client.set_slot_status.side_effect = lambda shelf, number, action: sent.append((shelf, number, action))
         if api_fails:
             service.truenas_client.set_slot_status.side_effect = TrueNASAPIError("synthetic API failure")
-        for action in (LedAction.identify, LedAction.clear):
+        for action in actions:
             self.replies.append(await service.set_slot_led(slot, action, self.shelf, invalidate_snapshot=False))
         return sent
+
+    async def test_core_clear_reaches_only_the_element_used_by_identify_after_api_recovery(self):
+        # TrueNAS numbers the bays one later than the shelf.
+        self.bays("core", bmc=False, listed=True, api=" AB")
+        self.assertEqual(await self.commands(0, api_fails=True, actions=[LedAction.identify]),
+                         ["sudo -n /usr/sbin/sesutil locate -u /dev/ses0 10 on"])
+        self.service._remember_led_snapshot(SHELF, self.snapshot.model_copy(deep=True))
+        self.service.require_bootstrap_writes.side_effect = AssertionError("Clear needs no sudo grant check")
+        self.assertEqual(await self.commands(1, actions=[LedAction.clear]), [(SHELF, 2, "CLEAR")])
+        self.assertEqual(await self.commands(0, actions=[LedAction.clear]),
+                         [(SHELF, 1, "CLEAR"), "sudo -n /usr/sbin/sesutil locate -u /dev/ses0 10 off"])
+        self.assertFalse(self.replies[0]["confirmed"])
+        self.assertIn("may still be on", self.replies[0]["warning"])
+
+    async def test_core_clear_does_not_guess_after_a_target_change_or_restart(self):
+        slot = self.bays("core", bmc=False, listed=True)[0]
+        await self.commands(0, api_fails=True, actions=[LedAction.identify])
+        slot.ssh_ses_targets[0]["ses_element_id"] = slot.ssh_ses_element_id = 11
+        self.service._remember_led_snapshot(SHELF, self.snapshot)
+        for restart in (False, True):
+            if restart:
+                self.bays("core", bmc=False, listed=True)
+            self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(SHELF, 1, "CLEAR")])
+            self.assertIn("may still be on", self.replies[0].get("warning", ""))
 
     async def test_every_light_names_its_own_bay_whatever_is_assigned(self) -> None:
         def bmc(bay):
@@ -177,7 +201,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(self.replies[0].get("warning"), None if shown == held else (
                             f"Bay {slots[bay].slot_label}: the hardware reports disk {held} at this light, but the page shows {shown}. "
                             "Check the serial number before you pull a drive."))
-                        self.assertNotIn("warning", self.replies[1])
+                        if label == "core API":
+                            self.assertIn("may still be on", self.replies[1].get("warning", ""))
+                        else:
+                            self.assertNotIn("warning", self.replies[1])
                         if bay == 0 and case == "disk of the next bay":
                             self.assertIn("SER-B", slots[bay].raw_status["assignment_warning"])
                         noticed.add((label, case, bay)) if shown != held else None
@@ -223,7 +250,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.replies[0].get("warning"), (
                     f"Bay {slot.slot_label}: the hardware reports no disk at this light, but the page shows SER-A. "
                     "Check the serial number before you pull a drive.") if empty else None)
-                self.assertNotIn("warning", self.replies[1])
+                if platform == "core":
+                    self.assertIn("may still be on", self.replies[1].get("warning", ""))
+                else:
+                    self.assertNotIn("warning", self.replies[1])
         # Without a disk on the page there is nothing to compare.
         self.bays("core", ses="", bmc=False, listed=True, bay_1="Not Installed")
         await self.commands(1)
