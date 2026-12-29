@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
+from datetime import timedelta
 from time import monotonic
 from typing import Any
 
@@ -58,8 +59,8 @@ def _drive(row: dict[str, Any]) -> str | None:
     return next(iter(ids), None)
 
 
-# Per bundle, not per file or chart. Six readings every five minutes for
-# thirty days fit, with room for retries and moves.
+# Shared by all sources. Count rows examined, not just points returned.
+MAX_DRIVE_KEYS = 64
 MAX_DRIVE_ROWS = 65_536
 MAX_EVENTS = 250_000
 DRIVE_SECONDS = 6.0
@@ -68,6 +69,7 @@ DRIVE_SECONDS = 6.0
 class DriveBudget:
     def __init__(self):
         self.deadline = monotonic() + DRIVE_SECONDS
+        self.keys = MAX_DRIVE_KEYS
         self.raw = MAX_DRIVE_ROWS
         self.events = MAX_EVENTS
         self.states = 16_384
@@ -93,9 +95,7 @@ class DriveBudget:
             db.set_progress_handler(None, 0)
 
 
-def _evidence(db, serial, budget):
-    folded = serial.casefold()
-    bounds = (folded + "|", folded + "}")
+def _veto_rows(db, serial, bounds, budget):
     # A current slot can have a LUN but no display ID (hence no key).
     states = db.execute(
         "SELECT * FROM slot_state_current INDEXED BY idx_slot_state_disk_identity "
@@ -107,19 +107,25 @@ def _evidence(db, serial, budget):
         if budget.states < 0:
             raise _Uncertain
         if row["serial"] == serial:
-            yield dict(row), False
+            yield dict(row)
 
     # Events are the only unindexed veto. Bound the entire table before
     # filtering, in this same snapshot. Unrelated events cost visits too.
-    budget.events -= db.execute(
-        "SELECT count(*) FROM (SELECT id FROM slot_events LIMIT ?)", (budget.events + 1,),
-    ).fetchone()[0]
+    # Two PK seeks usually suffice. A sparse ID span is only an upper
+    # bound; count up to the cap if the span alone would refuse a read.
+    first, last = db.execute("SELECT (SELECT MIN(id) FROM slot_events), (SELECT MAX(id) FROM slot_events)").fetchone()
+    span = 0 if first is None else last - first + 1
+    if span > budget.events:
+        span = db.execute(
+            "SELECT count(*) FROM (SELECT id FROM slot_events LIMIT ?)", (budget.events + 1,),
+        ).fetchone()[0]
+    budget.events -= span
     if budget.events < 0:
         raise _Uncertain
     for row in db.execute(
         "SELECT DISTINCT serial, logical_unit_id, persistent_id_label, gptid FROM slot_events WHERE serial = ?", (serial,),
     ):
-        yield dict(row), False
+        yield dict(row)
     try:
         failed = db.execute(
             "SELECT name FROM history_maintenance_state WHERE name >= 'failed_disk:' AND name < 'failed_disk;' LIMIT ?",
@@ -142,19 +148,78 @@ def _evidence(db, serial, budget):
         if disk.get("serial") == serial:
             if disk.get("by_bay"):
                 raise _Uncertain
-            yield disk, False
+            yield disk
 
-    rows = db.execute(
-        "SELECT * FROM metric_samples INDEXED BY idx_metric_samples_disk_identity "
-        "WHERE disk_identity_key >= ? AND disk_identity_key < ? LIMIT ?",
-        (*bounds, budget.raw + 1),
-    )
-    for row in rows:
-        budget.raw -= 1
-        if budget.raw < 0:
+
+def _keys(db, bounds, budget):
+    # Jump to the next distinct key without walking all entries for this one.
+    lower, upper = bounds
+    while True:
+        key = db.execute(
+            "SELECT MIN(disk_identity_key) FROM metric_samples INDEXED BY idx_metric_samples_disk_identity "
+            "WHERE disk_identity_key > ? AND disk_identity_key < ?", (lower, upper),
+        ).fetchone()[0]
+        if key is None:
+            return
+        budget.keys -= 1
+        if budget.keys < 0:
             raise _Uncertain
-        if row["serial"] == serial:
-            yield row, True
+        yield key
+        lower = key
+
+
+def _readings(db, serial, drive, limits, newest, budget):
+    folded = serial.casefold()
+    bounds = (folded + "|", folded + "}")
+    for row in _veto_rows(db, serial, bounds, budget):
+        budget.check()
+        if (found := _drive(row)) and found != drive:
+            raise _Uncertain
+
+    eligible = []
+    for key in _keys(db, bounds, budget):
+        # Each file has its own endpoints. Neither the chart window nor a
+        # full heap can excuse checking the oldest row in an earlier home.
+        matched = False
+        for order in ("ASC", "DESC"):
+            row = db.execute(
+                "SELECT * FROM metric_samples INDEXED BY idx_metric_samples_disk_chronological "
+                f"WHERE disk_identity_key = ? ORDER BY julianday(observed_at) {order}, id {order} LIMIT 1",
+                (key,),
+            ).fetchone()
+            budget.raw -= 1
+            if budget.raw < 0 or row is None:
+                raise _Uncertain
+            if row["serial"] == serial and (found := _drive(dict(row))):
+                if found != drive:
+                    raise _Uncertain
+                matched = True
+                yield row, False
+        if matched:
+            latest = history_utc_instant(row["observed_at"])
+            if latest is None:
+                raise _Uncertain
+            eligible.append((latest, key))
+
+    for latest, key in sorted(eligible, reverse=True):
+        for name, limit in limits.items():
+            heap = newest[name]
+            # Older keys cannot displace a full chart. Leave a margin for
+            # SQLite's millisecond precision versus Python's exact ordering.
+            if len(heap) == limit and heap[0][0] - latest > timedelta(seconds=1):
+                continue
+            rows = db.execute(
+                "SELECT * FROM metric_samples INDEXED BY idx_metric_samples_disk_metric_chronological "
+                "WHERE disk_identity_key = ? AND metric_name = ? "
+                "ORDER BY julianday(observed_at) DESC, id DESC LIMIT ?", (key, name, min(limit, budget.raw + 1)),
+            )
+            for row in rows:
+                budget.raw -= 1
+                if budget.raw < 0:
+                    raise _Uncertain
+                # Endpoints don't prove the middle of a reused partition key.
+                if row["serial"] == serial and _drive(dict(row)) == drive:
+                    yield row, True
 
 
 def drive_bundle(current, events, limits, since, sources, max_limit, budget: DriveBudget):
@@ -162,7 +227,9 @@ def drive_bundle(current, events, limits, since, sources, max_limit, budget: Dri
 
     Samples without a stored key can neither contribute nor veto. Rollups
     have no key index and are not read, even for a veto. A second drive
-    visible only in those rows cannot be detected by this lookup.
+    visible only in those rows or between a key's endpoints can go undetected.
+    Homes summarize sampled evidence, not counts of all retained readings.
+    Each chart point still requires its own serial and drive ID.
     """
     if any(type(n) is not int or not 1 <= n <= max_limit for n in limits.values()):
         raise ValueError("History query limit is invalid.")
@@ -182,25 +249,12 @@ def drive_bundle(current, events, limits, since, sources, max_limit, budget: Dri
         if not (drive := _drive(current)):
             raise _Uncertain
         ordinal = 0
-        last_proof = last_drive = None
         for source in sources:
             budget.check()
+            seen = set()
             with source as db, budget.guard(db):
-                for row, raw in _evidence(db, serial, budget):
+                for row, point in _readings(db, serial, drive, limits, newest, budget):
                     budget.check()
-                    if raw:
-                        # Consecutive samples commonly repeat the same proof. Never
-                        # cache by display key: two disks can share a partition ID.
-                        proof = row["logical_unit_id"], row["persistent_id_label"], row["gptid"]
-                        if proof != last_proof:
-                            last_proof, last_drive = proof, _drive(dict(row))
-                        found = last_drive
-                    else:
-                        found = _drive(row)
-                    if found and found != drive:
-                        raise _Uncertain
-                    if not raw or not found:
-                        continue
                     at = history_utc_instant(row["observed_at"])
                     if at is None or (start and at < start):
                         continue
@@ -214,9 +268,11 @@ def drive_bundle(current, events, limits, since, sources, max_limit, budget: Dri
                     home = homes[key]
                     home["first_seen_at"] = min(home["first_seen_at"], at)
                     home["last_seen_at"] = max(home["last_seen_at"], at)
-                    home["sample_count"] += 1
+                    if row["id"] not in seen:
+                        home["sample_count"] += 1
+                        seen.add(row["id"])
                     name = row["metric_name"]
-                    if name in newest:
+                    if point:
                         ordinal += 1
                         item = (at, row["id"], ordinal, row)
                         if len(newest[name]) < limits[name]:
@@ -239,7 +295,7 @@ def drive_bundle(current, events, limits, since, sources, max_limit, budget: Dri
     return apply_observations({
         "events": events, "metrics": metrics, "sample_counts": {k: len(v) for k, v in metrics.items()},
         "latest_values": {k: v[0]["value"] if v else None for k, v in metrics.items()},
-        "disk_history": {"serial": serial, "persistent_id": current.get("gptid"), "window_limited": since is not None,
+        "disk_history": {"sampled": True, "serial": serial, "persistent_id": current.get("gptid"), "window_limited": since is not None,
                          "persistent_id_label": current.get("persistent_id_label"), "identity_available": available,
                          "homes": ordered, "current_home": homes.get(current_home),
                          "prior_home_count": prior, "followed": bool(prior)},

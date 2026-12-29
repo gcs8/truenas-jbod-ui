@@ -99,6 +99,32 @@ def _write_covering_catalog(catalog_path: Path, segment_paths: list[Path]) -> No
 
 
 class HistoryReadConsistencyTests(unittest.TestCase):
+    def test_drive_history_never_returns_the_other_disk_inside_a_shared_key(self) -> None:
+        from history_service.domain import MetricSample, SlotStateRecord
+
+        with tempfile.TemporaryDirectory() as directory:
+            hot = Path(directory) / "hot.sqlite3"
+            store = HistoryStore(str(hot))
+            serial, lun = "SANITIZED-STRASSE", "5" + "a" * 15
+            current = SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
+                "slot": 0, "present": True, "serial": serial, "logical_unit_id": lun,
+                "gptid": "gptid/partition", "persistent_id_label": "GPTID",
+            })
+            store.upsert_slot_state(current, "2026-01-05T00:00:00+00:00")
+            store.insert_metric_samples([
+                MetricSample(f"2026-01-0{day}T00:00:00+00:00", "old", None, "", None, None, 0, "0",
+                             "temperature_c", day, None, None, serial, None, None,
+                             gptid=current.gptid, persistent_id_label="GPTID", logical_unit_id=drive)
+                for day, drive in enumerate((lun, "5" + "b" * 15, None, lun, lun), 1)
+            ])
+            for reader in (store, SegmentedHistoryReader(hot_path=hot)):
+                for limit, expected in ((2, [5, 4]), (5, [5, 4, 1])):
+                    bundle = reader.get_slot_history_bundle(
+                        "new", None, 0, by_drive=True, metric_limits={"temperature_c": limit},
+                    )
+                    self.assertTrue(bundle["disk_history"]["followed"])
+                    self.assertEqual([p["value"] for p in bundle["metrics"]["temperature_c"]], expected)
+
     def test_drive_history_refuses_unindexed_or_incomplete_evidence(self) -> None:
         from history_service.domain import SlotStateRecord
 
