@@ -183,17 +183,12 @@ def _previous(dbs, current, drive, limits, budget):
         k != key for db in indexed for k in _keys(db, bounds, budget, events=True)
     ):
         return []  # No other key: no veto scan or summary lookup.
-    # Only a disk that moved gets here. Many at once must not keep every reader of History busy.
-    if not _LOOKUPS.acquire(timeout=1):
-        raise _Uncertain
-    try:
-        return _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budget)
-    finally:
-        _LOOKUPS.release()
+    return _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budget)
 
 
 def _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budget):
     # Use the same rollup projection as the slot reader (last for counters).
+    from history_service.segment_reader import SegmentedHistoryReader
     from history_service.store import ROLLUP_TO_SAMPLE_PROJECTION
 
     def matches(row):
@@ -239,20 +234,27 @@ def _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budge
                     places.add((_home(row), k))
                     points.append(dict(row))
 
-    # A sealed file can contain summaries for a home proved in hot, or vice versa.
+    # Prove each fragment before combining a bucket split across files. Only
+    # the resulting whole bucket competes with existing points for overlap.
+    parts = []
     for home, k in sorted(places):
         for db in dbs:
             for name, limit in limits.items():
                 for interval in (3600, 86400):
                     for row in db.execute(
-                        f"SELECT bucket_start, {ROLLUP_TO_SAMPLE_PROJECTION} FROM metric_rollups "
+                        "SELECT bucket_start AS _bucket_start, value_sum AS _value_sum, "
+                        "last_value AS _last_value, last_observed_at AS _last_observed_at, "
+                        f"{ROLLUP_TO_SAMPLE_PROJECTION} FROM metric_rollups "
                         "INDEXED BY idx_metric_rollups_scope WHERE system_id=? AND enclosure_key=? AND slot=? "
                         "AND metric_name=? AND bucket_seconds=? AND disk_identity_key=? AND serial=? "
                         "ORDER BY bucket_start DESC LIMIT ?", (*home, name, interval, k, serial, min(limit, budget.raw + 1)),
                     ):
                         budget.visit()
                         if matches(row):
-                            points.append(dict(row))
+                            parts.append(dict(row))
+    for row in SegmentedHistoryReader._merge_rollup_rows(parts):
+        row["bucket_start"] = row.pop("_bucket_start")
+        points.append(row)
     return points
 
 
@@ -317,6 +319,11 @@ def add_previous(bundle, current, limits, since, sources):
             return
         budget = _Budget()
         with ExitStack() as stack:
+            # The usual result is complete. Do not queue readers or open
+            # additional files unless we can hold a permit through cleanup.
+            if not _LOOKUPS.acquire(blocking=False):
+                return
+            stack.callback(_LOOKUPS.release)
             dbs = []
             for source in sources:
                 budget.check()

@@ -100,6 +100,53 @@ def _write_covering_catalog(catalog_path: Path, segment_paths: list[Path]) -> No
 
 
 class HistoryReadConsistencyTests(unittest.TestCase):
+    def test_earlier_home_combines_only_proven_bucket_parts_before_overlap(self) -> None:
+        from history_service.domain import SlotStateRecord, build_disk_identity_key
+
+        serial, lun = "SANITIZED-SPLIT", "5" + "a" * 15
+        key = build_disk_identity_key(serial, "GPTID", "gptid/a")
+        for both_sealed in (False, True):
+            with self.subTest(both_sealed=both_sealed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                hot, first, second = root / "hot.db", root / "first.sqlite3", root / "second.sqlite3"
+                store = HistoryStore(str(hot))
+                store.upsert_slot_state(SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
+                    "slot": 0, "present": True, "serial": serial, "logical_unit_id": lun,
+                    "gptid": "part-b", "persistent_id_label": "PARTUUID",
+                }), "2026-04-01T00:00:00+00:00")
+                store.build_chronological_index("idx_slot_events_disk_home")
+                with closing(sqlite3.connect(hot)) as db, db:
+                    db.execute("""INSERT INTO slot_events(observed_at,system_id,enclosure_key,slot,slot_label,event_type,
+                        details_json,serial,disk_identity_key,logical_unit_id) VALUES ('2026-01-01T00:00:00+00:00',
+                        'old','',1,'1','change','{}',?,?,?)""", (serial, key, lun))
+                for path, minute, value in ((first if both_sealed else hot, 10, 35), (second, 55, 31)):
+                    if path != hot:
+                        HistoryStore(str(path))
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute("PRAGMA journal_mode=DELETE")
+                        for name, seconds, day in (("temperature_c", 3600, 2), ("bytes_read", 86400, 3),
+                                                   ("power_on_hours", 3600, 4)):
+                            drive = None if name == "power_on_hours" and minute == 55 else lun
+                            stamp = f"2026-01-{day:02d}T00:"
+                            db.execute("""INSERT INTO metric_rollups(bucket_start,bucket_seconds,system_id,enclosure_key,
+                                slot,slot_label,metric_name,sample_count,value_sum,value_min,value_max,last_value,
+                                last_observed_at,serial,disk_identity_key,logical_unit_id)
+                                VALUES (?,?,'old','',1,'1',?,2,?,?,?,?,?,?,?,?)""",
+                                (stamp + "00:00+00:00", seconds, name, 2 * value, value, value, value,
+                                 stamp + f"{minute}:00+00:00", serial, key, drive))
+                catalog = root / "catalog.json"
+                _write_covering_catalog(catalog, [first, second] if both_sealed else [second])
+                reader = HistoryStore(str(hot), segment_catalog_path=catalog)
+                result = reader.get_slot_history_bundle("new", None, 0, metric_limits={
+                    "temperature_c": 1, "bytes_read": 1, "power_on_hours": 1,
+                })
+                temp, counter, partial = [result["metrics"][m][0] for m in ("temperature_c", "bytes_read", "power_on_hours")]
+                self.assertEqual((temp["value"], temp["sample_count"], temp["value_min"], temp["value_max"]), (33, 4, 31, 35))
+                self.assertEqual((counter["value"], counter["sample_count"], counter["observed_at"]),
+                                 (31, 4, "2026-01-03T00:55:00+00:00"))
+                self.assertEqual((partial["value"], partial["sample_count"]), (35, 2))
+                self.assertFalse(any(k.startswith("_") for k in temp))
+
     def test_retained_events_find_two_summary_only_homes_and_veto_a_twin(self) -> None:
         from history_service.domain import SlotStateRecord, build_disk_identity_key
 
