@@ -1120,6 +1120,71 @@ class NonRootWriterFenceTests(unittest.TestCase):
                     MODULE.apply_with_writer_fence(self.root, uid=os.getuid(), gid=os.getgid())
                 fchown.assert_not_called()
 
+    def test_apply_handles_real_signals_under_the_fence(self) -> None:
+        import signal
+
+        # Only the CLI privilege check is simulated. Use our real uid/gid and
+        # signal this child at a known point, without guessing scheduler timing.
+        script = """
+import os, runpy, signal, sys
+from unittest.mock import patch
+helper, signum, phase = sys.argv[1:4]
+del sys.argv[1:4]
+main = runpy.run_path(helper)['main']
+mod = main.__globals__
+chmod, restore, close = os.fchmod, mod['_restore_changed'], mod['_close_opened_descriptors']
+def interrupt(fd, mode):
+    chmod(fd, mode)
+    if mode == 0o770 and phase != 'late':
+        if phase == 'terminal':
+            master, slave = os.openpty()
+            os.dup2(slave, 2)
+            os.close(slave)
+            os.close(master)  # the pending HUP report will get EIO
+        os.kill(os.getpid(), int(signum))
+def again(changed):
+    if phase == 'twice':
+        os.kill(os.getpid(), signal.SIGINT)
+    return restore(changed)
+def cleanup(opened):
+    close(opened)
+    if phase == 'late':
+        os.kill(os.getpid(), int(signum))
+mod.update(_restore_changed=again, _close_opened_descriptors=cleanup)
+with patch.object(os, 'geteuid', return_value=0), patch.object(os, 'fchmod', interrupt):
+    sys.exit(main())
+"""
+        wrappers = {
+            "nohup": ["nohup"],
+            "background": ["sh", "-c", '"$@" & wait $!', "sh"],
+            "parent": ["sh", "-c", "trap '' TERM; exec \"$@\"", "sh"],
+            "detached": ["setsid"],
+        }
+        for sig, phase in (
+            (signal.SIGTERM, "during"), (signal.SIGHUP, "during"),
+            (signal.SIGINT, "twice"), (signal.SIGINT, "late"),
+            (signal.SIGHUP, "nohup"), (signal.SIGINT, "background"),
+            (signal.SIGTERM, "parent"), (signal.SIGHUP, "detached"), (signal.SIGHUP, "terminal"),
+        ):
+            with self.subTest(sig=sig, phase=phase):
+                data = self.root / "data"
+                data.chmod(0o700)
+                self.selected.parent.chmod(0o700)
+                self.selected.chmod(0o600)
+                child = self._spawn([
+                    *wrappers.get(phase, []), sys.executable, "-I", "-B", "-c", script, str(SCRIPT_PATH), str(int(sig)), phase,
+                    str(self.root), "--apply", "--uid", str(os.getuid()), "--gid", str(os.getgid()),
+                ])
+                _, error = child.communicate(timeout=10)
+                modes = [stat.S_IMODE(p.stat().st_mode) for p in (data, self.selected.parent, self.selected)]
+                ignored = phase in {"nohup", "background", "parent"}
+                self.assertEqual(child.returncode, 0 if ignored else 128 + sig, error)
+                self.assertEqual(modes, [0o770, 0o770, 0o660] if ignored or phase == "late" else [0o700, 0o700, 0o600])
+                if not ignored and phase != "terminal":
+                    self.assertIn("completed" if phase == "late" else "restored", error)
+                    self.assertIn("--apply", error)
+                self.assertTrue(self._try_exclusive())
+
     def test_apply_rolls_back_on_interrupt_before_releasing_writer_fence(self) -> None:
         data_dir = self.root / "data"
         data_dir.chmod(0o700)
@@ -1182,10 +1247,8 @@ class NonRootWriterFenceTests(unittest.TestCase):
             code, stderr = self._run_main("--apply")
 
         self.assertEqual(code, 130)
-        self.assertEqual(
-            stderr.strip(),
-            f"interrupted: ownership migration interrupted and rollback was incomplete; could not restore: {nested_dir}",
-        )
+        self.assertIn(f"rollback was incomplete; could not restore: {nested_dir}", stderr)
+        self.assertIn("--apply", stderr)
         self.assertTrue(fence_held_during_rollback)
         self.assertTrue(all(fence_held_during_rollback))
         self.assertTrue(self._try_exclusive())
