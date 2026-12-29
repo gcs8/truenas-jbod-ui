@@ -2324,6 +2324,7 @@
   }
 
   function resetProfileBuilder({ keepResult = false } = {}) {
+    if (elements.profileBuilderResult?.fieldError) clearFieldError(elements.profileBuilderResult);
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
@@ -2387,6 +2388,7 @@
       setBanner("Choose a profile first so the builder has a source to clone.", "error");
       return;
     }
+    if (elements.profileBuilderResult?.fieldError) clearFieldError(elements.profileBuilderResult);
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
     state.profileBuilderSourceId = profile.id;
     state.profileBuilderFirstBay = firstBayOf(profile);
