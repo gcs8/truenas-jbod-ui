@@ -660,7 +660,7 @@
       if (!available() || state.loadError || typeof full?.enabled !== "boolean") {
         return "Scheduler settings unavailable. Reload the backup list to check them.";
       }
-      const schedule = full.enabled ? `on (${scrubText(full.schedule) || "schedule unknown"})` : "off";
+      const schedule = full.enabled ? `on: ${full.schedule ? backupModel.describeSchedule(full.schedule, full.tz) : "schedule unknown"}` : "off";
       const names = targets()
         .filter((target) => target.enabled !== false)
         .map((target) => scrubText(target.label || target.id));
@@ -741,11 +741,12 @@
     // The editor's model belongs to the dialog generation that loaded it, the
     // same as its controls (#1199). A reply for a closed or replaced dialog
     // cannot become the model that the open dialog saves.
-    function adoptPolicyView(scope, view) {
+    function adoptPolicyView(scope, view, { fromServer = true } = {}) {
       if (!scope.live()) return false;
       state.policyView = view;
       state.policyViewGeneration = scope.generation;
       showPolicyView(scope, view);
+      if (fromServer) state.policyBaseline = JSON.stringify(readEdits(view));
       return true;
     }
 
@@ -774,7 +775,7 @@
         values: { ...edits.targets[index].values },
         pendingSecrets: { ...edits.targets[index].secretChanges },
       }));
-      adoptPolicyView(scope, { ...view, classes, targets: mutate(targets) });
+      adoptPolicyView(scope, { ...view, classes, targets: mutate(targets) }, { fromServer: false });
     }
 
     function addPolicyTarget() {
@@ -1427,6 +1428,10 @@
       load,
       render,
       state,
+      hasUnsavedChanges() {
+        const editor = ownedPolicyView();
+        return editor && JSON.stringify(readEdits(editor.view)) !== state.policyBaseline;
+      },
       // exposed for tests
       actions: { verify, runNow, testTarget, unpreserve, openPreserve, submitPreserve, openRestore, restoreInspect, restoreConfirmUnpaused, restoreImport, openCleanup, applyCleanup, showDetails, closeDialog, openPolicyEditor, savePolicy, addPolicyTarget, removePolicyTarget },
     };

@@ -136,6 +136,9 @@ class HistoryOperationBoundsTests(unittest.TestCase):
         ):
             with self.subTest(since=since), self.assertRaises(HistoryRequestShapeError):
                 self._plan(since=since)
+        skewed = (NOW - timedelta(hours=1) + timedelta(seconds=5)).isoformat()
+        self.assertEqual(self._plan(since=skewed).window_hours, 1)
+        self._validate_store(since=skewed)
         self.assertEqual(self._plan(since=(NOW - timedelta(hours=1)).isoformat()).window_hours, 1)
         self.assertEqual(
             self._plan(since=(NOW - timedelta(hours=MAX_HISTORY_HOURS)).isoformat()).window_hours,
@@ -182,7 +185,7 @@ class HistoryOperationBoundsTests(unittest.TestCase):
     def test_store_window_preflight_rejects_future_and_outside_boundaries_directly(self) -> None:
         invalid_since_values = (
             NOW + timedelta(seconds=1),
-            NOW - timedelta(hours=1) + timedelta(seconds=1),
+            NOW - timedelta(hours=1) + timedelta(seconds=6),
             NOW
             - timedelta(
                 hours=MAX_HISTORY_HOURS,
