@@ -863,6 +863,108 @@ function storageViewContext(state, fetchJson, statuses) {
   };
 }
 
+// Drive inventory and its detached storage-view read separately. The action owns
+// the status line even when a different action finishes while a read is pending.
+function actionPage() {
+  const state = { ...refreshState(), storageViewsRuntimeRequestToken: 0, autoRefresh: false };
+  const statusText = { dataset: {} }, calls = [];
+  const fetchJson = url => new Promise((resolve, reject) => calls.push({ url, resolve, reject }));
+  const context = {
+    ...refreshContext(state, fetchJson, []), ...storageViewContext(state, fetchJson, []),
+    statusText, setTextIfChanged(line, text) { line.textContent = text; },
+    applySnapshot(snapshot) { state.applied = snapshot; state.mappingReadback = null; },
+    resetSasFabricData() {}, invalidateSmartRequests() {}, renderScopeAvailability() {},
+    mutationContextIsCurrent: () => false,
+  };
+  const functions = ["refreshSnapshot", "checkChange", "setStatus", "fetchStorageViewRuntime", "applyMappingChangeSnapshot"];
+  const page = load(functions, context);
+  return { ...page, state, statusText, calls, check: () => page.checkChange(new Error("Result unknown.")) };
+}
+
+const settled = () => new Promise(resolve => setImmediate(resolve));
+for (const first of [true, false]) {
+  test(`typing during an action check keeps the result (second action first: ${first})`, async () => {
+    const h = actionPage();
+    h.check();
+    h.state.mappingFormDirty = true;
+    if (first) h.setStatus("Off refused.", "error");
+    h.calls[0].resolve({});
+    await settled();
+    assert.equal(h.statusText.textContent, first ? "Off refused." : "Result unknown.");
+    assert.equal(h.state.applied, undefined);
+    assert.equal(h.state.mappingFormDirty, true);
+  });
+
+  for (const draft of [false, true]) {
+    test(`a late view failure stays by the grid (draft: ${draft}, second action first: ${first})`, async () => {
+      const h = actionPage();
+      h.state.storageViewsRuntimeLoading = true;
+      h.check();
+      h.state.mappingFormDirty = draft;
+      h.calls[0].resolve({});
+      await settled();
+      assert.match(h.calls[1].url, /storage-views/);
+      if (first) h.setStatus("Off refused.", "error");
+      const before = h.statusText.textContent;
+      h.calls[1].reject(new Error("View unavailable"));
+      await settled();
+      assert.equal(h.state.storageViewsRuntimeError, "View unavailable");
+      assert.equal(h.state.storageViewsRuntimeLoading, false);
+      assert.equal(h.statusText.textContent, before);
+      if (!first) h.setStatus("Off refused.", "error");
+      assert.equal(h.statusText.textContent, "Off refused.");
+    });
+  }
+
+  test(`a saved assignment keeps its readback (lost reply first: ${first})`, async () => {
+    const h = actionPage();
+    if (first) h.check();
+    h.applyMappingChangeSnapshot({ scope: "scope" }, { snapshot: {} });
+    assert.ok(h.state.mappingReadback);
+    const required = h.calls.at(-1);
+    if (!first) h.check();
+    for (const call of h.calls) if (call !== required) call.reject(busy(1));
+    await settled();
+    required.resolve({ saved: true });
+    await settled();
+    assert.equal(h.state.mappingReadback, null);
+    assert.equal(h.state.applied.saved, true);
+    if (!first) assert.equal(h.statusText.textContent, "Result unknown.");
+    assert.equal(h.calls.filter(c => c.url.includes("/inventory")).length, first ? 2 : 1);
+  });
+}
+
+test("a check leaves another action and an active view read in charge", async () => {
+  const h = actionPage();
+  const epoch = h.state.latestRefreshToken;
+  const pending = h.fetchStorageViewRuntime(false, true);
+  h.check();
+  h.calls[1].resolve({});
+  await settled();
+  h.calls[0].resolve({ system_id: "system-a", views: [] });
+  await pending;
+  assert.equal(h.state.latestRefreshToken, epoch, "a pending save still owns its reply");
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.state.storageViewsRuntimeLoading, false);
+  assert.equal(h.statusText.textContent, "Result unknown.");
+});
+
+for (const first of [true, false]) {
+  test(`a shelf switch owns its inventory in either order (check first: ${first})`, async () => {
+    const h = actionPage();
+    if (first) h.check();
+    const switching = h.refreshSnapshot(false, "enclosure-switch");
+    const shelf = h.calls.at(-1);
+    if (!first) h.check();
+    shelf.resolve({ shelf: "new" });
+    await switching;
+    for (const call of h.calls) if (call !== shelf) call.reject(busy(1));
+    await settled();
+    assert.equal(h.state.applied?.shelf, "new");
+    assert.equal(h.calls.filter(c => c.url.includes("/inventory")).length, first ? 2 : 1);
+  });
+}
+
 test("a storage-view load answered 'still refreshing' is retried; a forced one is not", async () => {
   for (const force of [false, true]) {
     const state = { snapshotMode: false, selectedSystemId: "system-a", storageViewsRuntimeRequestToken: 0 };
