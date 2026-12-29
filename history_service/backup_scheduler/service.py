@@ -47,6 +47,7 @@ from typing import Any, BinaryIO
 import yaml
 
 from history_service.backup_archive.catalog import (
+    APP_KEEP_ACTOR,
     LOCAL_LOCATION,
     ArtifactCatalog,
     ArtifactRecord,
@@ -447,7 +448,7 @@ class BackupScheduler:
                     size=intent["size"], sha256=intent["sha256"], verified=False,
                     change_ids=tuple(intent["change_ids"]), preserved=True,
                     preserve_reason="Interrupted publication; verify before releasing preservation.",
-                    preserved_by="scheduler-recovery",
+                    preserved_by=APP_KEEP_ACTOR,
                 ))
                 if record.name.split("/")[:1] != [record.backup_class] or len(record.name.split("/")) != 2:
                     raise ValueError("Invalid publication path")
@@ -626,6 +627,8 @@ class BackupScheduler:
         with self._state_lock:
             claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
             failed = self.catalog.failed_checks()
+            if not failed:
+                return False
             records = [r for r in self.catalog.list(backup_class="full") if r.artifact_id not in claimed]
             meta = self._metadata_snapshot()
         enabled = {LOCAL_LOCATION, *(t.target_id for t in self.policy.enabled_targets())}
@@ -693,6 +696,7 @@ class BackupScheduler:
             or payload.get("full_schedule") != self._full_schedule_payload()
             or payload.get("config_enabled") != self.policy.config.enabled
             or payload.get("no_usable_history") != self._no_usable_history_backup()
+            or payload.get("damaged_recent_full", []) != self._damaged_full_dates()
         ):
             self._write_status()
 
@@ -738,6 +742,7 @@ class BackupScheduler:
                 "config_enabled": self.policy.config.enabled,
                 "full_schedule": self._full_schedule_payload(),
                 "no_usable_history": self._no_usable_history_backup(),
+                "damaged_recent_full": self._damaged_full_dates(),
                 "classes": self._status["classes"],
                 "targets": {
                     target.target_id: {
@@ -1308,7 +1313,7 @@ class BackupScheduler:
                     continue
             if observed != (artifact.size, artifact.sha256):
                 try:
-                    self.catalog.mark_unverified(artifact.artifact_id)
+                    self.catalog.mark_unverified(artifact.artifact_id, mismatch=True)
                 except CatalogError:
                     # A deletion claim or tombstone won the race during readback; earn no credit.
                     continue
@@ -1489,7 +1494,7 @@ class BackupScheduler:
                 if preserved
                 else ""
             ),
-            preserved_by="scheduler-recovery" if preserved else "",
+            preserved_by=APP_KEEP_ACTOR if preserved else "",
         )
 
     def _catalog_remote(
@@ -1755,9 +1760,14 @@ class BackupScheduler:
         self._record_grooming_result(result, retry_fulls=retry_fulls)
         return result
 
+    def _damaged_full_dates(self) -> list[str]:
+        return self.catalog.damaged_full_dates([LOCAL_LOCATION, *(t.target_id for t in self.policy.enabled_targets())])
+
     def _recent_failed_fulls(self) -> set[str]:
         """FULLs found damaged or missing that are still too new for clean-up to try again."""
         failed, now = self.catalog.failed_checks(), self._clock()
+        if not failed:
+            return set()
         return {
             record.artifact_id
             for record in self.catalog.list(backup_class="full")
@@ -1967,6 +1977,7 @@ class BackupScheduler:
                 {item.record.artifact_id for item in self.catalog.tombstones(location=LOCAL_LOCATION)}
                 if any(meta.get("publication") is not None for meta in metadata.values()) else set()
             )
+            kept = self.catalog.kept_elsewhere()
         known = {record.artifact_id for record in records}
         pending_publications = self._pending_publications(metadata)
         if pending_publications:
@@ -1995,7 +2006,7 @@ class BackupScheduler:
         full = self.policy.full
         lost = self._lost_history()
         findings = self.health_findings()
-        warnings = [f.message for f in findings if f.code in {"class_late", "keys_unreadable"}]
+        warnings = [f.message for f in findings if f.code in {"class_late", "keys_unreadable", "damaged_recent_full"}]
         problems = [f.message for f in findings if f.code == "no_usable_history"]
         return {
             "available": True,
@@ -2020,6 +2031,7 @@ class BackupScheduler:
                     "enabled": full.enabled,
                     "include_keys": full.include_keys,
                     "schedule": full.schedule,
+                    "tz": getattr(self._local_tz, "key", None) or self._clock().astimezone().tzname(),
                     "next_run_at": _iso(self.next_full_at),
                     "local_keep": full.local_keep,
                     "remote_keep": full.remote_keep,
@@ -2039,7 +2051,7 @@ class BackupScheduler:
                 for target in self.policy.targets
             ],
             "artifacts": [
-                self._serialize(record, metadata.get(record.artifact_id) or {})
+                {"kept_elsewhere": record.artifact_id in kept, **self._serialize(record, metadata.get(record.artifact_id) or {})}
                 for record in reversed(records)
             ],
             "storage": storage,
@@ -2216,7 +2228,7 @@ class BackupScheduler:
             # A copy that no longer matches must lose its verified flag, so it is
             # neither offered for restore nor protected as the newest copy that
             # passed its last completed check.
-            updated = self.catalog.mark_unverified(artifact_id)
+            updated = self.catalog.mark_unverified(artifact_id, mismatch=True)
             outcome = "mismatch"
             detail = str(exc)
         except ArtifactNotFoundError as exc:
@@ -2229,7 +2241,7 @@ class BackupScheduler:
             detail = describe_error(exc)
             rejection = rejected_copy_error(exc, ambient)
             if rejection is not None:  # a later failure (e.g. clean-up) must not hide the rejection
-                updated = self.catalog.mark_unverified(artifact_id)
+                updated = self.catalog.mark_unverified(artifact_id, mismatch=True)
                 outcome, detail = "mismatch", str(rejection)
         with self._state_lock:
             meta = self._meta.setdefault(artifact_id, {})

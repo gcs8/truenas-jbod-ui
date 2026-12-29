@@ -458,6 +458,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 patch.object(runtime, "stop_container") as stop,
                 patch.object(runtime, "start_container") as start,
                 patch("admin_service.services.runtime_control.port_answers", return_value=False),
+                patch("admin_service.services.runtime_control.with_history_problem", side_effect=lambda text, *_: text),
             ):
                 service = AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history"))
                 self.assertIs(runtime.status_payload()["can_pause_writers"], False)
@@ -591,13 +592,13 @@ class MaintenanceQuiesceTests(unittest.TestCase):
         )
 
         before_import, late, imported = (f"2024-01-0{day}T00:00:00+00:00" for day in (1, 2, 3))
-        nothing = "History was busy, nothing was changed. Try again."
+        rolled_back = "The restore was undone. Inspect the backup again."
         undone = "History was busy and the restore was undone. Readings saved while it ran can be missing. Try again."
         partial = "History was busy and the restore could not be fully undone."
         # (lock taken after the rollback copy, lock free again for the rollback, error after the swap, answer)
         cases = (
-            (True, True, None, nothing),
-            (True, False, None, nothing),
+            (True, True, None, rolled_back),
+            (True, False, None, rolled_back),
             (False, True, "database is locked", undone),
             (False, False, "database is locked", partial),
             (False, True, "disk I/O error", None),
@@ -1294,6 +1295,7 @@ class DockerControlTimeoutTests(unittest.TestCase):
                         "admin_service.services.runtime_control.urllib.request.urlopen",
                         **urlopen_kwargs,
                     ),
+                    patch("admin_service.services.runtime_control.with_history_problem", side_effect=lambda text, *_: text),
                 ):
                     payload = service.status_payload()
                     keys = service.running_container_keys(("ui",))

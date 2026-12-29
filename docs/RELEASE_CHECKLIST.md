@@ -92,7 +92,9 @@ python scripts/validate_release_wrap.py "$version" --phase pre-tag \
 ```
 
 After GHCR publish, deployment sniff tests, and reopen work are recorded, run
-the final release-wrap validator against the immutable release tag:
+the final release-wrap validator against the immutable release tag and the
+external wiki commit recorded in the wrap (verified from the external wiki's
+history so later install-page commits on the wiki do not break it):
 
 ```bash
 version="<version>"
@@ -587,8 +589,14 @@ owner-approved `workflow_dispatch`.
   or image keeps that row `Blocked`. The verifier does not publish anything.
 - for every release after v0.22.2, run the complete final release-wrap
   validator command under `Required Release Wrap Evidence`. It resolves the
-  repository commit from the immutable version tag; the validator rejects a
-  supplied commit that does not match that tag
+  repository commit from the immutable version tag and checks the recorded
+  external wiki commit in the external wiki's history (requiring it to be
+  reachable from external wiki `HEAD`), rejecting a supplied commit that does
+  not match that tag or the wrap receipt. Once the first-install wiki pages
+  advance for the new release, verify the newer external wiki `HEAD` against
+  `main` with `scripts/verify_wiki_drift.py`. Write its `main` commit, wiki
+  commit and result into the `Post-release reopen` row. Leave the receipt of
+  the tag as it is
 
   During the pre-tag phase, the `Docs/wiki/public-demo gate` must record `Pass`
   evidence for every applicable source review, source diff, privacy scan, and

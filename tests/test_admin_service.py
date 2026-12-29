@@ -3428,7 +3428,8 @@ class AdminStatePayloadTests(unittest.TestCase):
             / "admin.js"
         ).read_text(encoding="utf-8")
 
-        self.assertEqual(admin_js.count("preserveRedactedSecrets: true"), 3)
+        # Save, its check for missing fields, and the two requests about a saved system.
+        self.assertEqual(admin_js.count("preserveRedactedSecrets: true"), 4)
         self.assertIn(
             "const payload = collectSetupPayload({ preserveRedactedSecrets: true });",
             admin_js,

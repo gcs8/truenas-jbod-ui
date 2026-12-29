@@ -639,12 +639,48 @@ class LifecycleApplyTests(CatalogCase):
         gone = self.remote_records[7]
         del self.remote.objects[gone.name]
         (self.backup_dir / self.local_records[7].name).unlink()
+        both = {gone.artifact_id, self.local_records[7].artifact_id}
         result = self.manager.apply(plan, self.resolver)
+        # A share that is empty for a moment looks the same, so the first time nothing is noted as removed.
         self.assertTrue(result.complete)
-        self.assertEqual({i.record.artifact_id for i in result.already_missing},
-                         {gone.artifact_id, self.local_records[7].artifact_id})
+        self.assertEqual(result.already_missing, ())
+        self.assertLessEqual(both, {i.record.artifact_id for i in result.kept_after_replan})
+        self.assertEqual([self.catalog.get(i).verified for i in both], [False, False])
+        self.assertEqual(self.catalog.claimed_deletions(), [])
+
+        known = self.manager.payload_digest
+
+        def digest(record, target):
+            if record.artifact_id in both:
+                raise FileNotFoundError(record.name)
+            return known(record, target) if known else (record.size, record.sha256)
+
+        self.manager.payload_digest = digest
+        result = self.manager.apply(self.manager.plan(NOW), self.resolver)
+        self.assertTrue(result.complete)
+        self.assertEqual({i.record.artifact_id for i in result.already_missing}, both)
         tombstones = {t.record.artifact_id: t.reason for t in self.catalog.tombstones()}
         self.assertIn("already missing", tombstones[gone.artifact_id])
+
+    def test_keep_is_refused_while_the_same_backup_is_deleted_at_another_destination(self) -> None:
+        one = self.remote_records[7]
+        other = self.catalog.add(replace(one, artifact_id="d" * 32, location="nas-2"), now=NOW)
+        local = self.catalog.add(replace(one, artifact_id="c" * 32, location="local", name="config/elsewhere.tar"), now=NOW)
+        self.catalog.claim_deletion(one, actor="test", now=NOW)
+        with self.assertRaisesRegex(CatalogError, "being deleted at another destination"):
+            self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW)
+        self.catalog.set_preserve(local.artifact_id, reason="keep", actor="test", now=NOW)
+        with self.assertRaisesRegex(CatalogError, "being deleted at another destination"):  # However long it takes.
+            self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW + timedelta(days=1))
+        # Killed in the middle: the claim stays for good, but after a restart it must not refuse Keep for good.
+        with ArtifactCatalog(self.db_path) as restarted:
+            self.assertTrue(restarted.is_deletion_claimed(one.artifact_id))
+            self.assertTrue(restarted.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW).preserved)
+            restarted.clear_preserve(other.artifact_id, actor="test", now=NOW)
+        self.catalog.release_deletion(one.artifact_id)
+        self.assertTrue(self.catalog.set_preserve(other.artifact_id, reason="keep", actor="test", now=NOW).preserved)
+        with self.assertRaisesRegex(CatalogError, "marked keep at another destination"):
+            self.catalog.claim_deletion(one, actor="test", now=NOW)
 
     def test_apply_stops_on_first_unexpected_error(self) -> None:
         plan = self.manager.plan(NOW)
@@ -822,7 +858,7 @@ class LifecycleApplyTests(CatalogCase):
         plan = self.manager.plan(NOW)
         first = plan.items[0].record
         catalog = self.catalog
-        remote = self.remote
+        remote = FakeTarget({r.name: r.size for r in self.local_records})
 
         class PinningTarget:
             def list(self, prefix: str = ""):
@@ -850,7 +886,7 @@ class LifecycleApplyTests(CatalogCase):
         plan = self.manager.plan(NOW)
         first = plan.items[0].record
         catalog = self.catalog
-        remote = self.remote
+        remote = FakeTarget({r.name: r.size for r in self.local_records})
         self_test = self
 
         class RacingVerifyTarget:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import sqlite3
@@ -144,13 +145,18 @@ class ExportWithFailingHistoryTests(unittest.IsolatedAsyncioTestCase):
         return SnapshotExportService(Settings(), client, templates)
 
     async def test_every_export_says_history_was_unavailable_after_any_history_error(self) -> None:
-        def answer(failure: int | str) -> Any:
+        def answer(failure: int | str | Exception) -> Any:
             def urlopen(request: Any, timeout: float | None = None) -> Any:
                 # The health check passes, so only the read itself fails.
                 if request.full_url.endswith("/healthz"):
                     body = b'{"status": "ok"}'
                 elif failure == "stopped":
                     raise urllib.error.URLError("synthetic refusal")
+                elif isinstance(failure, http.client.IncompleteRead):
+                    response = Mock(read=Mock(side_effect=failure), headers={})
+                    return Mock(__enter__=Mock(return_value=response), __exit__=Mock(return_value=False))
+                elif isinstance(failure, Exception):
+                    raise failure
                 elif isinstance(failure, int):
                     raise urllib.error.HTTPError(request.full_url, failure, "synthetic", {}, io.BytesIO())  # type: ignore[arg-type]
                 else:
@@ -160,7 +166,10 @@ class ExportWithFailingHistoryTests(unittest.IsolatedAsyncioTestCase):
             return urlopen
 
         for scope in ("one enclosure", "several enclosures", "storage view"):
-            for failure in (503, 500, 422, 413, 404, "stopped", "not json", '{"scopes": 1}'):
+            for failure in (
+                503, 500, 422, 413, 404, "stopped", "not json", '{"scopes": 1}',
+                http.client.IncompleteRead(b'{"scopes":'), http.client.BadStatusLine("NOT-HTTP-BANNER"),
+            ):
                 with self.subTest(scope=scope, failure=failure):
                     self._clear_caches()
                     exporter = self._exporter()
@@ -184,6 +193,34 @@ class ExportWithFailingHistoryTests(unittest.IsolatedAsyncioTestCase):
                 rendered = next(iter(EXPORT_RENDER_CACHE.values())).value
                 self.assertEqual(rendered.history_cache, {})
                 self.assertNotIn(HISTORY_UNAVAILABLE_COPY_NOTE, artifact.content.decode())
+
+    async def test_one_timeout_covers_the_whole_export(self) -> None:
+        exporter = self._exporter()
+        arguments = self._arguments("several enclosures")
+
+        def separate(*, scopes, **kwargs):
+            return [[scope] for scope in scopes]
+
+        def hang(request, timeout):
+            SteppedDateTime.current += timedelta(seconds=timeout)
+            raise TimeoutError
+
+        with (
+            patch.object(exporter, "_history_scope_batches", separate),
+            patch("app.services.snapshot_export.datetime", SteppedDateTime),
+            patch("history_service.operation_bounds.datetime", SteppedDateTime),
+            patch("urllib.request.urlopen", side_effect=hang) as send,
+        ):
+            estimate = await exporter.estimate_enclosure_snapshot_export(**arguments)
+            self.assertTrue(estimate["history_omitted"])
+            self.assertEqual(send.call_count, 1)
+            self._clear_caches()
+            artifact = await exporter.build_enclosure_snapshot_export(**arguments)
+            self.assertEqual(send.call_count, 2)
+        self.assertIn(HISTORY_UNAVAILABLE_COPY_NOTE, artifact.content.decode())
+        histories = next(iter(EXPORT_RENDER_CACHE.values())).value.history_cache
+        self.assertEqual(len(histories), sum(len(s.slots) for s in arguments["live_enclosure_snapshots"].values()))
+        self.assertEqual({item["available"] for item in histories.values()}, {False})
 
     async def test_one_refused_batch_keeps_the_history_of_the_others(self) -> None:
         exporter = self._exporter()

@@ -1008,6 +1008,38 @@ class SSHFailureOriginTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_ssh_refresh_pause_warning_uses_utc_stamp_without_microseconds(self) -> None:
+        settings = Settings()
+        system = SystemConfig(
+            id="synthetic-scale-pause",
+            truenas=TrueNASConfig(platform="scale"),
+            ssh=SSHConfig(enabled=True, host="node.example.test", user="synthetic-operator", commands=[]),
+        )
+        api = AsyncMock()
+        api.fetch_all.return_value = TrueNASRawData(
+            enclosures=[],
+            disks=[],
+            pools=[],
+            disk_temperatures={},
+            smart_test_results=[],
+        )
+        service = InventoryService(
+            settings,
+            system,
+            api,
+            SSHProbe(system.ssh),
+            None,
+            MappingStore(str(Path(self.directory) / "slot_mappings.json")),
+            ProfileRegistry(settings),
+            SlotDetailStore(str(Path(self.directory) / "slot_detail_cache.json")),
+        )
+        retry_at = datetime(2030, 1, 2, 3, 4, 5, 167524, tzinfo=timezone.utc)
+        service._ssh_budget.refresh_pauses[service._optional_ssh_backoff_key()] = (60, retry_at)
+        bundle = await service._collect_inventory_source_bundle()
+        expected = "SSH inventory paused after a connection failure. Retry after 2030-01-02 03:04:05 UTC."
+        self.assertIn(expected, bundle.warnings)
+        self.assertEqual(bundle.sources["ssh"].message, expected)
+
 
 VALUE_MARKER = "SYNTHETIC-REMOTE-VALUE"
 REFUSAL_SENTENCE = "SSH target is not an operator-approved destination for this credential authority."

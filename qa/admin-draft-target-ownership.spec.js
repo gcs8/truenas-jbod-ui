@@ -217,6 +217,9 @@ test("save acknowledgement retains later typing and its discard guard", async ({
   await finished(page);
   await expect(page.locator("#setup-system-label")).toHaveValue("Later A");
   await expectDiscard(page);
+  expect(await warns(page)).toBe(true);
+  await page.locator("#setup-system-label").fill("Submitted A");
+  expect(await warns(page)).toBe(false);
   expect(pending.states).toBe(1);
   clean(pending);
 });
@@ -661,6 +664,74 @@ for (const online of [true, false]) {
 
 const restoredResult = { ok: true, systems: [], default_system_id: null, restored_paths: [],
   restored_history_database: false, stopped_containers: [], restarted_containers: [], restart_failures: {} };
+
+function warns(page) {
+  return page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+}
+
+test("unload follows the current system values even after reverting an edit", async ({ page }) => {
+  const p = await openFixture(page);
+  const system = page.locator("#setup-system-label");
+  expect(await warns(page)).toBe(false);
+  await system.fill("Draft");
+  expect(await warns(page)).toBe(true);
+  await system.fill("Synthetic A");
+  expect(await warns(page)).toBe(false);
+  const secret = page.locator("#setup-api-password");
+  await secret.fill("synthetic");
+  expect(await warns(page)).toBe(true);
+  await secret.fill("");
+  expect(await warns(page)).toBe(false);
+  // Text that still has the focus, and commands, which are never kept a second time.
+  for (const id of ["#setup-storage-view-label", "#setup-ssh-commands"]) {
+    const field = page.locator(id), before = await field.inputValue();
+    // The commands are hidden while SSH is off, so type without looking.
+    const type = (text) => field.evaluate((box, value) => { box.value = value; box.dispatchEvent(new Event("input", { bubbles: true })); }, text);
+    await type(`${before} typed`);
+    expect(await warns(page), id).toBe(true);
+    await type(before);
+    expect(await warns(page), id).toBe(false);
+  }
+  clean(p);
+});
+
+test("an earlier layout save acknowledges only the submitted values", async ({ page }) => {
+  const p = await openFixture(page);
+  await page.locator("[data-admin-view-button=builder]").click();
+  await page.locator("#profile-builder-load-button").click();
+  await page.locator("#profile-builder-id").fill("custom-example");
+  const label = page.locator("#profile-builder-label");
+  await label.fill("Submitted");
+  p.holdState = true;
+  await page.locator("#profile-builder-save-button").click();
+  await expect.poll(() => p.edits.length).toBe(1);
+  expect(p.edits[0].body.label).toBe("Submitted");
+  await label.fill("Later");
+  await p.edits[0].respond({ ok: true, profile: p.edits[0].body, profiles: [] });
+  await expect.poll(() => p.heldStates.length).toBe(1);
+  await p.heldStates[0].respond({}, 503);
+  await expect(label).toHaveValue("Later");
+  expect(await warns(page)).toBe(true);
+  await label.fill("Submitted");
+  expect(await warns(page)).toBe(false);
+  clean(p);
+});
+
+test("a decided restore does not silence new edits made with Duplicate", async ({ page }) => {
+  const p = await openFixture(page);
+  await page.locator("#setup-system-label").fill("Draft");
+  await dispatchRestore(page, p);
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await p.restores[0].respond(restoredResult);
+  await expect.poll(() => p.lists).toBe(2);
+  await page.locator('[data-admin-view-button="operations"]').click();
+  expect(await warns(page)).toBe(false);
+  await page.locator("#setup-storage-view-duplicate-button").click();
+  await expect(page.locator("[data-storage-view-id]")).toHaveCount(3);
+  expect(await warns(page)).toBe(true);
+  clean(p);
+});
+
 async function dispatchRestore(page, p) {
   await page.locator('[data-admin-view-button="backups"]').click();
   await page.locator('[data-backup-action="restore"][data-backup-id="first"]').click();

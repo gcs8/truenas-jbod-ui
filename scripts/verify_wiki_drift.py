@@ -211,6 +211,7 @@ def verify_wiki_drift(
     external_wiki_commit: str,
     repository_authority: str = "HEAD",
     repository_authority_label: str = "repository source HEAD",
+    require_external_head: bool = True,
 ) -> WikiVerificationResult:
     resolved_repository_commit = _resolve_commit(
         repository,
@@ -242,9 +243,19 @@ def verify_wiki_drift(
             "HEAD^{commit}",
             error_prefix="external wiki source HEAD is unavailable",
         ).decode("ascii", errors="strict").strip()
-        if source_head != resolved_external_commit:
-            raise WikiVerificationError(
-                "external wiki commit does not match external wiki source HEAD"
+        if require_external_head:
+            if source_head != resolved_external_commit:
+                raise WikiVerificationError(
+                    "external wiki commit does not match external wiki source HEAD"
+                )
+        else:
+            _git(
+                external_repository,
+                "merge-base",
+                "--is-ancestor",
+                resolved_external_commit,
+                source_head,
+                error_prefix="external wiki commit is not reachable from external wiki source HEAD",
             )
         external_files = _read_scoped_tree(
             external_repository,
