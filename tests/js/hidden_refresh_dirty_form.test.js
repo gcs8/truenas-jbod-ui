@@ -70,7 +70,7 @@ function functionSource(source, name) {
 
 function loadFunction(name, context = {}) {
   const sandbox = vm.createContext({ inventoryScopeMatchesSelection: () => true, renderStorageViewRuntimeStatus() {}, ...context });
-  vm.runInContext(`${functionSource(APP_SOURCE, name)}\nthis.__loaded = ${name};`, sandbox, {
+  vm.runInContext(`${functionSource(APP_SOURCE, "readStatus")}\n${functionSource(APP_SOURCE, name)}\nthis.__loaded = ${name};`, sandbox, {
     filename: `${name}.behavior.js`,
   });
   return sandbox.__loaded;

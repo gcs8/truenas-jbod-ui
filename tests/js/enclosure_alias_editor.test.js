@@ -394,7 +394,7 @@ async function aliasReadbackFixture(enabled = true) {
   const window = { performance: { now: () => 100 } };
   const names = ["currentEnclosureAliasScopeKey", "enclosureAliasEditorAvailable",
     "openEnclosureAliasEditor", "closeEnclosureAliasEditor", "submitEnclosureAlias",
-    "refreshSnapshot", "beginUiPerfRun", "archiveUiPerfRun", "buildUiPerfSummary",
+    "readStatus", "refreshSnapshot", "beginUiPerfRun", "archiveUiPerfRun", "buildUiPerfSummary",
     "uiPerfNow", "uiPerfRound", "uiPerfElapsed", "uiPerfReasonLabel", "uiPerfScopeLabel",
     "uiPerfMetricDisplay", "renderUiPerfCard", "renderUiPerfPanel", "syncUiPerfGlobal"];
   const fns = loadFunctions(names, {

@@ -2896,7 +2896,7 @@
     renderSasFabricInspector(fabric);
   }
 
-  async function fetchSasFabric(force = false, quiet = true, checking = false) {
+  async function fetchSasFabric(force = false, quiet = true, checking = false, setStatus = readStatus(checking)) {
     if (state.snapshotMode || state.mappingReadback || !sasFabricPanel) {
       return;
     }
@@ -3057,12 +3057,13 @@
     grid?.setAttribute("aria-busy", String(unavailable));
     const note = document.getElementById("inventory-scope-note");
     if (note) {
-      note.classList.toggle("hidden", !unavailable);
+      note.classList.toggle("hidden", !unavailable && !state.inventoryCheckMissed);
       note.textContent = waiting && state.mappingReadback.scope !== currentUiScopeKey()
         ? "The bays are hidden until the new enclosure loads. Use Refresh to retry."
         : state.mappingReadback?.warning || (!matched
         ? "Still showing the previous enclosure. Bay actions are off until the new one loads. Use Refresh to retry."
         : "Previous storage view. Slot actions are unavailable until its refresh succeeds.");
+      if (!unavailable && state.inventoryCheckMissed) note.textContent = "The bays may be out of date. Use Refresh to check again.";
     }
     if (exportSnapshotButton) exportSnapshotButton.disabled = unavailable || state.export.running;
     if (mappingImportFile) mappingImportFile.disabled = !matched;
@@ -3154,6 +3155,7 @@
   function applySnapshot(snapshot, mappingChanged = false) {
     const replacingBays = Boolean(state.mappingReadback);
     state.mappingReadback = null;
+    state.inventoryCheckMissed = false;
     rememberReusableSnapshot(snapshot);
     const previousSlots = state.snapshot.slots || [];
     const previousSmartKeys = previousSlots.map(getSmartCacheKey).sort().join("\n");
@@ -3222,7 +3224,21 @@
     replaceLocationIfChanged(query ? `/?${query}` : "/");
   }
 
-  function setStatus(message, tone = "info") {
+  // What a read may say. The status line keeps the result of an action until a person acts again or a
+  // read that started later has news. The check after an action says nothing there.
+  function readStatus(followsAction = false) {
+    const started = state.statusOrder = (state.statusOrder || 0) + 1;
+    return (message, tone, ofWrite = false) => {
+      const newerResult = followsAction || started <= (state.actionResult || 0);
+      if (newerResult && !ofWrite) return false;
+      // The warning of a saved assignment waits for its readback. It joins a newer result, neither replaces the other.
+      setStatus(newerResult ? `${statusText.textContent} ${message}`.trim() : message, tone, tone === "warning");
+      return true;
+    };
+  }
+
+  function setStatus(message, tone = "info", result = true) {
+    if (result) state.actionResult = state.statusOrder = (state.statusOrder || 0) + 1;
     state.refreshErrorShown = false;
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
@@ -8969,6 +8985,7 @@
   }
 
   async function refreshHistoryStatus(silent = true) {
+    const setStatus = readStatus();
     if (state.snapshotMode) {
       state.history.loading = false;
       state.history.checked = true;
@@ -11152,7 +11169,7 @@
     if (hadViewBay) state.sasFabric.selectedTraceId = defaultSasFabricTraceId();
   }
 
-  async function fetchStorageViewRuntime(force = false, quiet = true, checking = false) {
+  async function fetchStorageViewRuntime(force = false, quiet = true, checking = false, setStatus = readStatus(checking)) {
     if (state.snapshotMode || state.mappingReadback) {
       return;
     }
@@ -11331,11 +11348,16 @@
   }
 
   async function refreshSnapshot(force = false, reason = force ? "manual-refresh" : "auto-refresh", completionIsCurrent = null) {
+    const followsAction = reason === "check-change";
+    const setStatus = readStatus(followsAction);
+    const lightAtStart = state.lightUpdate;
+    if (followsAction) reason = state.mappingReadback ? "mapping-readback" : "check-change";
     if (state.snapshotMode) {
       setStatus("Offline snapshot export. Live refresh is disabled.", "error");
       return;
     }
     const refreshToken = ++state.latestRefreshToken;
+    if (!followsAction) state.lastPrimaryRefresh = refreshToken;
     state.refreshesInFlight += 1;
     cancelAutoRefreshTimer();
     const mappingDraftAtStart = Boolean(state.mappingFormDirty);
@@ -11377,24 +11399,28 @@
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
           archiveUiPerfRun(perfRun, "mapping-draft");
         }
-        setStatus("Refresh result set aside because you started editing a bay while it ran.");
+        if (!setStatus("Refresh result set aside because you started editing a bay while it ran.")) {
+          state.inventoryCheckMissed = true; // Said above the grid instead.
+          renderStorageViewRuntimeStatus();
+        }
         // A system or enclosure switch left the storage views loading; finish
         // that reload so the selector does not stay on "(previous)".
         if (state.storageViewsRuntimeLoading) {
-          void fetchStorageViewRuntime(force, true);
+          void fetchStorageViewRuntime(force, true, followsAction, setStatus);
         }
         return;
       }
       if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
         perfRun.inventoryResponseAt = uiPerfNow();
       }
+      if (followsAction && lightAtStart !== state.lightUpdate) return refreshSnapshot(false, "check-change");
       const readback = state.mappingReadback;
       applySnapshot(snapshot);
       invalidateHistoryCaches();
       renderAll();
-      void fetchStorageViewRuntime(force, true, reason === "check-change");
+      void fetchStorageViewRuntime(force, true, followsAction, setStatus);
       if (state.sasFabric.open) {
-        void fetchSasFabric(force, true);
+        void fetchSasFabric(force, true, false, setStatus);
       }
       await waitForNextPaint();
       if (refreshToken !== state.latestRefreshToken || (completionIsCurrent && !completionIsCurrent())) {
@@ -11426,7 +11452,7 @@
       if (!background) {
         setStatus(state.inventoryStale ? "" : "Up to date.");
       } else if (state.refreshErrorShown) setStatus(state.inventoryStale ? "" : "Up to date.");
-      if (readback && (readback.light || readback.scope === currentUiScopeKey())) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
+      if (readback && (readback.light || readback.scope === currentUiScopeKey())) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info", Boolean(readback.light));
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11447,11 +11473,13 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
-        if (reason === "check-change") return;
-        setStatus(`Refresh failed: ${error.message || error}`, "error");
-        state.refreshErrorShown = true;
+        if (setStatus(`Refresh failed: ${error.message || error}`, "error")) state.refreshErrorShown = true;
+        else {
+          state.inventoryCheckMissed = true;
+          renderStorageViewRuntimeStatus();
+        }
         // The bays are still hidden after a write: go on waiting for the server.
-        if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
+        if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, followsAction ? "check-change" : "mapping-readback");
       }
     } finally {
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
@@ -11555,6 +11583,7 @@
       const currentSnapshotMatchesOrigin = mutation.scope === currentUiScopeKey()
         && inventoryScopeMatchesSelection();
       if (currentSnapshotMatchesOrigin) {
+        state.lightUpdate = mutation;
         patchResult(state.snapshot);
         retainedSnapshot = cloneJsonValue(state.snapshot);
         renderAll();
@@ -11980,6 +12009,7 @@
 
     // Also retire reads started *during* the write. A newer draft, selection
     // or refresh owns the UI, not this reply. Read its shelf again instead.
+    const checked = mutation.epoch >= (state.lastPrimaryRefresh || 0) && mutation.epoch < state.latestRefreshToken;
     if (!elsewhere) state.latestRefreshToken += 1;
     // This save turned the light off, so the notice goes. Not if the light was tapped again since, or still reads as on.
     if (mutation.clearsNotice && mutation.clearsNotice === state.lightNotice && !light
@@ -12004,7 +12034,7 @@
         state.mappingFormDirty = false;
         state.mappingFormScopeKey = null;
       }
-      if (!elsewhere) void refreshSnapshot(false, "mapping-readback");
+      if (!elsewhere) void refreshSnapshot(false, checked ? "check-change" : "mapping-readback");
       return false;
     }
     applySnapshot(result.snapshot, true);
@@ -12070,6 +12100,8 @@
       setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`, result.warning ? "warning" : "info");
     } catch (error) {
       if (error.unknown) succeeded = null;
+      // A check invalidates the save's snapshot, not the refusal of that save.
+      if (mutation.epoch >= (state.lastPrimaryRefresh || 0)) mutation.epoch = state.latestRefreshToken;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
         await reloadAfterMappingDiskChange(error);
