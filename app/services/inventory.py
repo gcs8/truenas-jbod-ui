@@ -6251,7 +6251,6 @@ class InventoryService(
             "slot_label": slot_view.slot_label,
             "requested_active": requested_active,
             **confirmation,
-            **({"page_outdated": True} if disk_notice is not None else {}),
             **({"warning": warning} if warning else {}),
         }
 

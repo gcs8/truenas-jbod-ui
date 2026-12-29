@@ -413,7 +413,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 # The assignment names a disk, but no reading places it here: a press from an old page must not say it is here.
                 self.assertEqual(
                     self.service.changed_disk_notice(slot, "SER-OLD"),
-                    f"The page was out of date: it showed disk SER-OLD in bay {slot.slot_label}. When you pressed, the last reading had disk SER-A (sda) for that bay.")
+                    f"The page was out of date: it showed disk SER-OLD in bay {slot.slot_label}. When you pressed, the last reading had disk SER-A (sda) for that bay. Use Refresh to update the page.")
         # Without a disk on the page there is nothing to compare.
         self.bays("core", ses="", bmc=False, listed=True, bay_1="Not Installed")
         await self.commands(1)

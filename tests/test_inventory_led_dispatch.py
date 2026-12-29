@@ -103,17 +103,17 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
     async def test_a_press_from_an_outdated_page_lights_the_bay_and_names_the_disk_there_now(self) -> None:
         endpoint = next(route.endpoint for route in routes.build_router().routes if getattr(route, "path", "") == "/api/slots/{slot}/led")
         disk = {"present": True, "device_name": "da7", "serial": "SER-B"}
-        now_b = "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B (da7) for that bay."
+        now_b = "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B (da7) for that bay. Use Refresh to update the page."
         cases = (
             ("another disk", "SER-A", disk, now_b),
-            ("another disk, no name", "SER-A", {**disk, "device_name": None}, "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B for that bay."),
+            ("another disk, no name", "SER-A", {**disk, "device_name": None}, "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B for that bay. Use Refresh to update the page."),
             ("another disk and a notice of the light", "SER-A", {**disk, "led_notices": {"api": "Synthetic notice."}}, f"Synthetic notice. {now_b}"),
-            ("empty bay", "SER-A", {"present": False}, "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had no disk for that bay."),
+            ("empty bay", "SER-A", {"present": False}, "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had no disk for that bay. Use Refresh to update the page."),
             ("same disk", "ser-b ", disk, None),
             ("same disk, written by another source", "SERB", disk, None),
-            ("perhaps the same, one is longer", "SER-B7", disk, ""),
-            ("no real serial on the page", "unknown", disk, ""),
-            ("no real serial on the page, empty bay", "N/A", {"present": False}, ""),
+            ("perhaps the same, one is longer", "SER-B7", disk, None),
+            ("no real serial on the page", "unknown", disk, None),
+            ("no real serial on the page, empty bay", "N/A", {"present": False}, None),
             ("disk without a serial", "SER-A", {"present": True, "device_name": "da7"}, None),
             ("bay not read", "SER-A", {"present": False, "presence_known": False}, None),
             ("no serial on the page", None, disk, None),
@@ -137,7 +137,7 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
                     service.truenas_client.set_slot_status.assert_awaited_once_with("shelf-a", 1, action.value)
                     if action == LedAction.clear and warning:
                         warning = warning.removeprefix("Synthetic notice. ")
-                    self.assertEqual((reply.get("warning"), reply.get("page_outdated", False)), (warning or None, warning is not None))
+                    self.assertEqual(reply.get("warning"), warning)
 
     async def test_the_disk_is_the_one_read_before_the_command_not_one_that_arrives_meanwhile(self) -> None:
         def bay(serial: str) -> SlotView:
@@ -155,6 +155,5 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
 
                 service.truenas_client.set_slot_status.side_effect = newer_reading
                 reply = await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False, shown_serial=shown)
-                self.assertEqual(reply.get("page_outdated"), True if warning else None)
                 self.assertIn(warning or "", reply.get("warning", ""))
                 self.assertNotIn("SER-C", str(reply))

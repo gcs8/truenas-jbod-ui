@@ -11521,7 +11521,8 @@
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
       const text = notice ? `${message} ${notice}` : message;
       const buttonTop = detailLedControls.getBoundingClientRect().top;
-      setStatus(stillCurrent || !mutation.label ? text : `${mutation.label}: ${text}`, notice ? "warning" : tone);
+      // A notice about this bay's disk always names the shelf: the line stays when a person opens another view.
+      setStatus((stillCurrent && !notice) || !mutation.label ? text : `${mutation.label}: ${text}`, notice ? "warning" : tone);
       // A failed request says nothing new about the light, so an earlier warning stays.
       if (!isSelectedBay(mutation) || (tone === "error" && state.lightNotice?.tone === "warning")) return;
       showLightNotice(notice || tone ? { ...mutation, text: notice || message, tone: notice ? "warning" : tone } : null);
@@ -11532,7 +11533,6 @@
     };
     let retainedSnapshot = null;
     let succeeded = false;
-    let pageOutdated = false;
     try {
       setStatus(`${action === "IDENTIFY" ? "Turning on" : "Turning off"} the locate light for slot ${slot.slot_label}...`);
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/led`, {
@@ -11543,7 +11543,6 @@
       });
       succeeded = true;
       notice = payload.warning || "";
-      pageOutdated = payload.page_outdated === true;
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
@@ -11653,12 +11652,6 @@
           state.snapshotReuseCache[autoKey] = autoBeforeFinish;
         }
       }
-    }
-    // The page may still show a disk that is gone. Only a note: a read of its own could overtake one that the page needs.
-    const shown = state.snapshot?.slots?.find((item) => Number(item.slot) === Number(slot.slot))?.serial;
-    if (pageOutdated && mutation.scope === currentUiScopeKey() && (shown || null) === (slot.serial || null)) {
-      state.inventoryCheckMissed = true;
-      renderStorageViewRuntimeStatus();
     }
   }
 
