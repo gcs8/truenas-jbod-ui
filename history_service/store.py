@@ -2682,7 +2682,8 @@ class HistoryStore:
             source_identity, oversized_timestamps = store_backup.copy_history(
                 self, f"/proc/self/fd/{temp_fd}", count_oversized=count_oversized_timestamps
             )
-            with history_write_lock(self.file_path, blocking=True):
+            lock = patient_history_write_lock(self.file_path) if count_oversized_timestamps else history_write_lock(self.file_path, blocking=True)
+            with lock:
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
                         raise HistoryBackupSourceReplacedError(

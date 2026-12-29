@@ -3514,8 +3514,10 @@ class SystemBackupService:
                             result["set_aside_history_files"] = finish_pending(self.store.file_path)
                     notice.finished()
                     return result
-            except Exception:
+            except Exception as exc:
                 get_settings.cache_clear()
+                if isinstance(exc, HistoryWriteLockBusy):
+                    raise HistoryWriteLockBusy("History was busy, nothing was changed. Try again.") from exc
                 raise
         except Exception as exc:
             primary_error = exc

@@ -603,6 +603,51 @@ os._exit(0)
                 self.assertEqual(target.leftovers(), [])
                 self.assertEqual(set(self.notices(target).values()), {None})
 
+    def test_ordinary_restore_refuses_busy_history_with_plain_sentence_and_bounded_wait(self) -> None:
+        from contextlib import ExitStack
+        from history_service import store_backup
+
+        plain = "History was busy, nothing was changed. Try again."
+        for kind in ("ordinary", "segmented"):
+            with self.subTest(phase="before_changes", kind=kind):
+                target = self.install(kind)
+                with (
+                    history_write_lock(target.database, blocking=False),
+                    patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0),
+                    self.assertRaises(HistoryWriteLockBusy) as caught,
+                ):
+                    self.restore(target, kind)
+                self.assertEqual(str(caught.exception), plain)
+                self.assertEqual((target.settings_label(), target.history_label()), ("old", "old"))
+                self.assertEqual(target.leftovers(), [])
+
+        with self.subTest(phase="during_rollback_snapshot"):
+            target = self.install("ordinary")
+            real_copy = store_backup.copy_history
+            real_lock = store_module.history_write_lock
+            with ExitStack() as holder:
+                def grab_lock(*args: Any, **kwargs: Any):
+                    result = real_copy(*args, **kwargs)
+                    holder.enter_context(real_lock(target.database, blocking=False))
+                    return result
+
+                def no_unbounded_wait(path: Path, *, blocking: bool):
+                    if blocking:
+                        raise AssertionError("ordinary restore waited without a limit for the History lock")
+                    return real_lock(path, blocking=blocking)
+
+                with (
+                    patch.object(store_backup, "copy_history", grab_lock),
+                    patch.object(store_module, "history_write_lock", no_unbounded_wait),
+                    patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0),
+                    self.assertRaises(HistoryWriteLockBusy) as caught,
+                ):
+                    self.restore(target, "ordinary")
+            self.assertEqual(str(caught.exception), plain)
+            self.assertEqual((target.settings_label(), target.history_label()), ("old", "old"))
+            self.assertEqual(target.leftovers(), [])
+            self.assertEqual(set(self.notices(target).values()), {None})
+
     def test_every_change_of_the_restore_after_an_interrupted_one(self) -> None:
         # The first one stopped with new settings and the old history.
         first = self.install("ordinary")

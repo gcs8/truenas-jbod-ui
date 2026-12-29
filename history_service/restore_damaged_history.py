@@ -295,6 +295,15 @@ class DamagedHistory:
     def _aside(self, live: Path) -> Path:
         return Path(self.stem + live.name[len(self.main.name):])
 
+    def _prior_metadata(self) -> os.stat_result | None:
+        if self.checked is not None:
+            return self.checked
+        for name in sorted(os.listdir(self.main.parent), reverse=True):
+            if _is_record(self.main, name) and path_entry_exists(aside := self.main.with_name(name).with_suffix("")):
+                if stat.S_ISREG((info := aside.lstat()).st_mode):
+                    return info
+        return None
+
     def publish(
         self, path: Path, descriptor: int, content: tuple[int, str],
         seeds: tuple[tuple[str, int], ...] | None,
@@ -311,10 +320,10 @@ class DamagedHistory:
         private = HistoryStore(str(path), initialize=False)
         finish_restore(private, seeds, initialize=store._initialize_enabled, validated=True)
         store._refuse_private_copy_side_files(path)
-        owner = self.checked or self.main.parent.stat()
+        prior = self._prior_metadata()
+        owner = prior or self.main.parent.stat()
         os.fchown(descriptor, owner.st_uid, owner.st_gid)
-        if self.checked is not None:
-            os.fchmod(descriptor, stat.S_IMODE(owner.st_mode))
+        os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else store.shared_file_mode)
         prepared = store._hash_private_publication_descriptor(descriptor)
         self.set_aside(os.fstat(descriptor), lambda: store._publish_replacement(
             path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
