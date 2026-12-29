@@ -3595,6 +3595,7 @@
     form.classList.add("is-saving");
     try {
       await fetchJson(postUrl, {
+        waitStatus: () => ownsCompletion() && elements.statusText,
         method: "POST",
         readUiAuth: true,
         body: JSON.stringify(payload),

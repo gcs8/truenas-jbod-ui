@@ -1268,6 +1268,7 @@
       && enclosureAliasInput.value === draft;
     try {
       await fetchJson(`/api/sas-fabric/aliases?${params.toString()}`, {
+        waitStatus: () => ownsCompletion() && statusText,
         method: "POST",
         readUiAuth: true,
         headers: { "Content-Type": "application/json" },
@@ -11276,7 +11277,9 @@
       }
       const params = buildSelectionParams();
       params.set("force", force ? "true" : "false");
-      const readInventory = () => fetchJson(`/api/inventory?${params.toString()}`);
+      const readInventory = () => fetchJson(`/api/inventory?${params.toString()}`, {
+        waitStatus: () => force && reason === "manual-refresh" && refreshToken === state.latestRefreshToken && statusText,
+      });
       // A page load or scope switch answered "still refreshing" (no cached
       // view of this scope yet) is retried with the wait shown (#1144). A
       // forced Refresh already joins the running refresh and is never sent
@@ -11429,6 +11432,7 @@
     try {
       setStatus(`${action === "IDENTIFY" ? "Turning on" : "Turning off"} the locate light for slot ${slot.slot_label}...`);
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/led`, {
+        waitStatus: () => isSelectedBay(mutation) && statusText,
         method: "POST",
         readUiAuth: true,
         body: JSON.stringify({ action }),
@@ -11981,6 +11985,7 @@
     try {
       setStatus(`Saving bay assignment for bay ${slot.slot_label}...`);
       const result = await sendScopedRequest(`/api/slots/${slot.slot}/mapping`, {
+        waitStatus: () => mutationContextIsCurrent(mutation) && statusText,
         method: "POST",
         readUiAuth: true,
         body: JSON.stringify(payload),
@@ -12041,7 +12046,7 @@
       queryParams.set("expected_revision", slot.mapping_clear_revision);
       const result = await sendScopedRequest(
         `/api/slots/${slot.slot}/mapping`,
-        { method: "DELETE", readUiAuth: true },
+        { method: "DELETE", readUiAuth: true, waitStatus: () => mutationContextIsCurrent(mutation) && statusText },
         queryParams,
       );
       succeeded = true;

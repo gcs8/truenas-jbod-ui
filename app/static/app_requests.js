@@ -8,12 +8,26 @@
     if (document.hidden) return;
     let slots = 4;
     for (const request of pending) {
-      if (!slots--) break;
+      if (++request.elapsed === 30) {
+        const line = request.waitStatus?.();
+        if (line) {
+          const previous = line.textContent, tone = line.dataset.tone;
+          const message = "Still waiting for the server...";
+          line.textContent = message;
+          line.dataset.tone = "info";
+          request.restore = () => {
+            if (line.textContent !== message) return;
+            line.textContent = previous;
+            line.dataset.tone = tone;
+          };
+        }
+      }
+      if (!request.light && slots-- <= 0) continue;
       if (--request.seconds === 0) request.stop(new DOMException("No answer from the server.", "TimeoutError"));
     }
   }
 
-  globalThis.fetchPage = async (url, options, { write = false, download = false, isCurrent } = {}) => {
+  globalThis.fetchPage = async (url, { waitStatus, ...options }, { write = false, download = false, isCurrent } = {}) => {
     const change = write || /[?&]force=true(?:&|$)/.test(url);
     const caller = options.signal;
     const controller = new AbortController();
@@ -27,7 +41,8 @@
     // A refresh can join a 300 s worker before collecting sources. An
     // offline copy can also read several shelves and batches of History.
     const seconds = url.includes("/export/enclosure-snapshot") ? 3600 : change ? 900 : 600;
-    const request = { seconds, stop };
+    const light = write && /\/slots\/\d+\/led(?:\?|$)/.test(url);
+    const request = { seconds: light ? 120 : seconds, light, stop, elapsed: 0, waitStatus };
     if (!caller || !/\/slots\/(?:\d+\/smart|smart-batch)(?:\?|$)/.test(url)) {
       if (!pending.size) clock = setInterval(tick, 1000);
       pending.add(request);
@@ -48,11 +63,13 @@
       };
       return await Promise.race([stopped, read()]);
     } catch (error) {
-      if (!change || caller?.aborted || error.name === "AbortError") throw error;
+      // Once dispatched, even an abort cannot tell us whether the change took effect.
+      if (!change) throw error;
       const item = url.includes("/mapping") ? "the bay assignments" : url.includes("/aliases") ? "the saved name"
         : url.includes("/dismiss") ? "the notice" : url.includes("/disk-inventory-sync") ? "TrueNAS" : "the refresh time";
       throw Object.assign(new Error(`No answer from the server. Result unknown. Check ${item} before trying again.`), { unknown: true });
     } finally {
+      request.restore?.();
       caller?.removeEventListener("abort", cancel);
       if (pending.delete(request) && !pending.size) clearInterval(clock);
     }
