@@ -1776,7 +1776,7 @@
   }
 
   function handleBeforeUnload(event) {
-    if (state.sessionStopped || state.adminDeparting) return;
+    if (state.sessionStopped || state.adminDeparting || state.adminStopped) return;
     if (setupValues() === state.setupBaseline && builderValues() === state.builderBaseline
       && !secretFields().some(([field]) => field?.value) && !storageViewEdits().length
       && !hasUnsavedRuntimeBehaviorChanges() && !backupLibrary?.hasUnsavedChanges()) return;
@@ -7147,6 +7147,7 @@
         state.selectedEsxiHostPrepToken = currentStagedEsxiHostPrepPackages()[0]?.token || "";
       }
       state.runtime = payload.runtime || { available: false, detail: null, containers: [] };
+      if (state.runtime.containers?.find((container) => container?.key === "admin")?.running !== false) state.adminStopped = false;
       state.runtimeBehavior = payload.runtime_behavior || state.runtimeBehavior;
       state.backupDefaults = payload.backup_defaults || state.backupDefaults;
       if (!state.selectedBackupPaths.length && Array.isArray(state.backupDefaults?.included_paths)) {
@@ -7393,7 +7394,10 @@
       }
       return false;
     } finally {
-      if (containerKey === "admin" && !adminStopped) state.adminDeparting = false;
+      if (containerKey === "admin") {
+        state.adminDeparting = false;
+        state.adminStopped = adminStopped; // Until it answers again, or a person goes on editing.
+      }
     }
   }
 
@@ -9444,6 +9448,7 @@
       syncKeyHelp();
     });
     const handleSshHostEdit = () => {
+      state.sshHostAutoFilled = ""; // Typed by a person, even if it equals the suggestion.
       if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost) {
         syncBootstrapHost();
       }
@@ -9608,6 +9613,7 @@
   });
   bindEvents();
   window.addEventListener("beforeunload", handleBeforeUnload);
+  document.addEventListener("input", () => { state.adminStopped = false; });
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });
   maybeLoadRecommendedCommands();
