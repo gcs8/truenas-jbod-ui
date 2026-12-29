@@ -170,6 +170,8 @@ test("loading a saved system paints the storage-view panel once, not four times"
   const functions = loadFunctions(
     [
       "loadSystemIntoForm",
+      "clearSetupFieldErrors",
+      "clearFieldError",
       "loadSetupSshKey",
       "retireAdminEditorControls",
       "replaceStorageViewState",

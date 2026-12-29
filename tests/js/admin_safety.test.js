@@ -540,7 +540,7 @@ test("duplicate restore calls share one file read and pending operation", async 
     BACKUP_TRANSFER_TIMEOUT_MS: 1800000,
     fetch: (url, options) => {requests.push({url, options}); return new Promise((_resolve, fail) => {reject = fail;});},
   });
-  const names = ["importBackup", "syncBackupControls", "describeBackupRestoreFailure", "fetchWithTimeout", "requestTimeoutError"];
+  const names = ["importBackup", "syncBackupControls", "describeBackupRestoreFailure", "fetchWithTimeout", "requestTimeoutError", "clearFieldError"];
   if (source.includes("function runImportBackup(")) names.push("runImportBackup", "runBackupOperation");
   const api = load(names, bindings);
   const first = api.importBackup(), second = api.importBackup();

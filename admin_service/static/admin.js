@@ -1786,6 +1786,10 @@
     if (err) { err.textContent = ""; err.hidden = true; }
   }
 
+  function clearSetupFieldErrors() {
+    [elements.setupSystemLabel, elements.setupTruenasHost, elements.setupSshHost, elements.setupSshEnabled, elements.setupBmcHost, elements.setupSshExistingKey, elements.setupGenerateKeyButton].forEach(clearFieldError);
+  }
+
   function showFieldError(field, fieldMessage, resultEl, resultMessage = fieldMessage) {
     if (resultEl && resultMessage) resultEl.textContent = resultMessage;
     if (!field) return;
@@ -5410,7 +5414,7 @@
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
     state.setupDirty = false;
-    if (typeof clearFieldError === "function") [elements.setupSystemLabel, elements.setupTruenasHost, elements.setupSshHost, elements.setupSshEnabled, elements.setupBmcHost, elements.setupSshExistingKey, elements.setupGenerateKeyButton].forEach(clearFieldError);
+    clearSetupFieldErrors();
     if (elements.setupResult) {
       elements.setupResult.textContent = "Saved systems appear after the main UI next handles a page or API request.";
     }
@@ -5440,7 +5444,7 @@
     retireAdminEditorControls();
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.setupDirty = false;
-    if (typeof clearFieldError === "function") [elements.setupSystemLabel, elements.setupTruenasHost, elements.setupSshHost, elements.setupSshEnabled, elements.setupBmcHost, elements.setupSshExistingKey, elements.setupGenerateKeyButton].forEach(clearFieldError);
+    clearSetupFieldErrors();
     state.loadedSystemId = system.id || null;
     state.trustedLeafPath = null;
     state.selectedExistingSystemId = system.id || state.selectedExistingSystemId;
@@ -7315,7 +7319,8 @@
         actionController.abort();
       }, actionTimeoutMs);
       let payload;
-      if (action === "restart" || (action === "stop" && containerKey === "admin")) state.unloadWarningSuppressed = true;
+      // Only Admin's own restart closes this page. Any other one leaves the draft open, and unsaved.
+      if (containerKey === "admin" && action !== "start") state.unloadWarningSuppressed = true;
       try {
         payload = await fetchJson(`/api/admin/runtime/containers/${encodeURIComponent(containerKey)}/${action}`, {
           method: "POST",
@@ -7696,10 +7701,10 @@
     if (!file) {
       const msg = "Choose a backup file before importing.";
       setBanner(msg, "error");
-      if (typeof showFieldError === "function") showFieldError(elements.backupImportPickButton, msg, elements.backupImportResult);
+      showFieldError(elements.backupImportPickButton, msg, elements.backupImportResult);
       return;
     }
-    if (typeof clearFieldError === "function") clearFieldError(elements.backupImportPickButton);
+    clearFieldError(elements.backupImportPickButton);
     if (elements.backupImportButton) {
       elements.backupImportButton.disabled = true;
     }
@@ -8381,17 +8386,15 @@
     if (!payload.label || !payload.truenas_host) {
       const msg = "System label and host are required before saving.";
       setBanner(msg, "error");
-      if (typeof showFieldError === "function") {
-        const field = !payload.label ? elements.setupSystemLabel : missingSetupHostField(payload);
-        const fieldMsg = !payload.label ? "Enter a system name." : (field === elements.setupSshEnabled ? "Turn on SSH and enter a host." : "Enter a host address.");
-        showFieldError(field, fieldMsg, elements.setupResult, msg);
-      }
+      const field = !payload.label ? elements.setupSystemLabel : missingSetupHostField(payload);
+      const fieldMsg = !payload.label ? "Enter a system name." : (field === elements.setupSshEnabled ? "Turn on SSH and enter a host." : "Enter a host address.");
+      showFieldError(field, fieldMsg, elements.setupResult, msg);
       return;
     }
     if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
       const msg = "Press Create key first, or choose another SSH key source.";
       setBanner(msg, "error");
-      if (typeof showFieldError === "function") showFieldError(elements.setupGenerateKeyButton || elements.setupSshKeyMode, msg, elements.setupResult);
+      showFieldError(elements.setupGenerateKeyButton || elements.setupSshKeyMode, msg, elements.setupResult);
       return;
     }
     if (
@@ -8402,7 +8405,7 @@
     ) {
       const msg = "Choose or create an SSH key first.";
       setBanner(msg, "error");
-      if (typeof showFieldError === "function") showFieldError(elements.setupSshExistingKey || elements.setupSshKeyMode, msg, elements.setupResult);
+      showFieldError(elements.setupSshExistingKey || elements.setupSshKeyMode, msg, elements.setupResult);
       return;
     }
     // Acknowledgement belongs to this visit and revision, not whichever form is
@@ -8621,13 +8624,13 @@
     if (!draft?.label || !draft?.id) {
       const msg = "Enter both a custom profile label and id before saving.";
       setBanner(msg, "error");
-      if (typeof showFieldError === "function") showFieldError(!draft?.label ? elements.profileBuilderLabel : elements.profileBuilderId, !draft?.label ? "Enter a layout name." : "Enter a layout ID.", elements.profileBuilderResult, msg);
+      showFieldError(!draft?.label ? elements.profileBuilderLabel : elements.profileBuilderId, !draft?.label ? "Enter a layout name." : "Enter a layout ID.", elements.profileBuilderResult, msg);
       return;
     }
     if (Number(draft.slot_count) > Number(draft.rows) * Number(draft.columns)) {
       const msg = "Bay count can't be more than rows x columns.";
       setBanner(msg, "error");
-      if (typeof showFieldError === "function") showFieldError(elements.profileBuilderSlotCount, msg, elements.profileBuilderResult);
+      showFieldError(elements.profileBuilderSlotCount, msg, elements.profileBuilderResult);
       return;
     }
     const layoutResolution = resolveBuilderDraftLayout(draft, sourceProfile);

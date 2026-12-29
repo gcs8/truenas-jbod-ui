@@ -938,6 +938,7 @@ test("loading a system restores its generated-view setting", () => {
         state.storageViews = views;
       },
       retireAdminEditorControls: () => {},
+      clearSetupFieldErrors: () => {},
       state,
       // The selects cleared before the storage views render (#952).
       elements: {},

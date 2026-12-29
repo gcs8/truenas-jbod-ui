@@ -927,6 +927,7 @@ test("saving with SSH enabled, reuse mode, and no key is refused before any requ
     collectSetupPayload: () => ({ label: "Box", truenas_host: "https://nas.example.test", ssh_enabled: true }),
     normalizeKeyMode: (value) => value,
     getSshKeyByName: () => null,
+    showFieldError: () => {},
     setBanner: (message, tone) => banners.push([message, tone]),
     fetchJson: async () => { requests += 1; return {}; },
   });
