@@ -276,3 +276,16 @@ test("empty bays are described as empty bays rather than disks in topology and m
   assert.match(multipathContext.innerHTML, /This bay is empty\./);
   assert.doesNotMatch(multipathContext.innerHTML, /This disk|Direct paths not read/);
 });
+
+test("live slot device labels isolate text in bdi so narrow bays can ellipsize the start (#2019)", () => {
+  const buildLiveSlotTileMarkup = loadLiveSlotTileRenderer(LIVE_SOURCE);
+  const html = buildLiveSlotTileMarkup({
+    slot_label: "51",
+    state: "healthy",
+    present: true,
+    device_name: "/dev/demo-disk-51",
+    pool_name: "tank",
+  });
+
+  assert.match(html, /<span class="slot-device"><bdi>\/dev\/demo-disk-51<\/bdi><\/span>/);
+});

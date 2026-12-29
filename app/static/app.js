@@ -965,7 +965,7 @@
           : `
             <span class="slot-status-led" aria-hidden="true"></span>
             <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
-            <span class="slot-device">${escapeHtml(storageViewRuntimeShortLabel(slot))}</span>
+            <span class="slot-device"><bdi>${escapeHtml(storageViewRuntimeShortLabel(slot))}</bdi></span>
             <span class="slot-pool">${escapeHtml(storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
@@ -4062,7 +4062,7 @@
     return `
       <span class="slot-status-led" aria-hidden="true"></span>
       <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
-      <span class="slot-device">${escapeHtml(slotPrimaryLabel(slot))}</span>
+      <span class="slot-device"><bdi>${escapeHtml(slotPrimaryLabel(slot))}</bdi></span>
       <span class="slot-pool">${escapeHtml(liveSlotSecondaryLabel(slot, sharedMount))}</span>
       <span class="slot-latch" aria-hidden="true"></span>
     `;
@@ -7299,10 +7299,35 @@
     }
   }
 
+  function clearSlotNumberFromLed() {
+    const tiles = Array.from(grid.querySelectorAll(".slot-tile[data-slot]"));
+    if (!tiles.length) {
+      return;
+    }
+    tiles.forEach((tile) => tile.classList?.remove("slot-number-below-led"));
+    const colliding = [];
+    tiles.forEach((tile) => {
+      const num = tile.querySelector?.(":scope > .slot-number");
+      const led = tile.querySelector?.(":scope > .slot-status-led");
+      if (!num || !led || !num.clientWidth || !led.clientWidth) {
+        return;
+      }
+      const nr = num.getBoundingClientRect();
+      const lr = led.getBoundingClientRect();
+      if (nr.right > lr.left - 2 && nr.left < lr.right + 2 && nr.top < lr.bottom + 2 && nr.bottom > lr.top - 2) {
+        colliding.push(tile);
+      }
+    });
+    colliding.forEach((tile) => tile.classList?.add("slot-number-below-led"));
+  }
+
   function placeStateChips() {
     stateChipFrameId = null;
     if (!chassisShell) {
       return;
+    }
+    if (typeof clearSlotNumberFromLed === "function") {
+      clearSlotNumberFromLed();
     }
     const tileMetricsCache = new Map();
     fitHeatmapBadges(tileMetricsCache);

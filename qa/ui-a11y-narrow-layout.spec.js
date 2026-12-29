@@ -991,3 +991,19 @@ test("offline-copy dialog keeps Cancel and Download copy inside a 720 px viewpor
   }
   expect(errors).toEqual([]);
 });
+
+test("long bay labels clear the status light on narrow bays (#2019)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const data = fixture.main.demo;
+  const errors = await routeSynthetic(page, data.html.replace('"slot_label": "01"', '"slot_label": "1024"'), data);
+  await page.goto(`${ORIGIN}/`);
+  await expect(page.locator('#slot-grid .slot-tile .slot-number', { hasText: "1024" })).toBeVisible();
+  await stateChips(page);
+  const overlap = await page.locator('#slot-grid .slot-tile:has(.slot-number:text("1024"))').evaluate((tile) => {
+    const nr = tile.querySelector(".slot-number").getBoundingClientRect();
+    const lr = tile.querySelector(".slot-status-led").getBoundingClientRect();
+    return Math.max(0, Math.min(nr.right, lr.right) - Math.max(nr.left, lr.left)) * Math.max(0, Math.min(nr.bottom, lr.bottom) - Math.max(nr.top, lr.top));
+  });
+  expect(overlap).toBe(0);
+  expect(errors).toEqual([]);
+});

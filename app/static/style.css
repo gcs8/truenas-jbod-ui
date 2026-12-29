@@ -4934,10 +4934,9 @@ button.fabric-trace-crumb:hover {
     linear-gradient(90deg, rgba(255,255,255,0.02), transparent 18%, transparent 82%, rgba(255,255,255,0.02));
 }
 
-.slot-tile.peer-dimmed .slot-number,
 .slot-tile.peer-dimmed .slot-device,
 .slot-tile.peer-dimmed .slot-pool {
-  opacity: 0.42;
+  opacity: 0.72;
 }
 
 .slot-tile.peer-dimmed .slot-latch {
@@ -4968,11 +4967,11 @@ button.fabric-trace-crumb:hover {
   --bay-dim-filter: saturate(0.34) brightness(0.64);
 }
 
-/* A dimmed bay filters its face, chip and labels, not the tile, so the LED
-   dot keeps its colour and a fault or locate light still reads (#925). */
+/* A dimmed bay filters its face, chip and labels, not the tile, LED dot, or
+   bay number, so lights and bay numbers always stay easy to read (#925, #2019). */
 .slot-tile:is(.peer-dimmed, .fabric-dimmed)::before,
 .slot-tile:is(.peer-dimmed, .fabric-dimmed)::after,
-.slot-tile:is(.peer-dimmed, .fabric-dimmed):not(.heatmap-active, .heatmap-missing) > :not(.slot-status-led) {
+.slot-tile:is(.peer-dimmed, .fabric-dimmed):not(.heatmap-active, .heatmap-missing) > :not(.slot-status-led, .slot-number) {
   filter: var(--bay-dim-filter);
 }
 
@@ -4982,12 +4981,10 @@ button.fabric-trace-crumb:hover {
     linear-gradient(90deg, rgba(255,255,255,0.018), transparent 18%, transparent 82%, rgba(255,255,255,0.018));
 }
 
-/* The LED dot stays at full strength on dimmed bays, so a fault or locate
-   light still reads (#925). */
-.slot-tile.fabric-dimmed .slot-number,
+/* The LED dot and bay number stay at full strength on dimmed bays (#925, #2019). */
 .slot-tile.fabric-dimmed .slot-device,
 .slot-tile.fabric-dimmed .slot-pool {
-  opacity: 0.42;
+  opacity: 0.72;
 }
 
 .slot-tile.filtered-out:not(.heatmap-active, .heatmap-missing) {
@@ -5100,12 +5097,24 @@ button.fabric-trace-crumb:hover {
 .slot-number {
   position: relative;
   z-index: 1;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--mono);
   font-size: 0.96rem;
   font-weight: 700;
   padding: 2px 5px;
   border-radius: 6px;
   background: rgba(214, 222, 230, 0.09);
+}
+
+.slot-tile.slot-number-below-led .slot-status-led {
+  top: 5px;
+}
+
+.slot-tile.slot-number-below-led .slot-number {
+  margin-top: 13px;
 }
 
 .slot-tile.selected .slot-number {
@@ -5157,6 +5166,8 @@ button.fabric-trace-crumb:hover {
   font-size: 0.75rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  direction: rtl;
+  text-align: left;
 }
 
 .slot-pool {
@@ -5975,7 +5986,21 @@ button.fabric-trace-crumb:hover {
 
 .chassis-shell[data-layout-mode^="top-loader"] .slot-tile.state-empty {
   border-color: rgba(198, 208, 219, 0.24);
-  color: #c6ced7;
+  color: #f4f7fb;
+}
+
+.chassis-shell:not([data-face-style="unifi-drive"]) .slot-tile.state-empty:not(.heatmap-active, .heatmap-missing) .slot-number {
+  background: rgba(15, 20, 26, 0.76);
+  color: #f4f7fb;
+}
+
+.chassis-shell:not([data-face-style="unifi-drive"]) .slot-tile.state-empty:not(.heatmap-active, .heatmap-missing) :is(.slot-device, .slot-pool) {
+  color: #f4f7fb;
+}
+
+.chassis-shell:not([data-face-style="unifi-drive"]) .slot-tile.state-empty:is(.peer-dimmed, .fabric-dimmed):not(.heatmap-active, .heatmap-missing) :is(.slot-device, .slot-pool) {
+  opacity: 0.92;
+  filter: none;
 }
 
 .chassis-shell[data-layout-mode^="top-loader"] .slot-tile.state-empty::before {
@@ -6054,11 +6079,6 @@ button.fabric-trace-crumb:hover {
   background:
     repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.12) 0 6px, rgba(255, 255, 255, 0.02) 6px 13px),
     linear-gradient(180deg, rgba(95, 105, 116, 0.62), rgba(36, 43, 50, 0.72));
-}
-
-.chassis-shell[data-layout-mode^="top-loader"] .slot-tile.state-empty .slot-device,
-.chassis-shell[data-layout-mode^="top-loader"] .slot-tile.state-empty .slot-pool {
-  opacity: 0.72;
 }
 
 .chassis-shell[data-layout-mode^="top-loader"] .slot-tile.state-empty .slot-status-led {

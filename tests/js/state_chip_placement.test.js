@@ -411,3 +411,37 @@ test("fitHeatmapBadges and placeStateChips preserve exact output while batching 
   assert.equal(perBay.chassisShell.dataset.chipSize, undefined);
   assert.ok(perBay.tiles.some((tile) => tile.dataset.chipSize !== undefined || tile.dataset.chipHidden === "true"));
 });
+
+test("clearSlotNumberFromLed drops long bay labels below the status light only when they collide (#2019)", () => {
+  const makeTile = (numRect, ledRect) => {
+    const classes = new Set(["slot-tile"]);
+    return {
+      classList: {
+        add: (name) => classes.add(name),
+        remove: (name) => classes.delete(name),
+        contains: (name) => classes.has(name),
+      },
+      querySelector(selector) {
+        if (selector.includes(".slot-number")) return { clientWidth: numRect.width, getBoundingClientRect: () => numRect };
+        if (selector.includes(".slot-status-led")) return { clientWidth: ledRect.width, getBoundingClientRect: () => ledRect };
+        return null;
+      },
+    };
+  };
+  const colliding = makeTile(
+    { left: 89, top: 10, right: 136, bottom: 32, width: 47, height: 22 },
+    { left: 123, top: 13, right: 133, bottom: 23, width: 10, height: 10 },
+  );
+  const clear = makeTile(
+    { left: 89, top: 10, right: 118, bottom: 32, width: 29, height: 22 },
+    { left: 123, top: 13, right: 133, bottom: 23, width: 10, height: 10 },
+  );
+  const sandbox = vm.createContext({
+    Array,
+    grid: { querySelectorAll: () => [colliding, clear] },
+  });
+  vm.runInContext(`${functionSource("clearSlotNumberFromLed")}\nthis.run = clearSlotNumberFromLed;`, sandbox);
+  sandbox.run();
+  assert.equal(colliding.classList.contains("slot-number-below-led"), true);
+  assert.equal(clear.classList.contains("slot-number-below-led"), false);
+});
