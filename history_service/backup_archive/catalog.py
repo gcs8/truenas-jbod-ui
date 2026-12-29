@@ -39,6 +39,7 @@ from typing import Literal
 CATALOG_SCHEMA_VERSION = 1
 BACKUP_CLASSES: tuple[str, ...] = ("config", "full")
 LOCAL_LOCATION = "local"
+APP_KEEP_ACTOR = "scheduler-recovery"  # Marks a copy keep by itself when its upload could not be confirmed.
 
 BackupClass = Literal["config", "full"]
 
@@ -275,6 +276,7 @@ class ArtifactCatalog:
         _ensure_private_directory(self.path.parent)
         _ensure_private_database_file(self.path)
         self._lock = threading.RLock()
+        self._own_claims: set[str] = set()  # Any other claim is left over from a crash and deletes nothing.
         self._connection = sqlite3.connect(
             self.path, isolation_level=None, check_same_thread=False, timeout=10.0
         )
@@ -503,6 +505,13 @@ class ArtifactCatalog:
         stamp = _timestamp_text(now or datetime.now(timezone.utc))
         with self._write() as connection:
             self._require_unclaimed(connection, artifact_id, "preserved")
+            # The other side of the check in claim_deletion: the same backup is being deleted elsewhere.
+            if self._own_claims.intersection(row[0] for row in connection.execute(
+                "SELECT d.artifact_id FROM artifacts a JOIN artifacts d ON d.name = a.name AND d.sha256 = a.sha256 "
+                "WHERE a.artifact_id = ? AND d.deletion_claimed_at IS NOT NULL AND ? NOT IN (a.location, d.location)",
+                (artifact_id, LOCAL_LOCATION),
+            )):
+                raise CatalogError("The same backup is being deleted at another destination right now. Try again in a minute.")
             if (
                 connection.execute(
                     "UPDATE artifacts SET preserved = 1, preserve_reason = ?, preserved_by = ?, "
@@ -658,6 +667,12 @@ class ArtifactCatalog:
                 raise CatalogError("Artifact changed since the plan was made.")
             if current.preserved:
                 raise CatalogError("Artifact is preserved.")
+            if connection.execute(
+                "SELECT 1 FROM artifacts WHERE name = ? AND sha256 = ? AND preserved = 1 AND preserved_by <> ? "
+                "AND location <> ? AND ? NOT IN (location, ?)",
+                (current.name, current.sha256, APP_KEEP_ACTOR, current.location, LOCAL_LOCATION, current.location),
+            ).fetchone():
+                raise CatalogError("The same backup is marked keep at another destination.")
             # Same write transaction as the claim: a concurrent pin, failed
             # Verify or pending deletion cannot silently consume a keep slot.
             for witness in witnesses:
@@ -681,6 +696,7 @@ class ArtifactCatalog:
                 "WHERE artifact_id = ?",
                 (stamp, actor, current.artifact_id),
             )
+            self._own_claims.add(current.artifact_id)
 
     def release_deletion(self, artifact_id: str) -> None:
         """Drop a deletion claim after the object could not be removed."""
@@ -691,6 +707,23 @@ class ArtifactCatalog:
                 "WHERE artifact_id = ?",
                 (artifact_id,),
             )
+
+    def defer_deletion(self, artifact_id: str) -> None:
+        """Give up a claim on a copy that wasn't found. It counts as unverified, but no check of it has failed."""
+        with self._write() as connection:
+            connection.execute(
+                "UPDATE artifacts SET deletion_claimed_at = NULL, deletion_claimed_by = '', verified = 0, verified_at = NULL, "
+                "check_failed = NULL, probe_order = NULL WHERE artifact_id = ?", (artifact_id,)
+            )
+
+    def kept_elsewhere(self) -> set[str]:
+        """Copies at a destination whose backup a person marked keep at any other one, in use or not. Local marks stay local."""
+        with self._lock:
+            return {row[0] for row in self._connection.execute(
+                "SELECT a.artifact_id FROM artifacts a JOIN artifacts k ON k.name = a.name AND k.sha256 = a.sha256 "
+                "WHERE k.preserved = 1 AND k.preserved_by <> ? AND k.location <> a.location AND ? NOT IN (a.location, k.location)",
+                (APP_KEEP_ACTOR, LOCAL_LOCATION),
+            )}
 
     def claimed_deletions(self) -> list[tuple[ArtifactRecord, datetime, str]]:
         """Records whose deletion was claimed but not finished (e.g. after a crash)."""
