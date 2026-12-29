@@ -405,9 +405,13 @@ class DockerRuntimeService:
         for payload in container_payloads:
             payload["running_version"] = None
             payload["version_probe_error"] = None
-            if not payload.get("running"):
-                continue
             livez_url = str(self.managed_containers.get(payload["key"], {}).get("livez_url") or "").strip()
+            if not payload.get("running"):
+                if payload["key"] == "history" and payload.get("status") == "unavailable" and livez_url:
+                    payload["status_text"] = with_history_problem(
+                        payload["status_text"], livez_url, self.settings.container_version_probe_timeout_seconds,
+                    )
+                continue
             if not livez_url:
                 payload["version_probe_error"] = "No live version endpoint configured."
                 continue

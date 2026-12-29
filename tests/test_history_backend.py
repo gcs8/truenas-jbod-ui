@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import unittest
@@ -675,7 +676,7 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(document["metrics"], ["bytes_written"])
         self.assertEqual(document["event_limit"], 0)
 
-    def test_request_bytes_sync_maps_transport_failures_to_typed_errors(self) -> None:
+    async def test_request_bytes_sync_maps_transport_failures_to_typed_errors(self) -> None:
         client = HistoryBackendClient(
             HistoryConfig(service_url="http://history-backend:8001", timeout_seconds=10)
         )
@@ -697,3 +698,17 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
                 client._request_bytes_sync("/healthz")
         self.assertIn("HTTP 503", str(raised.exception))
         self.assertNotIsInstance(raised.exception, HistoryBackendUnavailableError)
+
+        # RemoteDisconnected is what a restart looks like: closed before any reply.
+        for failure in (http.client.IncompleteRead(b'{"partial":'), http.client.BadStatusLine("SECRET-BANNER"),
+                        http.client.RemoteDisconnected("SECRET-BANNER"), ConnectionResetError("SECRET-BANNER")):
+            with self.subTest(failure=type(failure).__name__):
+                with patch("app.services.history_backend.urllib.request.urlopen", side_effect=failure):
+                    with self.assertRaises(HistoryBackendUnavailableError) as caught:
+                        client._request_bytes_sync("/healthz")
+                    answer = await client.get_scopes_history(
+                        scopes=[{"system_id": "a", "enclosure_id": "e", "slots": [0]}], since="2026-12-01T00:00:00+00:00",
+                        metrics=["temperature_c"], event_limit=5, metric_limit=5,
+                    )
+                self.assertFalse(answer["available"])
+                self.assertNotIn("SECRET-BANNER", str(caught.exception) + str(answer))

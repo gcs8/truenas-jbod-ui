@@ -458,6 +458,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 patch.object(runtime, "stop_container") as stop,
                 patch.object(runtime, "start_container") as start,
                 patch("admin_service.services.runtime_control.port_answers", return_value=False),
+                patch("admin_service.services.runtime_control.with_history_problem", side_effect=lambda text, *_: text),
             ):
                 service = AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history"))
                 self.assertIs(runtime.status_payload()["can_pause_writers"], False)
@@ -1294,6 +1295,7 @@ class DockerControlTimeoutTests(unittest.TestCase):
                         "admin_service.services.runtime_control.urllib.request.urlopen",
                         **urlopen_kwargs,
                     ),
+                    patch("admin_service.services.runtime_control.with_history_problem", side_effect=lambda text, *_: text),
                 ):
                     payload = service.status_payload()
                     keys = service.running_container_keys(("ui",))

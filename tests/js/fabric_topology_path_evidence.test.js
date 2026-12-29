@@ -262,4 +262,9 @@ test("the chip says data loaded, and says critical on every tab while a check is
   const many = core(Object.fromEntries(H.range(0, 8).map((slot) => [slot, ["active", "offline"]])));
   assert.match(chip(many, "topology").status, /Critical: mpr1: 8 offline \(Bays 00, 01, 02 and 5 more\)\./);
   assert.match(textOf(checksOf(build(many), "path-states")), /8 offline \(Bays 00, 01, 02, 03, 04, 05, 06, 07\)/);
+  // Special replacement tokens such as $& in a bay name stay literal when shortened (#1994).
+  const dollar = core(Object.fromEntries(H.range(0, 6).map((slot) => [slot, ["active", "offline"]])));
+  dollar.fabric.nodes.find((node) => node.id === "bay:0").alias = "A$&B";
+  const note = T.criticalNote(dollar.fabric, dollar.snapshot);
+  assert.equal(note.text, " Critical: mpr1: 6 offline (Bay 00 (A$&B), Bay 01, Bay 02 and 3 more), 2 passive.");
 });
