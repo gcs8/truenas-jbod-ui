@@ -599,7 +599,7 @@ os._exit(0)
                             install(*args)
 
                     with patch.object(_ImportActivationTransaction, "_install_history", busy):
-                        self.assertRaises(HistoryWriteLockBusy, self.restore, target, "ordinary")
+                        self.assertRaisesRegex(HistoryWriteLockBusy, "Inspect the backup again", self.restore, target, "ordinary")
                 else:
                     # No folder, no marker, so nothing may be replaced either.
                     with patch.object(restore_marker.RestoreMarker, "_put", side_effect=OSError(13, "Permission denied")):
@@ -607,6 +607,14 @@ os._exit(0)
                 self.assertEqual((target.settings_label(), target.history_label()), (expected, expected))
                 self.assertEqual(target.leftovers(), [])
                 self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_ordinary_restore_refuses_busy_history_with_plain_sentence_and_bounded_wait(self) -> None:
+        target = self.install("ordinary")
+        with history_write_lock(target.database, blocking=False), patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0):
+            with self.assertRaisesRegex(HistoryWriteLockBusy, "lock is held"):
+                self.restore(target, "ordinary")
+        self.assertEqual((target.settings_label(), target.history_label()), ("old", "old"))
+        self.assertEqual(target.leftovers(), [])
 
     def test_every_change_of_the_restore_after_an_interrupted_one(self) -> None:
         # The first one stopped with new settings and the old history.

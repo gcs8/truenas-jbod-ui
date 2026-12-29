@@ -67,6 +67,7 @@ function fixture(method, { realTransport = false, status = 200 } = {}) {
     collectBootstrapPayload: () => ({ host: elements.setupBootstrapHost.value, platform: "quantastor", service_user: elements.setupSshUser.value, install_sudo_rules: true }),
     bootstrapEnabledForSession: () => Boolean(elements.setupBootstrapEnabled.checked),
     setupDraftSnapshot: () => JSON.stringify([elements.setupProfile.value, elements.setupSshUser.value, state.haNodes, state.storageViews]),
+    setupValues: () => JSON.stringify([elements.setupProfile.value, elements.setupSshUser.value]), secretFields: () => [], storageViewEdits: () => [],
     recordSetupDraftChange: () => { state.setupDirty = true; state.setupDraftRevision++; },
     currentSetupPlatform: () => elements.setupPlatform.value, syncHaNodesFromInputs() {}, normalizeHaNodes: value => value,
     renderQuantastorHaSection: () => renders.push("ha"), renderStorageViews: () => renders.push("views"),

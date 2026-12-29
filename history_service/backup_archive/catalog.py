@@ -77,6 +77,7 @@ _SCHEMA = (
         contents TEXT,
         probe_order INTEGER,
         check_failed INTEGER,
+        payload_mismatch INTEGER,
         UNIQUE (location, name)
     )
     """,
@@ -341,6 +342,17 @@ class ArtifactCatalog:
                 connection.execute("ALTER TABLE tombstones ADD COLUMN contents TEXT")
             if "check_failed" not in columns:
                 connection.execute("ALTER TABLE artifacts ADD COLUMN check_failed INTEGER")
+            if "payload_mismatch" not in columns:
+                connection.execute("ALTER TABLE artifacts ADD COLUMN payload_mismatch INTEGER")
+
+    def damaged_full_dates(self, locations: Iterable[str]) -> list[str]:
+        """One index seek per location. A missing copy sets check_failed but isn't a mismatch."""
+        with self._lock:
+            return [date for location in locations for date, failed, mismatch in self._connection.execute(
+                "SELECT created_at, check_failed, payload_mismatch FROM artifacts WHERE backup_class = 'full' "
+                "AND location = ? AND deletion_claimed_at IS NULL ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
+                (location,),
+            ) if failed and mismatch]
 
     def probe_order(self) -> dict[str, int]:
         with self._lock:
@@ -612,7 +624,7 @@ class ArtifactCatalog:
                 (json.dumps(sorted(contents)), name, sha256),
             )
 
-    def mark_unverified(self, artifact_id: str) -> ArtifactRecord:
+    def mark_unverified(self, artifact_id: str, *, mismatch: bool = False) -> ArtifactRecord:
         """Record a failed readback: clear the copy's ``verified`` catalogue flag.
 
         It stops being the protected newest copy that passed its last completed
@@ -623,10 +635,10 @@ class ArtifactCatalog:
             self._require_unclaimed(connection, artifact_id, "marked unverified")
             if (
                 connection.execute(
-                    "UPDATE artifacts SET verified = 0, verified_at = NULL, check_failed = 1, "
+                    "UPDATE artifacts SET verified = 0, verified_at = NULL, check_failed = 1, payload_mismatch = ?, "
                     "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) "
                     "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
-                    (artifact_id,),
+                    (mismatch, artifact_id),
                 ).rowcount
                 == 0
             ):
