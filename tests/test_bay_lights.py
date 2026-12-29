@@ -424,7 +424,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         for platform in ("core", "scale"):
             for case, lun in (("same LUN ID", (sas("A"), sas("A"))), ("written differently", (sas("A"), f"0x{sas('A').upper()}")),
                               ("0X on both", (f"0X{sas('A').upper()}",) * 2), ("naa. on both", (f"naa.{sas('A')}",) * 2),
-                              ("nothing to compare", (None, sas("B"))), ("no ID at all", (None, None))):
+                              ("nothing to compare", (None, sas("B"))), ("a LUN ID of zeros", (None, "0" * 16)), ("zeros on both", ("0X" + "0" * 16,) * 2),
+                              ("no ID at all", (None, None))):
                 with self.subTest(platform=platform, case=case):
                     slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=lun)[0]
                     self.assertEqual(slot.device_name, "sdz")
