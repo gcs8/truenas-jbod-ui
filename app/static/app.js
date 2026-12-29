@@ -144,6 +144,7 @@
     mappingFocus: null,
     layoutRows: bootstrap.layoutRows || [],
     selectedSlot: initialSelectedSlot,
+    pendingInitialScroll: initialSelectedSlot !== null,
     hoveredSlot: null,
     selectedSystemId: bootstrap.snapshot?.selected_system_id || null,
     selectedEnclosureId: bootstrap.snapshot?.selected_enclosure_id || null,
@@ -965,7 +966,7 @@
           : `
             <span class="slot-status-led" aria-hidden="true"></span>
             <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
-            <span class="slot-device">${escapeHtml(storageViewRuntimeShortLabel(slot))}</span>
+            <span class="slot-device"><bdi>${escapeHtml(storageViewRuntimeShortLabel(slot))}</bdi></span>
             <span class="slot-pool">${escapeHtml(storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
@@ -4062,7 +4063,7 @@
     return `
       <span class="slot-status-led" aria-hidden="true"></span>
       <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
-      <span class="slot-device">${escapeHtml(slotPrimaryLabel(slot))}</span>
+      <span class="slot-device"><bdi>${escapeHtml(slotPrimaryLabel(slot))}</bdi></span>
       <span class="slot-pool">${escapeHtml(liveSlotSecondaryLabel(slot, sharedMount))}</span>
       <span class="slot-latch" aria-hidden="true"></span>
     `;
@@ -7305,10 +7306,35 @@
     }
   }
 
+  function clearSlotNumberFromLed() {
+    // Only labels of four or more characters. A lowered number leaves less room for the state sign,
+    // so a faulty or blinking bay and the heat map keep their place for it.
+    const tiles = Array.from(grid.querySelectorAll(".slot-tile[data-slot]"))
+      .map((tile) => [tile, tile.querySelector(":scope > .slot-number"), tile.querySelector(":scope > .slot-status-led")])
+      .filter(([tile, num, led]) => num && led && num.textContent.trim().length > 3
+        && !["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].some((name) => tile.classList.contains(name)));
+    tiles.forEach(([tile]) => tile.classList.remove("slot-number-below-led"));
+    const colliding = [];
+    tiles.forEach(([tile, num, led]) => {
+      if (!num.clientWidth || !led.clientWidth) {
+        return;
+      }
+      const nr = num.getBoundingClientRect();
+      const lr = led.getBoundingClientRect();
+      if (nr.right > lr.left - 2 && nr.left < lr.right + 2 && nr.top < lr.bottom + 2 && nr.bottom > lr.top - 2) {
+        colliding.push(tile);
+      }
+    });
+    colliding.forEach((tile) => tile.classList.add("slot-number-below-led"));
+  }
+
   function placeStateChips() {
     stateChipFrameId = null;
     if (!chassisShell) {
       return;
+    }
+    if (typeof clearSlotNumberFromLed === "function") {
+      clearSlotNumberFromLed();
     }
     const tileMetricsCache = new Map();
     fitHeatmapBadges(tileMetricsCache);
@@ -8053,14 +8079,12 @@
       exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
       return;
     }
-    const selectedTone = estimate.selected_within_limit
+    const selectedTone = !estimate.selected_packaging || estimate.selected_within_limit
       ? "ok"
-      : estimate.selected_allowed
-        ? "warning"
-        : "error";
-    const adviceClass = estimate.selected_within_limit
+      : estimate.selected_allowed ? "warning" : "error";
+    const adviceClass = selectedTone === "ok"
       ? "snapshot-export-estimate-message"
-      : `snapshot-export-estimate-message ${selectedTone === "error" ? "error" : "warning"}`;
+      : `snapshot-export-estimate-message ${selectedTone}`;
     exportSnapshotEstimate.innerHTML = `
       <div class="snapshot-export-estimate-grid">
         <div class="snapshot-export-estimate-card">
@@ -9530,6 +9554,11 @@
       return;
     }
 
+    if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+      topologyContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
+      return;
+    }
+
     if (!hasStoragePeerGroup(slot)) {
       topologyContext.innerHTML = currentPlatform() === "linux"
         ? '<div class="warning-item muted">This disk is not in a RAID array.</div>'
@@ -9599,6 +9628,10 @@
 
     const multipath = slot.multipath;
     if (!multipath) {
+      if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+        multipathContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
+        return;
+      }
       let message = state.snapshotMode
         ? "This disk had a single path when the copy was saved."
         : "This disk has a single path.";
@@ -9698,6 +9731,10 @@
     const clusterContext = currentPlatformContext();
     if (!slot) {
       multipathContext.innerHTML = '<div class="warning-item muted">Select a slot to inspect Quantastor ownership and fencing context.</div>';
+      return;
+    }
+    if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+      multipathContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
       return;
     }
 
@@ -9931,7 +9968,8 @@
       }
     }
 
-    const sshMessage = typeof ssh.message === "string" ? ssh.message : "";
+    const rawSshMessage = typeof ssh.message === "string" ? ssh.message : "";
+    const sshMessage = globalThis.localInventoryTimes?.(rawSshMessage) ?? rawSshMessage;
     if (state.snapshotMode) {
       const snapshotSsh = snapshotSshStatus(ssh);
       sshStatusChip.className = snapshotSsh.className;
@@ -10905,6 +10943,24 @@
     renderStorageViewRuntimeStatus();
   }
 
+  function scrollInitiallySelectedBayIntoView() {
+    if (!state.pendingInitialScroll || !Number.isInteger(state.selectedSlot)) {
+      return false;
+    }
+    const selectedTile = grid?.querySelector?.(".slot-tile.selected[data-slot]") || null;
+    if (!selectedTile) {
+      return false;
+    }
+    state.pendingInitialScroll = false;
+    scrollTileIntoShell(chassisShell, selectedTile);
+    const rect = selectedTile.getBoundingClientRect?.();
+    const viewHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+    if (!rect || !viewHeight || rect.top < 0 || rect.bottom > viewHeight) {
+      selectedTile.scrollIntoView?.({ block: "center", inline: "nearest" });
+    }
+    return true;
+  }
+
   // `sasFabricSlot` is a physical bay; by default the selected slot's bay.
   function selectSlot(slotNumber, { sasFabricSlot } = {}) {
     if (!inventoryScopeMatchesSelection() || (state.selectedStorageViewRuntimeId
@@ -10912,6 +10968,7 @@
     if (state.selectedSlot !== slotNumber && !confirmMappingDraftDiscard()) {
       return false;
     }
+    state.pendingInitialScroll = false;
     if (state.selectedSlot !== slotNumber) state.selectionEpoch = (state.selectionEpoch || 0) + 1;
     state.selectedSlot = slotNumber;
     state.history.panelError = null;
@@ -10926,6 +10983,7 @@
     if (state.selectedSlot !== null && !confirmMappingDraftDiscard()) {
       return false;
     }
+    state.pendingInitialScroll = false;
     if (state.selectedSlot !== null) state.selectionEpoch = (state.selectionEpoch || 0) + 1;
     state.selectedSlot = null;
     state.history.panelError = null;
@@ -11110,13 +11168,16 @@
       state.storageViewsRuntimeError = error.message || String(error);
       // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
       if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
-        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+        const detail = String(state.storageViewsRuntimeError).trim().replace(/\.+$/, "");
+        setStatus(`Storage view refresh failed: ${detail}${/[!?]$/.test(detail) ? "" : "."} Retry storage views.`, "error");
       }
     } finally {
       if (isCurrent()) {
         state.storageViewsRuntimeLoading = false;
-        if (selectedViewAtStart || state.selectedStorageViewRuntimeId) renderAll();
-        else renderSelectors();
+        if (selectedViewAtStart || state.selectedStorageViewRuntimeId) {
+          renderAll();
+          if (typeof scrollInitiallySelectedBayIntoView === "function") scrollInitiallySelectedBayIntoView();
+        } else renderSelectors();
         if (replacingBays && !state.storageViewsOutdated && state.selectedStorageViewRuntimeId) ensureHeatmapData();
         else if (!state.storageViewsRuntimeError && state.selectedStorageViewRuntimeId) ensureHeatmapSmart();
         renderStorageViewRuntimeStatus();
@@ -12953,6 +13014,7 @@
   renderHeatmapControls();
   ensureHeatmapData();
   renderUiPerfPanel();
+  scrollInitiallySelectedBayIntoView();
   if (state.snapshotMode) {
     setStatus("Offline copy. Live actions are off.");
   }
