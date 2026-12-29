@@ -470,7 +470,7 @@ test("a profile builder render after admin stopped leaves Delete disabled", () =
   const state = stoppedSessionState({ loadedBuilderProfileId: profile.id });
   const draft = { rows: 1, columns: 1, slot_count: 1, ordering_preset: "source-layout", row_groups: [] };
   const functions = loadFunctions(
-    [...SESSION_FUNCTIONS, "lockActionsIfStopped", "renderProfileBuilder", "profileReferenceCount", "describeProfileReferences"],
+    [...SESSION_FUNCTIONS, "lockActionsIfStopped", "clearFieldError", "renderProfileBuilder", "profileReferenceCount", "describeProfileReferences"],
     {
       state,
       elements: sparseElements({
@@ -640,7 +640,7 @@ test("a timing save that resolves after admin stopped renders its cards and rest
   const functions = loadFunctions(
     [
       ...SESSION_FUNCTIONS, ...MAINTENANCE_FUNCTIONS,
-      "saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings",
+      "saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings",
       "renderRuntimeCards", "createRuntimeActionButton", "createRuntimeVersionRow", "renderRuntimeCardElement",
       "runtimeStatusClass", "runtimeVersionNoteClass", "formatRuntimeMetaValue", "runRuntimeAction",
     ],
@@ -916,7 +916,7 @@ test("saving with SSH enabled, reuse mode, and no key is refused before any requ
   const banners = [];
   let requests = 0;
   const createButton = new FakeElement();
-  const { createSystem } = loadFunctions(["createSystem"], {
+  const { createSystem } = loadFunctions(["setupProblem", "setupValues", "createSystem"], {
     state: { sshKeys: [] },
     elements: sparseElements({
       setupSshKeyMode: new FakeElement({ value: "reuse" }),
@@ -927,7 +927,7 @@ test("saving with SSH enabled, reuse mode, and no key is refused before any requ
     collectSetupPayload: () => ({ label: "Box", truenas_host: "https://nas.example.test", ssh_enabled: true }),
     normalizeKeyMode: (value) => value,
     getSshKeyByName: () => null,
-    showFieldError: () => {},
+    showFieldError: (_result, _field, message) => banners.push([message, "error"]),
     setBanner: (message, tone) => banners.push([message, tone]),
     fetchJson: async () => { requests += 1; return {}; },
   });
@@ -943,13 +943,14 @@ test("a draft that changed behind the secrets question is not sent", async () =>
   const banners = [];
   let requests = 0;
   const state = { sshKeys: [], loadedSystemId: "a", setupEditorGeneration: 1, setupDraftRevision: 1 };
-  const { createSystem } = loadFunctions(["createSystem"], {
+  const { createSystem } = loadFunctions(["setupProblem", "setupValues", "createSystem"], {
     state,
     elements: sparseElements({
       setupSystemId: new FakeElement({ value: "a2" }),
       setupCreateButton: new FakeElement(),
       setupResult: new FakeElement(),
     }),
+    secretFields: () => [],
     collectSetupPayload: () => ({ system_id: "a2", label: "Copy", truenas_host: "https://nas.example.test" }),
     normalizeKeyMode: (value) => value,
     syncApiSecretReentry: () => "API key",
@@ -971,7 +972,7 @@ test("a cross-origin rejection keeps the form draft and says so", async () => {
   const label = new FakeElement({ value: "Box" });
   const result = new FakeElement();
   const detail = "This page was opened at http://192.0.2.10:8082, but the admin service only accepts changes from http://nas.example.test:8082. Open the admin UI at http://nas.example.test:8082, or set ADMIN_PUBLIC_ORIGIN in .env to http://192.0.2.10:8082 and recreate the admin container.";
-  const { createSystem } = loadFunctions(["createSystem", "describeMutationFailure", "requireMutationResult", "validSystemSaveResult", "isNonEmptyString", "adminRequestError"], {
+  const { createSystem } = loadFunctions(["setupProblem", "setupValues", "createSystem", "describeMutationFailure", "requireMutationResult", "validSystemSaveResult", "isNonEmptyString", "adminRequestError"], {
     state: {},
     elements: sparseElements({
       setupSystemLabel: label,
@@ -979,6 +980,7 @@ test("a cross-origin rejection keeps the form draft and says so", async () => {
       setupCreateButton: new FakeElement(),
       setupSshKeyMode: new FakeElement({ value: "none" }),
     }),
+    secretFields: () => [],
     collectSetupPayload: () => ({ label: label.value, truenas_host: "https://nas.example.test", ssh_enabled: false }),
     syncApiSecretReentry: () => "",
     normalizeKeyMode: (value) => value,

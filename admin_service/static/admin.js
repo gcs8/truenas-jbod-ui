@@ -86,8 +86,6 @@
     liveEnclosuresError: null,
     currentAdminView: normalizeAdminView(new URLSearchParams(window.location.search).get("view")),
     loadedBuilderProfileId: "",
-    profileBuilderDirty: false,
-    unloadWarningSuppressed: false,
     selectedStorageViewId: "",
     selectedProfileId: "",
     selectedExistingSystemId:
@@ -340,7 +338,7 @@
     if (Number.isNaN(date.getTime())) {
       return String(value);
     }
-    return date.toLocaleString();
+    return date.toLocaleString(undefined, { timeZoneName: "short" });
   }
 
   function safeHttpUrl(value) {
@@ -979,6 +977,14 @@
     return labels[field?.owner] || field?.owner || "Admin";
   }
 
+  function hasUnsavedRuntimeBehaviorChanges(fields = state.runtimeBehavior?.fields || []) {
+    const inputs = Array.from(elements.runtimeBehaviorFields.querySelectorAll("input[data-runtime-behavior-key]"));
+    return inputs.some((input) => {
+      const baseline = (state.runtimeBehaviorBaseline || fields).find((field) => field.key === input.dataset.runtimeBehaviorKey);
+      return baseline && input.value !== String(baseline.value ?? "");
+    }) || Boolean(elements.runtimeBehaviorFields.querySelector?.("[data-remove-address]:checked"));
+  }
+
   function renderRuntimeBehaviorSettings({ discardDraft = false } = {}) {
     if (!elements.runtimeBehaviorFields || !elements.runtimeBehaviorDetail) {
       return;
@@ -986,12 +992,7 @@
     const behavior = state.runtimeBehavior || {};
     const fields = Array.isArray(behavior.fields) ? behavior.fields : [];
     // Preserve the actual DOM nodes, focus and drafts during unrelated refreshes.
-    const inputs = Array.from(elements.runtimeBehaviorFields.querySelectorAll("input[data-runtime-behavior-key]"));
-    const dirty = inputs.some((input) => {
-      const baseline = (state.runtimeBehaviorBaseline || fields).find((field) => field.key === input.dataset.runtimeBehaviorKey);
-      return baseline && input.value !== String(baseline.value ?? "");
-    }) || Boolean(elements.runtimeBehaviorFields.querySelector?.("[data-remove-address]:checked"));
-    if (state.runtimeBehaviorSaving || (dirty && !discardDraft)) return;
+    if (state.runtimeBehaviorSaving || (!discardDraft && hasUnsavedRuntimeBehaviorChanges(fields))) return;
     state.runtimeBehaviorBaseline = fields;
     elements.runtimeBehaviorDetail.textContent = behavior.override_file
       ? `Override file: ${behavior.override_file}`
@@ -1754,70 +1755,52 @@
     return Boolean(state.setupDirty);
   }
 
-  function hasUnsavedRuntimeBehaviorChanges() {
-    const root = elements.runtimeBehaviorFields;
-    if (!root) return false;
-    const base = state.runtimeBehaviorBaseline || state.runtimeBehavior?.fields || [];
-    return Array.from(root.querySelectorAll("input[data-runtime-behavior-key]")).some((input) => {
-      const b = base.find((f) => f.key === input.dataset.runtimeBehaviorKey);
-      return b && input.value !== String(b.value ?? "");
-    }) || Boolean(root.querySelector?.("[data-remove-address]:checked"));
+  // Compare submitted values, not event revisions. Never retain a second copy of a secret.
+  function setupValues() {
+    const values = collectSetupPayload();
+    for (const [, , key] of secretFields()) delete values[key];
+    delete values.ssh_commands; // Free-form commands can contain credentials.
+    return JSON.stringify(values);
   }
 
-  function hasUnsavedAdminChanges() {
-    return !state.unloadWarningSuppressed && !state.sessionStopped
-      && Boolean(state.setupDirty || state.profileBuilderDirty || hasUnsavedRuntimeBehaviorChanges());
+  function builderValues() {
+    return JSON.stringify(Object.entries(elements).filter(([key, field]) => key.startsWith("profileBuilder")
+      && field && "value" in field).map(([, field]) => field.value));
   }
 
   function handleBeforeUnload(event) {
-    if (!hasUnsavedAdminChanges()) return;
+    if (state.sessionStopped || state.adminDeparting) return;
+    if (setupValues() === state.setupBaseline && builderValues() === state.builderBaseline
+      && !secretFields().some(([field]) => field?.value)
+      && !hasUnsavedRuntimeBehaviorChanges() && !backupLibrary?.hasUnsavedChanges()) return;
     event.preventDefault();
     event.returnValue = "";
   }
 
-  function clearUnsavedAfterRestore() {
-    state.setupDirty = false; state.profileBuilderDirty = false; state.unloadWarningSuppressed = true;
+  function clearFieldError(result, stillMissing) {
+    const error = result?.fieldError;
+    if (!error || error.field === stillMissing) return;
+    error.field.removeAttribute("aria-invalid");
+    error.field.removeAttribute("aria-errormessage");
+    error.note.remove();
+    if (result.textContent === error.message) result.textContent = "";
+    if (elements.banner?.textContent === error.message) setBanner("");
+    delete result.fieldError;
   }
 
-  function clearFieldError(field) {
-    if (!field) return;
-    field.removeAttribute?.("aria-invalid");
-    const err = (field.closest?.(".field, .import-picker, .toggle") || field.parentElement)?.querySelector?.(".field-error");
-    if (err) { err.textContent = ""; err.hidden = true; }
-  }
-
-  function clearSetupFieldErrors() {
-    [elements.setupSystemLabel, elements.setupTruenasHost, elements.setupSshHost, elements.setupSshEnabled, elements.setupBmcHost, elements.setupSshExistingKey, elements.setupGenerateKeyButton].forEach(clearFieldError);
-  }
-
-  function showFieldError(field, fieldMessage, resultEl, resultMessage = fieldMessage) {
-    if (resultEl && resultMessage) resultEl.textContent = resultMessage;
-    if (!field) return;
-    const box = field.closest?.(".field, .import-picker, .toggle") || field.parentElement;
-    if (box) {
-      let err = box.querySelector?.(".field-error");
-      if (!err) {
-        err = document.createElement("small");
-        err.className = "field-error";
-        err.setAttribute("role", "alert");
-        if (field.id) err.id = `${field.id}-error`;
-        box.appendChild(err);
-      }
-      err.textContent = fieldMessage; err.hidden = false;
-      const described = String(field.getAttribute?.("aria-describedby") || "");
-      if (err.id && !described.includes(err.id)) field.setAttribute?.("aria-describedby", [described, err.id].filter(Boolean).join(" "));
-    }
-    field.setAttribute?.("aria-invalid", "true");
-    field.addEventListener?.("input", () => clearFieldError(field), { once: true });
-    field.addEventListener?.("change", () => clearFieldError(field), { once: true });
-    field.scrollIntoView?.({ block: "nearest" });
-    field.focus?.();
-  }
-
-  function missingSetupHostField(payload) {
-    if (setupPlatformUsesBmcOnlyHost(payload.platform)) return elements.setupBmcHost;
-    if (setupPlatformUsesSshOnlyHost(payload.platform)) return payload.ssh_enabled ? elements.setupSshHost : elements.setupSshEnabled;
-    return elements.setupTruenasHost;
+  function showFieldError(result, field, message) {
+    clearFieldError(result);
+    setBanner(message, "error");
+    result.textContent = message;
+    const note = document.createElement("small");
+    note.className = "field-error";
+    note.setAttribute("role", "alert");
+    field.parentElement.appendChild(note);
+    field.setAttribute("aria-errormessage", result.id);
+    result.fieldError = { field, note, message };
+    note.textContent = message;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
   }
 
   async function confirmDiscardSetupChanges(trigger = null) {
@@ -2344,7 +2327,6 @@
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
-    state.profileBuilderDirty = false;
     state.profileBuilderSourceId = "";
     state.profileBuilderFirstBay = null;
     state.profileBuilderFirstBayTyped = false;
@@ -2397,6 +2379,7 @@
       elements.profileBuilderResult.textContent = "Pick a layout on the left, change it, then save.";
     }
     renderProfileBuilder();
+    state.builderBaseline = builderValues();
   }
 
   function loadProfileIntoBuilder(profile = previewProfile()) {
@@ -2405,7 +2388,6 @@
       return;
     }
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
-    state.profileBuilderDirty = false;
     state.profileBuilderSourceId = profile.id;
     state.profileBuilderFirstBay = firstBayOf(profile);
     state.profileBuilderFirstBayTyped = false;
@@ -2466,6 +2448,7 @@
         : `Loaded the built-in layout ${profile.label || profile.id}. Give it a new ID and save.`;
     }
     renderProfileBuilder();
+    state.builderBaseline = builderValues();
   }
 
   function renderProfileBuilder() {
@@ -2484,6 +2467,9 @@
 
     const sourceProfile = currentBuilderSourceProfile();
     const draft = readProfileBuilderDraft({ allowFallback: true });
+    if (elements.profileBuilderResult?.fieldError) {
+      clearFieldError(elements.profileBuilderResult, sourceProfile && layoutProblem(readProfileBuilderDraft())?.[0]);
+    }
     if (!draft || !sourceProfile) {
       elements.profileBuilderBadge.textContent = "Layout";
       elements.profileBuilderPreviewBadge.textContent = "Draft";
@@ -2558,7 +2544,7 @@
       return;
     }
     const profile = currentPinnedProfile();
-    if (!state.profiles.length || !profile) {
+    if (!profile) {
       elements.profilePreviewBadge.textContent = state.profiles.length ? "Automatic" : "No profiles";
       elements.profilePreviewSummary.textContent = state.profiles.length
         ? "Layout will be detected from the system. Pick a layout to preview or pin one."
@@ -3473,9 +3459,9 @@
     elements.setupStorageViewKindBadge.textContent = storageViewKindLabel(storageView);
     elements.setupStorageViewPreviewSummary.textContent =
       storageView.kind === "ses_enclosure" && selectedProfile
-        ? (storageView.profile_id
+        ? (storageView.profile_id === selectedProfile.id
           ? `Using the saved chassis layout ${selectedProfile.label} as the preview shape for this saved chassis view.`
-          : `Using the current live profile ${selectedProfile.label} as the preview shape until this saved chassis view pins its own layout.`)
+          : `${selectedProfile.label} is an example. This saved view has no layout of its own.`)
         : template?.summary || "Storage view preview for the selected template.";
     elements.setupStorageViewPreviewGrid.classList.toggle("is-nvme-carrier", storageView.kind === "nvme_carrier");
     elements.setupStorageViewPreviewGrid.classList.toggle("is-boot-device", storageView.kind === "boot_devices");
@@ -5414,7 +5400,7 @@
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
     state.setupDirty = false;
-    clearSetupFieldErrors();
+    clearFieldError(elements.setupResult);
     if (elements.setupResult) {
       elements.setupResult.textContent = "Saved systems appear after the main UI next handles a page or API request.";
     }
@@ -5435,6 +5421,7 @@
     updateCreateButton();
     renderExistingSystems();
     scheduleSudoersPreviewRefresh(0);
+    state.setupBaseline = setupValues();
   }
 
   function loadSystemIntoForm(system) {
@@ -5444,7 +5431,7 @@
     retireAdminEditorControls();
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.setupDirty = false;
-    clearSetupFieldErrors();
+    clearFieldError(elements.setupResult);
     state.loadedSystemId = system.id || null;
     state.trustedLeafPath = null;
     state.selectedExistingSystemId = system.id || state.selectedExistingSystemId;
@@ -5614,6 +5601,7 @@
     }
     void fetchLiveEnclosures({ quiet: true });
     void fetchStorageViewCandidates({ quiet: true });
+    state.setupBaseline = setupValues();
   }
 
   function collectSetupPayload({ preserveRedactedSecrets = false } = {}) {
@@ -5789,9 +5777,7 @@
     ]);
     // Use raw builder fields, not readProfileBuilderDraft's catalog-dependent
     // fallbacks: a refreshed/deleted source profile is not a user edit.
-    const builderDraft = () => JSON.stringify([state.loadedBuilderProfileId,
-      ...Object.entries(elements).filter(([key, field]) => key.startsWith("profileBuilder")
-        && field && "value" in field).map(([key, field]) => [key, field.value])]);
+    const builderDraft = () => JSON.stringify([state.loadedBuilderProfileId, builderValues()]);
     const snapshot = () => ({ generation: state.setupEditorGeneration, revision: state.setupDraftRevision,
       target: target(), builderGeneration: state.profileBuilderGeneration,
       builderRevision: state.profileBuilderRevision,
@@ -6526,9 +6512,12 @@
   }
 
   async function fetchBackupRestore(url, options) {
+    const generation = state.setupEditorGeneration;
+    const before = setupValues();
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
+      if (generation === state.setupEditorGeneration) state.setupBaseline = before;
       const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
       const detail = [kept.length && `Set aside damaged history files: ${kept.join(", ")}.`, payload.history_follow_up, payload.key_notice].filter(Boolean).map((note) => ` ${note}`).join("");
       return { ...payload, restoreDetail: detail };
@@ -7319,8 +7308,6 @@
         actionController.abort();
       }, actionTimeoutMs);
       let payload;
-      // Only Admin's own restart closes this page. Any other one leaves the draft open, and unsaved.
-      if (containerKey === "admin" && action !== "start") state.unloadWarningSuppressed = true;
       try {
         payload = await fetchJson(`/api/admin/runtime/containers/${encodeURIComponent(containerKey)}/${action}`, {
           method: "POST",
@@ -7346,6 +7333,7 @@
         state.runtime = payload.runtime;
         renderRuntimeCards();
       }
+      if (containerKey === "admin" && action !== "start" && payload?.ok === true) state.adminDeparting = true;
       const observation = await waitForRuntimeConvergence(containerKey, action, options);
       const health = String(observation.container?.health || "").trim().toLowerCase();
       if (action === "stop") {
@@ -7368,6 +7356,8 @@
         setBanner(`${actionLabel} of ${label} failed: ${error.message || error}`, "error");
       }
       return false;
+    } finally {
+      if (containerKey === "admin") state.adminDeparting = false;
     }
   }
 
@@ -7699,12 +7689,10 @@
     const file = readSelectedImportFile();
     const passphrase = readOptionalSecretValue(elements.backupImportPassphrase);
     if (!file) {
-      const msg = "Choose a backup file before importing.";
-      setBanner(msg, "error");
-      showFieldError(elements.backupImportPickButton, msg, elements.backupImportResult);
+      showFieldError(elements.backupImportResult, elements.backupImportPickButton, "Choose a backup file before importing.");
       return;
     }
-    clearFieldError(elements.backupImportPickButton);
+    clearFieldError(elements.backupImportResult);
     if (elements.backupImportButton) {
       elements.backupImportButton.disabled = true;
     }
@@ -7775,7 +7763,6 @@
       );
       state.systems = Array.isArray(payload.systems) ? payload.systems : state.systems;
       state.defaultSystemId = payload.default_system_id;
-      state.setupDirty = false; state.profileBuilderDirty = false; state.unloadWarningSuppressed = true;
       const outcome = describeMaintenanceOutcome({
         stopped: payload.stopped_containers,
         restarted: payload.restarted_containers,
@@ -8172,6 +8159,7 @@
         elements.setupSshExistingKey.value = payload.key.name;
       }
       applySelectedKey();
+      if (elements.setupResult?.fieldError) clearFieldError(elements.setupResult, setupProblem()?.[0]);
       recordSetupDraftChange(draftBefore);
       setBanner(`SSH key pair ${desiredName} generated.`, "success");
     } catch (error) {
@@ -8376,26 +8364,17 @@
     }
   }
 
-  async function createSystem() {
-    elements.bmcBays?.sync();
-    if (elements.bmcBays && !elements.bmcBays.field.reportValidity()) {
-      setBanner("Confirm the first BMC bay number in the management controller settings.", "error");
-      return;
+  function setupProblem(payload = collectSetupPayload({ preserveRedactedSecrets: true })) {
+    if (!payload.label) return [elements.setupSystemLabel, "Enter a system name."];
+    if (!payload.truenas_host && setupPlatformUsesSshOnlyHost(payload.platform)) {
+      return payload.ssh_enabled ? [elements.setupSshHost, "Enter an SSH host."] : [elements.setupSshEnabled, "Turn on SSH and enter a host."];
     }
-    const payload = collectSetupPayload({ preserveRedactedSecrets: true });
-    if (!payload.label || !payload.truenas_host) {
-      const msg = "System label and host are required before saving.";
-      setBanner(msg, "error");
-      const field = !payload.label ? elements.setupSystemLabel : missingSetupHostField(payload);
-      const fieldMsg = !payload.label ? "Enter a system name." : (field === elements.setupSshEnabled ? "Turn on SSH and enter a host." : "Enter a host address.");
-      showFieldError(field, fieldMsg, elements.setupResult, msg);
-      return;
-    }
+    if (payload.bmc_enabled && !payload.bmc_host) return [elements.setupBmcHost, "Enter a BMC host."];
+    if (!payload.truenas_host) return [elements.setupTruenasHost, "Enter a host address."];
+    if (payload.bmc_enabled && !payload.bmc_username) return [elements.setupBmcUsername, "Enter a BMC username."];
+    if (payload.bmc_enabled && !payload.bmc_password) return [elements.setupBmcPassword, "Enter a BMC password."];
     if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
-      const msg = "Press Create key first, or choose another SSH key source.";
-      setBanner(msg, "error");
-      showFieldError(elements.setupGenerateKeyButton || elements.setupSshKeyMode, msg, elements.setupResult);
-      return;
+      return [elements.setupGenerateKeyButton, "Press Create key first, or choose another SSH key source."];
     }
     if (
       payload.ssh_enabled
@@ -8403,11 +8382,20 @@
       && normalizeKeyMode(elements.setupSshKeyMode?.value) === "reuse"
       && !getSshKeyByName(elements.setupSshExistingKey?.value)
     ) {
-      const msg = "Choose or create an SSH key first.";
-      setBanner(msg, "error");
-      showFieldError(elements.setupSshExistingKey || elements.setupSshKeyMode, msg, elements.setupResult);
+      return [elements.setupSshExistingKey, "Choose or create an SSH key first."];
+    }
+  }
+
+  async function createSystem() {
+    elements.bmcBays?.sync();
+    if (elements.bmcBays && !elements.bmcBays.field.reportValidity()) {
+      setBanner("Confirm the first BMC bay number in the management controller settings.", "error");
       return;
     }
+    const payload = collectSetupPayload({ preserveRedactedSecrets: true });
+    const problem = setupProblem(payload);
+    if (problem) return showFieldError(elements.setupResult, ...problem);
+    const submitted = setupValues();
     // Acknowledgement belongs to this visit and revision, not whichever form is
     // visible when the request finishes. Keep the saved-list refresh independent.
     const editorGeneration = state.setupEditorGeneration;
@@ -8448,6 +8436,7 @@
       const savedThisDraft = ownsDraft();
       // The next Save reads from this list which secrets are kept, also if the refresh below fails.
       state.systems = result.systems;
+      if (ownsEditor()) state.setupBaseline = submitted;
       if (savedThisDraft) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
@@ -8456,6 +8445,7 @@
         state.viewOrder = payload.view_order;
         redactSecretFields(getSystemById(state.loadedSystemId));
         state.trustedLeafPath = null;
+        state.setupBaseline = setupValues();
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
         }
@@ -8614,6 +8604,14 @@
     }
   }
 
+  function layoutProblem(draft) {
+    if (!draft?.label) return [elements.profileBuilderLabel, "Enter a layout name."];
+    if (!draft.id) return [elements.profileBuilderId, "Enter a layout ID."];
+    if (Number(draft.slot_count) > Number(draft.rows) * Number(draft.columns)) {
+      return [elements.profileBuilderSlotCount, "Bay count can't be more than rows x columns."];
+    }
+  }
+
   async function saveCustomProfile() {
     const sourceProfile = currentBuilderSourceProfile();
     const draft = readProfileBuilderDraft();
@@ -8621,18 +8619,8 @@
       setBanner(missingBuilderSourceText(), "error");
       return;
     }
-    if (!draft?.label || !draft?.id) {
-      const msg = "Enter both a custom profile label and id before saving.";
-      setBanner(msg, "error");
-      showFieldError(!draft?.label ? elements.profileBuilderLabel : elements.profileBuilderId, !draft?.label ? "Enter a layout name." : "Enter a layout ID.", elements.profileBuilderResult, msg);
-      return;
-    }
-    if (Number(draft.slot_count) > Number(draft.rows) * Number(draft.columns)) {
-      const msg = "Bay count can't be more than rows x columns.";
-      setBanner(msg, "error");
-      showFieldError(elements.profileBuilderSlotCount, msg, elements.profileBuilderResult);
-      return;
-    }
+    const problem = layoutProblem(draft);
+    if (problem) return showFieldError(elements.profileBuilderResult, ...problem);
     const layoutResolution = resolveBuilderDraftLayout(draft, sourceProfile);
     if (layoutResolution.error) {
       setBanner(`Builder layout needs fixes before save: ${layoutResolution.error}`, "error");
@@ -8664,6 +8652,8 @@
     }
 
     const owner = captureAdminEditorOperation("profile-save", { builder: true });
+    const generation = state.profileBuilderGeneration;
+    const submitted = builderValues();
     if (elements.profileBuilderSaveButton) {
       elements.profileBuilderSaveButton.disabled = true;
     }
@@ -8678,7 +8668,7 @@
         body: JSON.stringify(payloadBody),
       });
       requireMutationResult(validProfileSaveResult(payload), "custom profile save");
-      state.profileBuilderDirty = false;
+      if (generation === state.profileBuilderGeneration) state.builderBaseline = submitted;
       recordAdminEditorOutcome("profile-save", draft.id, "success");
       const savedProfileId = payload.profile.id;
       const refreshed = await refreshState({ quiet: true, canPublish: owner.owns, catalogOnly: true, catalogOwner: owner });
@@ -8902,9 +8892,6 @@
     elements.runtimeBehaviorDiscardButton?.addEventListener("click", () => {
       discardRuntimeBehaviorDraft();
     });
-    const clearUnloadSuppression = () => { state.unloadWarningSuppressed = false; };
-    elements.runtimeBehaviorFields?.addEventListener("input", clearUnloadSuppression);
-    elements.runtimeBehaviorFields?.addEventListener("change", clearUnloadSuppression);
 
     elements.backupPathList?.addEventListener("click", (event) => {
       const button = event.target.closest("[data-path-key][data-bundle-type='backup']");
@@ -8967,7 +8954,7 @@
     });
     elements.backupImportFile?.addEventListener("change", () => {
       const file = readSelectedImportFile();
-      clearFieldError(elements.backupImportPickButton);
+      clearFieldError(elements.backupImportResult);
       if (elements.backupImportFileLabel) {
         elements.backupImportFileLabel.textContent = file ? file.name : "No file selected";
       }
@@ -9148,14 +9135,12 @@
       }
       const eventName = field.matches("select") ? "change" : "input";
       field.addEventListener(eventName, () => {
-        state.profileBuilderDirty = true; state.unloadWarningSuppressed = false;
         state.profileBuilderRevision = (state.profileBuilderRevision || 0) + 1;
         retireAdminEditorControls({ builderOnly: true });
         renderProfileBuilder();
       });
     });
     elements.profileBuilderOrdering?.addEventListener("change", () => {
-      state.profileBuilderDirty = true; state.unloadWarningSuppressed = false;
       state.profileBuilderRevision = (state.profileBuilderRevision || 0) + 1;
       retireAdminEditorControls({ builderOnly: true });
       if (!elements.profileBuilderOrdering || !elements.profileBuilderLayoutText) {
@@ -9181,7 +9166,6 @@
     elements.profileBuilderFirstBay?.addEventListener("change", () => {
       const typed = elements.profileBuilderFirstBay.value.trim();
       if (typed && Number.isInteger(Number(typed))) {
-        state.profileBuilderDirty = true; state.unloadWarningSuppressed = false;
         state.profileBuilderRevision = (state.profileBuilderRevision || 0) + 1;
         retireAdminEditorControls({ builderOnly: true });
         const text = elements.profileBuilderLayoutText;
@@ -9293,7 +9277,8 @@
       if (event.target?.closest?.("[data-runtime-behavior-key], .setup-preview-column")) {
         return;
       }
-      state.setupDirty = true; state.unloadWarningSuppressed = false;
+      if (elements.setupResult?.fieldError) clearFieldError(elements.setupResult, setupProblem()?.[0]);
+      state.setupDirty = true;
       state.setupDraftRevision = (state.setupDraftRevision || 0) + 1;
       retireAdminEditorControls();
     };
@@ -9570,7 +9555,6 @@
     describeMaintenanceOutcome,
     renderMaintenanceResult,
     refreshAdminState: (options = {}) => refreshState({ ...options, quiet: true }),
-    onRestoreComplete: () => clearUnsavedAfterRestore(),
     restoreWithoutDocker: () => state.restoreWithoutDocker,
     isStopped: () => state.sessionStopped,
     isVisible: () => state.currentAdminView === "backups" && document.visibilityState !== "hidden",
@@ -9587,6 +9571,8 @@
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });
   maybeLoadRecommendedCommands();
+  state.setupBaseline = setupValues();
+  state.builderBaseline = builderValues();
   startCountdownTimer();
   if (state.currentAdminView === "backups") {
     void backupLibrary?.load();

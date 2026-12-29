@@ -139,31 +139,20 @@
   const SCHEDULE_SHORTCUTS = { "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *" };
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-  function ordinalDay(day) {
-    const mod100 = day % 100;
-    const suffix = mod100 >= 11 && mod100 <= 13 ? "th" : (["th", "st", "nd", "rd"][day % 10] || "th");
-    return `${day}${suffix}`;
-  }
-
-  function describeSchedule(expression) {
+  function describeSchedule(expression, zone) {
     const raw = scrubText(expression);
-    if (!raw) return "";
-    const expanded = SCHEDULE_SHORTCUTS[raw.toLowerCase()] || raw;
-    const parts = expanded.split(/\s+/);
-    if (parts.length !== 5 || parts[3] !== "*") return raw;
-    const [minStr, hourStr, domStr, , dowStr] = parts;
-    if (!/^\d+$/.test(minStr) || !/^\d+$/.test(hourStr)) return raw;
-    const minute = Number(minStr), hour = Number(hourStr);
+    const cron = SCHEDULE_SHORTCUTS[raw.toLowerCase()] || raw;
+    const match = /^(\d+)\s+(\d+)\s+(\d+|\*)\s+\*\s+(\d+|\*)$/.exec(cron);
+    if (!match) return raw;
+    const [, minute, hour, day, weekday] = match;
     if (minute > 59 || hour > 23) return raw;
-    const atTime = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-    if (domStr === "*" && dowStr === "*") return `Every day at ${atTime} (${raw})`;
-    if (domStr === "*" && /^\d+$/.test(dowStr) && Number(dowStr) <= 7) {
-      return `Every ${WEEKDAY_NAMES[Number(dowStr) % 7]} at ${atTime} (${raw})`;
-    }
-    if (dowStr === "*" && /^\d+$/.test(domStr) && Number(domStr) >= 1 && Number(domStr) <= 28) {
-      return `Monthly on the ${ordinalDay(Number(domStr))} at ${atTime} (${raw})`;
-    }
-    return raw;
+    let when;
+    if (day === "*" && weekday === "*") when = "Every day";
+    else if (day === "*" && weekday <= 7) when = `Every ${WEEKDAY_NAMES[weekday % 7]}`;
+    else if (weekday === "*" && day >= 1 && day <= 28) when = `Monthly on day ${Number(day)}`;
+    else return raw;
+    const clock = [hour, minute].map(n => String(Number(n)).padStart(2, "0")).join(":");
+    return `${when} at ${clock} ${scrubText(zone) || "scheduler local time"} (${raw})`;
   }
 
   // Read-only policy summary. Unknown keys render generically, but anything
@@ -174,7 +163,7 @@
       return rows;
     }
     Object.keys(policy).forEach((key) => {
-      if (SENSITIVE_KEY.test(key)) {
+      if (key === "tz" || SENSITIVE_KEY.test(key)) {
         return;
       }
       const value = policy[key];
@@ -186,7 +175,7 @@
         return;
       }
       if (key === "schedule") {
-        rows.push([humanKey(key), value ? describeSchedule(value) : "Not set"]);
+        rows.push([humanKey(key), value ? describeSchedule(value, policy.tz) : "Not set"]);
         return;
       }
       if (key === "last_run") {
@@ -396,7 +385,8 @@
 
   return {
     CLASSES, STATE_LABELS, scrubText, validId, providerLabel, locationLabel, isRestorable, canDownload, stateLabel,
-    groupArtifacts, humanKey, describeSchedule, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
+    describeSchedule,
+    groupArtifacts, humanKey, describePolicy, humanizePlanReason, normalizePlan, verifiedDetailText, lastRunSummary,
     lastCheckSummary, cleanupSummary, shortHash, SECRET_LABELS, BOOLEAN_TARGET_FIELDS, NUMBER_TARGET_FIELDS,
     NULLABLE_CLASS_FIELDS, secretStateText, buildPolicyPayload,
   };

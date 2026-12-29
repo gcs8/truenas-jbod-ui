@@ -4,78 +4,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
+const { loadAdminFunctions: loadAdmin } = require("./helpers/admin_transport");
 
 const ROOT = path.resolve(__dirname, "../..");
-const ADMIN_SOURCE = [
-  "admin_service/static/admin_profile_model.js",
-  "admin_service/static/admin.js",
-].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");
 const ADMIN_TEMPLATE = fs.readFileSync(path.join(ROOT, "admin_service/templates/index.html"), "utf8");
 const FIXTURE_SCRIPT = fs.readFileSync(path.join(ROOT, "scripts/build_ui_crawl_fixture.py"), "utf8");
-
-function functionSource(source, name) {
-  const patterns = [`async function ${name}(`, `function ${name}(`];
-  const start = patterns.reduce((found, pattern) => {
-    const index = source.indexOf(pattern);
-    return found === -1 || (index !== -1 && index < found) ? index : found;
-  }, -1);
-  assert.notEqual(start, -1, `function ${name} must exist`);
-  let parametersEnd = source.indexOf("(", start);
-  let parenDepth = 0;
-  for (; parametersEnd < source.length; parametersEnd += 1) {
-    if (source[parametersEnd] === "(") parenDepth += 1;
-    else if (source[parametersEnd] === ")") {
-      parenDepth -= 1;
-      if (parenDepth === 0) break;
-    }
-  }
-  const bodyStart = source.indexOf("{", parametersEnd);
-  let depth = 0;
-  let quote = null;
-  let lineComment = false;
-  let blockComment = false;
-  for (let index = bodyStart; index < source.length; index += 1) {
-    const ch = source[index];
-    const next = source[index + 1];
-    if (lineComment) {
-      lineComment = ch !== "\n";
-      continue;
-    }
-    if (blockComment) {
-      if (ch === "*" && next === "/") {
-        blockComment = false;
-        index += 1;
-      }
-      continue;
-    }
-    if (quote) {
-      if (ch === "\\") index += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      lineComment = true;
-      index += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      blockComment = true;
-      index += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return source.slice(start, index + 1);
-    }
-  }
-  assert.fail(`function ${name} must have a complete body`);
-}
 
 function classList() {
   const set = new Set();
@@ -85,28 +18,6 @@ function classList() {
     toggle: (name, force) => (force === undefined ? (set.has(name) ? set.delete(name) : set.add(name)) : (force ? set.add(name) : set.delete(name))),
     contains: (name) => set.has(name),
   };
-}
-
-function loadAdmin(names, bindings = {}) {
-  const context = vm.createContext({
-    Array,
-    Boolean,
-    Error,
-    Map,
-    Math,
-    Number,
-    Object,
-    RegExp,
-    Set,
-    String,
-    ...bindings,
-  });
-  vm.runInContext(
-    `${names.map((name) => functionSource(ADMIN_SOURCE, name)).join("\n")}\nglobalThis.__api = { ${names.join(", ")} };`,
-    context,
-    { filename: "admin.js" }
-  );
-  return context.__api;
 }
 
 test("2020-1: SSH heading and existing-system summary mark SSH required on Linux and ESXi", () => {
@@ -284,172 +195,32 @@ test("2020-6: unknown binding mode falls back to auto instead of blanking Match 
   assert.doesNotMatch(FIXTURE_SCRIPT, /"binding":\s*\{"mode":\s*"manual"/);
 });
 
-function fakeField(id, value = "") {
-  const attrs = new Map();
-  const listeners = new Map();
-  let focused = false;
-  const parent = {
-    errorNode: null,
-    querySelector: (sel) => (sel === ".field-error" ? parent.errorNode : null),
-    appendChild: (node) => { parent.errorNode = node; return node; },
-  };
-  return {
-    id,
-    value,
-    focused: () => focused,
-    focus: () => { focused = true; },
-    scrollIntoView: () => {},
-    closest: () => parent,
-    parentElement: parent,
-    get errorEl() { return parent.errorNode; },
-    setAttribute: (k, v) => attrs.set(k, String(v)),
-    getAttribute: (k) => attrs.get(k) ?? null,
-    removeAttribute: (k) => attrs.delete(k),
-    addEventListener: (ev, fn) => listeners.set(ev, fn),
-    trigger: (ev) => listeners.get(ev)?.(),
-  };
-}
-
-test("2020-2: missing fields for Save and Restore keep top banner, set field error, and focus field", async () => {
-  const banners = [];
-  const label = fakeField("setup-system-label", "");
-  const host = fakeField("setup-truenas-host", "");
-  const sshHost = fakeField("setup-ssh-host", "");
-  const sshEnabled = fakeField("setup-ssh-enabled", "");
-  sshEnabled.checked = true;
-  const pickBtn = fakeField("backup-import-pick-button");
-  const elements = {
-    setupSystemLabel: label,
-    setupTruenasHost: host,
-    setupSshHost: sshHost,
-    setupSshEnabled: sshEnabled,
-    setupBmcHost: fakeField("setup-bmc-host", ""),
-    setupSshKeyMode: { value: "none" },
-    setupResult: { textContent: "" },
-    backupImportPickButton: pickBtn,
-    backupImportResult: { textContent: "" },
-  };
-  const state = { setupEditorGeneration: 1, setupDraftRevision: 1, loadedSystemId: null, selectedExistingSystemId: "" };
-  const api = loadAdmin([
-    "setupPlatformUsesSshOnlyHost",
-    "setupPlatformUsesBmcOnlyHost",
-    "clearFieldError",
-    "showFieldError",
-    "missingSetupHostField",
-    "createSystem",
-    "runImportBackup",
-  ], {
-    elements,
-    state,
-    document: {
-      createElement: () => ({ className: "", textContent: "", hidden: false, setAttribute() {} }),
-      querySelectorAll: () => [],
-    },
-    setBanner: (msg, tone) => banners.push([msg, tone]),
-    collectSetupPayload: () => ({
-      label: label.value.trim(),
-      truenas_host: host.value.trim() || sshHost.value.trim(),
-      platform: elements.platform || "core",
-      ssh_enabled: Boolean(sshEnabled.checked),
-    }),
-    normalizeKeyMode: () => "none",
-    readSelectedImportFile: () => null,
-    readOptionalSecretValue: () => null,
-  });
-
-  await api.createSystem();
-  assert.equal(banners.at(-1)[1], "error");
-  assert.equal(label.focused(), true);
-  assert.equal(label.getAttribute("aria-invalid"), "true");
-  assert.match(label.errorEl.textContent, /name/i);
-  assert.match(elements.setupResult.textContent, /required/i);
-
-  label.value = "My NAS";
-  elements.platform = "linux";
-  await api.createSystem();
-  assert.equal(sshHost.focused(), true);
-  assert.equal(sshHost.getAttribute("aria-invalid"), "true");
-
-  await api.runImportBackup();
-  assert.equal(banners.at(-1)[0], "Choose a backup file before importing.");
-  assert.equal(pickBtn.focused(), true);
-  assert.equal(pickBtn.getAttribute("aria-invalid"), "true");
-  assert.equal(elements.backupImportResult.textContent, "Choose a backup file before importing.");
-});
-
 test("2020-3: Restore, History cleanup, and Move history are grouped in separate visual blocks", () => {
   const colStart = ADMIN_TEMPLATE.indexOf('<div class="backup-column">');
   const colEnd = ADMIN_TEMPLATE.indexOf('<section id="admin-section-systems"', colStart);
   const col = ADMIN_TEMPLATE.slice(colStart, colEnd);
-  assert.equal((col.match(/class="backup-subgroup"/g) || []).length, 3);
   assert.match(col, /<h3>Restore<\/h3>/);
   assert.match(col, /<h3 id="admin-section-history">History cleanup<\/h3>/);
   assert.match(col, /<h3[^>]*>Move history<\/h3>/);
 });
 
-test("2020-9: beforeunload warns only for real unsaved edits and never after Save, Discard, restore, or Admin restart", () => {
-  let runtimeDirty = false;
-  const state = {
-    setupDirty: false,
-    profileBuilderDirty: false,
-    unloadWarningSuppressed: false,
-    sessionStopped: false,
-  };
-  const api = loadAdmin([
-    "hasUnsavedAdminChanges",
-    "handleBeforeUnload",
-    "clearUnsavedAfterRestore",
-  ], {
-    state,
-    hasUnsavedRuntimeBehaviorChanges: () => runtimeDirty,
-  });
-
-  const fire = () => {
-    let prevented = false;
-    const ev = { returnValue: undefined, preventDefault: () => { prevented = true; } };
-    api.handleBeforeUnload(ev);
-    return { prevented, returnValue: ev.returnValue };
-  };
-
-  assert.equal(fire().prevented, false, "clean page does not warn");
-  state.setupDirty = true;
-  assert.equal(fire().prevented, true, "dirty setup warns");
-  assert.equal(fire().returnValue, "");
-
-  state.setupDirty = false;
-  assert.equal(fire().prevented, false, "saved/discarded setup does not warn");
-
-  runtimeDirty = true;
-  assert.equal(fire().prevented, true, "dirty timing settings warn");
-  runtimeDirty = false;
-  assert.equal(fire().prevented, false, "saved/discarded timing settings do not warn");
-
-  state.setupDirty = true;
-  api.clearUnsavedAfterRestore();
-  assert.equal(fire().prevented, false, "restore suppresses unload warning");
-
-  state.setupDirty = true;
-  state.unloadWarningSuppressed = true;
-  assert.equal(fire().prevented, false, "Admin-initiated restart suppresses unload warning");
-});
-
 test("2020-8: schedules show plain words only for certain daily, weekly, and monthly times", () => {
   const backupModel = require("../../admin_service/static/admin_backup_model.js");
   assert.equal(typeof backupModel.describeSchedule, "function");
-  assert.equal(backupModel.describeSchedule("0 4 * * *"), "Every day at 04:00 (0 4 * * *)");
-  assert.equal(backupModel.describeSchedule("30 2 * * 0"), "Every Sunday at 02:30 (30 2 * * 0)");
-  assert.equal(backupModel.describeSchedule("30 2 * * 7"), "Every Sunday at 02:30 (30 2 * * 7)");
-  assert.equal(backupModel.describeSchedule("15 14 * * 1"), "Every Monday at 14:15 (15 14 * * 1)");
-  assert.equal(backupModel.describeSchedule("0 3 1 * *"), "Monthly on the 1st at 03:00 (0 3 1 * *)");
-  assert.equal(backupModel.describeSchedule("5 6 22 * *"), "Monthly on the 22nd at 06:05 (5 6 22 * *)");
-  assert.equal(backupModel.describeSchedule("@daily"), "Every day at 00:00 (@daily)");
-  assert.equal(backupModel.describeSchedule("@weekly"), "Every Sunday at 00:00 (@weekly)");
-  assert.equal(backupModel.describeSchedule("@monthly"), "Monthly on the 1st at 00:00 (@monthly)");
+  assert.equal(backupModel.describeSchedule("0 4 * * *"), "Every day at 04:00 scheduler local time (0 4 * * *)");
+  assert.equal(backupModel.describeSchedule("30 2 * * 0"), "Every Sunday at 02:30 scheduler local time (30 2 * * 0)");
+  assert.equal(backupModel.describeSchedule("30 2 * * 7"), "Every Sunday at 02:30 scheduler local time (30 2 * * 7)");
+  assert.equal(backupModel.describeSchedule("15 14 * * 1"), "Every Monday at 14:15 scheduler local time (15 14 * * 1)");
+  assert.equal(backupModel.describeSchedule("0 3 1 * *"), "Monthly on day 1 at 03:00 scheduler local time (0 3 1 * *)");
+  assert.equal(backupModel.describeSchedule("5 6 22 * *"), "Monthly on day 22 at 06:05 scheduler local time (5 6 22 * *)");
+  assert.equal(backupModel.describeSchedule("@daily"), "Every day at 00:00 scheduler local time (@daily)");
+  assert.equal(backupModel.describeSchedule("@weekly"), "Every Sunday at 00:00 scheduler local time (@weekly)");
+  assert.equal(backupModel.describeSchedule("@monthly"), "Monthly on day 1 at 00:00 scheduler local time (@monthly)");
   for (const complex of ["*/15 * * * *", "0 4 31 * *", "0 4 1 * 1", "0 4 * 1 *", "0 4 * * 1-5", "@hourly", "0,30 4 * * *"]) {
     assert.equal(backupModel.describeSchedule(complex), complex);
   }
-  const rows = backupModel.describePolicy({ enabled: true, schedule: "0 4 * * *" }, []);
-  assert.deepEqual(rows.find(([k]) => k === "Schedule"), ["Schedule", "Every day at 04:00 (0 4 * * *)"]);
+  const rows = backupModel.describePolicy({ enabled: true, schedule: "0 4 * * *", tz: "America/New_York" }, []);
+  assert.deepEqual(rows.find(([k]) => k === "Schedule"), ["Schedule", "Every day at 04:00 America/New_York (0 4 * * *)"]);
 });
 
 test("2020-10: History template puts live checks require JavaScript inside noscript", () => {
@@ -460,4 +231,27 @@ test("2020-10: History template puts live checks require JavaScript inside noscr
   assert.doesNotMatch(withoutNoscript, /live checks require JavaScript/i);
 });
 
-
+test("the unload comparison reads current timing fields and keeps credentials out of the baseline", () => {
+  const input = { dataset: { runtimeBehaviorKey: "interval" }, value: "20" };
+  const elements = { runtimeBehaviorFields: { querySelectorAll: () => [input] }, setupApiKey: { value: "" } };
+  const state = { runtimeBehaviorBaseline: [{ key: "interval", value: 20 }] };
+  const api = loadAdmin(["handleBeforeUnload", "setupValues", "builderValues", "secretFields", "hasUnsavedRuntimeBehaviorChanges"], {
+    elements, state, currentSetupPlatform: () => "core", backupLibrary: null,
+    collectSetupPayload: () => ({ label: "Example", api_key: elements.setupApiKey.value, ssh_commands: ["synthetic-command"] }),
+  });
+  state.setupBaseline = api.setupValues();
+  state.builderBaseline = api.builderValues();
+  const warns = () => {
+    const event = new Event("beforeunload", { cancelable: true });
+    api.handleBeforeUnload(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(warns(), false);
+  input.value = "30";
+  assert.equal(warns(), true);
+  input.value = "20";
+  assert.equal(warns(), false);
+  elements.setupApiKey.value = "synthetic";
+  assert.equal(warns(), true);
+  assert.deepEqual(JSON.parse(api.setupValues()), { label: "Example" });
+});

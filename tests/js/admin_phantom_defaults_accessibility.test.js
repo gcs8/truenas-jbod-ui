@@ -392,7 +392,7 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
         BMC_ONLY_BOOTSTRAP_NOTE: "bmc only",
         bootstrapEnabledForSession: () => Boolean(elements.setupSshEnabled.checked && elements.setupBootstrapEnabled.checked),
         collectBootstrapSudoCommandPayload: () => ({ sudo_commands: [], ssh_commands_source_system_id: null }),
-        clearSetupFieldErrors: () => {},
+        clearFieldError: () => {}, setupValues: () => "",
         collectSecretField: () => null,
         collectSshCommandUpdate: () => ({ ssh_commands: [], ssh_commands_action: "default", ssh_commands_source_system_id: null }),
         collectTlsServerName: () => null,

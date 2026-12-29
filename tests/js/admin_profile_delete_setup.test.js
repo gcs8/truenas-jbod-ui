@@ -246,7 +246,7 @@ for (const readback of ["success", "fallback"]) {
         assert.equal(p.state.storageViews[0].profile_id, expected, "submitted model agrees with selector");
         assert.equal(p.elements.setupStorageViewProfile.value, expected);
         assert.match(p.elements.setupStorageViewPreviewSummary.textContent,
-          expected ? /saved chassis layout Readback B/ : /current live profile Readback B/);
+          expected ? /saved chassis layout Readback B/ : /Readback B is an example/);
         assert.match(p.elements.setupStorageViewPreviewMeta.innerHTML, /4 slots/);
         assert.equal(payload.default_profile_id, "custom-b");
         assert.equal(payload.ssh_password, "  SYNTHETIC-SSH  ");
@@ -289,7 +289,7 @@ for (const readback of ["success", "fallback"]) {
       "normal editor save/normalization cannot resurrect a removed profile ID");
     assert.equal(p.state.storageViews[0].profile_id, "");
     assert.equal(p.elements.setupStorageViewProfile.value, "");
-    assert.match(p.elements.setupStorageViewPreviewSummary.textContent, /current live profile Readback B/);
+    assert.match(p.elements.setupStorageViewPreviewSummary.textContent, /Readback B is an example/);
   });
   test(`profile delete storage: ${readback} model-only invalidation retires an older registered profile save`, async () => {
     const p = fixture("custom-b"); pinStorageProfile(p, "custom-a");

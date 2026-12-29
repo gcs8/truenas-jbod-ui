@@ -170,7 +170,6 @@ test("loading a saved system paints the storage-view panel once, not four times"
   const functions = loadFunctions(
     [
       "loadSystemIntoForm",
-      "clearSetupFieldErrors",
       "clearFieldError",
       "loadSetupSshKey",
       "retireAdminEditorControls",
@@ -189,6 +188,7 @@ test("loading a saved system paints the storage-view panel once, not four times"
     ],
     {
       state,
+      setupValues: () => "",
       elements: sparseElements({ bmcBays: { retire: stub("retireBmcCheck") } }),
       requestAnimationFrame: frames.requestAnimationFrame,
       cancelAnimationFrame: frames.cancelAnimationFrame,

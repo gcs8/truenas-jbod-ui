@@ -196,7 +196,7 @@ test("an ignored address offers its removal, and only a ticked box sends the bla
     querySelector: (selector) => ticked && (selector === "[data-remove-address]:checked" || selector === '[data-remove-address="admin.service_url"]:checked') ? {} : null};
   const field = {key: "admin.service_url", label: "Admin service address", type: "url", value: "", writable: true};
   const state = {runtimeBehavior: {fields: [field]}, configurationWarnings: [{code: "admin_address", key: "admin.service_url"}]};
-  const api = load(["collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}},
+  const api = load(["collectRuntimeBehaviorValues", "hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}},
     escapeHtml: String, runtimeBehaviorOwnerLabel: () => ""});
   api.renderRuntimeBehaviorSettings();
   assert.match(html, /data-remove-address="admin\.service_url"/);
@@ -223,7 +223,7 @@ test("saving a removal clears its box and lets the form refresh again", async ()
   const fields = keys.map((key) => ({key, label: key, type: "url", value: "", writable: true}));
   const state = {runtimeBehavior: {fields}, runtimeBehaviorBaseline: fields, configurationWarnings: keys.map((key) => ({code: "admin_address", key}))};
   const posts = [];
-  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state,
+  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings"], {state,
     elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}},
     fetchJson: async (_url, {body}) => {posts.push(JSON.parse(body).values); return {runtime_behavior: {fields: fields.map((field) => ({...field}))}};},
     escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderConfigurationWarnings() {}, renderRuntimeCards() {}, setBanner() {},
@@ -253,7 +253,7 @@ async function timingSaveProbe(response) {
   const holder = {querySelectorAll: () => [input], set innerHTML(_value) {renders++;}};
   const elements = {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}, runtimeBehaviorResult: {}};
   const banners = [];
-  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings", ...FETCH_JSON_HELPERS], {
+  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings", ...FETCH_JSON_HELPERS], {
     state, elements, fetch: async () => {posts++; if (response instanceof Error) throw response; return {ok: true, status: 200, ...response};},
     setBanner(text, kind) {banners.push({text, kind});}, renderRuntimeCards() {}, escapeHtml: String, runtimeBehaviorOwnerLabel: () => "",
   });
@@ -522,7 +522,7 @@ test("timing drafts and existing input survive failed save and refresh", async (
   const holder = {querySelectorAll: () => [field], set innerHTML(value) {renders++; field.value = value.match(/value="([^"]*)"/)[1];}};
   const state = {runtimeBehavior: {fields: [{key: "interval", value: 15, writable: true}]}};
   let fail = true; const sent = [];
-  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}}, fetchJson: async (_url, options) => {sent.push(JSON.parse(options.body)); if (fail) throw new Error("temporary network failure"); return {runtime_behavior: {fields: [{key: "interval", value: 99, writable: true}]}};}, setBanner() {}, escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderRuntimeCards() {}});
+  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}}, fetchJson: async (_url, options) => {sent.push(JSON.parse(options.body)); if (fail) throw new Error("temporary network failure"); return {runtime_behavior: {fields: [{key: "interval", value: 99, writable: true}]}};}, setBanner() {}, escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderRuntimeCards() {}});
   await api.saveRuntimeBehaviorSettings(); api.renderRuntimeBehaviorSettings();
   assert.equal(field.value, "99"); assert.equal(renders, 0);
   fail = false; await api.saveRuntimeBehaviorSettings(); assert.deepEqual(sent[0], sent[1]); assert.equal(state.runtimeBehavior.fields[0].value, 99);
@@ -583,6 +583,7 @@ function mutationProbe(name, fetchResult, extra = {}) {
     fetchJson: async () => {fetches++; if (fetchResult instanceof Error) throw fetchResult; return fetchResult;},
     refreshState: async () => {refreshes++;},
     setBanner(text, kind) {banners.push({text, kind});},
+    secretFields: () => [],
     collectSetupPayload: () => ({label: "Synthetic", truenas_host: "https://nas.example.test", default_profile_id: elements.setupProfile.value}),
     updateCreateButton() {}, syncApiSecretReentry: () => "", redactSecretFields() {}, fetchStorageViewCandidates: async () => {}, getSystemById: () => null, renderAll() {},
     currentBuilderSourceProfile: () => ({id: "source"}),
@@ -593,7 +594,7 @@ function mutationProbe(name, fetchResult, extra = {}) {
     renderProfileOptions() {}, renderProfilePreview() {}, renderProfileCatalog() {}, renderStorageViews() {},
     ...extra,
   };
-  const api = load([name, "setupDraftSnapshot", "recordSetupDraftChange", ...MUTATION_RESULT_HELPERS], bindings);
+  const api = load([name, "layoutProblem", "setupProblem", "setupValues", "builderValues", "setupDraftSnapshot", "recordSetupDraftChange", ...MUTATION_RESULT_HELPERS], bindings);
   return {api, state, elements, banners, counts: () => ({refreshes, fetches})};
 }
 function outcomeError(message, outcome, status) {
@@ -667,7 +668,7 @@ test("explicit discard drops the timing draft; failure does not", async () => {
   const holder = {querySelectorAll: () => [field], set innerHTML(value) {field.value = value.match(/value="([^"]*)"/)[1];}};
   const state = {runtimeBehavior: {fields: [{key: "interval", value: 15, writable: true}]}};
   const elements = {runtimeBehaviorFields: holder, runtimeBehaviorDetail: {}, runtimeBehaviorSaveButton: {}, runtimeBehaviorResult: {}};
-  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "renderRuntimeBehaviorSettings", "discardRuntimeBehaviorDraft"], {state, elements, fetchJson: async () => {throw new Error("temporary network failure");}, setBanner() {}, escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderRuntimeCards() {}});
+  const api = load(["saveRuntimeBehaviorSettings", "collectRuntimeBehaviorValues", "hasUnsavedRuntimeBehaviorChanges", "renderRuntimeBehaviorSettings", "discardRuntimeBehaviorDraft"], {state, elements, fetchJson: async () => {throw new Error("temporary network failure");}, setBanner() {}, escapeHtml: String, runtimeBehaviorOwnerLabel: () => "", renderRuntimeCards() {}});
   await api.saveRuntimeBehaviorSettings();
   assert.equal(field.value, "99");
   assert.doesNotMatch(elements.runtimeBehaviorResult.textContent, /discarded/);

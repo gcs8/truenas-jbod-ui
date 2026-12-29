@@ -455,9 +455,8 @@ h3 {
   padding: 18px;
 }
 
-.backup-subgroup + .backup-subgroup { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
-.backup-subgroup h3 { margin-top: 0; }
-.field-error { display: block; flex-basis: 100%; color: var(--danger); font-size: 0.84rem; margin-top: 4px; }
+.backup-column > h3 ~ h3 { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+.field-error { grid-column: 1 / -1; display: block; flex-basis: 100%; color: var(--danger); font-size: 0.84rem; margin-top: 4px; }
 
 .runtime-card {
   display: flex;
@@ -2103,17 +2102,19 @@ h3 {
   box-shadow: var(--shadow);
 }
 
-/* Keep dialog headings, status, and actions in view while long bodies scroll. */
-.backup-dialog[open],
+/* #1188: a long clean-up plan scrolls inside its list, so the introduction,
+   the result and the buttons stay in view. Without :has() the whole dialog
+   scrolls, as before. */
+.backup-dialog[open]:has(.backup-edit-class),
 .backup-dialog[open]:has(.backup-cleanup-list) {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
 }
 
-.backup-dialog-body {
-  min-height: 0;
-  flex: 1 1 auto;
+/* On short windows let the dialog itself scroll rather than clip the focused field. */
+.backup-dialog-body:has(> .backup-edit-class) {
+  min-height: 6rem;
+  flex-shrink: max(0, sign(100vh - 18rem));
   overflow-y: auto;
 }
 
@@ -2122,11 +2123,6 @@ h3 {
   flex-direction: column;
   gap: 12px;
   min-height: 0;
-  overflow: hidden;
-}
-
-.backup-dialog-actions {
-  flex-shrink: 0;
 }
 
 .backup-dialog-body:has(> .backup-cleanup-list) > * {

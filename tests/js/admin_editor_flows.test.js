@@ -938,7 +938,7 @@ test("loading a system restores its generated-view setting", () => {
         state.storageViews = views;
       },
       retireAdminEditorControls: () => {},
-      clearSetupFieldErrors: () => {},
+      clearFieldError: () => {}, setupValues: () => "",
       state,
       // The selects cleared before the storage views render (#952).
       elements: {},
@@ -994,7 +994,7 @@ function profileBuilderHarness(values) {
         "builderOrderingLabel", "countSlots", "buildRectangularProfileLayout", "serializeProfileLayoutText",
         "parseProfileLayoutText", "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows",
         "currentBuilderOrdering", "resolveBuilderDraftLayout", "readProfileBuilderDraft",
-        "builderDraftUsesSourceLayout", "renderProfileBuilder", "profileReferenceCount",
+        "builderDraftUsesSourceLayout", "renderProfileBuilder", "clearFieldError", "builderValues", "layoutProblem", "profileReferenceCount",
         "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
         "firstBayNumber", "firstBayOf", "builderFirstBay", "padBay", "keptBuilderLayout", "existingBuilderLayout",
       ),
