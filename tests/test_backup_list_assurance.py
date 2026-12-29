@@ -121,7 +121,7 @@ class BackupListAssuranceTests(backup_fixtures.SchedulerTestBase):
             with self.subTest(upload_check=value):
                 with scheduler._state_lock:
                     scheduler._meta[remote.artifact_id]["upload_check"] = value
-                    scheduler._save_meta()
+                    scheduler._save_meta(scheduler._meta)
                     scheduler._meta = scheduler._load_meta()
                 rows = {item["id"]: item for item in scheduler.library()["artifacts"]}
                 self.assertEqual(set(rows), {local.artifact_id, remote.artifact_id})
@@ -271,7 +271,7 @@ class VerifyResultIsBoundToItsCopyTests(backup_fixtures.SchedulerTestBase):
             # copied the local copy's result into the remote copy's metadata.
             scheduler._meta[local.artifact_id]["last_verify"] = dict(LEGACY_RESULT)
             scheduler._meta[remote.artifact_id]["last_verify"] = dict(LEGACY_RESULT)
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         scheduler.close()
         return local, remote
 
@@ -483,7 +483,7 @@ class ProviderChecksumIsNotAReadbackTests(backup_fixtures.SchedulerTestBase):
         with scheduler._state_lock:
             # What earlier releases stored for a matching ETag.
             scheduler._meta[cloud.artifact_id]["upload_check"] = "readback"
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         scheduler.close()
         state = (self._paths.state_dir / "artifact-meta.json", self._paths.state_dir / "catalog.sqlite3")
         before = [path.read_bytes() for path in state]
@@ -1415,7 +1415,7 @@ class UploadCheckIsReadFromTheCopyTests(backup_fixtures.SchedulerTestBase):
             meta = scheduler._meta[cloud.artifact_id]
             meta["upload_check"] = "readback"
             meta.pop("upload_provider", None)
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         scheduler.close()
         return cloud
 
@@ -1452,7 +1452,7 @@ class UploadCheckIsReadFromTheCopyTests(backup_fixtures.SchedulerTestBase):
         self._assert_presented(scheduler, nas.artifact_id, "readback", passed=False)  # control: recorded provider
         with scheduler._state_lock:
             scheduler._meta[nas.artifact_id].pop("upload_provider", None)
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         scheduler.close()
 
         # The record no longer says which provider took the upload, so the
@@ -1493,7 +1493,7 @@ class ContradictoryVerifyResultIsNotAPassTests(backup_fixtures.SchedulerTestBase
             scheduler._meta[remote.artifact_id]["last_verify"] = {
                 "at": "2026-09-24T12:00:00+00:00", "artifact_id": remote.artifact_id, "detail": "x", **stored,
             }
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         scheduler.close()
         scheduler = self.make({"full": {"enabled": True}, "targets": [backup_fixtures.TARGET]})
         try:

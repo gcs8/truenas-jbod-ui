@@ -70,6 +70,7 @@ class BackupDetailsTests(fixtures.SchedulerTestBase):
     def fail_one_save(self, step: str, seam: str) -> None:
         scheduler = self.start()
         before = self.saved(scheduler)
+        self.enterContext(mock.patch.object(scheduler, "_load_meta", side_effect=OSError("read failed")))
         if step == "local":
             with self.metadata_save_fault(scheduler, seam), self.assertRaises(OSError):
                 self.night(scheduler)
@@ -97,6 +98,20 @@ class BackupDetailsTests(fixtures.SchedulerTestBase):
         self.assertTrue(all(record.contents for record in scheduler.catalog.list()))
         scheduler.close()
         self.night(self.start())  # later runs still save
+
+    def test_rechecking_an_older_full_does_not_publish_unsaved_history_details(self) -> None:
+        fixture = fixtures.SchedulerPreservationTests.real_scheduler(self)
+        scheduler = fixture.service
+        record = self.night(scheduler)
+        earlier = self.saved(scheduler)
+        earlier[record.artifact_id].pop("history_checked")
+        scheduler._save_meta(earlier)
+        fixture.producer.preflight_scheduled_bundle_file.return_value["history_started_at"] = self.now.isoformat()
+        runner = scheduler._runner("full", before_publish=mock.Mock())
+        with mock.patch.object(scheduler, "_load_meta", side_effect=OSError("read failed")), \
+                self.metadata_save_fault(scheduler, "replace"), self.assertRaises(OSError):
+            scheduler._check_claimed_history(runner)
+        self.assertEqual(scheduler._metadata_snapshot(), self.saved(scheduler))
 
     def test_leftovers_on_a_target_are_looked_for_after_the_local_backup_is_recorded(self) -> None:
         # A network folder can hang. The local backup must be done by then.

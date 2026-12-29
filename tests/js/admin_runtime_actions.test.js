@@ -555,3 +555,40 @@ test("stopping or restarting a container asks first and states what stops workin
   assert.equal(await context.confirmRuntimeAction("ui", "stop", trigger), true);
   assert.deepEqual(started, [["history", "start"], ["ui", "stop"]]);
 });
+
+test("only a converged Admin stop is remembered; restart and failure are not (#2020)", async () => {
+  const runFor = async (action, observations, failPost = false) => {
+    const state = {
+      adminDeparting: false,
+      runtime: { available: true, containers: [{ key: "admin", label: "Admin", running: true }] },
+      runtimeActionPromises: new Map(),
+      runtimeActionControllers: new Map(),
+    };
+    const functions = loadRuntimeFunctions({
+      state,
+      elements: { runtimeCards: { querySelectorAll: () => [] } },
+      async fetchJson(_url, options = {}) {
+        if (options.method === "POST") {
+          if (failPost) throw new Error("refused");
+          return { ok: true, runtime: state.runtime };
+        }
+        const next = observations.shift();
+        return { ok: true, runtime: { available: true, containers: [{ key: "admin", label: "Admin", ...next }] } };
+      },
+      renderRuntimeCards() {},
+      setBanner() {},
+      encodeURIComponent,
+    });
+    const ok = await functions.runRuntimeAction("admin", action, { maxAttempts: 2, pollIntervalMs: 0, sleep: noDelay });
+    return { ok, departing: state.adminDeparting, stopped: state.adminStopped };
+  };
+
+  const stopped = await runFor("stop", [{ running: false }]);
+  assert.deepEqual(stopped, { ok: true, departing: false, stopped: true });
+
+  const restarted = await runFor("restart", [{ running: true, health: "healthy" }]);
+  assert.deepEqual(restarted, { ok: true, departing: false, stopped: false });
+
+  const failedStop = await runFor("stop", [], true);
+  assert.deepEqual(failedStop, { ok: false, departing: false, stopped: false });
+});
