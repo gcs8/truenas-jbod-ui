@@ -113,6 +113,7 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
             ("same disk, written by another source", "SERB", disk, None),
             ("perhaps the same, one is longer", "SER-B7", disk, ""),
             ("no real serial on the page", "unknown", disk, ""),
+            ("no real serial on the page, empty bay", "N/A", {"present": False}, ""),
             ("disk without a serial", "SER-A", {"present": True, "device_name": "da7"}, None),
             ("bay not read", "SER-A", {"present": False, "presence_known": False}, None),
             ("no serial on the page", None, disk, None),

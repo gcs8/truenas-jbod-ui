@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from app.models.domain import InventorySnapshot, SlotView, slot_occupancy
-from app.services.bay_lights import _other_serial, _plain, _says_nothing
+from app.services.bay_lights import _other_serial, _plain, _says_nothing, _short
 from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
 from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
@@ -234,14 +234,16 @@ class InventoryLedDispatchMixin:
             if _plain(serial) == _plain(shown):  # Sources write one serial with or without dashes.
                 return None
             # One can leave out a suffix, or have a word instead of a serial. No proof, but worth a look.
-            if not _other_serial(serial, shown) or any(_says_nothing(_plain(text)) for text in (serial, shown)):
+            if not _other_serial(serial, shown) or _says_nothing(_plain(serial)) or _says_nothing(_plain(shown)):
                 return ""
-            latest = f"disk {serial}" + (f" ({view.device_name})" if view.device_name else "")
+            latest = f"disk {_short(serial)}" + (f" ({view.device_name})" if view.device_name else "")
         elif slot_occupancy(view) == "empty":
+            if _says_nothing(_plain(shown)):
+                return ""
             latest = "no disk"
         else:
             return None
-        return f"The page was out of date: it showed disk {shown} in bay {view.slot_label}. When you pressed, the last reading had {latest} for that bay."
+        return f"The page was out of date: it showed disk {_short(shown)} in bay {view.slot_label}. When you pressed, the last reading had {latest} for that bay."
 
     @staticmethod
     def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
