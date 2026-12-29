@@ -203,7 +203,8 @@ def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
     luns = [re.sub(r"^(?:wwn|naa|eui)?(?:0x)?0*", "", _plain(disk.lunid)) for disk in (one, other)]
     if _same_disk(one, other) or (luns[0] and luns[0] == luns[1]) or (one.identifier and one.identifier == other.identifier):
         return False
-    serials = [None if lun and lun in _plain(disk.serial) else disk.serial for disk, lun in zip((one, other), luns, strict=True)]
+    serials = [None if _plain(disk.serial) == _plain(disk.lunid) or lun and lun in _plain(disk.serial) else disk.serial
+               for disk, lun in zip((one, other), luns, strict=True)]
     return _other_serial(*serials) if all(serials) else all(luns)
 
 
