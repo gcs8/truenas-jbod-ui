@@ -6234,7 +6234,9 @@ class InventoryService(
         # A later Identify owns a new record even at the same address.
         if shelf_off and self._core_light_fallbacks.get(bay) is fallback:
             del self._core_light_fallbacks[bay]
-        if api_failed or (fallback is not None and not shelf_off):
+        # On many systems the API can't switch lights at all. Then the shelf switched it on, and its reading counts.
+        seen_off = shelf_off if fallback is not None else confirmation["confirmed"]
+        if (api_failed or fallback is not None) and not seen_off:
             if confirmation["identify_active"] is not True:
                 confirmation["identify_active"] = None
             confirmation.update(confirmed=False, warning=warning)

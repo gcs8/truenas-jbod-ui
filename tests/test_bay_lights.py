@@ -161,6 +161,18 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("warning", self.replies[0])
         self.assertIsNone(self.replies[0]["confirmed"])
 
+    async def test_no_warning_where_the_api_never_switches_lights_and_the_shelf_says_off(self):
+        # Many CORE systems: every press falls back to the shelf. Also after a restart, when nothing is remembered.
+        off = "  Element 10, Type: Array Device Slot\n    Status: Not Installed (0x05 0x00 0x00 0x00)\n    Description: Slot00\n"
+        for actions in ([LedAction.identify], []):
+            self.bays("core", bmc=False, listed=True)
+            await self.commands(0, api_fails=True, actions=actions)
+            await self.commands(0, api_fails=True, actions=[LedAction.clear], readback=off)
+            self.assertTrue(self.replies[0]["confirmed"])
+            self.assertNotIn("warning", self.replies[0])
+            await self.commands(0, api_fails=True, actions=[LedAction.clear])  # Not read back: say so.
+            self.assertIn("may still be on", self.replies[0]["warning"])
+
     async def test_core_clear_does_not_guess_after_a_target_change_or_restart(self):
         slot = self.bays("core", bmc=False, listed=True)[0]
         await self.commands(0, api_fails=True, actions=[LedAction.identify])
