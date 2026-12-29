@@ -282,7 +282,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("the shelf reports disk SER-A here, but TrueNAS reports disk SER-B", self.replies[0]["warning"])
         # The second path to disk A is still disk A, however each source spells the LUN ID.
         lun = sas("A")
-        for spelled in (True, *itertools.product((lun, f"0X{lun.upper()}", f"naa.{lun}", f"wwn-0x{lun}", f"0x{lun}"), repeat=2)):
+        nothing = [("0x" + "0" * 16,) * 2, ("0" * 16, "0X0"), ("naa." + "0" * 16, lun)]  # All zeros is no ID.
+        for spelled in (True, *nothing, *itertools.product((lun, f"0X{lun.upper()}", f"naa.{lun}", f"wwn-0x{lun}", f"0x{lun}"), repeat=2)):
             with self.subTest(spelled=spelled):
                 self.bays("scale", rows="ZB", twin=spelled, bmc=False)
                 await self.commands(0)
