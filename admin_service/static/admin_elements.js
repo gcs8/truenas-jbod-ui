@@ -106,6 +106,7 @@ globalThis.collectAdminElements = function () {
     setupTlsCaFileLabel: document.getElementById("setup-tls-ca-file-label"),
     setupTlsImportCaButton: document.getElementById("setup-tls-import-ca-button"),
     setupTlsImportResult: document.getElementById("setup-tls-import-result"),
+    setupSshHeading: document.getElementById("setup-ssh-heading"),
     setupSshEnabled: document.getElementById("setup-ssh-enabled"),
     setupSshHostLabel: document.getElementById("setup-ssh-host-label"),
     setupSshHost: document.getElementById("setup-ssh-host"),

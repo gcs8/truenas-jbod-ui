@@ -382,6 +382,7 @@ h3 {
 
 .runtime-panel,
 .backup-panel,
+.backup-library-panel,
 .setup-panel,
 .builder-panel {
   padding: 24px;
@@ -453,6 +454,9 @@ h3 {
   border-radius: 18px;
   padding: 18px;
 }
+
+.backup-column > h3 ~ h3 { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+.field-error { grid-column: 1 / -1; display: block; flex-basis: 100%; color: var(--danger); font-size: 0.84rem; margin-top: 4px; }
 
 .runtime-card {
   display: flex;
@@ -1913,6 +1917,7 @@ h3 {
   .hero,
   .runtime-panel,
   .backup-panel,
+  .backup-library-panel,
   .setup-panel,
   .builder-panel {
     padding: 18px;
@@ -2100,9 +2105,17 @@ h3 {
 /* #1188: a long clean-up plan scrolls inside its list, so the introduction,
    the result and the buttons stay in view. Without :has() the whole dialog
    scrolls, as before. */
+.backup-dialog[open]:has(.backup-edit-class),
 .backup-dialog[open]:has(.backup-cleanup-list) {
   display: flex;
   flex-direction: column;
+}
+
+/* On short windows let the dialog itself scroll rather than clip the focused field. */
+.backup-dialog-body:has(> .backup-edit-class) {
+  min-height: 6rem;
+  flex-shrink: max(0, sign(100vh - 18rem));
+  overflow-y: auto;
 }
 
 .backup-dialog-body:has(> .backup-cleanup-list) {

@@ -501,13 +501,18 @@ class Crawler {
     this.endLoadWindow(state.id);
     if (this.page && this.page.url() !== "about:blank") {
       owner.retiring = true;
-      await this.page.goto("about:blank", { waitUntil: "load", timeout: 60_000 }).catch((error) => {
-        owner.retiring = false;
-        const message = `could not retire the page: ${String(error.message || error).split("\n")[0].slice(0, 260)}`;
-        this.aborted ||= message;
-        this.documentFinding(owner, "state-error", "error", message);
-        record.status = "error";
-      });
+      if (this.driver) this.driver.acceptBeforeUnload = true;
+      try {
+        await this.page.goto("about:blank", { waitUntil: "load", timeout: 60_000 }).catch((error) => {
+          owner.retiring = false;
+          const message = `could not retire the page: ${String(error.message || error).split("\n")[0].slice(0, 260)}`;
+          this.aborted ||= message;
+          this.documentFinding(owner, "state-error", "error", message);
+          record.status = "error";
+        });
+      } finally {
+        if (this.driver) this.driver.acceptBeforeUnload = false;
+      }
     }
     if (record.findings.some((finding) => ["request-failed", "settle-timeout"].includes(finding.type))) record.status = "error";
     if (!this.page || this.page.url() === "about:blank") this.document = null;

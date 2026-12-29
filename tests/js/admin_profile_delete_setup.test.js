@@ -246,7 +246,7 @@ for (const readback of ["success", "fallback"]) {
         assert.equal(p.state.storageViews[0].profile_id, expected, "submitted model agrees with selector");
         assert.equal(p.elements.setupStorageViewProfile.value, expected);
         assert.match(p.elements.setupStorageViewPreviewSummary.textContent,
-          expected ? /saved chassis layout Readback B/ : /current live profile Readback B/);
+          expected ? /saved chassis layout Readback B/ : /Readback B is an example/);
         assert.match(p.elements.setupStorageViewPreviewMeta.innerHTML, /4 slots/);
         assert.equal(payload.default_profile_id, "custom-b");
         assert.equal(payload.ssh_password, "  SYNTHETIC-SSH  ");
@@ -289,7 +289,7 @@ for (const readback of ["success", "fallback"]) {
       "normal editor save/normalization cannot resurrect a removed profile ID");
     assert.equal(p.state.storageViews[0].profile_id, "");
     assert.equal(p.elements.setupStorageViewProfile.value, "");
-    assert.match(p.elements.setupStorageViewPreviewSummary.textContent, /current live profile Readback B/);
+    assert.match(p.elements.setupStorageViewPreviewSummary.textContent, /Readback B is an example/);
   });
   test(`profile delete storage: ${readback} model-only invalidation retires an older registered profile save`, async () => {
     const p = fixture("custom-b"); pinStorageProfile(p, "custom-a");
@@ -366,10 +366,10 @@ for (const readback of ["success", "fallback"]) {
     assert.equal(p.elements.profilePreviewSummary.textContent, "Synthetic Original A layout");
     assert.match(p.elements.setupStorageViewPreviewSummary.textContent, /Original A/);
     await completeDelete(p, readback);
-    assert.equal(p.elements.profilePreviewSummary.textContent, "Synthetic Readback B layout");
-    assert.equal(p.elements.profilePreviewBadge.textContent, "Auto Preview");
-    assert.match(p.elements.profilePreviewMeta.innerHTML, /4 visible bays/);
-    assert.equal([...p.elements.profilePreviewGrid.innerHTML.matchAll(/class="profile-preview-cell"/g)].length, 4);
+    assert.match(p.elements.profilePreviewSummary.textContent, /detected from the system/i);
+    assert.equal(p.elements.profilePreviewBadge.textContent, "Automatic");
+    assert.equal(p.elements.profilePreviewMeta.innerHTML, "");
+    assert.equal(p.elements.profilePreviewGrid.innerHTML, "");
     assert.match(p.elements.setupStorageViewPreviewSummary.textContent, /Readback B/);
     assert.match(p.elements.setupStorageViewPreviewMeta.innerHTML, /4 slots/);
     assert.equal([...p.elements.setupStorageViewPreviewGrid.innerHTML.matchAll(/class="profile-preview-cell"/g)].length, 4);
@@ -411,7 +411,10 @@ for (const replacement of ["different entries", "equal snapshot", "same-ID recre
     const expected = replacement === "different entries" ? "" : "custom-a";
     assert.equal(p.elements.setupProfile.value, expected);
     assert.equal(p.state.selectedProfileId, expected);
-    assert.equal(p.elements.profilePreviewSummary.textContent, catalog[0].summary);
+    assert.equal(
+      p.elements.profilePreviewSummary.textContent,
+      expected ? catalog[0].summary : "Layout will be detected from the system. Pick a layout to preview or pin one."
+    );
     assert.equal(p.rawSnapshot(), raw);
     const payload = await submittedSetup(p);
     assert.equal(payload.default_profile_id, expected || null);
