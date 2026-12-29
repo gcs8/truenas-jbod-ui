@@ -67,7 +67,7 @@ function functionSource(source, name) {
   assert.fail(`function ${name} must have a complete body`);
 }
 
-function loadAppConnections({ storageView = null } = {}) {
+function loadAppConnections({ storageView = null, virtual = false } = {}) {
   const names = [
     "escapeHtml",
     "sasFabricList",
@@ -78,6 +78,7 @@ function loadAppConnections({ storageView = null } = {}) {
     "sasFabricItemClasses",
     "sasFabricNodeMeta",
     "sasFabricEnclosureLabel",
+    "sasFabricBaysAreVirtual",
     "sasFabricBayGridCell",
     "renderSasFabricBayChips",
     "renderSasFabricMap",
@@ -91,7 +92,7 @@ function loadAppConnections({ storageView = null } = {}) {
       selected_enclosure_label: "Front 60-Bay Chassis",
       selected_profile: { layout_mode: "top-loader", latch_edge: "front", edge_label: "System front / latch edge" },
       enclosures: [{ id: "enc-front", label: "Front 60-Bay Chassis" }],
-      slots: [0, 1, 2, 3].map((slot) => ({ slot, state: "healthy" })),
+      slots: [0, 1, 2, 3].map((slot) => ({ slot, state: "healthy", physical_location_known: !virtual })),
     },
     sasFabric: { open: true, data: null, selectedTraceId: null, selectedNodeId: null },
   };
@@ -191,6 +192,11 @@ test("Connections on an NVMe or boot view names the enclosure whose bays are sho
 
   const bayHtml = onBootView.renderSasFabricBayChips([0, 1]);
   assert.match(bayHtml, /Front 60-Bay Chassis/);
+
+  // Without bay data the numbers only count the disks, so nothing may call them bays.
+  const virtual = loadAppConnections({ storageView: { id: "boot-doms", label: "Demo Boot Modules" }, virtual: true });
+  assert.match(virtual.renderSasFabricMap(fabric), /Showing the disks, not their bays, of &quot;Front 60-Bay Chassis&quot;/);
+  assert.doesNotMatch(virtual.renderSasFabricBayChips([0, 1]), /Front 60-Bay Chassis/);
 
   const onLiveEnclosure = loadAppConnections({ storageView: null });
   const liveMapHtml = onLiveEnclosure.renderSasFabricMap(fabric);

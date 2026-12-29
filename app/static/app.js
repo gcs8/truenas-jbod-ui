@@ -2446,6 +2446,11 @@
     return fabric?.selected_enclosure_label || match?.label || state.snapshot.selected_enclosure_label || id || "";
   }
 
+  // Without bay data, a slot number only counts the disks of the system.
+  function sasFabricBaysAreVirtual() {
+    return sasFabricList(state.snapshot.slots).some((slot) => slot?.physical_location_known === false);
+  }
+
   // The enclosure grid with affected bays lit: same rows, groups and gaps as
   // the Enclosure tab. `limit` caps only the flat no-layout fallback.
   function renderSasFabricBayChips(slots, limit = 60, expandKey = null) {
@@ -2500,7 +2505,7 @@
     });
     const laneMin = Math.max(250, maxRowMin + 26);
     const rawEdgeLabel = viewProfile?.edgeLabel || viewProfile?.edge_label || "System front";
-    const enclosureName = storageView ? sasFabricEnclosureLabel(state.sasFabric?.data) : "";
+    const enclosureName = storageView && !sasFabricBaysAreVirtual() ? sasFabricEnclosureLabel(state.sasFabric?.data) : "";
     const edgeLabel = enclosureName ? `${enclosureName} — ${rawEdgeLabel}` : rawEdgeLabel;
     return `
       <div class="sas-fabric-bay-layout" data-layout-mode="${escapeHtml(geometry.layoutMode)}" data-latch-edge="${escapeHtml(geometry.latchEdge)}" data-bay-columns="${maxColumns}" style="--sas-chip-min: ${chipMin}px; --sas-lane-min: ${laneMin}px">
@@ -2649,7 +2654,7 @@
     const storageView = getSelectedStorageViewRuntime();
     const scopeEnclosure = storageView ? sasFabricEnclosureLabel(fabric) : "";
     const scopeNote = storageView
-      ? `<div class="warning-item muted compact sas-fabric-enclosure-scope-note">${escapeHtml(`Showing physical bays for enclosure "${scopeEnclosure || "backing enclosure"}" while viewing "${storageView.label || storageView.id}".`)}</div>`
+      ? `<div class="warning-item muted compact sas-fabric-enclosure-scope-note">${escapeHtml(`Showing ${sasFabricBaysAreVirtual() ? "the disks, not their bays, of" : "the bays of"} "${scopeEnclosure || "the enclosure behind it"}" while viewing "${storageView.label || storageView.id}".`)}</div>`
       : "";
     // CORE bays the inventory knows stay drawn when no controller read
     // claims them (same rule as the Storage Fabric page).

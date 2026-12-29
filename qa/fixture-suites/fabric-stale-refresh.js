@@ -254,7 +254,7 @@ test("missing age and failed sources remain cautious during revalidation", async
   await expect.poll(() => http.fabricReads).toBe(2);
   await expect(chip(page)).toHaveText(/PARTIAL$/);
   await expect(statusText(page)).toContainText("Failed sources: SSH");
-  await expect(statusText(page)).toHaveAttribute("data-tone", "warning");
+  await expect(statusText(page)).toHaveAttribute("data-tone", "error");
   await capture(page, "failed-source-partial");
   await page.clock.runFor(600_000);
   expect(http.fabricReads).toBe(2);

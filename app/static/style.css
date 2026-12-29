@@ -2950,7 +2950,7 @@ button.disk-path-card:hover,
 .fabric-diagnostic-table th:first-child,
 .fabric-diagnostic-table td:first-child {
   width: 88px;
-  white-space: nowrap;
+  overflow-wrap: anywhere; /* "Dec 28 12:40:07" takes two lines, and never runs under the next column. */
 }
 
 .fabric-diagnostic-table th:nth-child(2),

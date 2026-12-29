@@ -3911,12 +3911,14 @@
     } else if (unvouchedCounts) {
       details.push("Completeness of some controller data was not reported.");
     }
+    // Old or partial data needs attention. A read that failed is a fault, and stays red.
+    const statusTone = failedSources.length ? "error" : "warning";
     if (retainedReasons.length) {
       const ageNote = ageSeconds === null ? "of unknown age" : `read ${formatEvidenceAge(ageSeconds)}`;
       return {
         chipTone: "partial",
         suffix: "STALE",
-        statusTone: "warning",
+        statusTone,
         message: `Showing retained ${statusBase.toLowerCase()} evidence from ${retainedReasons.join(" and ")}, ${ageNote}. Loaded ${traceLabel} for ${selectionLabel}.${details.map((detail) => ` ${detail}`).join("")}`,
       };
     }
@@ -3935,7 +3937,7 @@
       return {
         chipTone: "partial",
         suffix: "PARTIAL",
-        statusTone: "warning",
+        statusTone,
         refreshingForSeconds,
         message: `Loaded ${traceLabel} for ${selectionLabel} with partial evidence. ${details.join(" ")}${refreshNote}`,
       };

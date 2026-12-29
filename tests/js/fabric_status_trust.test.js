@@ -142,7 +142,7 @@ test("an enabled failed source reports partial Storage Fabric evidence", () => {
 
   assert.equal(status.suffix, "PARTIAL");
   assert.equal(status.chipTone, "partial");
-  assert.equal(status.statusTone, "warning");
+  assert.equal(status.statusTone, "error"); // A read that failed stays red.
   assert.match(status.message, /2 traces/i);
   assert.match(status.message, /ssh/i);
   assert.doesNotMatch(status.message, /bmc/i);
@@ -334,7 +334,7 @@ test("a failed source still reports PARTIAL during a young stale-hit", () => {
     sources: { api: { enabled: true, ok: true }, ssh: { enabled: true, ok: false } },
   }), "STORAGE", evidence(60));
   assert.equal(status.suffix, "PARTIAL");
-  assert.equal(status.statusTone, "warning");
+  assert.equal(status.statusTone, "error");
   assert.match(status.message, /Failed sources: SSH/);
 });
 
