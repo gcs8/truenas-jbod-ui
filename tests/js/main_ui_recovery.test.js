@@ -435,6 +435,7 @@ test("arrow keys move by row across the bay layout", () => {
 test("the empty-bay detail is one line and SMART rows are collapsed behind a summary", () => {
   const source = functionSource("renderLiveSlotDetail");
   assert.match(source, /isEmptyBay\(slot\)\s*\? '<p class="detail-empty-bay">This bay is empty\.<\/p>'/);
+  assert.match(source, /This bay is empty\.<\/p>'\s*\+ kvRowIfMeaningful\("Assignment warning", slot\.raw_status\?\.assignment_warning\)/);
   assert.equal((source.match(/\bkvRow\(/g) || []).length, 5, "Device, Serial, Size, Pool and Health are always shown");
   assert.match(source, /smartDetailsDisclosure\(\[/);
   assert.match(functionSource("smartDetailsDisclosure"), /<summary>SMART details<\/summary>/);

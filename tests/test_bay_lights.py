@@ -48,7 +48,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", rows="", twin=False):
+             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None, path="sdz",
+             rows="", twin=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -62,7 +63,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.shelf = PROFILES[platform] if platform in {"linux", "esxi", "ipmi"} else SHELF
         for slot, serial in (assigned or {}).items():
             service.mapping_store.save_mapping(ManualMapping(
-                system_id=system.id, enclosure_id=self.shelf, slot=slot, serial=serial, gptid=assigned_id, notes=f"note {slot}"))
+                system_id=system.id, enclosure_id=self.shelf, slot=slot, notes=f"note {slot}", **{"gptid": assigned_id, saved_as: serial}))
 
         raw = TrueNASRawData(enclosures=[], disks=[], pools=[], disk_temperatures={}, smart_test_results=[])
         data, overlay = ParsedSSHData(), ParsedSSHData()
@@ -93,11 +94,17 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             target = overlay if platform == "quantastor" else data
             target.ses_enclosures.append(SESMapEnclosure(ses_device=device, enclosure_id=SHELF, slots={
                 bay: SESMapSlot(
-                    slot_number=bay, element_id=bay + 10, ses_device=device, present=True if letter != " " else None,
-                    **({} if letter == " " else dict(sas_address=sas(letter)) if platform == "quantastor"
+                    slot_number=bay, element_id=bay + 10, ses_device=device, present=letter != "-" if letter != " " else None,
+                    **({} if letter == " " else dict(presence_source="sesutil_show") if letter == "-" else dict(sas_address=sas(letter)) if platform == "quantastor"
                        else dict(serial=f"SER_{letter}") if serial_text else dict(
                            device_names=[f"sd{letter.lower()}"], device_names_source="sesutil_show" if rows else None)),
                 ) for bay, letter in enumerate(ses)}))
+        for disk in raw.disks:
+            if serials and disk.get("serial", "")[-1:] in serials:
+                disk["serial"] = serials[disk["serial"][-1:]]
+        if lun:  # A second record, "sdz", with this LUN ID and no serial number. Disk A has the first one.
+            raw.disks[0]["lunid"] = lun[0]
+            raw.disks.append(dict(name=path, lunid=lun[1]))
         if listed or (platform == "core" and not ses.strip()):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
         if twin:  # The second path to disk A, read without a serial number.
@@ -497,6 +504,75 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([text for text in self.warnings if "saved assignment" in text], [])
                 bays = self.bays(platform, ASSIGNMENTS["disk of the next bay"], first_shelf="YZ")
                 self.assertEqual([bay.serial for bay in bays[:2]], ["SER-A", "SER-B"])
+
+    def assignment_warnings(self) -> list[str]:
+        return [text for text in self.warnings if "assignment" in text or "mapping" in text]
+
+    def test_an_assignment_by_device_name_or_id_warns_when_the_hardware_names_another_disk(self) -> None:
+        said = "saved assignment sdb. Reported here: SER-A. This page shows SER-B."
+        for platform in ("core", "scale", "quantastor", "linux"):
+            for saved_as in ("device_name", "gptid"):
+                with self.subTest(platform=platform, saved_as=saved_as):
+                    slot = self.bays(platform, {0: "sdb"}, saved_as=saved_as)[0]
+                    self.assertEqual(slot.serial, "SER-B")  # The picture stays.
+                    self.assertEqual(self.assignment_warnings(), [f"Bay {slot.slot_label}: {said} The note was saved for sdb."])
+                    self.assertEqual(slot.raw_status["assignment_warning"], self.assignment_warnings()[0])
+                    self.assertEqual(slot.raw_status["assignment_readings"], {"serials": ["SER-A"]})
+        # The right disk, an unread bay, or an API and an enclosure that contradict each other: not certain, so no warning.
+        for case, assigned, setup in (
+            ("right", {0: "sda", 1: "sdb"}, {}), ("unread", {0: "sda"}, dict(ses=" B")),
+            ("two readings", {0: "sdb"}, dict(ses="AC", api="CA", letters="ABC")), ("only a bare number", {0: "sdb"}, dict(ses=" ", first_shelf="YZ")),
+        ):
+            for platform in ("core", "scale"):
+                with self.subTest(case=case, platform=platform):
+                    self.bays(platform, assigned, saved_as="device_name", **setup)
+                    self.assertEqual(self.assignment_warnings(), [])
+
+    def test_a_second_path_to_the_disk_in_the_bay_is_no_other_disk(self) -> None:
+        for platform in ("core", "scale"):
+            for case, lun in (("same LUN ID", (naa("A"), naa("A"))), ("written differently", (naa("A"), f"0x{naa('A').upper()}")),
+                              ("0X on both", (f"0X{naa('A').upper()}",) * 2), ("naa. on both", (f"naa.{naa('A')}",) * 2),
+                              ("nothing to compare", (None, naa("B"))), ("a LUN ID of zeros", (None, "0" * 16)), ("zeros on both", ("0X" + "0" * 16,) * 2),
+                              ("another name for it", (naa("A"), f"scsi-3{naa('A')}")), ("no answer", (naa("A"), "N/A")),
+                              ("no ID at all", (None, None))):
+                with self.subTest(platform=platform, case=case):
+                    slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=lun)[0]
+                    self.assertEqual(slot.device_name, "sdz")
+                    self.assertEqual(self.assignment_warnings(), [])
+                    # The summary line counts a disk that a bay reports but the page doesn't show from this.
+                    self.assertNotIn("assignment_readings", slot.raw_status)
+            # The other way round: the bay reads the second path, and the first one is assigned.
+            self.bays(platform, {0: "sda"}, saved_as="device_name", ses="ZB", lun=(naa("A"), naa("A")))
+            self.assertEqual(self.assignment_warnings(), [])
+            slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=(naa("A"), naa("B")))[0]
+            self.assertEqual(slot.raw_status["assignment_readings"], {"serials": ["SER-A"]})
+            self.assertEqual(len(self.assignment_warnings()), 1)
+        self.bays("core", {0: "nvd0"}, saved_as="device_name", lun=(naa("A"), naa("B")), path="nvd0")  # CORE reads no serial for it.
+        self.assertIn("Reported here: SER-A. This page shows nvd0.", self.assignment_warnings()[0])
+
+    def test_esxi_warns_when_storcli_leaves_out_the_bay_and_the_bmc_names_another_disk(self) -> None:
+        for assigned, warned in (("SER-B", True), ("SER-A", False)):
+            slot = self.bays("esxi", {0: assigned}, ses=" B")[0]
+            found = [text for text in self.assignment_warnings() if "Reported here: SER-A. This page shows SER-B." in text]
+            self.assertEqual(len(found), warned)
+            self.assertEqual(slot.raw_status.get("assignment_warning"), found[0] if warned else None)
+        self.bays("esxi", {0: "SER-B"}, ses=" B", bmc=False)
+        self.assertEqual(self.assignment_warnings(), [])
+
+    def test_an_empty_bay_with_an_assignment_warns_once_on_the_page_and_in_its_details(self) -> None:
+        for platform in ("core", "scale", "quantastor"):
+            for saved_as, value, more in (("serial", "SER-GONE", " The saved serial was not found."),
+                                          ("serial", "SER-B", " The saved disk is reported in bay 01."),
+                                          ("device_name", "sdz", ""), ("gptid", "gptid/gone", "")):
+                with self.subTest(platform=platform, value=value):
+                    slot = self.bays(platform, {0: value}, ses="-B", saved_as=saved_as, bmc=False)[0]
+                    self.assertEqual((slot.state.value, slot.serial), ("empty", None))
+                    # The form starts with the person's own note, not with the sentence that the page adds to it.
+                    self.assertIn("assigned by hand, but the enclosure reports it empty", slot.notes)
+                    self.assertEqual(slot.raw_status["saved_assignment"]["notes"], "note 0")
+                    self.assertEqual(self.assignment_warnings(), [
+                        f"Bay 00: saved assignment {value}. This bay is shown as empty.{more} The note was saved for {value}."])
+                    self.assertEqual(slot.raw_status["assignment_warning"], self.assignment_warnings()[0])
 
     def test_an_assignment_still_decides_which_disk_is_shown(self) -> None:
         # With no second copy or a full swap, the assignment still wins.
