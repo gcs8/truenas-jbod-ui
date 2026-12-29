@@ -429,9 +429,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
 
     def test_a_second_path_to_the_disk_in_the_bay_is_no_other_disk(self) -> None:
         for platform in ("core", "scale"):
-            for case, lun in (("same LUN ID", (sas("A"), sas("A"))), ("written differently", (sas("A"), f"0x{sas('A').upper()}")),
-                              ("0X on both", (f"0X{sas('A').upper()}",) * 2), ("naa. on both", (f"naa.{sas('A')}",) * 2),
-                              ("nothing to compare", (None, sas("B"))), ("a LUN ID of zeros", (None, "0" * 16)), ("zeros on both", ("0X" + "0" * 16,) * 2),
+            for case, lun in (("same LUN ID", (naa("A"), naa("A"))), ("written differently", (naa("A"), f"0x{naa('A').upper()}")),
+                              ("0X on both", (f"0X{naa('A').upper()}",) * 2), ("naa. on both", (f"naa.{naa('A')}",) * 2),
+                              ("nothing to compare", (None, naa("B"))), ("a LUN ID of zeros", (None, "0" * 16)), ("zeros on both", ("0X" + "0" * 16,) * 2),
+                              ("another name for it", (naa("A"), f"scsi-3{naa('A')}")), ("no answer", (naa("A"), "N/A")),
                               ("no ID at all", (None, None))):
                 with self.subTest(platform=platform, case=case):
                     slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=lun)[0]
@@ -440,12 +441,12 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     # The summary line counts a disk that a bay reports but the page doesn't show from this.
                     self.assertNotIn("assignment_readings", slot.raw_status)
             # The other way round: the bay reads the second path, and the first one is assigned.
-            self.bays(platform, {0: "sda"}, saved_as="device_name", ses="ZB", lun=(sas("A"), sas("A")))
+            self.bays(platform, {0: "sda"}, saved_as="device_name", ses="ZB", lun=(naa("A"), naa("A")))
             self.assertEqual(self.assignment_warnings(), [])
-            slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=(sas("A"), sas("B")))[0]
+            slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=(naa("A"), naa("B")))[0]
             self.assertEqual(slot.raw_status["assignment_readings"], {"serials": ["SER-A"]})
             self.assertEqual(len(self.assignment_warnings()), 1)
-        self.bays("core", {0: "nvd0"}, saved_as="device_name", lun=(sas("A"), sas("B")), path="nvd0")  # CORE reads no serial for it.
+        self.bays("core", {0: "nvd0"}, saved_as="device_name", lun=(naa("A"), naa("B")), path="nvd0")  # CORE reads no serial for it.
         self.assertIn("Reported here: SER-A. This page shows nvd0.", self.assignment_warnings()[0])
 
     def test_esxi_warns_when_storcli_leaves_out_the_bay_and_the_bmc_names_another_disk(self) -> None:
