@@ -868,39 +868,62 @@ class FtpTarget(_TargetBase):
             try:
                 self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
             except BaseException as exc:
+                if isinstance(exc, ftplib.error_perm) and not download.size and self._confirmed_missing(path, exc):
+                    raise FileNotFoundError(name) from exc
                 # Any failure but a plain refusal may leave RETR's reply pending or the socket unusable.
                 if not isinstance(exc, (ftplib.error_temp, ftplib.error_perm)) or _ftp_connection_lost(exc):
                     self._invalidate_connection()
                 raise
         return download.size, download.digest.hexdigest()
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str) -> bool | None:
         self._ensure_connected()
         parts = validate_object_name(name)
         path = self._path(*parts)
         try:
-            self._delete(path)
+            return self._delete(path)
         except (OSError, EOFError, ftplib.error_temp) as exc:
             if not _ftp_connection_lost(exc):
                 raise
             self._invalidate_connection()
             raise ConnectionError("FTP archive connection was lost.") from exc
 
-    def _delete(self, path: str) -> None:
+    def _delete(self, path: str) -> bool | None:
         try:
             self._ftp.delete(path)
         except ftplib.error_perm as exc:
-            # Only a listing of the parent that succeeds and lacks the name
-            # proves the object is gone; anything ambiguous propagates.
-            parent, leaf = posixpath.split(path)
-            try:
-                present = any(entry == leaf for entry, _facts in self._ftp.mlsd(parent, facts=["type"]))
-            except ftplib.all_errors as list_error:
-                if _ftp_connection_lost(list_error):
-                    raise
-                raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from list_error
-            if present:
-                raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
+            if self._confirmed_missing(path, exc):
+                return False
+            raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
+
+    def _confirmed_missing(self, path: str, reply: ftplib.error_perm) -> bool:
+        # A 550 can also mean access denied. Require both a missing-file reply and a complete parent listing.
+        if not re.fullmatch(r"550 (?:missing|(?:file )?not found|no such file(?: or directory)?)\.?", str(reply), re.I):
+            return False
+        parent, leaf = posixpath.split(path)
+        count = 0
+        absent = True
+
+        def check(line: str) -> None:
+            nonlocal count, absent
+            count += 1
+            facts, _, entry = line.partition(" ")
+            if count > 10_000 or not entry.strip() or "/" in entry or not re.fullmatch(r"(?:[\w.-]+=[^; ]+;)+", facts):
+                raise ValueError("Incomplete FTP listing")
+            if entry.strip().casefold() == leaf.casefold():
+                absent = False
+
+        try:
+            # ftplib.mlsd buffers the entire folder before yielding the first name.
+            complete = self._ftp.retrlines(f"MLSD {parent}", check)
+        except ftplib.error_perm:
+            return False
+        except (*ftplib.all_errors, ValueError) as exc:
+            self._invalidate_connection()
+            if _ftp_connection_lost(exc):
+                raise ConnectionError("FTP archive connection was lost.") from exc
+            return False
+        return absent and complete.startswith(("226 ", "250 "))
 
 
 @contextmanager
@@ -1705,7 +1728,7 @@ class S3Target(_TargetBase):
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         validate_object_name(name)
-        with self._location_errors():
+        with self._location_errors(read_key=self._key(name)):
             body = self._client.get_object(Bucket=self._bucket, Key=self._key(name))["Body"]
         try:
             with _download_destination(local_path) as target:
@@ -1723,14 +1746,18 @@ class S3Target(_TargetBase):
             self._client.delete_object(Bucket=self._bucket, Key=self._key(name))
 
     @contextmanager
-    def _location_errors(self) -> Iterator[None]:
+    def _location_errors(self, *, read_key: str | None = None) -> Iterator[None]:
         """Report a failure of the whole location as a lost connection."""
         try:
             yield
         except self._connection_errors as exc:
             raise ConnectionError("S3 archive location is unavailable.") from exc
         except Exception as exc:
-            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
+            error = (getattr(exc, "response", None) or {}).get("Error", {})
+            code = error.get("Code")
+            if (read_key is not None and code == "NoSuchKey" and error.get("Key", read_key) == read_key
+                    and error.get("BucketName", self._bucket) == self._bucket):
+                raise FileNotFoundError("S3 archive object is missing.") from exc
             if code in _S3_SIGNIN_ERROR_CODES:
                 raise ConnectionError("S3 archive sign-in failed.") from exc
             if code in _S3_LOCATION_ERROR_CODES:

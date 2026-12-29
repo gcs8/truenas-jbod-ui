@@ -851,6 +851,13 @@ class FakeFTP:
             raise ftplib.error_perm("550 not found")
         del self.files[path]
 
+    def retrlines(self, command, callback):
+        verb, path = command.split(" ", 1)
+        assert verb == "MLSD"
+        for entry, facts in self.mlsd(path):
+            callback(f"type={facts['type']}; {entry}")
+        return "226 done"
+
     def mlsd(self, path, facts=()):
         if path not in self.dirs:
             raise ftplib.error_perm("550 not found")
@@ -923,6 +930,26 @@ class FtpTargetTests(_TempCase):
             with self.assertRaises(ArchiveVerificationError):
                 target.put(self.source(b"data"), "a.bin")
         self.assertEqual(FakeFTP.instances[0].files, {})
+
+    def test_only_a_missing_file_in_a_readable_ftp_folder_counts_as_gone(self) -> None:
+        with open_target(self.settings()) as target:
+            target.put(self.source(b"x"), "full/a.bin")
+            ftp = FakeFTP.instances[0]
+            for reply in ("530 sign in", "550 permission denied", "550 unavailable"):
+                with self.subTest(reply=reply), mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm(reply)):
+                    with self.assertRaises(ftplib.error_perm):
+                        target.get("full/b.bin", self.tmp / "out")
+            with self.assertRaises(ftplib.error_perm):
+                target.get("other/b.bin", self.tmp / "out")
+            with mock.patch.object(ftp, "retrbinary", side_effect=ftplib.error_perm("550 missing")):
+                with self.assertRaises(ftplib.error_perm):
+                    target.get("full/a.bin", self.tmp / "out")
+            with mock.patch.object(ftp, "retrlines", return_value="200 unrelated reply"):
+                with self.assertRaises(ftplib.error_perm):
+                    target.get("full/b.bin", self.tmp / "out")
+            with self.assertRaises(FileNotFoundError):
+                target.get("full/b.bin", self.tmp / "out")
+            self.assertFalse((self.tmp / "out").exists())
 
     def test_denied_delete_of_existing_file_is_not_reported_as_success(self) -> None:
         with open_target(self.settings()) as target:
@@ -2488,21 +2515,26 @@ class S3TargetTests(_TempCase):
                 "AllAccessDisabled",
                 "NoSuchBucket",
                 "NoSuchKey",
+                "404",
                 "AccessDenied",
             ):
                 class ProviderError(RuntimeError):
                     response = {"Error": {"Code": code}}
 
                 error = ProviderError("provider detail")
-                expected = RuntimeError if code in {"NoSuchKey", "AccessDenied"} else ConnectionError
+                expected = {"NoSuchKey": FileNotFoundError, "AccessDenied": RuntimeError, "404": RuntimeError}.get(code, ConnectionError)
                 with self.subTest(code=code), mock.patch.object(client, "get_object", side_effect=error):
                     with self.assertRaises(expected) as caught:
                         target.get("full/a", self.tmp / "out")
-                    self.assertNotIsInstance(caught.exception, FileNotFoundError)
                     if code in {"AccountProblem", "AllAccessDisabled", "NoSuchBucket"}:
                         self.assertEqual(str(caught.exception), "S3 archive account or bucket cannot be used.")
                     elif expected is ConnectionError:
                         self.assertEqual(str(caught.exception), "S3 archive sign-in failed.")
+
+            error = RuntimeError("unrelated object")
+            error.response = {"Error": {"Code": "NoSuchKey", "Key": "full/other"}}
+            with mock.patch.object(client, "get_object", side_effect=error), self.assertRaises(RuntimeError):
+                target.get("full/a", self.tmp / "out")
 
     def test_s3_read_connection_failure_in_request_or_body(self) -> None:
         with open_target(self.settings()) as target:

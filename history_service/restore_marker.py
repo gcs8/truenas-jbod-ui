@@ -417,12 +417,22 @@ def _second_names(target: Path) -> list[Path] | None:
     return sorted(found)
 
 
-def _require_one_name(target: Path) -> None:
-    """A segmented restore refuses a file with two names. Say so before anything changes."""
+def _kept_name(target: Path, path: Path) -> bool:
+    return re.fullmatch(re.escape(f".{target.name}.previous-") + _ID.pattern, path.name) is not None
+
+
+def _require_one_name(target: Path, *, before: bool = False) -> None:
+    """Before separation, account for every link, including those outside the folder."""
     if (names := _second_names(target)) is not None:
+        if before:
+            foreign = [path for path in names if not _kept_name(target, path)]
+            if not foreign and target.lstat().st_nlink == 1 + len(names):
+                return
+            names = foreign
         where = ", ".join(map(str, names)) or "in another folder"
+        unchanged = " Nothing was changed." if before else ""
         raise ValueError(f"{target} has a second name (a hard link): {where}. Remove the second name or make it a "
-                         "copy, then try again. Nothing was changed.")
+                         f"copy, then try again.{unchanged}")
 
 
 def _separate(target: Path) -> None:
@@ -430,9 +440,8 @@ def _separate(target: Path) -> None:
 
     The disk says which ones are, not the marker: that can be damaged or gone.
     """
-    ours = re.compile(re.escape(f".{target.name}.previous-") + _ID.pattern)
     for kept in _second_names(target) or ():
-        if ours.fullmatch(kept.name):
+        if _kept_name(target, kept):
             _make_copy(kept)
 
 
@@ -463,6 +472,8 @@ def _remove_named(
         # The recovery command only reports those; a complete new restore replaces them.
         places = ("", f"{restore_remainders.PREFIX}*/") if retired else ("",)
         for path in [found for place in places for found in folder.glob(f"{place}.*{attempt_id}*")]:
+            if path.parent == folder and "-import-seal-" in path.name:
+                continue  # Only remove_settled_seals may retire a live folder record.
             if not any(part in path.name for part in parts):
                 continue
             try:
@@ -569,7 +580,7 @@ class RestoreMarker:
         steps = recovery_steps(self.history, self.segments)
         if steps and self.interrupted:
             raise ValueError(describe(self.earlier, "admin", self.history, self.segments))
-        if steps and self.history in self.targets:
+        if steps:  # Older segmented restores left just the journal, even when replacing settings.
             raise ValueError(f"A segmented history rotation or restore was interrupted. {steps} Nothing was changed.")
         missing = {group for attempt in self.earlier for group in attempt.groups} - set(self.groups)
         if missing:
@@ -578,6 +589,10 @@ class RestoreMarker:
                 f"An earlier restore was interrupted while it replaced {names} too, and this backup does not contain "
                 "that. Restore the same backup again, or one that also contains it. Nothing was changed."
             )
+
+        if self.segments is not None and self.history in self.targets:
+            for target in self.targets:
+                _require_one_name(target, before=True)
 
     def __exit__(self, *_: object) -> None:
         for folder in self.folders:
@@ -616,9 +631,10 @@ class RestoreMarker:
             except ValueError:
                 self.undone()
                 raise
-        # Without a journal these only stand in the way of the next recovery. A damaged marker has no ID.
-        for key in [earlier.id for earlier in self.earlier] or (["-import-seal-"] if self.interrupted else []):
-            _remove_named({target.parent for target in self.targets}, key, ("-import-seal-",))
+        if self.interrupted:
+            from history_service.segmented_restore import remove_settled_seals
+
+            remove_settled_seals({target.parent for target in self.targets}, self.history)
         for target in self.targets:
             _separate(target)
             if self.segments is not None and self.history in self.targets:

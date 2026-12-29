@@ -780,7 +780,11 @@ os._exit(0)
                     # The journal is all that an older version leaves. Then a settings restore is interrupted too.
                     for path in markers:
                         path.unlink()
+                    # Recreate the mix left by those releases, before the journal blocked settings too.
+                    journal = activation_pending_path(target.database)
+                    parked = journal.rename(target.root / "saved-journal")
                     self.assertIsNotNone(self.killed(target, "segmented settings", ".runtime-overrides.yaml.restore-"))
+                    parked.rename(journal)
                 for path in markers:
                     content = path.read_bytes()
                     if marker == "cannot be read":
@@ -845,6 +849,40 @@ os._exit(0)
                 if name is None:
                     break
 
+    def test_late_hard_link_refusal_preserves_earlier_links_and_markers(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented settings", ".config.yaml.restore-"))
+        config = target.config / "config.yaml"
+        kept, = target.config.glob(".config.yaml.previous-*")
+        self.assertTrue(kept.samefile(config))
+        os.link(target.config / "runtime-overrides.yaml", target.temp / "other")
+        marker = target.config / restore_marker.NAME
+        before = marker.stat()
+        with self.assertRaisesRegex(ValueError, "hard link.*Nothing was changed"):
+            self.restore(target, "segmented")
+        self.assertTrue(kept.samefile(config))
+        self.assertTrue(os.path.samestat(before, marker.stat()))
+
+    def test_settings_cannot_replace_files_under_a_legacy_journal(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented history", "/history/segments"))
+        self.spoil_markers(target, None)  # v0.24.7 left only the activation journal.
+        before = contents(target.config)
+        with self.assertRaisesRegex(ValueError, "on the server"):
+            self.restore(target, "segmented settings")
+        self.assertEqual(contents(target.config), before)
+
+    def test_interrupted_retries_do_not_hide_a_seal_after_marker_damage(self) -> None:
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",)))
+        self.spoil_markers(target, b"")
+        for _ in range(2):  # Kill between the two markers, before the old seal goes.
+            self.assertIsNotNone(self.killed(target, "segmented", 2))
+        seals = list(target.config.glob(".truenas-jbod-ui-import-seal-*"))
+        self.assertTrue(seals)
+        self.restore(target, "segmented")
+        self.assertFalse(any(path.exists() for path in seals))
+
     def test_a_foreign_hard_link_is_named_and_left_alone(self) -> None:
         for place in ("config/.runtime-overrides.yaml.previous-mine", "work/mine.yaml"):
             with self.subTest(place=place):
@@ -858,7 +896,7 @@ os._exit(0)
                 with self.assertRaisesRegex(ValueError, f"{re.escape(said)}.*Nothing was changed"):
                     self.restore(target, "segmented")
                 self.assertTrue(foreign.samefile(overrides))
-                self.assertEqual(overrides.stat().st_nlink, 2)
+                self.assertEqual(overrides.stat().st_nlink, 3)  # The kept link was not split either.
                 self.assertIn("A restore was interrupted", self.notices(target)["admin"] or "")
                 foreign.unlink()
                 self.restore(target, "segmented")
@@ -985,7 +1023,11 @@ os._exit(0)
         target = self.install("segmented")
         self.assertIsNotNone(self.killed(target, "segmented", "-import-seal-", calls=("unlink",)))
         self.spoil_markers(target, b"")
+        unrelated = target.config / ".truenas-jbod-ui-import-seal-00000000000000000000000000000001"
+        unrelated.write_bytes(b"not a restore record")
         self.restore(target, "segmented")
+        self.assertEqual(unrelated.read_bytes(), b"not a restore record")
+        unrelated.unlink()
         # The one that was just being deleted lies in a folder that only the recovery command reports.
         left = [name for name in target.leftovers() if "import-seal" in name and "-retired-" not in name]
         self.assertEqual(left, [])

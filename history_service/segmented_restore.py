@@ -1256,6 +1256,41 @@ def _remove_journal_update(journal_path: Path, transaction_id: str) -> None:
         remove_recorded_file(update_path, record, label="activation journal update")
 
 
+def remove_settled_seals(folders: set[Path], history: Path) -> None:
+    """After a retry overwrote a damaged marker, only the seals still know the old restore ID."""
+    for folder in folders:
+        try:
+            names = scan_folder(folder, role="configuration folder", matches=lambda n: bool(_IMPORT_SEAL_NAME.fullmatch(n)))
+        except (OSError, ValueError):
+            continue
+        for name in names:
+            key = name.removeprefix(".truenas-jbod-ui-import-seal-")
+            try:
+                anchor = _load_folder_record(folder, key)
+                root = anchor["payload"]
+                if root["anchor"] != str(folder) or root["decision"] == "pending" or not any(
+                    isinstance(item, dict) and item.get("path") == str(history) for item in root["history"]
+                ):
+                    continue
+                records = []
+                for identity in root["folders"]:
+                    parent = Path(identity["path"])
+                    if parent not in folders:
+                        break
+                    _require_configuration_folder(parent, identity)
+                    if parent == folder:
+                        records.append(anchor)
+                    elif path_entry_exists(import_seal_path(parent, key)):
+                        record = _load_folder_record(parent, key)
+                        if record["payload"]["anchor"] != str(folder):
+                            break
+                        records.append(record)
+                else:
+                    _remove_import_seals(records, key)
+            except (OSError, ValueError, TypeError):
+                continue  # No proof this record belongs to the interrupted restore.
+
+
 def _remove_import_seals(folder_records: list[dict[str, Any]], transaction_id: str) -> None:
     # The first folder's record names the others, so it goes last.
     for folder_record in reversed(folder_records):

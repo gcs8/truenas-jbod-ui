@@ -1945,7 +1945,30 @@ class SchedulerRetentionRecoveryTests(SchedulerTestBase):
         expected = [f"jbod/{r.name}" for r in sch.catalog.list(backup_class="full", location="s3t") if r.verified]
         self.assertEqual(sorted(s3.objects), sorted(expected))
         self.assertEqual(len(s3.objects), 5)
-        self.assertIn(bad_remote.name, sch.library()["grooming"]["failed_locations"]["s3t"])
+        self.assertIsNone(sch.catalog.get(bad_remote.artifact_id))
+        self.assertTrue(sch.library()["grooming"]["ok"])
+
+    def test_ftp_missing_copy_is_deferred_then_confirmed_by_readback(self) -> None:
+        from history_service.backup_archive.transport import open_target
+
+        root = self.root / "ftp-root"
+        server = _MiniFtpServer(root)
+        self.addCleanup(server.close)
+        target = {"target_id": "ftpt", "label": "FTP", "provider": "ftp", "hostname": "127.0.0.1",
+                  "port": server.port, "username": "u", "root": "/backups"}
+        sch = self._make_with_opener({"full": {"enabled": True, "remote_keep": 1}, "targets": [target]}, open_target)
+        sch.run_now("full")
+        old, = sch.catalog.list(location="ftpt")
+        (root / "backups" / old.name).unlink()
+        self.now += timedelta(days=1)
+        sch.run_now("full")
+        deferred = sch.catalog.get(old.artifact_id)
+        self.assertIsNotNone(deferred)
+        self.assertFalse(deferred.verified)
+        self.now += timedelta(days=1)
+        sch.run_now("full")
+        self.assertIsNone(sch.catalog.get(old.artifact_id))
+        self.assertTrue(sch.library()["grooming"]["ok"])
 
     def test_ftp_corrupt_unverified_copy_keeps_5(self) -> None:
         from history_service.backup_archive.transport import open_target
