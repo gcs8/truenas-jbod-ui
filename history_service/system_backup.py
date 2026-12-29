@@ -60,6 +60,7 @@ except ImportError:  # pragma: no cover - exercised in runtime validation instea
     zstd = None
 
 from app import __version__
+from app.env_values import env_text
 from app.metrics import observe_backup_7z_deadline  # noqa: F401 - backup_7z reads it here
 from app.config import (
     EnclosureProfileConfig,
@@ -533,7 +534,7 @@ def restore_configuration_folders(settings: Settings | None = None) -> tuple[Pat
     config_path = Path(
         settings.config_file
         if settings is not None
-        else os.getenv("APP_CONFIG_PATH") or Settings().config_file
+        else env_text("APP_CONFIG_PATH", Settings().config_file)
     )
     candidates: list[Path] = []
     if settings is not None:

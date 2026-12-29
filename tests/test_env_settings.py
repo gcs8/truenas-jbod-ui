@@ -168,12 +168,146 @@ class EnvSettingsTests(unittest.TestCase):
             settings = get_history_settings()
         self.assertEqual(settings.long_term_backup_dir, "")
         self.assertEqual(settings.source_base_url, "http://enclosure-ui:8000")
+        with self.env(ADMIN_DOCKER_SOCKET_PATH="   "):
+            self.assertEqual(get_admin_settings().docker_socket_path, "")
         for reader, name in (
             (get_history_settings, "HISTORY_PUBLISHED_BIND_ADDRESS"), (get_history_settings, "HISTORY_REFRESH_AUTH_MODE"),
             (get_admin_settings, "ADMIN_AUTO_STOP_SECONDS"), (get_admin_settings, "ADMIN_AUTH_MODE"),
         ):
             with self.subTest(name=name), self.env(**{name: " "}):
                 self.assertIn("Configuration error: ", self.read(reader))
+
+    def test_blank_admin_text_settings_use_defaults(self) -> None:
+        get_admin_settings.cache_clear()
+        with self.env():
+            defaults = get_admin_settings()
+        text_settings = (
+            "ADMIN_APP_NAME", "ADMIN_HOST",
+            "ADMIN_CONTAINER_UI_NAME", "ADMIN_CONTAINER_HISTORY_NAME", "ADMIN_CONTAINER_ADMIN_NAME",
+            "ADMIN_CONTAINER_UI_LIVEZ_URL", "ADMIN_CONTAINER_HISTORY_LIVEZ_URL", "ADMIN_CONTAINER_ADMIN_LIVEZ_URL",
+        )
+        for value in ("", "   "):
+            get_admin_settings.cache_clear()
+            with self.subTest(value=value), self.env(**dict.fromkeys(text_settings, value)):
+                loaded = get_admin_settings()
+                for name in text_settings:
+                    field = ADMIN_ENV[name]
+                    self.assertEqual(getattr(loaded, field), getattr(defaults, field), name)
+
+    def test_blank_app_gid_uses_default_and_invalid_values_stay_refused(self) -> None:
+        from history_service.backup_scheduler import main as scheduler_main
+
+        for value in (None, "", "   "):
+            env = {k: v for k, v in {
+                "APP_CONFIG_PATH": str(self.root / "config" / "config.yaml"),
+                "HISTORY_SQLITE_PATH": str(self.root / "history" / "history.db"),
+                "TMPDIR": str(self.root),
+            }.items()}
+            if value is not None:
+                env["APP_GID"] = value
+            with self.subTest(value=value), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(scheduler_main._app_gid(), 10001)
+                self.assertEqual(load_scheduled_backup_settings(ScheduledBackupSettings).app_gid, 10001)
+        for bad in ("0", "-1", "abc"):
+            with self.subTest(bad=bad), self.env(APP_GID=bad):
+                self.assertIn("APP_GID in .env", self.read(scheduler_main._app_gid))
+                enabled_env = {
+                    "SCHEDULED_BACKUP_ENABLED": "true",
+                    "SCHEDULED_BACKUP_DIR": str(self.root / "dest"),
+                    "SCHEDULED_BACKUP_STATUS_FILE": str(self.root / "status.json"),
+                    "SCHEDULED_BACKUP_RETENTION_COUNT": "3",
+                    "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": '["config_file"]',
+                    "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(self.root / "pass"),
+                    "APP_GID": bad,
+                }
+                with self.env(**enabled_env):
+                    self.assertIn(
+                        "APP_GID in .env",
+                        self.read(lambda: load_scheduled_backup_settings(ScheduledBackupSettings)),
+                    )
+
+    def test_whitespace_only_paths_fall_back_to_defaults(self) -> None:
+        with self.env():
+            from history_service import main as history_main
+            from history_service import system_backup
+            from history_service.backup_scheduler import service as scheduler_service
+            from history_service.backup_scheduler.main import build_scheduler
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            system_backup, "load_settings", side_effect=RuntimeError("boom")
+        ):
+            expected_folders = system_backup.restore_configuration_folders()
+            expected_history_dir = history_main._configured_history_directory()
+        for value in ("", "   "):
+            with self.subTest(value=value), patch.dict(
+                os.environ, {"APP_CONFIG_PATH": value, "HISTORY_SQLITE_PATH": value}, clear=True
+            ), patch.object(system_backup, "load_settings", side_effect=RuntimeError("boom")):
+                self.assertEqual(system_backup.restore_configuration_folders(), expected_folders)
+                self.assertEqual(history_main._configured_history_directory(), expected_history_dir)
+
+        fallback_pass = self.root / "fallback-passphrase"
+        seen: dict = {}
+        with self.env(
+            BACKUP_ARCHIVE_PASSPHRASE_FILE="   ",
+            SCHEDULED_BACKUP_PASSPHRASE_FILE=str(fallback_pass),
+        ), patch.object(
+            scheduler_service, "BackupScheduler",
+            side_effect=lambda _policy, _backup, paths, **options: seen.update(paths=paths, **options),
+        ):
+            build_scheduler(load_backup_policy())
+        self.assertEqual(seen["paths"].passphrase_file, fallback_pass)
+
+    def test_error_reply_omits_body_for_bodyless_status_codes(self) -> None:
+        from fastapi import FastAPI, HTTPException
+
+        from admin_service.route_support import admin_error_response
+        from app.error_replies import error_reply, install_error_replies
+
+        for status_code in (204, 304):
+            for helper in (error_reply, admin_error_response):
+                with self.subTest(helper=helper.__name__, status_code=status_code):
+                    reply = helper("unused", status_code, headers={"ETag": '"v1"'})
+                    headers = {key.lower(): val for key, val in reply.headers.items()}
+                    self.assertEqual(reply.status_code, status_code)
+                    self.assertEqual(reply.body, b"")
+                    self.assertNotIn("content-type", headers)
+                    self.assertNotIn("content-length", headers)
+                    self.assertEqual(headers["etag"], '"v1"')
+                    self.assertTrue(headers.get("x-request-id"))
+
+        probe = FastAPI()
+        install_error_replies(probe)
+
+        @probe.get("/status/{code}")
+        async def _status(code: int) -> None:
+            raise HTTPException(status_code=code, detail="unused", headers={"ETag": '"v2"'})
+
+        async def call(path: str) -> tuple[int, dict[str, str], bytes]:
+            sent: list[dict] = []
+
+            async def receive() -> dict:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message: dict) -> None:
+                sent.append(message)
+
+            await probe({
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+                "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+                "root_path": "", "headers": [(b"host", b"localhost")], "client": ("127.0.0.1", 1),
+                "server": ("localhost", 80), "state": {},
+            }, receive, send)
+            headers = {key.decode().lower(): val.decode() for key, val in sent[0]["headers"]}
+            return sent[0]["status"], headers, b"".join(item.get("body", b"") for item in sent[1:])
+
+        for status_code in (204, 304):
+            with self.subTest(asgi_status=status_code):
+                status, headers, body = asyncio.run(call(f"/status/{status_code}"))
+                self.assertEqual(status, status_code)
+                self.assertEqual(body, b"")
+                self.assertNotIn("content-type", headers)
+                self.assertEqual(headers["etag"], '"v2"')
+                self.assertTrue(headers.get("x-request-id"))
 
     def test_copying_the_whole_example_changes_no_timing_and_locks_nothing(self) -> None:
         text = (ROOT / ".env.example").read_text(encoding="utf-8")

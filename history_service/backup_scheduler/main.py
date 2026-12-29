@@ -8,7 +8,7 @@ Environment (all optional; everything is off until a class is enabled):
 ``BACKUP_ARCHIVE_STATUS_FILE``    secret-free status for /healthz (default ``/app/backup-status/backup-archive.json``)
 ``BACKUP_ARCHIVE_PASSPHRASE_FILE`` encryption passphrase file (falls back to ``SCHEDULED_BACKUP_PASSPHRASE_FILE``)
 ``BACKUP_SCHEDULER_SOCKET``       Unix socket the admin sidecar calls (default ``/app/backup-api/scheduler.sock``)
-``APP_GID``                       shared group for the status and journal directories
+``APP_GID``                       shared group for the status and journal directories (default ``10001``)
 
 Policy (classes, retention, targets): ``backups`` in config.yaml plus the
 ``BACKUP_CONFIG_*`` / ``BACKUP_FULL_*`` / ``BACKUP_TARGETS_JSON`` overrides; see
@@ -27,7 +27,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.config_errors import ConfigurationError
-from app.env_values import env_log_level, env_text, env_whole_number
+from app.env_values import DEFAULT_APP_GID, env_log_level, env_text, env_whole_number
 from app.logging_config import configure_service_logging
 from history_service.backup_archive.policy import (
     DEFAULT_LOCAL_ARCHIVE_ROOT,
@@ -47,11 +47,11 @@ DEFAULTS = {
 
 
 def _env(name: str) -> str:
-    return (os.getenv(name) or "").strip() or DEFAULTS.get(name, "")
+    return env_text(name, DEFAULTS.get(name, ""))
 
 
 def _app_gid() -> int:
-    gid = env_whole_number("APP_GID")
+    gid = env_whole_number("APP_GID", DEFAULT_APP_GID)
     if gid is None or gid <= 0:
         raise ConfigurationError(["APP_GID in .env must be a positive whole number."])
     return gid
@@ -92,7 +92,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
         SystemBackupService,
     )
 
-    passphrase = (os.getenv("BACKUP_ARCHIVE_PASSPHRASE_FILE") or os.getenv("SCHEDULED_BACKUP_PASSPHRASE_FILE") or "").strip()
+    passphrase = env_text("BACKUP_ARCHIVE_PASSPHRASE_FILE", env_text("SCHEDULED_BACKUP_PASSPHRASE_FILE", ""))
     if not passphrase and policy.any_enabled:
         raise ConfigurationError(
             ["BACKUP_ARCHIVE_PASSPHRASE_FILE in .env must be set when a backup class is enabled."]
