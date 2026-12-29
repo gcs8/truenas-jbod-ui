@@ -723,6 +723,8 @@ class SasFabricSnapshot(BaseModel):
 
 class LedRequest(BaseModel):
     action: LedAction
+    # The serial the page showed for this bay, so that the reply can say when another disk is there now.
+    shown_serial: str | None = None
     lease_generation: UUID | None = None
     lease_boot_epoch: UUID | None = None
 

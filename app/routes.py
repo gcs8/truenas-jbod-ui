@@ -1290,6 +1290,7 @@ def build_router() -> APIRouter:
                     else None
                 ),
             ) from exc
+        disk_notice = service.changed_disk_notice(slot, enclosure_id, payload.shown_serial) if payload.shown_serial else None
         service.schedule_led_snapshot_refresh(enclosure_id=enclosure_id)
         response = {
             "ok": True,
@@ -1297,6 +1298,9 @@ def build_router() -> APIRouter:
             "enclosure_id": enclosure_id,
             **result,
         }
+        if disk_notice:
+            response["disk_changed"] = True
+            response["warning"] = " ".join(filter(None, (result.get("warning"), disk_notice)))
         if lease_generation is not None:
             response["lease_generation"] = str(lease_generation)
             response["lease_boot_epoch"] = str(led_lease_generations.boot_epoch)
