@@ -18,7 +18,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Literal
+from typing import Any, Callable, Iterable, Iterator
 
 from app.services.storage_writability import host_repair_path  # noqa: F401 - store_schema reads it here
 from history_service.domain import MetricSample, SlotEvent, SlotStateRecord, history_utc_instant
@@ -28,7 +28,7 @@ from history_service.hot_summary_counts import (
     sqlite_max,
     sqlite_order,
 )
-from history_service.disk_history import DriveBudget, drive_bundle
+from history_service.disk_history import add_previous
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -4092,7 +4092,6 @@ class HistoryStore:
         slot: int,
         *,
         event_limit: int = 12,
-        by_drive: bool | Literal["prefer"] = False,
         metric_limits: dict[str, int] | None = None,
         since: str | None = None,
     ) -> dict[str, Any]:
@@ -4102,7 +4101,6 @@ class HistoryStore:
                 system_id,
                 enclosure_id,
                 slot,
-                by_drive=by_drive,
                 event_limit=event_limit,
                 metric_limits=metric_limits,
                 since=since,
@@ -4115,7 +4113,6 @@ class HistoryStore:
                 system_id,
                 enclosure_id,
                 slot,
-                by_drive=by_drive,
                 event_limit=event_limit,
                 metric_limits=metric_limits,
                 since=since,
@@ -4129,11 +4126,9 @@ class HistoryStore:
         slot: int,
         *,
         event_limit: int,
-        by_drive: bool | Literal["prefer"],
         metric_limits: dict[str, int],
         since: str | None,
     ) -> dict[str, Any]:
-        budget = DriveBudget() if by_drive else None
         current = self.get_slot_state(system_id, enclosure_id, slot, connection=connection)
         events = self.list_slot_events(
             system_id,
@@ -4143,14 +4138,6 @@ class HistoryStore:
             connection=connection,
         )
 
-        if budget is not None:
-            verified = drive_bundle(
-                asdict(current) if current else {}, events, metric_limits, since,
-                (nullcontext(connection),), MAX_HISTORY_QUERY_LIMIT, budget,
-            )
-            if by_drive != "prefer" or verified["disk_history"]["identity_available"]:
-                return verified
-            # Fall through on the same read snapshot. Never blend the two series.
         metrics: dict[str, list[dict[str, Any]]] = {}
         latest_values: dict[str, Any] = {}
         sample_counts: dict[str, int] = {}
@@ -4222,16 +4209,17 @@ class HistoryStore:
                 if home_scope_key(home) != current_home_key
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
-        if by_drive == "prefer":
-            disk_history.update(unverified=True, identity_available=False, followed=False)
 
-        return apply_observations({
+        bundle = {
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }, current.metric_observations_json if current else None)
+        }
+        if current and current.disk_identity_key:
+            add_previous(bundle, asdict(current), metric_limits, since, (nullcontext(connection),))
+        return apply_observations(bundle, current.metric_observations_json if current else None)
 
     @staticmethod
     def _metric_rows_to_payload(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:

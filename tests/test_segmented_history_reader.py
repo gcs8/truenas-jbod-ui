@@ -99,150 +99,93 @@ def _write_covering_catalog(catalog_path: Path, segment_paths: list[Path]) -> No
 
 
 class HistoryReadConsistencyTests(unittest.TestCase):
-    def test_drive_history_never_returns_the_other_disk_inside_a_shared_key(self) -> None:
-        from history_service.domain import MetricSample, SlotStateRecord
+    def test_other_keys_extend_but_never_replace_the_bay_bundle(self) -> None:
+        from history_service.domain import MetricSample, SlotStateRecord, build_disk_identity_key
 
-        with tempfile.TemporaryDirectory() as directory:
-            hot = Path(directory) / "hot.sqlite3"
-            store = HistoryStore(str(hot))
-            serial, lun = "SANITIZED-STRASSE", "5" + "a" * 15
-            current = SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
-                "slot": 0, "present": True, "serial": serial, "logical_unit_id": lun,
-                "gptid": "gptid/partition", "persistent_id_label": "GPTID",
-            })
-            store.upsert_slot_state(current, "2026-01-05T00:00:00+00:00")
-            store.insert_metric_samples([
-                MetricSample(f"2026-01-0{day}T00:00:00+00:00", "old", None, "", None, None, 0, "0",
-                             "temperature_c", day, None, None, serial, None, None,
-                             gptid=current.gptid, persistent_id_label="GPTID", logical_unit_id=drive)
-                for day, drive in enumerate((lun, "5" + "b" * 15, None, "unknown", lun, lun), 1)
-            ])
-            for reader in (store, SegmentedHistoryReader(hot_path=hot)):
-                for limit, expected in ((2, [6, 5]), (6, [6, 5, 1])):
-                    bundle = reader.get_slot_history_bundle(
-                        "new", None, 0, by_drive="prefer", metric_limits={"temperature_c": limit},
-                    )
-                    self.assertTrue(bundle["disk_history"]["followed"])
-                    self.assertEqual([p["value"] for p in bundle["metrics"]["temperature_c"]], expected)
-
-    def test_drive_history_refuses_unindexed_or_incomplete_evidence(self) -> None:
-        from history_service.domain import SlotStateRecord
-
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "hot.db"
-            store = HistoryStore(str(path))
-            current = SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
-                "slot": 1, "present": True, "serial": "SANITIZED-GUARD", "logical_unit_id": "5" + "a" * 15,
-            })
-            store.upsert_slot_state(current, "2026-01-01T00:00:00+00:00")
-
-            def available():
-                return store.get_slot_history_bundle("new", None, 1, by_drive=True)["disk_history"]["identity_available"]
-
-            with closing(sqlite3.connect(path)) as db:
-                db.execute("""INSERT INTO slot_events(observed_at,system_id,enclosure_key,slot,slot_label,event_type,
-                           details_json,serial,logical_unit_id) VALUES ('2025-01-01T00:00:00+00:00', 'other', '', 1,
-                           '1', 'identity', '{}', ?, ?)""", (current.serial, "5" + "b" * 15))
-                db.commit()
-                self.assertFalse(available())
-                db.execute("UPDATE slot_events SET serial='SANITIZED-OTHER'")
-                db.commit()
-                self.assertTrue(available())
-                with patch("history_service.disk_history.MAX_EVENTS", 0):
-                    self.assertFalse(available())
-                db.execute("DROP INDEX idx_metric_samples_disk_identity")
-                self.assertFalse(available())
-
-    def test_drive_history_never_promotes_ambiguous_evidence(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "hot.sqlite3"
-            _populate_history_source(path, first_id=1, samples=(("2026-01-01T00:00:00+00:00", "temperature_c"),),
-                                     rollups=(("2025-12-01T00:00:00+00:00", "temperature_c"),))
-            store = HistoryStore(str(path))
-            eui = "eui." + "ab" * 8
-            with closing(sqlite3.connect(path)) as db:
-                db.execute("""INSERT INTO slot_state_current (system_id, enclosure_key, slot, slot_label, present,
-                           identify_active, last_seen_at, serial, gptid, persistent_id_label)
-                           VALUES ('here', '', 0, '0', 1, 0, '2026-01-02T00:00:00+00:00', 'SANITIZED-A', ?, 'EUI64')""", (eui,))
-                db.execute("""UPDATE metric_rollups SET serial='SANITIZED-A', persistent_id_label='EUI64',
-                           gptid=?, sample_count=2""", ("eui." + "cd" * 8,))  # No rollup veto.
-                for serial, drive, expected in (("SANITIZED-A", eui, [1]), ("SANITIZED-A0000C9", eui, []),
-                                                ("SANITIZED-A", "eui." + "0" * 16, []), ("SANITIZED-A", None, [])):
-                    db.execute("""UPDATE metric_samples SET serial=?, gptid=?, persistent_id_label='EUI64',
-                               disk_identity_key=lower(? || '|eui64|' || ?)""", (serial, drive, serial, drive))
-                    db.commit()
-                    bundle = store.get_slot_history_bundle("here", None, 0, by_drive=True, metric_limits={"temperature_c": 10})
-                    self.assertEqual([p["value"] for p in bundle["metrics"]["temperature_c"]], expected)
-
-    def test_drive_history_checks_every_home_before_returning_a_reading(self) -> None:
-        from history_service.domain import MetricSample, SlotStateRecord
-
-        serial, lun = "SANITIZED-MOVE", "5" + "a" * 15
+        serial, lun, twin = "SANITIZED-MOVE", "5" + "a" * 15, "5" + "b" * 15
         for segmented in (False, True):
             with self.subTest(segmented=segmented), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                hot, sealed = root / "hot.db", root / "sealed.sqlite3"
+                hot, sealed = root / "hot.db", root / "old.sqlite3"
                 store = HistoryStore(str(hot))
-                old = HistoryStore(str(sealed)) if segmented else store
                 current = SlotStateRecord.from_snapshot_slot({"selected_system_id": "new"}, {
                     "slot": 0, "present": True, "serial": serial, "logical_unit_id": "naa." + lun,
-                    "gptid": "part-b", "persistent_id_label": "PARTUUID",
+                    "gptid": "part", "persistent_id_label": "PARTUUID",
                 })
-                store.upsert_slot_state(current, "2026-01-07T00:00:00+00:00")
+                store.upsert_slot_state(current, "2026-01-10T00:00:00+00:00")
 
-                def point(day, label, value, drive, system="old"):
+                def point(day, system, label, value, drive=lun):
                     return MetricSample(
-                        f"2026-01-{day:02d}T00:00:00+00:00", system, None, "", None, None, 0, "0",
+                        f"2026-01-{day:02d}T00:00:00+00:00", system, None, "", None, None, 0, "07",
                         "temperature_c", day, None, None, serial, None, None,
                         gptid=value, persistent_id_label=label, logical_unit_id=drive,
                     )
 
-                old.insert_metric_samples([
-                    point(2, "GPTID", "gptid/part-a", lun), point(3, "GPTID", "gptid/part-b", "0x" + lun),
-                    point(4, "Serial/LUN ID", serial + "_" + lun, lun), point(5, "WWN", "wwn-0x" + lun, None),
-                    point(6, "PARTUUID", "part-b", None),  # Copied display key, no proof.
-                ])
-                store.insert_metric_samples([point(7, "PARTUUID", "part-b", lun, "new")])
+                def summary(path, day, system, key, value, seconds=3600):
+                    with closing(sqlite3.connect(path)) as db, db:
+                        stamp = f"2026-01-{day:02d}T00:00:00+00:00"
+                        db.execute("""INSERT INTO metric_rollups(bucket_start,bucket_seconds,system_id,enclosure_key,
+                            slot,slot_label,metric_name,sample_count,value_sum,value_min,value_max,last_value,
+                            last_observed_at,serial,disk_identity_key,logical_unit_id)
+                            VALUES(?,?,?,'',0,'07','temperature_c',2,?,?,?,?,?,?,?,?)""",
+                            (stamp, seconds, system, 2 * value, value, value, value, stamp, serial, key, lun))
+
+                store.insert_metric_samples([point(10, "new", "PARTUUID", "part")])
+                summary(hot, 3, "new", current.disk_identity_key, 30)
+                summary(hot, 1, "new", current.disk_identity_key, 10, 86400)
+                old_key = build_disk_identity_key(serial, "GPTID", "gptid/part")
                 if segmented:
-                    catalog = root / "catalog.json"
+                    HistoryStore(str(sealed))
+                old = sealed if segmented else hot
+                summary(old, 2, "old", old_key, 20, 86400)
+                summary(old, 3, "old", old_key, 99)  # Overlaps the existing summary.
+                summary(old, 4, "old", old_key, 40)
+                summary(old, 4, "old", old_key, 98, 86400)
+                summary(old, 10, "old", old_key, 97)  # Overlaps a raw point.
+                summary(old, 5, "old", "other-key", 96)
+                if segmented:
                     with closing(sqlite3.connect(sealed)) as db:
                         db.execute("PRAGMA journal_mode=DELETE")
+                    catalog = root / "catalog.json"
                     _write_covering_catalog(catalog, [sealed])
                     store = HistoryStore(str(hot), segment_catalog_path=catalog)
 
-                def readings(limit=10):
-                    bundle = store.get_slot_history_bundle(
-                        "new", None, 0, since="2026-01-02T00:00:00+00:00",
-                        metric_limits={"temperature_c": limit}, by_drive=True,
-                    )
-                    return [p["value"] for p in bundle["metrics"]["temperature_c"]], bundle["disk_history"]["homes"]
+                def bundle(limit=12, since=None):
+                    return store.get_slot_history_bundle("new", None, 0, metric_limits={"temperature_c": limit}, since=since)
 
-                # Missing keys are not recoverable from the serial range.
-                with closing(sqlite3.connect(hot)) as db, db:
-                    db.execute("""INSERT INTO metric_samples(observed_at,system_id,enclosure_key,slot,slot_label,
-                               metric_name,value_integer,serial,logical_unit_id) VALUES
-                               ('2026-01-08T00:00:00+00:00','new','',0,'0','temperature_c',8,?,?)""", (serial, lun))
-                values, homes = readings()
-                self.assertEqual(values, [7, 5, 4, 3, 2])
-                self.assertEqual([(h["system_id"], h["sample_count"]) for h in homes], [("old", 4), ("new", 1)])
-                self.assertEqual(readings(2)[0], [7, 5])
-                with patch("history_service.disk_history.MAX_DRIVE_ROWS", 5):
-                    self.assertEqual(readings(1), ([], []))  # Even the last, unproved row costs a visit.
+                def values(payload):
+                    return [p["value"] for p in payload["metrics"]["temperature_c"]]
+
+                baseline = bundle()
+                single = bundle(1)
+                self.assertEqual(values(baseline), [10, 30, 10])
+                self.assertNotIn("unverified", baseline["disk_history"])
+                self.assertNotIn("sampled", baseline["disk_history"])
+                store.insert_metric_samples([point(8, "old", "GPTID", "gptid/part", "0x" + lun)])
+                added = bundle()
+                self.assertEqual(values(added), [10, 8, 40, 30, 20, 10])
+                self.assertEqual(added["sample_counts"], {"temperature_c": 6})
+                self.assertEqual(added["disk_history"]["prior_home_count"], 1)
+                self.assertEqual([h["system_id"] for h in added["disk_history"]["homes"] if h.get("added_until")], ["old"])
+                self.assertEqual(bundle(1), single)  # No note for a point outside the limit.
+                self.assertEqual(values(bundle(2)), [10, 8])
+                self.assertEqual(values(bundle(since="2026-01-04T00:00:00+00:00")), [10, 8, 40])
                 with patch("history_service.disk_history.DRIVE_SECONDS", 0):
-                    self.assertEqual(readings(), ([], []))
-                if segmented:
-                    # A new catalog generation has the only contrary evidence, outside the window.
-                    conflict = root / "older.sqlite3"
-                    HistoryStore(str(conflict)).insert_metric_samples([point(1, "GPTID", "gptid/part-a", "5" + "b" * 15)])
-                    with closing(sqlite3.connect(conflict)) as db:
-                        db.execute("PRAGMA journal_mode=DELETE")
-                    _write_covering_catalog(catalog, [conflict, sealed])
-                    self.assertEqual(readings(), ([], []))
-                    _write_covering_catalog(catalog, [sealed])
-                    self.assertEqual(readings(2)[0], [7, 5])
-                # A second writer records a different drive outside the chart window.
-                HistoryStore(str(hot)).insert_metric_samples([point(1, "GPTID", "gptid/part-a", "5" + "b" * 15)])
-                self.assertEqual(readings(), ([], []))
+                    self.assertEqual(bundle(), baseline)
+                with patch("history_service.disk_history.MAX_DRIVE_KEYS", 1):
+                    self.assertEqual(bundle(), baseline)
+                # Contradictory evidence outside the window vetoes the addition.
+                with closing(sqlite3.connect(hot)) as db, db:
+                    db.execute("""INSERT INTO slot_events(observed_at,system_id,enclosure_key,slot,slot_label,event_type,
+                               details_json,serial,logical_unit_id) VALUES ('2025-01-01T00:00:00+00:00', 'other', '', 1,
+                               '1', 'identity', '{}', ?, ?)""", (serial, twin))
+                self.assertEqual(bundle(), baseline)
+                with closing(sqlite3.connect(hot)) as db, db:
+                    db.execute("DELETE FROM slot_events WHERE system_id='other'")
+                self.assertEqual(bundle(), added)
+                # A cloned partition on a different drive vetoes even the old summaries.
+                store.insert_metric_samples([point(6, "old", "GPTID", "gptid/part", twin)])
+                self.assertEqual(bundle(), baseline)
 
     def test_followed_counter_rollups_use_bucket_and_interval_identity(self) -> None:
         point = {

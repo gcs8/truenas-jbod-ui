@@ -26,7 +26,7 @@ from history_service import operation_bounds, refresh_auth
 
 
 class SlotHistoryRouteTests(unittest.TestCase):
-    def test_live_bundle_follows_raw_readings_and_marks_legacy_fallback(self) -> None:
+    def test_live_bundle_adds_prior_readings_or_preserves_the_original(self) -> None:
         import tempfile
 
         from history_service import main as history
@@ -57,8 +57,11 @@ class SlotHistoryRouteTests(unittest.TestCase):
             self.assertTrue(moved["disk_history"]["followed"])
             with patch("history_service.disk_history.DRIVE_SECONDS", 0):
                 fallback = bundle()
-            self.assertTrue(fallback["disk_history"]["unverified"])
+            self.assertNotIn("unverified", fallback["disk_history"])
             self.assertEqual([p["value"] for p in fallback["metrics"]["temperature_c"]], [2])
+            from dataclasses import replace
+            store.upsert_slot_state(replace(current, logical_unit_id=None), "2026-01-04T00:00:00+00:00")
+            self.assertEqual(json.dumps(bundle()), json.dumps(fallback))
 
     def _route(self, path: str):
         return next(route for route in app_main.app.routes if getattr(route, "path", None) == path)

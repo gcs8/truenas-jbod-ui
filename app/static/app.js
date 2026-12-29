@@ -8483,23 +8483,18 @@
 
     const diskHistory = payload?.disk_history;
     const historyHomes = Array.isArray(diskHistory?.homes) ? diskHistory.homes : [];
-    if (diskHistory?.unverified) {
-      notes.unshift("Disk identity could not be verified. Showing the usual slot history, which may include other disks.");
-    } else if (diskHistory?.sampled) {
-      notes.push("Only individual readings matched by serial and drive ID are shown. Older hourly and daily summaries are excluded.");
-    }
-    if (!diskHistory?.unverified && diskHistory?.followed && historyHomes.length) {
+    if (diskHistory?.followed && historyHomes.length) {
       const priorHomes = historyHomes
-        .filter((home) => home && home.sample_count)
+        .filter((home) => home?.added_until)
         .map((home) => {
           const systemLabel = home.system_label || home.system_id || "unknown system";
           const enclosureLabel = home.enclosure_label || home.enclosure_id || "unknown enclosure";
           const slotLabel = home.slot_label || home.slot;
-          const lastSeenAt = home.last_seen_at ? formatTimestamp(home.last_seen_at) : null;
-          return `${systemLabel} / ${enclosureLabel} / slot ${slotLabel}${lastSeenAt ? ` through ${lastSeenAt}` : ""}`;
+          const until = new Date(home.added_until).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+          return `${systemLabel} / ${enclosureLabel} / bay ${slotLabel} until ${until}`;
         });
       if (priorHomes.length) {
-        notes.push(`Matching readings in this window: ${priorHomes.join("; ")}. Events belong to the selected slot.`);
+        notes.push(`Includes readings from before this disk moved: ${priorHomes.join("; ")}.`);
       }
     }
 
@@ -8829,9 +8824,6 @@
 
     const payload = getCachedHistoryPayload(historyTarget);
     detailHistorySummary.textContent = payload?.available ? buildHistorySummary(payload, windowHours, referenceTimestampMs) : "";
-    if (payload?.disk_history?.sampled && !Object.values(payload.sample_counts || {}).some((count) => count > 0)) {
-      detailHistorySummary.textContent = "No matching raw readings for this disk in this window.";
-    }
 
     if (state.history.panelLoading && !payload) {
       detailHistoryLoading.classList.remove("hidden");

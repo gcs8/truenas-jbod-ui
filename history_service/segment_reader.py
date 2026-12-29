@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Literal
+from typing import Any, Callable, Iterable, Iterator
 
 from history_service import segment_catalog
 from history_service.segment_catalog import (
@@ -25,7 +25,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
-from history_service.disk_history import DriveBudget, drive_bundle
+from history_service.disk_history import add_previous
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
@@ -1415,7 +1415,6 @@ class SegmentedHistoryReader:
         slot: int,
         *,
         event_limit: int = 12,
-        by_drive: bool | Literal["prefer"] = False,
         metric_limits: dict[str, int] | None = None,
         since: str | None = None,
     ) -> dict[str, Any]:
@@ -1424,7 +1423,6 @@ class SegmentedHistoryReader:
             connection.execute("BEGIN")
             return self._build_slot_history_bundle(
                 connection, system_id, enclosure_id, slot,
-                by_drive=by_drive,
                 event_limit=event_limit, metric_limits=metric_limits, since=since,
             )
 
@@ -1436,11 +1434,9 @@ class SegmentedHistoryReader:
         slot: int,
         *,
         event_limit: int,
-        by_drive: bool | Literal["prefer"],
         metric_limits: dict[str, int] | None,
         since: str | None,
     ) -> dict[str, Any]:
-        budget = DriveBudget() if by_drive else None
         enclosure_key = enclosure_id or ""
         current_row = hot_connection.execute(
             """
@@ -1459,18 +1455,6 @@ class SegmentedHistoryReader:
             hot_connection=hot_connection,
         )
         metric_limits = metric_limits or {}
-        if budget is not None:
-            if current is not None:
-                # Decode SQLite flags before calling the shared occupancy reader,
-                # as HistoryStore._row_to_slot_state does on a single file.
-                for field in ("present", "identify_active"):
-                    current[field] = current[field] == 1
-            paths = (self.hot_path, *self._selected_segment_paths(since=None))
-            sources = (self._query_connection(path, hot_connection) for path in paths)
-            verified = drive_bundle(current or {}, events, metric_limits, since, sources, MAX_HISTORY_QUERY_LIMIT, budget)
-            if by_drive != "prefer" or verified["disk_history"]["identity_available"]:
-                return verified
-            # Fall through on the same read snapshot. Never blend the two series.
         metrics: dict[str, list[dict[str, Any]]] = {}
         latest_values: dict[str, Any] = {}
         sample_counts: dict[str, int] = {}
@@ -1537,16 +1521,20 @@ class SegmentedHistoryReader:
                 1 for home in homes if home_scope_key(home) != current_home_key
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
-        if by_drive == "prefer":
-            disk_history.update(unverified=True, identity_available=False, followed=False)
-
-        return apply_observations({
+        bundle = {
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }, current.get("metric_observations_json") if current else None)
+        }
+        if current and disk_identity_key and len(self.segment_paths) <= self.max_segments_per_query:
+            for field in ("present", "identify_active"):
+                current[field] = current[field] == 1
+            paths = (self.hot_path, *self._selected_segment_paths(since=None))
+            sources = (self._query_connection(path, hot_connection) for path in paths)
+            add_previous(bundle, current, metric_limits, since, sources)
+        return apply_observations(bundle, current.get("metric_observations_json") if current else None)
 
     def list_scope_history(
         self,
