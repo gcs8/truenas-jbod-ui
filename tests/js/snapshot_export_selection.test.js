@@ -19,11 +19,21 @@ function functionSource(name) {
   const bodyStart = APP_SOURCE.indexOf("{", parametersEnd);
   let depth = 0;
   let quote = null;
+  let lineComment = false;
   for (let index = bodyStart; index < APP_SOURCE.length; index += 1) {
     const character = APP_SOURCE[index];
+    if (lineComment) {
+      if (character === "\n") lineComment = false;
+      continue;
+    }
     if (quote) {
       if (character === "\\") index += 1;
       else if (character === quote) quote = null;
+      continue;
+    }
+    if (character === "/" && APP_SOURCE[index + 1] === "/") {
+      lineComment = true;
+      index += 1;
       continue;
     }
     if (character === "'" || character === '"' || character === "`") {
@@ -489,4 +499,58 @@ test("a late estimate response from a replaced snapshot is ignored before readin
   assert.equal(payloadReads, 0);
   assert.equal(state.export.estimate.data, null);
   assert.equal(state.export.estimate.loading, false);
+});
+
+test("neutral ready export estimate does not render with error tone (#2019)", () => {
+  const exportSnapshotEstimate = { innerHTML: "" };
+  const state = {
+    export: {
+      estimate: {
+        loading: false,
+        error: null,
+        retryAtMs: 0,
+        retryNote: "",
+        data: {
+          html_size_label: "1.2 MB",
+          html_within_limit: true,
+          zip_size_label: "420 KB",
+          zip_within_limit: true,
+          metric_sample_count: 10,
+          event_count: 2,
+        },
+      },
+    },
+  };
+  const { renderSnapshotExportEstimate } = loadFunctions(
+    [
+      "escapeHtml",
+      "estimatePackagingLabel",
+      "estimateCurrentPackagingLabel",
+      "estimateCurrentPackagingMeta",
+      "buildEstimateAdvice",
+      "renderSnapshotExportEstimate",
+    ],
+    {
+      Date,
+      Number,
+      exportSnapshotEstimate,
+      formatTimestamp: String,
+      state,
+    },
+  );
+
+  renderSnapshotExportEstimate();
+  assert.match(exportSnapshotEstimate.innerHTML, /Estimate ready\./);
+  assert.doesNotMatch(exportSnapshotEstimate.innerHTML, /snapshot-export-estimate-message error/);
+  assert.doesNotMatch(exportSnapshotEstimate.innerHTML, /snapshot-export-estimate-card error/);
+
+  state.export.estimate.data = {
+    ...state.export.estimate.data,
+    selected_packaging: "html",
+    selected_within_limit: false,
+    selected_allowed: false,
+    selected_size_label: "30 MB",
+  };
+  renderSnapshotExportEstimate();
+  assert.match(exportSnapshotEstimate.innerHTML, /snapshot-export-estimate-message error/);
 });

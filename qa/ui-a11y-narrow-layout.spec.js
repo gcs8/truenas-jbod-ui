@@ -980,3 +980,14 @@ for (const viewport of [NARROW, ...DESKTOP]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("offline-copy dialog keeps Cancel and Download copy inside a 720 px viewport (#2019)", async ({ page }) => {
+  const errors = await openMain(page, "demo", { width: 1280, height: 720 });
+  await page.locator("#export-snapshot-button").click();
+  await expect(page.locator("#export-snapshot-dialog")).toBeVisible();
+  for (const id of ["#export-snapshot-cancel", "#export-snapshot-confirm"]) {
+    const box = await page.locator(id).boundingBox();
+    expect(box.y + box.height, `${id} inside viewport`).toBeLessThanOrEqual(720);
+  }
+  expect(errors).toEqual([]);
+});

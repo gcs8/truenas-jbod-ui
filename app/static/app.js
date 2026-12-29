@@ -8047,14 +8047,12 @@
       exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
       return;
     }
-    const selectedTone = estimate.selected_within_limit
-      ? "ok"
-      : estimate.selected_allowed
-        ? "warning"
-        : "error";
-    const adviceClass = estimate.selected_within_limit
+    const selectedTone = estimate.selected_within_limit === false
+      ? (estimate.selected_allowed ? "warning" : "error")
+      : "ok";
+    const adviceClass = selectedTone === "ok"
       ? "snapshot-export-estimate-message"
-      : `snapshot-export-estimate-message ${selectedTone === "error" ? "error" : "warning"}`;
+      : `snapshot-export-estimate-message ${selectedTone}`;
     exportSnapshotEstimate.innerHTML = `
       <div class="snapshot-export-estimate-grid">
         <div class="snapshot-export-estimate-card">
@@ -9516,6 +9514,11 @@
       return;
     }
 
+    if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+      topologyContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
+      return;
+    }
+
     if (!hasStoragePeerGroup(slot)) {
       topologyContext.innerHTML = currentPlatform() === "linux"
         ? '<div class="warning-item muted">This disk is not in a RAID array.</div>'
@@ -9585,6 +9588,10 @@
 
     const multipath = slot.multipath;
     if (!multipath) {
+      if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+        multipathContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
+        return;
+      }
       let message = state.snapshotMode
         ? "This disk had a single path when the copy was saved."
         : "This disk has a single path.";
@@ -9684,6 +9691,10 @@
     const clusterContext = currentPlatformContext();
     if (!slot) {
       multipathContext.innerHTML = '<div class="warning-item muted">Select a slot to inspect Quantastor ownership and fencing context.</div>';
+      return;
+    }
+    if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+      multipathContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
       return;
     }
 
@@ -9917,7 +9928,8 @@
       }
     }
 
-    const sshMessage = typeof ssh.message === "string" ? ssh.message : "";
+    const rawSshMessage = typeof ssh.message === "string" ? ssh.message : "";
+    const sshMessage = globalThis.localInventoryTimes?.(rawSshMessage) ?? rawSshMessage;
     if (state.snapshotMode) {
       const snapshotSsh = snapshotSshStatus(ssh);
       sshStatusChip.className = snapshotSsh.className;
@@ -11096,7 +11108,8 @@
       state.storageViewsRuntimeError = error.message || String(error);
       // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
       if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
-        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+        const detail = String(state.storageViewsRuntimeError).trim().replace(/\.+$/, "");
+        setStatus(`Storage view refresh failed: ${detail}${/[!?]$/.test(detail) ? "" : "."} Retry storage views.`, "error");
       }
     } finally {
       if (isCurrent()) {

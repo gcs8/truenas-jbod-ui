@@ -245,3 +245,34 @@ test("live asset escapes the topology pill slot label", () => {
   assert.doesNotMatch(html, /<img/);
   assert.match(html, /<span>02&quot;&gt;&lt;img src=x onerror=&quot;boom&quot;&gt;<\/span>/);
 });
+
+test("empty bays are described as empty bays rather than disks in topology and multipath panels (#2019)", () => {
+  const topologyContext = { innerHTML: "", querySelectorAll: () => [] };
+  const multipathContext = { innerHTML: "" };
+  const sandbox = vm.createContext({
+    topologyContext,
+    multipathContext,
+    state: { snapshot: { slots: [] }, snapshotMode: false },
+    currentPlatform: () => "core",
+  });
+  vm.runInContext(
+    [
+      "escapeHtml",
+      "slotOccupancy",
+      "hasStoragePeerGroup",
+      "sameStoragePeerGroup",
+      "renderTopologyContext",
+      "renderMultipathContext",
+    ].map((name) => functionSource(LIVE_SOURCE, name)).join("\n"),
+    sandbox,
+  );
+  const emptyBay = { slot: 45, slot_label: "45", state: "empty", present: false, multipath: null };
+
+  sandbox.renderTopologyContext(emptyBay);
+  sandbox.renderMultipathContext(emptyBay);
+
+  assert.match(topologyContext.innerHTML, /This bay is empty\./);
+  assert.doesNotMatch(topologyContext.innerHTML, /This disk/);
+  assert.match(multipathContext.innerHTML, /This bay is empty\./);
+  assert.doesNotMatch(multipathContext.innerHTML, /This disk|Direct paths not read/);
+});
