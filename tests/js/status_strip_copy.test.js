@@ -11,8 +11,9 @@ const APP_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8")
 const TEMPLATE = fs.readFileSync(path.join(ROOT, "app/templates/index.html"), "utf8");
 
 function functionSource(source, name) {
-  const start = source.indexOf(`function ${name}(`);
+  let start = source.indexOf(`function ${name}(`);
   assert.notEqual(start, -1, `missing function ${name}`);
+  if (source.slice(Math.max(0, start - 6), start) === "async ") start -= 6;
   const bodyStart = source.indexOf("{", start);
   let depth = 0;
   for (let index = bodyStart; index < source.length; index += 1) {
@@ -202,7 +203,7 @@ function livePage(serverTime) {
   page.render = loadFunctions([
     "renderStatus", "apiStatusChipState", "sshStatusChipState", "platformApiName", "currentPlatform",
   ], {
-    state: page.state, renderInventoryAge: sandbox.renderInventoryAge, snapshotStatusChip: element(), historyStatusChip: element(),
+    state: page.state, renderInventoryAge: sandbox.renderInventoryAge, localInventoryTimes: sandbox.localInventoryTimes, snapshotStatusChip: element(), historyStatusChip: element(),
     apiStatusChip: elements["api-status-chip"], sshStatusChip: elements["ssh-status-chip"],
     lastUpdated: {}, formatTimestamp: String, renderTimezoneLabel() {}, renderSnapshotBanner() {}, syncLocation() {},
   }).renderStatus;
@@ -256,4 +257,53 @@ test("a wrong browser or proxy clock causes no notice and no extra request", asy
     assert.equal(page.elements["inventory-stale-notice"].textContent, "");
     assert.equal(page.nextRefresh(seconds * 1000), seconds * 1000);
   }
+});
+
+test("the SSH chip shows the retry time in local time, and names that look like a time stay (#2019)", () => {
+  const page = livePage("2026-12-22T22:40:00Z");
+  const note = "SSH inventory paused after a connection failure. Retry after 2026-12-22 22:45:46 UTC.";
+  page.state.snapshot.sources.ssh = { enabled: true, ok: false, required_ok: false, message: note };
+  page.render();
+  const local = new Date("2026-12-22T22:45:46Z").toLocaleString();
+  assert.equal(page.elements["ssh-status-chip"].title, `SSH inventory paused after a connection failure. Retry after ${local}.`);
+  page.state.snapshot.sources.ssh.message = "2026-12-22T22:45:46Z cold archive";
+  page.render();
+  assert.equal(page.elements["ssh-status-chip"].title, "2026-12-22T22:45:46Z cold archive");
+});
+
+test("storage view refresh error status joins sentences with a single full stop (#2019)", async () => {
+  const statuses = [];
+  const state = {
+    snapshotMode: false,
+    selectedSystemId: "sys-1",
+    selectedStorageViewRuntimeId: "",
+    storageViewsRuntimeRequestToken: 0,
+    storageViewsRuntimeLoading: false,
+    storageViewsRuntimeError: null,
+    storageViewsOutdated: false,
+    pendingDefaultSelection: false,
+  };
+  const { fetchStorageViewRuntime } = loadFunctions(["fetchStorageViewRuntime"], {
+    Promise,
+    String,
+    URLSearchParams,
+    state,
+    currentUiScopeKey: () => "sys-1::enc-1",
+    buildSelectionParams: () => new URLSearchParams(),
+    retryBusyRead: (fn) => fn(),
+    busyReadRetryMessage: () => "",
+    statusText: { dataset: { tone: "info" } },
+    setStatus: (text, tone) => statuses.push({ text, tone }),
+    renderStorageViewRuntimeStatus() {},
+    renderSelectors() {},
+    renderAll() {},
+    fetchJson: async () => { throw new Error("Temporary outage. Try again in a moment."); },
+    ensureHeatmapData() {},
+    ensureHeatmapSmart() {},
+  });
+
+  await fetchStorageViewRuntime(false, false);
+  assert.equal(statuses.length, 1);
+  assert.equal(statuses[0].text, "Storage view refresh failed: Temporary outage. Try again in a moment. Retry storage views.");
+  assert.doesNotMatch(statuses[0].text, /\.\./);
 });
