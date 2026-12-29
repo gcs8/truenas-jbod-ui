@@ -3866,6 +3866,12 @@
     return fabric?.snapshot_cache_state === "stale-hit" || fabric?.source_cache_state === "stale-hit";
   }
 
+  function failedFabricSources(fabric) {
+    return Object.entries(fabric?.sources || {})
+      .filter(([, source]) => source?.enabled && source.ok === false)
+      .map(([name]) => String(name).toUpperCase());
+  }
+
   function fabricTrustStatus(fabric, statusBase, evidence = {}) {
     const traceCount = Array.isArray(fabric?.traces) ? fabric.traces.length : 0;
     const traceLabel = `${traceCount} ${traceCount === 1 ? "trace" : "traces"}`;
@@ -3891,9 +3897,7 @@
         retainedReasons.push("stale source evidence");
       }
     }
-    const failedSources = Object.entries(fabric?.sources || {})
-      .filter(([, source]) => source?.enabled && source.ok === false)
-      .map(([name]) => String(name).toUpperCase());
+    const failedSources = failedFabricSources(fabric);
     const actionableWarnings = (Array.isArray(fabric?.warnings) ? fabric.warnings : [])
       .filter((warning) => !isSasFabricEnrichmentWarning(warning));
     // A count the producer marks as not read whole, or does not say was read
@@ -3998,7 +4002,7 @@
       className += " partial";
       text = `${copy.statusBase} OFF`;
       elements.statusText.textContent = list(fabric.warnings)[0] || "Storage Fabric is not available for this system.";
-      elements.statusText.dataset.tone = "warning";
+      elements.statusText.dataset.tone = failedFabricSources(fabric).length ? "error" : "warning";
     } else if (fabric) {
       const trustStatus = fabricTrustStatus(fabric, copy.statusBase, fabricEvidenceContext());
       className += ` ${trustStatus.chipTone}`;

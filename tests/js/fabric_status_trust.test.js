@@ -80,6 +80,7 @@ function loadTrustStatus() {
     functionSource("fabricCountState"),
     functionSource("fabricCountsIncomplete"),
     functionSource("fabricCountsUnvouched"),
+    functionSource("failedFabricSources"),
     functionSource("fabricTrustStatus"),
   ].join("\n");
   vm.runInContext(`${source}\nthis.__loaded = fabricTrustStatus;`, sandbox);
