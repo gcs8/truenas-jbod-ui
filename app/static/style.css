@@ -391,16 +391,6 @@ textarea {
   background: rgba(21, 27, 34, 0.98);
 }
 
-@media (max-height: 480px) {
-  .snapshot-export-dialog {
-    scroll-padding-bottom: 0;
-  }
-
-  .snapshot-export-form > .button-row {
-    position: static;
-  }
-}
-
 .snapshot-export-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
