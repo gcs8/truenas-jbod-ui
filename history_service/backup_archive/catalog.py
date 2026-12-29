@@ -32,14 +32,13 @@ import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 CATALOG_SCHEMA_VERSION = 1
 BACKUP_CLASSES: tuple[str, ...] = ("config", "full")
 LOCAL_LOCATION = "local"
-LIVE_CLAIM = timedelta(minutes=15)  # No single deletion takes longer.
 APP_KEEP_ACTOR = "scheduler-recovery"  # Marks a copy keep by itself when its upload could not be confirmed.
 
 BackupClass = Literal["config", "full"]
@@ -277,6 +276,7 @@ class ArtifactCatalog:
         _ensure_private_directory(self.path.parent)
         _ensure_private_database_file(self.path)
         self._lock = threading.RLock()
+        self._own_claims: set[str] = set()  # Any other claim is left over from a crash and deletes nothing.
         self._connection = sqlite3.connect(
             self.path, isolation_level=None, check_same_thread=False, timeout=10.0
         )
@@ -506,12 +506,11 @@ class ArtifactCatalog:
         with self._write() as connection:
             self._require_unclaimed(connection, artifact_id, "preserved")
             # The other side of the check in claim_deletion: the same backup is being deleted elsewhere.
-            # An old claim is left over from a crash. It deletes nothing, so it must not refuse Keep for good.
-            if connection.execute(
-                "SELECT 1 FROM artifacts a JOIN artifacts d ON d.name = a.name AND d.sha256 = a.sha256 WHERE a.artifact_id = ? "
-                "AND d.deletion_claimed_at > ? AND ? NOT IN (a.location, d.location)",
-                (artifact_id, _timestamp_text(utc(now or datetime.now(timezone.utc)) - LIVE_CLAIM), LOCAL_LOCATION),
-            ).fetchone():
+            if self._own_claims.intersection(row[0] for row in connection.execute(
+                "SELECT d.artifact_id FROM artifacts a JOIN artifacts d ON d.name = a.name AND d.sha256 = a.sha256 "
+                "WHERE a.artifact_id = ? AND d.deletion_claimed_at IS NOT NULL AND ? NOT IN (a.location, d.location)",
+                (artifact_id, LOCAL_LOCATION),
+            )):
                 raise CatalogError("The same backup is being deleted at another destination right now. Try again in a minute.")
             if (
                 connection.execute(
@@ -697,6 +696,7 @@ class ArtifactCatalog:
                 "WHERE artifact_id = ?",
                 (stamp, actor, current.artifact_id),
             )
+            self._own_claims.add(current.artifact_id)
 
     def release_deletion(self, artifact_id: str) -> None:
         """Drop a deletion claim after the object could not be removed."""
