@@ -8717,10 +8717,8 @@
       }
       {
         const draftBefore = setupDraftSnapshot();
-        const setupUntouched = !state.setupDirty && typeof setupValues === "function"
-          && state.setupBaseline !== undefined && setupValues() === state.setupBaseline
-          && !(typeof secretFields === "function" && secretFields().some(([field]) => field?.value))
-          && !(typeof storageViewEdits === "function" && storageViewEdits().length);
+        const setupUntouched = !state.setupDirty && setupValues() === state.setupBaseline
+          && !secretFields().some(([field]) => field?.value) && !storageViewEdits().length;
         renderProfileOptions();
         state.loadedBuilderProfileId = savedProfileId;
         state.selectedProfileId = savedProfileId;

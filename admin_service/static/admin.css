@@ -741,6 +741,7 @@ h3 {
 .field {
   display: grid;
   gap: 8px;
+  align-content: start; /* A note under one field must not move the input beside it. */
 }
 
 .field-span {
