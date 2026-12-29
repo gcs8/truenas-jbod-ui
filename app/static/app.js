@@ -3268,7 +3268,9 @@
     state.appUpdated = updated;
     renderAppVersionNote();
     if (updated) {
-      setStatus("The app was updated. Reload this page.", "error");
+      // An action's warning or error stays in front of it. A failed read's message is out of date now.
+      const kept = ["warning", "error"].includes(statusText.dataset.tone) && !state.refreshErrorShown ? `${statusText.textContent} ` : "";
+      setStatus(`${kept}The app was updated. Reload this page.`, "error");
     }
   }
 
@@ -11350,10 +11352,10 @@
   }
 
   async function refreshSnapshot(force = false, reason = force ? "manual-refresh" : "auto-refresh", completionIsCurrent = null) {
-    const followsAction = reason === "check-change";
+    const followsAction = reason === "check-change" || reason === "locate-led-verify";
     const setStatus = readStatus(followsAction);
     const lightAtStart = state.lightUpdate;
-    if (followsAction) reason = state.mappingReadback ? "mapping-readback" : "check-change";
+    if (followsAction && state.mappingReadback) reason = "mapping-readback";
     if (state.snapshotMode) {
       setStatus("Offline snapshot export. Live refresh is disabled.", "error");
       return;
@@ -11534,7 +11536,7 @@
     };
     let retainedSnapshot = null;
     let succeeded = false;
-    let diskChanged = false;
+    let pageOutdated = false;
     try {
       setStatus(`${action === "IDENTIFY" ? "Turning on" : "Turning off"} the locate light for slot ${slot.slot_label}...`);
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/led`, {
@@ -11545,7 +11547,7 @@
       });
       succeeded = true;
       notice = payload.warning || "";
-      diskChanged = payload.disk_changed === true;
+      pageOutdated = payload.page_outdated === true;
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
@@ -11657,7 +11659,7 @@
       }
     }
     // The page shows a disk that is gone. A draft or another write goes first; the next refresh follows it.
-    if (diskChanged && mutation.scope === currentUiScopeKey() && !state.mappingFormDirty
+    if (pageOutdated && mutation.scope === currentUiScopeKey() && !state.mappingFormDirty
       && !Object.values(state.mutationsInFlight).some(mutationContextIsCurrent)) {
       void refreshSnapshot(false, "locate-led-verify");
     }

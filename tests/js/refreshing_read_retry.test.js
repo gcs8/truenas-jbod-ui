@@ -904,6 +904,45 @@ test("the light warning of a saved assignment and a newer result are both on scr
   assert.equal(h.statusText.textContent, warning);
 });
 
+test("the read after a light from an outdated page never takes the place of a light's result", async () => {
+  for (const end of ["late busy", "draft", "views fail", "readback"]) {
+    const h = actionPage();
+    if (end === "readback") h.applyMappingChangeSnapshot({ scope: "scope", epoch: 0 }, { snapshot: {} });
+    h.setStatus("Locate light on, but another path failed.", "warning");
+    void h.refreshSnapshot(false, "locate-led-verify");
+    h.setStatus("Could not change the locate light.", "error");
+    if (end === "draft") h.state.mappingFormDirty = true;
+    const read = h.calls.at(-1);
+    if (end === "late busy") read.reject(busy(1));
+    else read.resolve({ current: true });
+    await settled();
+    if (end === "views fail") {
+      h.calls.at(-1).reject(new Error("View unavailable"));
+      await settled();
+    }
+    assert.equal(h.statusText.textContent, "Could not change the locate light.", end);
+    assert.equal(h.statusText.dataset.tone, "error", end);
+    assert.equal(Boolean(h.state.inventoryCheckMissed), ["late busy", "draft"].includes(end), end);
+    if (end === "readback") assert.equal(h.state.mappingReadback, null, "the bays come back");
+  }
+});
+
+test("the reload notice joins a light's warning and replaces an outdated failure", () => {
+  for (const [text, tone, refreshErrorShown, shown] of [
+    ["Another path failed.", "warning", false, "Another path failed. The app was updated. Reload this page."],
+    ["Refresh failed: offline", "error", true, "The app was updated. Reload this page."],
+    ["Up to date.", "info", false, "The app was updated. Reload this page."],
+  ]) {
+    const statusText = { textContent: text, dataset: { tone } };
+    const page = load(["noteServerAppVersion", "setStatus"], {
+      state: { refreshErrorShown }, statusText, bootstrap: { appVersion: "1" }, renderAppVersionNote() {},
+      setTextIfChanged(line, value) { line.textContent = value; },
+    });
+    page.noteServerAppVersion("2");
+    assert.equal(statusText.textContent, shown);
+  }
+});
+
 test("a refresh that fails behind a newer result says above the grid that the bays may be old", async () => {
   for (const typed of [false, true]) {
     const h = actionPage();

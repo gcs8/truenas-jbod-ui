@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from app.models.domain import InventorySnapshot, SlotView, slot_occupancy
+from app.services.bay_lights import _other_serial, _plain, _says_nothing
 from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
 from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
@@ -214,7 +215,10 @@ class InventoryLedDispatchMixin:
         return self._led_slot_targets.get((request_scope, slot))
 
     def changed_disk_notice(self, slot: int, selected_enclosure_id: str | None, shown_serial: str) -> str | None:
-        """Name the disk that the latest snapshot has for a bay when a page showed another one (#1961).
+        """Name the disk that the snapshot at the press has for a bay when a page showed another one (#1961).
+
+        None: the same disk, or nothing to compare. An empty text: perhaps
+        another one, so the page only reads the bays again.
 
         The light belongs to the bay, so this only informs. The snapshot's disk
         can come from a saved assignment, so the text never says that it is in
@@ -227,14 +231,17 @@ class InventoryLedDispatchMixin:
             return None
         serial = normalize_text(view.serial)
         if serial:
-            if serial.casefold() == shown.casefold():
+            if _plain(serial) == _plain(shown):  # Sources write one serial with or without dashes.
                 return None
+            # One can leave out a suffix, or have a word instead of a serial. No proof, but worth a look.
+            if not _other_serial(serial, shown) or any(_says_nothing(_plain(text)) for text in (serial, shown)):
+                return ""
             latest = f"disk {serial}" + (f" ({view.device_name})" if view.device_name else "")
         elif slot_occupancy(view) == "empty":
             latest = "no disk"
         else:
             return None
-        return f"The page was out of date: it showed disk {shown} in bay {view.slot_label}. The latest data has {latest} for that bay."
+        return f"The page was out of date: it showed disk {shown} in bay {view.slot_label}. When you pressed, the last reading had {latest} for that bay."
 
     @staticmethod
     def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
