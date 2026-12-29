@@ -882,6 +882,24 @@ function actionPage() {
 }
 
 const settled = () => new Promise(resolve => setImmediate(resolve));
+
+test("a refresh that fails behind a newer result says above the grid that the bays may be old", async () => {
+  for (const typed of [false, true]) {
+    const h = actionPage();
+    const refresh = h.refreshSnapshot(true, "manual-refresh");
+    h.setStatus("Light confirmed.");
+    h.state.mappingFormDirty = typed;
+    if (typed) h.calls[0].resolve({});
+    else h.calls[0].reject(new Error("offline"));
+    await refresh;
+    assert.equal(h.statusText.textContent, "Light confirmed.");
+    assert.equal(h.state.inventoryCheckMissed, true);
+    const later = h.refreshSnapshot(true, "manual-refresh"); // Pressed after the result, so it speaks as always.
+    h.calls[1].reject(new Error("offline"));
+    await later;
+    assert.match(h.statusText.textContent, /^Refresh failed/);
+  }
+});
 for (const first of [true, false]) {
   test(`typing during an action check keeps the result (second action first: ${first})`, async () => {
     const h = actionPage();

@@ -3193,10 +3193,15 @@
     replaceLocationIfChanged(query ? `/?${query}` : "/");
   }
 
+  // What a read may say. The status line keeps the result of an action until a person acts again or a
+  // read that started later has news. The check after an action says nothing there.
   function readStatus(followsAction = false) {
     const started = state.statusOrder = (state.statusOrder || 0) + 1;
-    return (message, tone) => !followsAction && started > (state.actionResult || 0)
-      && setStatus(message, tone, tone === "warning");
+    return (message, tone) => {
+      if (followsAction || started <= (state.actionResult || 0)) return false;
+      setStatus(message, tone, tone === "warning");
+      return true;
+    };
   }
 
   function setStatus(message, tone = "info", result = true) {
@@ -3204,7 +3209,6 @@
     state.refreshErrorShown = false;
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
-    return true;
   }
 
   function isSelectedBay({ scope, view, slot }) {
@@ -11353,8 +11357,10 @@
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
           archiveUiPerfRun(perfRun, "mapping-draft");
         }
-        if (followsAction) { state.inventoryCheckMissed = true; renderStorageViewRuntimeStatus(); }
-        setStatus("Refresh result set aside because you started editing a bay while it ran.");
+        if (!setStatus("Refresh result set aside because you started editing a bay while it ran.")) {
+          state.inventoryCheckMissed = true; // Said above the grid instead.
+          renderStorageViewRuntimeStatus();
+        }
         // A system or enclosure switch left the storage views loading; finish
         // that reload so the selector does not stay on "(previous)".
         if (state.storageViewsRuntimeLoading) {
@@ -11417,7 +11423,6 @@
       }
       if (refreshToken === state.latestRefreshToken) {
         if (force && error.unknown) return checkChange(error);
-        if (followsAction) state.inventoryCheckMissed = true;
         if (state.storageViewsRuntimeLoading) {
           state.storageViewsRuntimeError = "Inventory refresh failed; storage view freshness is unverified.";
         }
@@ -11427,8 +11432,12 @@
         renderHistoryPanel();
         renderHeatmapControls();
         if (setStatus(`Refresh failed: ${error.message || error}`, "error")) state.refreshErrorShown = true;
+        else {
+          state.inventoryCheckMissed = true;
+          renderStorageViewRuntimeStatus();
+        }
         // The bays are still hidden after a write: go on waiting for the server.
-        if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
+        if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, followsAction ? "check-change" : "mapping-readback");
       }
     } finally {
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
