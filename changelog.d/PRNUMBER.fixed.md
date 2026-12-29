@@ -1,1 +1,0 @@
-Clarified Admin setup labels, auto-detect layout preview, inline field errors, backup dialog layout, plain-language schedules, and unsaved-leave warnings, and moved History's no-JavaScript note into a noscript block.
