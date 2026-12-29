@@ -83,6 +83,16 @@ test("mapping health separates matched empty unmatched and unknown bays", () => 
   );
 });
 
+test("a second path without a serial number is no missing disk", () => {
+  const { summarizeMappingHealth } = loadFunctions(APP_SOURCE, ["slotOccupancy", "summarizeMappingHealth"]);
+  // What the server sends for it: the LUN ID in place of the serial number, and no assignment_readings.
+  const slots = [
+    { slot: 0, state: "healthy", present: true, serial: "synthetic-lun", device_name: "sdz", raw_status: {} },
+    { slot: 1, state: "healthy", present: true, serial: "SER-B", device_name: "sdb", raw_status: {} },
+  ];
+  assert.equal(summarizeMappingHealth(slots, 2, { duplicate_disk_view_count: 0 }).headline, "All 2 disks are in known bays.");
+});
+
 test("mapping health reports all matched and names the bay sources in plain words", () => {
   const { summarizeMappingHealth, mappingHealthSourceNote, mappingSourceLabel } = loadFunctions(
     APP_SOURCE,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -56,7 +57,7 @@ class PlatformNumberTests(unittest.IsolatedAsyncioTestCase):
             "labels": [slot.slot_label for slot in slots],
             "fabric": [_bay_label(slot) for slot in slots],
             "search": [slot.search_text.split()[0] for slot in slots],
-            "warnings": [text for text in self.warnings if text.startswith("Manual mapping")],
+            "warnings": [text for text in self.warnings if text.startswith("Manual mapping") or "shown as empty" in text],
             "sent": sent,
             "bays": [(slot.slot, slot.serial, slot.notes, slot.mapping_source, slot.row_index, slot.column_index) for slot in slots],
             "saved": (await self.service.export_mapping_bundle(self.shelf)).model_dump(mode="json")["mappings"],
@@ -70,7 +71,7 @@ class PlatformNumberTests(unittest.IsolatedAsyncioTestCase):
         for result in (plain, own):
             self.assertEqual(result["fabric"], result["labels"])
             self.assertEqual(result["search"], result["labels"])
-            self.assertEqual([text.split()[4] for text in result["warnings"]], [result["labels"][2]])
+            self.assertEqual([re.findall(r"(?:slot|Bay) (\d+)", text)[0] for text in result["warnings"]], [result["labels"][2]])
             self.assertTrue(all(result["sent"]), "both bays have a light")
 
         # Nothing else moves: lights, assignments, notes and disks stay on the bay.

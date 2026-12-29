@@ -9,9 +9,9 @@ from ipaddress import ip_address
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.models.domain import InventorySnapshot
+from app.models.domain import InventorySnapshot, SlotView
 import app.services.profile_registry as profile_registry
-from app.services.identifier_search import _PLACEHOLDERS, IdentifierSearch, _lower
+from app.services.identifier_search import _KERNEL_NAME, _PLACEHOLDERS, IdentifierSearch, _lower
 
 
 # Locate whole address candidates; ip_address validates them before masking.
@@ -74,6 +74,14 @@ def _item_path(owner: dict[Any, Any], key: Any, path: tuple[Any, ...]) -> tuple[
     return path + (label if isinstance(label, str) else key,)
 
 
+def warning_without_names(slot: SlotView) -> str:
+    """The assignment warning for a redacted copy: which kind it is, and no value of any disk."""
+    said = ("This bay is shown as empty, but has a saved assignment." if slot.non_identify_state == "empty" else
+            "This bay reads another disk than the one assigned." if slot.raw_status.get("assignment_readings") else
+            "The saved assignment doesn't match what this page shows, or couldn't be checked.")
+    return f"Bay {slot.slot_label}: {said}"
+
+
 class SnapshotRedactor(IdentifierSearch):
     def __init__(
         self,
@@ -97,6 +105,9 @@ class SnapshotRedactor(IdentifierSearch):
         self._compiled_token_count = -1
         self._non_system_dotted_tokens: set[str] = set()
         alias_snapshots = [snapshot, *(extra_snapshots or [])]
+        self._assignment_warnings = {
+            text: warning_without_names(slot) for source in alias_snapshots for slot in source.slots
+            if (text := slot.raw_status.get("assignment_warning"))}
         self.configured_hostname_values = list(dict.fromkeys(configured_hostnames or []))
         self.configured_hostname_keys = {hostname.casefold() for hostname in self.configured_hostname_values}
         self.raw_identifier_reservations = {
@@ -671,6 +682,10 @@ class SnapshotRedactor(IdentifierSearch):
         normalized = value.strip()
         if not normalized:
             return value
+        if value in self._assignment_warnings:
+            return self._redact_string(self._assignment_warnings[value], ())
+        if path[-2:] == ("saved_assignment", "device_name") and not _KERNEL_NAME.fullmatch(_lower(normalized).removeprefix("/dev/")):
+            return self._mask_field("gptid", normalized)  # Masked here only, never searched for in the rest of the copy.
 
         bucket = self._bucket(path, normalized)
         if bucket == "system":

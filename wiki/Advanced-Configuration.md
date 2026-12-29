@@ -179,6 +179,9 @@ A blank value means something else in these cases:
 | A `_FILE` variable | The service doesn't start | The secret it names can't be read |
 | `HISTORY_LONG_TERM_BACKUP_DIR` | No long-term copies | That is how to turn them off |
 | `ADMIN_DOCKER_SOCKET_PATH` | Admin doesn't control containers | That is how to turn it off |
+| `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME`, `ADMIN_CONTAINER_ADMIN_NAME` | Admin leaves that container alone | That is how to exclude one |
+| The same three with `_LIVEZ_URL` instead of `_NAME`, outside Kubernetes | Admin skips that health check | That is how to turn one off |
+| `APP_GID`, missing or blank | The backup jobs don't start | Another group couldn't read their status. Compose fills in `10001` |
 
 The published Compose files replace most blank values with the default before
 the service sees them.
