@@ -70,6 +70,8 @@ logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024
 PARTIAL_SUFFIX = ".partial"
+MAX_LISTING_LINES = 100_000  # Of one FTP folder. ftplib keeps all of them before it returns the first.
+MAX_LISTING_SECONDS = 600
 MAX_NAME_LENGTH = 1024
 MAX_NAME_DEPTH = 8
 S3_MULTIPART_THRESHOLD = 64 * 1024 * 1024
@@ -833,7 +835,11 @@ class FtpTarget(_TargetBase):
         self._ensure_connected()
         prefix = _validate_prefix(prefix)
         results: list[RemoteObject] = []
-        self._walk("", results)
+        try:
+            self._walk("", results)
+        except OSError:
+            self._invalidate_connection()  # Its next reply could belong to the listing.
+            raise
         return [item for item in results if item.name.startswith(prefix)]
 
     def _walk(self, relative: str, results: list[RemoteObject]) -> None:
@@ -909,15 +915,32 @@ class FtpTarget(_TargetBase):
             return False
 
 
+class _BoundedListings:
+    """For ftplib's classes: a listing without an end is a lost connection, and proves nothing about a file."""
+
+    def retrlines(self, cmd: str, callback: Callable[[str], Any] | None = None) -> str:
+        count, end = 0, time.monotonic() + MAX_LISTING_SECONDS
+
+        def keep(line: str) -> None:
+            nonlocal count
+            count += 1
+            if count > MAX_LISTING_LINES or time.monotonic() > end:
+                raise ConnectionError("The FTP server's folder listing is too long.")
+            (callback or print)(line)
+
+        return super().retrlines(cmd, keep)
+
+
 @contextmanager
 def _open_ftp(settings: ArchiveTargetSettings) -> Iterator[FtpTarget]:
     password = read_secret_file(settings.password_file, "FTP password") if settings.password_file else ""
 
     def connect() -> ftplib.FTP:
         if settings.use_tls:
-            ftp: ftplib.FTP = ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=settings.timeout_seconds)
+            ftp: ftplib.FTP = type("FTP_TLS", (_BoundedListings, ftplib.FTP_TLS), {})(
+                context=ssl.create_default_context(), timeout=settings.timeout_seconds)
         else:
-            ftp = ftplib.FTP(timeout=settings.timeout_seconds)
+            ftp = type("FTP", (_BoundedListings, ftplib.FTP), {})(timeout=settings.timeout_seconds)
         try:
             ftp.connect(settings.hostname, settings.effective_port or 21, timeout=settings.timeout_seconds)
             ftp.login(settings.username or "anonymous", password)

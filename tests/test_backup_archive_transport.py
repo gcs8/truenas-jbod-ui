@@ -954,6 +954,31 @@ class FtpTargetTests(_TempCase):
             with mock.patch.object(ftp, "delete", side_effect=ftplib.error_perm("550 Delete operation failed.")):
                 self.assertIs(target.delete("full/b.bin"), False)
 
+    def test_an_endless_listing_proves_nothing_and_the_next_command_works(self) -> None:
+        def endless(ftp, path="", facts=()):  # As ftplib does: every line is kept before the first is returned.
+            lines = []
+            ftp.retrlines(f"MLSD {path}", lines.append)
+            return iter([(line, {"type": "file"}) for line in lines])
+
+        def lines(_ftp, _command, callback):
+            for number in range(20):
+                callback(f"other-{number}")
+            return "226 done"
+
+        with open_target(self.settings()) as target:
+            target.put(self.source(b"x"), "full/a.bin")
+            with mock.patch.object(FakeFTP, "mlsd", endless), mock.patch.object(FakeFTP, "retrlines", lines, create=True):
+                with mock.patch.object(transport, "MAX_LISTING_LINES", 20):
+                    self.assertIs(target.delete("full/b.bin"), False)
+                for limits in ({"MAX_LISTING_LINES": 19}, {"MAX_LISTING_SECONDS": -1}):
+                    with self.subTest(limits=limits), mock.patch.multiple(transport, **limits):
+                        for act in (lambda: target.delete("full/b.bin"), lambda: target.get("full/b.bin", self.tmp / "out"), target.list):
+                            with self.assertRaises(ConnectionError):
+                                act()
+                            self.assertTrue(target._needs_reconnect)
+            target.put(self.source(b"x"), "full/a.bin")
+            self.assertIs(target.delete("full/b.bin"), False)
+
     def test_denied_delete_of_existing_file_is_not_reported_as_success(self) -> None:
         with open_target(self.settings()) as target:
             target.put(self.source(b"x"), "a.bin")
