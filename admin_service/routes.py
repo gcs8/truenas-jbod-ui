@@ -137,7 +137,7 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
 from app.services.system_setup import _CONFIG_WRITE_LOCK, PRESERVE_SECRET_SENTINEL, SystemSetupService, new_system_known_hosts_path
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
-from history_service.migration_lock import HistoryWriteLockBusy
+from history_service.migration_lock import HistoryWriteLockBusy, RestoreUndone
 from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service import backup_capacity, work_folders
 from history_service.startup import HistoryStartupError
@@ -711,6 +711,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                     result, maintenance = await run_retained_thread_worker(
                         admitted_import,
                     )
+                except RestoreUndone as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 except sqlite3.OperationalError as exc:
                     if not _is_history_busy_error(exc):
                         raise
