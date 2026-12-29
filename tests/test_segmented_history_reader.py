@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -174,6 +175,12 @@ class HistoryReadConsistencyTests(unittest.TestCase):
                     self.assertEqual(bundle(), baseline)
                 with patch("history_service.disk_history.MAX_DRIVE_KEYS", 1):
                     self.assertEqual(bundle(), baseline)
+                # The addition is optional: neither a damaged old file nor many lookups at once may cost the usual answer.
+                with patch("history_service.disk_history._keys", side_effect=sqlite3.DatabaseError("malformed")):
+                    self.assertEqual(bundle(), baseline)
+                with patch("history_service.disk_history._LOOKUPS", threading.Semaphore(0)):
+                    self.assertEqual(bundle(), baseline)
+                self.assertEqual(bundle(), added)
                 # Contradictory evidence outside the window vetoes the addition.
                 with closing(sqlite3.connect(hot)) as db, db:
                     db.execute("""INSERT INTO slot_events(observed_at,system_id,enclosure_key,slot,slot_label,event_type,
