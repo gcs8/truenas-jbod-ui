@@ -335,7 +335,7 @@ class HistoryCollector:
         # online restore publishes a new file, so its indexes are checked again.
         self._chronological_indexes_identity: tuple[int, int] | None = None
         self._event_index_identity: tuple[int, int] | None = None
-        self._event_index_retry_at = 0.0
+        self._event_index_retry: tuple[tuple[int, int] | None, float] = (None, 0.0)  # This file, not before then.
         self._index_build_failures = 0
         # Set by a refusal for lack of disk space (#1093); collection goes on
         # and the run loop retries the build at _index_build_space_retry_at.
@@ -1266,8 +1266,11 @@ class HistoryCollector:
     def _build_event_index(self) -> None:
         """Optional hot-file upgrade. Never gate startup or a collection pass."""
         identity = self._history_database_identity()
-        if not identity or identity == self._event_index_identity or time.monotonic() < self._event_index_retry_at:
+        failed, retry_at = self._event_index_retry
+        if not identity or identity == self._event_index_identity or (failed == identity and time.monotonic() < retry_at):
             return
+        if self.collection_pause()[0]:
+            return  # The pass before this one can have found the damage. Nothing is written to such a file.
         try:
             self._build_index_blocking(EVENT_HOME_INDEX, 1, 1)
         except (HistoryIndexBuildCancelled, HistoryCollectionAlreadyRunning):
@@ -1276,7 +1279,7 @@ class HistoryCollector:
             if is_database_corruption_error(exc):
                 self._pause_for_damage(exc)
             else:
-                self._event_index_retry_at = time.monotonic() + INDEX_BUILD_SLOW_RETRY_SECONDS
+                self._event_index_retry = identity, time.monotonic() + INDEX_BUILD_SLOW_RETRY_SECONDS
                 logger.warning("Optional history event index deferred (%s); will retry.", type(exc).__name__)
         else:
             self._event_index_identity = identity
@@ -1398,8 +1401,6 @@ class HistoryCollector:
                     collection_kind="background",
                 )
                 pass_finished = True
-                if not self._stopping.is_set() and not self._index_build_failures:
-                    await asyncio.to_thread(self._build_event_index)
                 observe_history_collection_run(
                     service_name=HISTORY_METRICS_SERVICE_NAME,
                     result="success",
@@ -1407,6 +1408,8 @@ class HistoryCollector:
                     status=await asyncio.to_thread(self.status),
                     counts=await asyncio.to_thread(self.store.estimated_counts),
                 )
+                if not self._stopping.is_set() and not self._index_build_failures:
+                    await asyncio.to_thread(self._build_event_index)
             except HistoryCollectionAlreadyRunning:
                 logger.info("Skipping scheduled history collection because another collection pass is already running.")
             except HistoryCollectionPaused:

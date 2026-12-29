@@ -67,8 +67,16 @@ class DeferredChronologicalIndexTests(unittest.TestCase):
                 collector._build_event_index()
             self.assertFalse(built())
             self.assertFalse(collector.collection_pause()[0])
-            self.assertGreater(collector._event_index_retry_at, 0)
-            collector._event_index_retry_at = 0
+            with patch.object(store, "build_chronological_index") as build:
+                collector._build_event_index()  # Not again at once for the same file.
+                build.assert_not_called()
+                collector._event_index_retry = (0, 0), collector._event_index_retry[1]  # A restore brought another file.
+                collector._pause_for_damage(sqlite3.DatabaseError("database disk image is malformed"))
+                collector._build_event_index()  # Damaged: nothing is written, whoever found it.
+                build.assert_not_called()
+            store.clear_collection_pause()
+            collector._paused_in_memory_at = None
+            self.assertFalse(collector.collection_pause()[0])
             calls = []
 
             async def collect(**kwargs):
