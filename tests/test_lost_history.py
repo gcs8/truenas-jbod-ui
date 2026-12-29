@@ -293,7 +293,7 @@ class LostHistoryTests(unittest.TestCase):
                 scheduler.catalog.record_contents(record.name, record.sha256, frozenset({"config_file", "history_db"}))
                 scheduler._meta[record.artifact_id].update(history_replacement=True)
                 scheduler._meta[record.artifact_id].pop("history_checked", None)
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         self.nights(-7)
         self.assert_said(False)
         with self.scheduler() as scheduler:
@@ -323,7 +323,7 @@ class LostHistoryTests(unittest.TestCase):
         with self.scheduler() as scheduler:
             for meta in scheduler._meta.values():
                 meta.pop("history_checked")
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
             damaged = scheduler._local_path(scheduler.catalog.list(backup_class="full")[-1])
         damaged.write_bytes(b"X" * damaged.stat().st_size)  # the next one is read instead
         good = self.files()

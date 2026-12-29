@@ -417,12 +417,22 @@ def _second_names(target: Path) -> list[Path] | None:
     return sorted(found)
 
 
-def _require_one_name(target: Path) -> None:
-    """A segmented restore refuses a file with two names. Say so before anything changes."""
+def _kept_name(target: Path, path: Path) -> bool:
+    return re.fullmatch(re.escape(f".{target.name}.previous-") + _ID.pattern, path.name) is not None
+
+
+def _require_one_name(target: Path, *, before: bool = False) -> None:
+    """Before separation, account for every link, including those outside the folder."""
     if (names := _second_names(target)) is not None:
+        if before:
+            foreign = [path for path in names if not _kept_name(target, path)]
+            if not foreign and target.lstat().st_nlink == 1 + len(names):
+                return
+            names = foreign
         where = ", ".join(map(str, names)) or "in another folder"
+        unchanged = " Nothing was changed." if before else ""
         raise ValueError(f"{target} has a second name (a hard link): {where}. Remove the second name or make it a "
-                         "copy, then try again. Nothing was changed.")
+                         f"copy, then try again.{unchanged}")
 
 
 def _separate(target: Path) -> None:
@@ -430,9 +440,8 @@ def _separate(target: Path) -> None:
 
     The disk says which ones are, not the marker: that can be damaged or gone.
     """
-    ours = re.compile(re.escape(f".{target.name}.previous-") + _ID.pattern)
     for kept in _second_names(target) or ():
-        if ours.fullmatch(kept.name):
+        if _kept_name(target, kept):
             _make_copy(kept)
 
 
@@ -565,11 +574,19 @@ class RestoreMarker:
             raise
         return self
 
+    def _unfinished_restore(self) -> bool:
+        """Whether the journal is of a restore, which can also put settings back. Up to v0.24.7 it's the only trace."""
+        from history_service.segmented_restore import read_activation_journal
+
+        with suppress(OSError, ValueError):
+            return read_activation_journal(activation_pending_path(self.history))[0].get("operation") == "segmented-restore"
+        return False  # As before, an unreadable journal alone does not block a settings-only restore.
+
     def _require_repairable(self) -> None:
         steps = recovery_steps(self.history, self.segments)
         if steps and self.interrupted:
             raise ValueError(describe(self.earlier, "admin", self.history, self.segments))
-        if steps and self.history in self.targets:
+        if steps and (self.history in self.targets or self._unfinished_restore()):
             raise ValueError(f"A segmented history rotation or restore was interrupted. {steps} Nothing was changed.")
         missing = {group for attempt in self.earlier for group in attempt.groups} - set(self.groups)
         if missing:
@@ -578,6 +595,10 @@ class RestoreMarker:
                 f"An earlier restore was interrupted while it replaced {names} too, and this backup does not contain "
                 "that. Restore the same backup again, or one that also contains it. Nothing was changed."
             )
+
+        if self.segments is not None and self.history in self.targets:
+            for target in self.targets:
+                _require_one_name(target, before=True)
 
     def __exit__(self, *_: object) -> None:
         for folder in self.folders:
@@ -651,6 +672,12 @@ class RestoreMarker:
 
     def finished(self) -> None:
         """Every file is in place, also for the earlier interrupted restores."""
+        # A retry can overwrite a damaged marker and lose the first ID. Our seals are gone; History is still locked.
+        if self.interrupted and self.segments is not None and self.history in self.targets:
+            prefix = ".truenas-jbod-ui-import-seal-"
+            with suppress(OSError):
+                if not path_entry_exists(activation_pending_path(self.history)) and not any(prefix in t.name for t in self.targets):
+                    _remove_named({t.parent for t in self.targets}, "-import-seal-", (prefix,))
         for attempt in self.earlier:
             self._discard_leftovers(attempt)
         self._remove_own()

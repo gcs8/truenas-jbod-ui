@@ -41,6 +41,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -70,6 +71,8 @@ logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024
 PARTIAL_SUFFIX = ".partial"
+MAX_LISTING_LINES = 100_000  # Of one FTP folder. ftplib keeps all of them before it returns the first.
+MAX_LISTING_SECONDS = 600
 MAX_NAME_LENGTH = 1024
 MAX_NAME_DEPTH = 8
 S3_MULTIPART_THRESHOLD = 64 * 1024 * 1024
@@ -833,7 +836,11 @@ class FtpTarget(_TargetBase):
         self._ensure_connected()
         prefix = _validate_prefix(prefix)
         results: list[RemoteObject] = []
-        self._walk("", results)
+        try:
+            self._walk("", results)
+        except OSError:
+            self._invalidate_connection()  # Its next reply could belong to the listing.
+            raise
         return [item for item in results if item.name.startswith(prefix)]
 
     def _walk(self, relative: str, results: list[RemoteObject]) -> None:
@@ -868,39 +875,91 @@ class FtpTarget(_TargetBase):
             try:
                 self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
             except BaseException as exc:
+                if (isinstance(exc, ftplib.error_perm) and str(exc).startswith("550") and not download.size
+                        and not re.search(r"permi|denied|access|auth|allow|forbidden", str(exc), re.I) and self._confirmed_missing(path)):
+                    raise FileNotFoundError(name) from exc
                 # Any failure but a plain refusal may leave RETR's reply pending or the socket unusable.
                 if not isinstance(exc, (ftplib.error_temp, ftplib.error_perm)) or _ftp_connection_lost(exc):
                     self._invalidate_connection()
                 raise
         return download.size, download.digest.hexdigest()
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str) -> bool | None:
         self._ensure_connected()
         parts = validate_object_name(name)
         path = self._path(*parts)
         try:
-            self._delete(path)
+            return self._delete(path)
         except (OSError, EOFError, ftplib.error_temp) as exc:
             if not _ftp_connection_lost(exc):
                 raise
             self._invalidate_connection()
             raise ConnectionError("FTP archive connection was lost.") from exc
 
-    def _delete(self, path: str) -> None:
+    def _delete(self, path: str) -> bool | None:
         try:
             self._ftp.delete(path)
         except ftplib.error_perm as exc:
-            # Only a listing of the parent that succeeds and lacks the name
-            # proves the object is gone; anything ambiguous propagates.
-            parent, leaf = posixpath.split(path)
-            try:
-                present = any(entry == leaf for entry, _facts in self._ftp.mlsd(parent, facts=["type"]))
-            except ftplib.all_errors as list_error:
-                if _ftp_connection_lost(list_error):
-                    raise
-                raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from list_error
-            if present:
+            if not self._confirmed_missing(path):
                 raise ArchiveTransportError(f"FTP archive delete failed: {describe_error(exc)}") from exc
+            return False
+
+    def _confirmed_missing(self, path: str) -> bool:
+        """Only a complete listing of the parent that lacks the name proves that the object is gone."""
+        parent, leaf = posixpath.split(path)
+        try:
+            return not any(entry == leaf for entry, _facts in self._ftp.mlsd(parent, facts=["type"]))
+        except (*ftplib.all_errors, ValueError) as exc:
+            if _ftp_connection_lost(exc):
+                self._invalidate_connection()
+                raise ConnectionError("FTP archive connection was lost.") from exc
+            return False
+
+
+class _BoundedListings:
+    """For ftplib's classes: a listing without an end is a lost connection, and proves nothing about a file."""
+
+    _listing: Any = None
+
+    def ntransfercmd(self, *args: Any, **kwargs: Any) -> tuple[Any, int | None]:
+        self._listing, size = super().ntransfercmd(*args, **kwargs)
+        return self._listing, size
+
+    def retrlines(self, cmd: str, callback: Callable[[str], Any] | None = None) -> str:
+        count, end = 0, time.monotonic() + MAX_LISTING_SECONDS
+        late = threading.Event()
+
+        def cut() -> None:
+            # A server that sends one byte at a time never finishes a line, so only closing the connection ends the read.
+            late.set()
+            for connection in (self._listing, getattr(self, "sock", None)):
+                if connection is not None:
+                    with suppress(OSError):
+                        socket.socket.shutdown(connection, socket.SHUT_RDWR)
+
+        def keep(line: str) -> None:
+            nonlocal count
+            count += 1
+            if count > MAX_LISTING_LINES or time.monotonic() > end:
+                raise ConnectionError("The FTP server's folder listing is too long.")
+            (callback or print)(line)
+
+        self._listing = None
+        timer = threading.Timer(max(0, MAX_LISTING_SECONDS), cut)
+        timer.daemon = True
+        timer.start()
+        try:
+            reply = super().retrlines(cmd, keep)
+        except Exception as exc:
+            if late.is_set():
+                raise ConnectionError("The FTP server's folder listing took too long.") from exc
+            raise
+        finally:
+            timer.cancel()
+            self._listing = None
+        if late.is_set():
+            raise ConnectionError("The FTP server's folder listing took too long.")
+        return reply
 
 
 @contextmanager
@@ -909,9 +968,10 @@ def _open_ftp(settings: ArchiveTargetSettings) -> Iterator[FtpTarget]:
 
     def connect() -> ftplib.FTP:
         if settings.use_tls:
-            ftp: ftplib.FTP = ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=settings.timeout_seconds)
+            ftp: ftplib.FTP = type("FTP_TLS", (_BoundedListings, ftplib.FTP_TLS), {})(
+                context=ssl.create_default_context(), timeout=settings.timeout_seconds)
         else:
-            ftp = ftplib.FTP(timeout=settings.timeout_seconds)
+            ftp = type("FTP", (_BoundedListings, ftplib.FTP), {})(timeout=settings.timeout_seconds)
         try:
             ftp.connect(settings.hostname, settings.effective_port or 21, timeout=settings.timeout_seconds)
             ftp.login(settings.username or "anonymous", password)
@@ -1705,7 +1765,7 @@ class S3Target(_TargetBase):
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         validate_object_name(name)
-        with self._location_errors():
+        with self._location_errors(read_key=self._key(name)):
             body = self._client.get_object(Bucket=self._bucket, Key=self._key(name))["Body"]
         try:
             with _download_destination(local_path) as target:
@@ -1723,14 +1783,18 @@ class S3Target(_TargetBase):
             self._client.delete_object(Bucket=self._bucket, Key=self._key(name))
 
     @contextmanager
-    def _location_errors(self) -> Iterator[None]:
+    def _location_errors(self, *, read_key: str | None = None) -> Iterator[None]:
         """Report a failure of the whole location as a lost connection."""
         try:
             yield
         except self._connection_errors as exc:
             raise ConnectionError("S3 archive location is unavailable.") from exc
         except Exception as exc:
-            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
+            error = (getattr(exc, "response", None) or {}).get("Error", {})
+            code = error.get("Code")
+            if (read_key is not None and code == "NoSuchKey" and error.get("Key", read_key) == read_key
+                    and error.get("BucketName", self._bucket) == self._bucket):
+                raise FileNotFoundError("S3 archive object is missing.") from exc
             if code in _S3_SIGNIN_ERROR_CODES:
                 raise ConnectionError("S3 archive sign-in failed.") from exc
             if code in _S3_LOCATION_ERROR_CODES:

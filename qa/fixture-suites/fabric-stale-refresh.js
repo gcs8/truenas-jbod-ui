@@ -133,10 +133,10 @@ test("a stale-hit just past the cache TTL reads as refreshing, then one refetch 
   expect(http.errors).toEqual([]);
 });
 
-test("old stale evidence keeps the STALE error tone with its age, and refetches only once", async ({ page }) => {
+test("old stale evidence keeps the STALE warning tone with its age, and refetches only once", async ({ page }) => {
   const http = await openFabric(page, [{ cacheState: "stale-hit", ageSeconds: 20 * 60 }]);
   await expect(chip(page)).toHaveText(/STALE$/);
-  await expect(statusText(page)).toHaveAttribute("data-tone", "error");
+  await expect(statusText(page)).toHaveAttribute("data-tone", "warning");
   await expect(statusText(page)).toContainText("20 min ago");
   await capture(page, "stale-hit-old-error");
 
@@ -151,7 +151,7 @@ test("old stale evidence keeps the STALE error tone with its age, and refetches 
 test("trusted-fallback evidence stays STALE even when young", async ({ page }) => {
   const http = await openFabric(page, [{ cacheState: "trusted-fallback", ageSeconds: 30 }]);
   await expect(chip(page)).toHaveText(/STALE$/);
-  await expect(statusText(page)).toHaveAttribute("data-tone", "error");
+  await expect(statusText(page)).toHaveAttribute("data-tone", "warning");
   await capture(page, "trusted-fallback-error");
   expect(http.errors).toEqual([]);
 });
@@ -195,7 +195,7 @@ test("a young stale-hit that is still stale after the refetch turns STALE when i
   await expect(chip(page)).toHaveText(/DATA LOADED$/);
   await page.clock.runFor(1);
   await expect(chip(page)).toHaveText(/STALE$/);
-  await expect(statusText(page)).toHaveAttribute("data-tone", "error");
+  await expect(statusText(page)).toHaveAttribute("data-tone", "warning");
   await expect(statusText(page)).toContainText("5 min ago");
   expect(http.fabricReads).toBe(2);
   expect(http.errors).toEqual([]);
@@ -214,7 +214,7 @@ test("persisted bfcache restore re-evaluates old evidence immediately and refetc
   // Chromium's native bfcache. The shipping listeners handle native events too.
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
   await expect(chip(page)).toHaveText(/STALE$/);
-  await expect(statusText(page)).toHaveAttribute("data-tone", "error");
+  await expect(statusText(page)).toHaveAttribute("data-tone", "warning");
   await expect(statusText(page)).toContainText("6 min ago");
   await capture(page, "bfcache-restored-old-error");
   await page.clock.runFor(REFETCH_DELAY_MS + 1);
@@ -248,7 +248,7 @@ test("missing age and failed sources remain cautious during revalidation", async
   ]);
   await expect(chip(page)).toHaveText(/STALE$/);
   await expect(statusText(page)).toContainText("unknown age");
-  await expect(statusText(page)).toHaveAttribute("data-tone", "error");
+  await expect(statusText(page)).toHaveAttribute("data-tone", "warning");
   await capture(page, "missing-age-error");
   await page.clock.runFor(REFETCH_DELAY_MS);
   await expect.poll(() => http.fabricReads).toBe(2);

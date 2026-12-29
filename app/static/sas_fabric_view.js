@@ -1705,7 +1705,10 @@
       const laneSlots = new Set(sortedSlots(controller.related_slots || controllerNode?.related_slots));
       paths.forEach((path) => sortedSlots(path.slots).forEach((slot) => laneSlots.add(slot)));
       expanders.forEach((node) => sortedSlots(node.related_slots).forEach((slot) => laneSlots.add(slot)));
-      enclosures.forEach((node) => sortedSlots(node.related_slots).forEach((slot) => laneSlots.add(slot)));
+      // A shelf that several HBAs reach lists the bays of all of them. This lane keeps the ones its own HBA reaches.
+      const ownSlots = laneSlots.size > 0;
+      enclosures.filter((node) => node.controller_id === controllerId || !ownSlots)
+        .forEach((node) => sortedSlots(node.related_slots).forEach((slot) => laneSlots.add(slot)));
       const slots = Array.from(laneSlots).sort((left, right) => left - right);
       slots.forEach((slot) => claimedSlots.add(slot));
       const related = selectionTouchesNode(controllerId) || selectionTouchesSlots(slots);
@@ -3314,12 +3317,23 @@
           </div>
           <div class="fabric-link-list">
             <h3>Related Traces</h3>
-            ${relatedTraces.length ? relatedTraces.slice(0, 24).map(renderTraceSummaryButton).join("") : '<span class="fabric-empty-note">No related traces reported.</span>'}
+            ${renderRelatedTracesList(relatedTraces, 24, "No related traces reported.")}
           </div>
         </div>
       `;
     }
     return '<div class="warning-item muted compact">Select a trace or fabric object to render the physical chain.</div>';
+  }
+
+  function renderRelatedTracesList(relatedTraces, limit, emptyText) {
+    if (!relatedTraces.length) {
+      return `<span class="fabric-empty-note">${escapeHtml(emptyText)}</span>`;
+    }
+    const shown = Math.min(relatedTraces.length, limit);
+    const note = relatedTraces.length > limit
+      ? `<span class="fabric-empty-note fabric-trace-limit-note">Showing ${shown} of ${relatedTraces.length} related traces.</span>`
+      : "";
+    return `${note}${relatedTraces.slice(0, limit).map(renderTraceSummaryButton).join("")}`;
   }
 
   function renderTraceSummaryButton(trace) {
@@ -3693,7 +3707,7 @@
         </div>
         <section class="fabric-inspector-section">
           <h4>Related Traces</h4>
-          <div class="fabric-link-list">${relatedTraces.length ? relatedTraces.slice(0, 16).map(renderTraceSummaryButton).join("") : '<span class="fabric-empty-note">No trace rows reported.</span>'}</div>
+          <div class="fabric-link-list">${renderRelatedTracesList(relatedTraces, 16, "No trace rows reported.")}</div>
         </section>
       `;
       return;
@@ -3851,6 +3865,12 @@
     return fabric?.snapshot_cache_state === "stale-hit" || fabric?.source_cache_state === "stale-hit";
   }
 
+  function failedFabricSources(fabric) {
+    return Object.entries(fabric?.sources || {})
+      .filter(([, source]) => source?.enabled && source.ok === false)
+      .map(([name]) => String(name).toUpperCase());
+  }
+
   function fabricTrustStatus(fabric, statusBase, evidence = {}) {
     const traceCount = Array.isArray(fabric?.traces) ? fabric.traces.length : 0;
     const traceLabel = `${traceCount} ${traceCount === 1 ? "trace" : "traces"}`;
@@ -3876,9 +3896,7 @@
         retainedReasons.push("stale source evidence");
       }
     }
-    const failedSources = Object.entries(fabric?.sources || {})
-      .filter(([, source]) => source?.enabled && source.ok === false)
-      .map(([name]) => String(name).toUpperCase());
+    const failedSources = failedFabricSources(fabric);
     const actionableWarnings = (Array.isArray(fabric?.warnings) ? fabric.warnings : [])
       .filter((warning) => !isSasFabricEnrichmentWarning(warning));
     // A count the producer marks as not read whole, or does not say was read
@@ -3896,12 +3914,14 @@
     } else if (unvouchedCounts) {
       details.push("Completeness of some controller data was not reported.");
     }
+    // Old or partial data needs attention. A read that failed is a fault, and stays red.
+    const statusTone = failedSources.length ? "error" : "warning";
     if (retainedReasons.length) {
       const ageNote = ageSeconds === null ? "of unknown age" : `read ${formatEvidenceAge(ageSeconds)}`;
       return {
         chipTone: "partial",
         suffix: "STALE",
-        statusTone: "error",
+        statusTone,
         message: `Showing retained ${statusBase.toLowerCase()} evidence from ${retainedReasons.join(" and ")}, ${ageNote}. Loaded ${traceLabel} for ${selectionLabel}.${details.map((detail) => ` ${detail}`).join("")}`,
       };
     }
@@ -3920,7 +3940,7 @@
       return {
         chipTone: "partial",
         suffix: "PARTIAL",
-        statusTone: "error",
+        statusTone,
         refreshingForSeconds,
         message: `Loaded ${traceLabel} for ${selectionLabel} with partial evidence. ${details.join(" ")}${refreshNote}`,
       };
@@ -3981,7 +4001,7 @@
       className += " partial";
       text = `${copy.statusBase} OFF`;
       elements.statusText.textContent = list(fabric.warnings)[0] || "Storage Fabric is not available for this system.";
-      elements.statusText.dataset.tone = "error";
+      elements.statusText.dataset.tone = failedFabricSources(fabric).length ? "error" : "warning";
     } else if (fabric) {
       const trustStatus = fabricTrustStatus(fabric, copy.statusBase, fabricEvidenceContext());
       className += ` ${trustStatus.chipTone}`;

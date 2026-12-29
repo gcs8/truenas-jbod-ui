@@ -124,7 +124,7 @@ class UncertainPublicationRecordsItsProviderTests(backup_fixtures.SchedulerTestB
         copy = self._uncertain_copy(scheduler)
         with scheduler._state_lock:
             scheduler._meta[copy.artifact_id].pop("upload_provider", None)
-            scheduler._save_meta()
+            scheduler._save_meta(scheduler._meta)
         for name, view in self._views(scheduler, copy.artifact_id).items():
             with self.subTest(view=name):
                 self.assertEqual(view["upload_check"], "provider_checksum_or_readback")

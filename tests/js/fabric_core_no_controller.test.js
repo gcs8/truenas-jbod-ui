@@ -77,6 +77,7 @@ function loadPage(fabric, mode = "lanes", slots = []) {
   return {
     map: read("fabric-map-panel").innerHTML,
     chip: read("fabric-api-chip").textContent,
+    tone: read("fabric-status-text").dataset.tone,
     status: read("fabric-status-text").textContent,
     warnings: read("fabric-warning-list").innerHTML,
     summary: Object.fromEntries(Object.entries(SUMMARY_IDS).map(([key, id]) => [key, read(id).textContent])),
@@ -242,6 +243,10 @@ test("control: an unavailable payload still hides the map", () => {
   const page = loadPage({ ...FIXTURE, available: false });
   assert.match(page.map, new RegExp(escapeRegExp(UNAVAILABLE_MAP)));
   assert.equal(page.chip, "STORAGE OFF");
+  // Not available needs attention. If a read failed, that is the fault, and it's red.
+  for (const [ok, tone] of [[true, "warning"], [false, "error"]]) {
+    assert.equal(loadPage({ ...FIXTURE, available: false, sources: { ssh: { enabled: true, ok } } }).tone, tone);
+  }
 });
 
 test("main page topology summary uses the same not-read rule", () => {
