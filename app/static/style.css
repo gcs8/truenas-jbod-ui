@@ -534,10 +534,15 @@ textarea {
 
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   gap: 14px;
   align-items: end;
   padding: 16px 18px;
   margin-bottom: 14px;
+}
+
+.toolbar > .grow {
+  min-width: min(180px, 100%);
 }
 
 .search-summary {
@@ -5097,10 +5102,6 @@ button.fabric-trace-crumb:hover {
 .slot-number {
   position: relative;
   z-index: 1;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-family: var(--mono);
   font-size: 0.96rem;
   font-weight: 700;
@@ -7159,6 +7160,7 @@ button.fabric-trace-crumb:hover {
   }
 
   .refresh-timing-strip {
+    flex: 0 0 auto;
     min-width: 0;
   }
 

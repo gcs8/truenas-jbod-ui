@@ -144,6 +144,7 @@
     mappingFocus: null,
     layoutRows: bootstrap.layoutRows || [],
     selectedSlot: initialSelectedSlot,
+    pendingInitialScroll: initialSelectedSlot !== null,
     hoveredSlot: null,
     selectedSystemId: bootstrap.snapshot?.selected_system_id || null,
     selectedEnclosureId: bootstrap.snapshot?.selected_enclosure_id || null,
@@ -10928,6 +10929,24 @@
     renderStorageViewRuntimeStatus();
   }
 
+  function scrollInitiallySelectedBayIntoView() {
+    if (!state.pendingInitialScroll || !Number.isInteger(state.selectedSlot)) {
+      return false;
+    }
+    const selectedTile = grid?.querySelector?.(".slot-tile.selected[data-slot]") || null;
+    if (!selectedTile) {
+      return false;
+    }
+    state.pendingInitialScroll = false;
+    scrollTileIntoShell(chassisShell, selectedTile);
+    const rect = selectedTile.getBoundingClientRect?.();
+    const viewHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+    if (!rect || !viewHeight || rect.top < 0 || rect.bottom > viewHeight) {
+      selectedTile.scrollIntoView?.({ block: "center", inline: "nearest" });
+    }
+    return true;
+  }
+
   // `sasFabricSlot` is a physical bay; by default the selected slot's bay.
   function selectSlot(slotNumber, { sasFabricSlot } = {}) {
     if (!inventoryScopeMatchesSelection() || (state.selectedStorageViewRuntimeId
@@ -10935,6 +10954,7 @@
     if (state.selectedSlot !== slotNumber && !confirmMappingDraftDiscard()) {
       return false;
     }
+    state.pendingInitialScroll = false;
     if (state.selectedSlot !== slotNumber) state.selectionEpoch = (state.selectionEpoch || 0) + 1;
     state.selectedSlot = slotNumber;
     state.history.panelError = null;
@@ -10949,6 +10969,7 @@
     if (state.selectedSlot !== null && !confirmMappingDraftDiscard()) {
       return false;
     }
+    state.pendingInitialScroll = false;
     if (state.selectedSlot !== null) state.selectionEpoch = (state.selectionEpoch || 0) + 1;
     state.selectedSlot = null;
     state.history.panelError = null;
@@ -11139,8 +11160,10 @@
     } finally {
       if (isCurrent()) {
         state.storageViewsRuntimeLoading = false;
-        if (selectedViewAtStart || state.selectedStorageViewRuntimeId) renderAll();
-        else renderSelectors();
+        if (selectedViewAtStart || state.selectedStorageViewRuntimeId) {
+          renderAll();
+          if (typeof scrollInitiallySelectedBayIntoView === "function") scrollInitiallySelectedBayIntoView();
+        } else renderSelectors();
         if (replacingBays && !state.storageViewsOutdated && state.selectedStorageViewRuntimeId) ensureHeatmapData();
         else if (!state.storageViewsRuntimeError && state.selectedStorageViewRuntimeId) ensureHeatmapSmart();
         renderStorageViewRuntimeStatus();
@@ -12977,6 +13000,7 @@
   renderHeatmapControls();
   ensureHeatmapData();
   renderUiPerfPanel();
+  scrollInitiallySelectedBayIntoView();
   if (state.snapshotMode) {
     setStatus("Offline copy. Live actions are off.");
   }

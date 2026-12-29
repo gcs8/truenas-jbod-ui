@@ -554,3 +554,56 @@ test("neutral ready export estimate does not render with error tone (#2019)", ()
   renderSnapshotExportEstimate();
   assert.match(exportSnapshotEstimate.innerHTML, /snapshot-export-estimate-message error/);
 });
+
+test("initially selected bay scrolls into view once on open, never after user selection (#2019)", () => {
+  const calls = [];
+  const selectedTile = {
+    scrollIntoView(options) {
+      calls.push(["scrollIntoView", options]);
+    },
+  };
+  const state = {
+    selectedSlot: 59,
+    pendingInitialScroll: true,
+    selectedStorageViewRuntimeId: "",
+    storageViewsRuntimeLoading: false,
+    storageViewsRuntimeError: null,
+    history: { panelError: null },
+  };
+  const { scrollInitiallySelectedBayIntoView, selectSlot } = loadFunctions(
+    ["scrollInitiallySelectedBayIntoView", "selectSlot"],
+    {
+      Boolean,
+      Number,
+      state,
+      chassisShell: { id: "chassis-shell" },
+      grid: { querySelector: (selector) => (selector === ".slot-tile.selected[data-slot]" ? selectedTile : null) },
+      scrollTileIntoShell(shell, tile) { calls.push(["scrollTileIntoShell", shell.id, tile === selectedTile]); },
+      inventoryScopeMatchesSelection: () => true,
+      confirmMappingDraftDiscard: () => true,
+      sasFabricBayForViewSlot: (slot) => slot,
+      syncSasFabricTraceToSlot() {},
+      refreshGridSelectionState(opts) { calls.push(["refreshGridSelectionState", opts]); },
+      renderSasFabric() {},
+      renderDetail() {},
+    },
+  );
+
+  assert.equal(scrollInitiallySelectedBayIntoView(), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ["scrollTileIntoShell", "chassis-shell", true],
+    ["scrollIntoView", { block: "center", inline: "nearest" }],
+  ]);
+  assert.equal(state.pendingInitialScroll, false);
+
+  // Calling again (e.g. on refresh) does not scroll again.
+  calls.length = 0;
+  assert.equal(scrollInitiallySelectedBayIntoView(), false);
+  assert.deepEqual(calls, []);
+
+  // A user click cancels any pending initial scroll and never calls page scrollIntoView.
+  state.pendingInitialScroll = true;
+  assert.equal(selectSlot(12), true);
+  assert.equal(state.pendingInitialScroll, false);
+  assert.equal(calls.some(([name]) => name === "scrollIntoView"), false);
+});

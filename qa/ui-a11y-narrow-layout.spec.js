@@ -1007,3 +1007,18 @@ test("long bay labels clear the status light on narrow bays (#2019)", async ({ p
   expect(overlap).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("refresh strip fits at 390 px, 860 px avoids sideways scroll, and initial selection scrolls into view (#2019)", async ({ page }) => {
+  const errors = await openMain(page, "demo", { width: 390, height: 720 });
+  expect((await page.locator("#refresh-timing-strip").boundingBox()).height).toBeLessThan(100);
+  await page.setViewportSize({ width: 860, height: 720 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+  const data = fixture.main.demo;
+  await routeSynthetic(page, data.html.replace(/initialSelectedSlot:\s*null/, "initialSelectedSlot: 59"), data);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(`${ORIGIN}/`);
+  await expect(page.locator('#slot-grid .slot-tile.selected[data-slot="59"]')).toBeVisible();
+  const box = await page.locator('#slot-grid .slot-tile.selected[data-slot="59"]').boundingBox();
+  expect(box.y >= 0 && box.y + box.height <= 720).toBe(true);
+  expect(errors).toEqual([]);
+});
