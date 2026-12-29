@@ -454,6 +454,10 @@ h3 {
   padding: 18px;
 }
 
+.backup-subgroup + .backup-subgroup { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+.backup-subgroup h3 { margin-top: 0; }
+.field-error { display: block; flex-basis: 100%; color: var(--danger); font-size: 0.84rem; margin-top: 4px; }
+
 .runtime-card {
   display: flex;
   flex-direction: column;

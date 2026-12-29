@@ -1138,6 +1138,7 @@
           );
           // A decided restore changes global state even if its dialog closed.
           // Only the matching dialog generation owns its result and passphrase.
+          deps.onRestoreComplete?.();
           if (scope.live()) {
             const outcome = deps.describeMaintenanceOutcome({
               stopped: payload.stopped_containers,

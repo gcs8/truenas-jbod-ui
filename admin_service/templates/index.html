@@ -230,6 +230,7 @@
         </div>
 
         <div class="backup-column">
+          <div class="backup-subgroup">
           <h3>Restore</h3>
           <p id="backup-import-note" class="subtle action-note" hidden></p>
           <div class="import-picker">
@@ -263,6 +264,8 @@
           <p id="backup-import-result" class="subtle action-note">
             Restoring replaces all current settings, mappings and history with the backup.
           </p>
+          </div>
+          <div class="backup-subgroup">
           <h3 id="admin-section-history">History cleanup</h3>
           <p class="subtle action-note">
             Renamed a system? Adopt its history below to preserve it. Purge only when you intend to permanently delete removed-system history.
@@ -273,6 +276,9 @@
           <p id="history-purge-orphaned-result" class="subtle action-note">
             Preview the removed-system IDs and row counts before confirming irreversible deletion.
           </p>
+          </div>
+          <div class="backup-subgroup">
+          <h3 id="admin-section-history-move">Move history</h3>
           <p class="subtle action-note">
             Renamed a system? Move its old history to the new name.
           </p>
@@ -292,6 +298,7 @@
           <p id="history-adopt-result" class="subtle action-note">
             Moves the history rows from the old name to the new one. Per-disk metrics already follow the disk.
           </p>
+          </div>
         </div>
       </div>
     </section>

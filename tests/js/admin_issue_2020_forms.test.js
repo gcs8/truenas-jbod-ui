@@ -283,3 +283,153 @@ test("2020-6: unknown binding mode falls back to auto instead of blanking Match 
   assert.equal(select.value, "auto");
   assert.doesNotMatch(FIXTURE_SCRIPT, /"binding":\s*\{"mode":\s*"manual"/);
 });
+
+function fakeField(id, value = "") {
+  const attrs = new Map();
+  const listeners = new Map();
+  let focused = false;
+  const parent = {
+    errorNode: null,
+    querySelector: (sel) => (sel === ".field-error" ? parent.errorNode : null),
+    appendChild: (node) => { parent.errorNode = node; return node; },
+  };
+  return {
+    id,
+    value,
+    focused: () => focused,
+    focus: () => { focused = true; },
+    scrollIntoView: () => {},
+    closest: () => parent,
+    parentElement: parent,
+    get errorEl() { return parent.errorNode; },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    removeAttribute: (k) => attrs.delete(k),
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    trigger: (ev) => listeners.get(ev)?.(),
+  };
+}
+
+test("2020-2: missing fields for Save and Restore keep top banner, set field error, and focus field", async () => {
+  const banners = [];
+  const label = fakeField("setup-system-label", "");
+  const host = fakeField("setup-truenas-host", "");
+  const sshHost = fakeField("setup-ssh-host", "");
+  const sshEnabled = fakeField("setup-ssh-enabled", "");
+  sshEnabled.checked = true;
+  const pickBtn = fakeField("backup-import-pick-button");
+  const elements = {
+    setupSystemLabel: label,
+    setupTruenasHost: host,
+    setupSshHost: sshHost,
+    setupSshEnabled: sshEnabled,
+    setupBmcHost: fakeField("setup-bmc-host", ""),
+    setupSshKeyMode: { value: "none" },
+    setupResult: { textContent: "" },
+    backupImportPickButton: pickBtn,
+    backupImportResult: { textContent: "" },
+  };
+  const state = { setupEditorGeneration: 1, setupDraftRevision: 1, loadedSystemId: null, selectedExistingSystemId: "" };
+  const api = loadAdmin([
+    "setupPlatformUsesSshOnlyHost",
+    "setupPlatformUsesBmcOnlyHost",
+    "clearFieldError",
+    "showFieldError",
+    "missingSetupHostField",
+    "createSystem",
+    "runImportBackup",
+  ], {
+    elements,
+    state,
+    document: {
+      createElement: () => ({ className: "", textContent: "", hidden: false, setAttribute() {} }),
+      querySelectorAll: () => [],
+    },
+    setBanner: (msg, tone) => banners.push([msg, tone]),
+    collectSetupPayload: () => ({
+      label: label.value.trim(),
+      truenas_host: host.value.trim() || sshHost.value.trim(),
+      platform: elements.platform || "core",
+      ssh_enabled: Boolean(sshEnabled.checked),
+    }),
+    normalizeKeyMode: () => "none",
+    readSelectedImportFile: () => null,
+    readOptionalSecretValue: () => null,
+  });
+
+  await api.createSystem();
+  assert.equal(banners.at(-1)[1], "error");
+  assert.equal(label.focused(), true);
+  assert.equal(label.getAttribute("aria-invalid"), "true");
+  assert.match(label.errorEl.textContent, /name/i);
+  assert.match(elements.setupResult.textContent, /required/i);
+
+  label.value = "My NAS";
+  elements.platform = "linux";
+  await api.createSystem();
+  assert.equal(sshHost.focused(), true);
+  assert.equal(sshHost.getAttribute("aria-invalid"), "true");
+
+  await api.runImportBackup();
+  assert.equal(banners.at(-1)[0], "Choose a backup file before importing.");
+  assert.equal(pickBtn.focused(), true);
+  assert.equal(pickBtn.getAttribute("aria-invalid"), "true");
+  assert.equal(elements.backupImportResult.textContent, "Choose a backup file before importing.");
+});
+
+test("2020-3: Restore, History cleanup, and Move history are grouped in separate visual blocks", () => {
+  const colStart = ADMIN_TEMPLATE.indexOf('<div class="backup-column">');
+  const colEnd = ADMIN_TEMPLATE.indexOf('<section id="admin-section-systems"', colStart);
+  const col = ADMIN_TEMPLATE.slice(colStart, colEnd);
+  assert.equal((col.match(/class="backup-subgroup"/g) || []).length, 3);
+  assert.match(col, /<h3>Restore<\/h3>/);
+  assert.match(col, /<h3 id="admin-section-history">History cleanup<\/h3>/);
+  assert.match(col, /<h3[^>]*>Move history<\/h3>/);
+});
+
+test("2020-9: beforeunload warns only for real unsaved edits and never after Save, Discard, restore, or Admin restart", () => {
+  let runtimeDirty = false;
+  const state = {
+    setupDirty: false,
+    profileBuilderDirty: false,
+    unloadWarningSuppressed: false,
+    sessionStopped: false,
+  };
+  const api = loadAdmin([
+    "hasUnsavedAdminChanges",
+    "handleBeforeUnload",
+    "clearUnsavedAfterRestore",
+  ], {
+    state,
+    hasUnsavedRuntimeBehaviorChanges: () => runtimeDirty,
+  });
+
+  const fire = () => {
+    let prevented = false;
+    const ev = { returnValue: undefined, preventDefault: () => { prevented = true; } };
+    api.handleBeforeUnload(ev);
+    return { prevented, returnValue: ev.returnValue };
+  };
+
+  assert.equal(fire().prevented, false, "clean page does not warn");
+  state.setupDirty = true;
+  assert.equal(fire().prevented, true, "dirty setup warns");
+  assert.equal(fire().returnValue, "");
+
+  state.setupDirty = false;
+  assert.equal(fire().prevented, false, "saved/discarded setup does not warn");
+
+  runtimeDirty = true;
+  assert.equal(fire().prevented, true, "dirty timing settings warn");
+  runtimeDirty = false;
+  assert.equal(fire().prevented, false, "saved/discarded timing settings do not warn");
+
+  state.setupDirty = true;
+  api.clearUnsavedAfterRestore();
+  assert.equal(fire().prevented, false, "restore suppresses unload warning");
+
+  state.setupDirty = true;
+  state.unloadWarningSuppressed = true;
+  assert.equal(fire().prevented, false, "Admin-initiated restart suppresses unload warning");
+});
+
