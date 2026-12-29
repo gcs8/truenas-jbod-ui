@@ -275,6 +275,16 @@ class ReleaseWrapValidatorTests(unittest.TestCase):
             [issue.message for issue in issues],
         )
 
+    def test_wiki_receipt_with_a_longer_file_count_is_not_exact(self) -> None:
+        result = _wiki_result()
+        for tail, exact in (("0", False), (". The demo has the same bytes.", True)):
+            issues = validate_release_wrap_text(
+                _wrap_with_rows({"Docs/wiki/public-demo publication": ("yes", result.release_evidence() + tail, "Pass", "")}),
+                require_wiki_verification=True,
+                wiki_verification=result,
+            )
+            self.assertEqual(any("exact wiki verification receipt" in issue.message for issue in issues), not exact, tail)
+
     def test_wiki_publication_gate_requires_exact_commit_evidence(self) -> None:
         result = _wiki_result()
         issues = validate_release_wrap_text(

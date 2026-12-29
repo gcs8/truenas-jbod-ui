@@ -591,7 +591,7 @@ test("admin view-order editor shows the automatic order and waits for it", () =>
 
 test("renaming a storage view rewrites its saved view-order key in place", () => {
   const saveSource = sourceBetween(
-    "  function saveStorageViewEditorToState() {",
+    "  function storageViewEdits() {",
     "\n  function currentStorageViewSystemId"
   );
   const storageView = {
@@ -938,6 +938,7 @@ test("loading a system restores its generated-view setting", () => {
         state.storageViews = views;
       },
       retireAdminEditorControls: () => {},
+      clearFieldError: () => {}, setupValues: () => "",
       state,
       // The selects cleared before the storage views render (#952).
       elements: {},
@@ -993,7 +994,7 @@ function profileBuilderHarness(values) {
         "builderOrderingLabel", "countSlots", "buildRectangularProfileLayout", "serializeProfileLayoutText",
         "parseProfileLayoutText", "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows",
         "currentBuilderOrdering", "resolveBuilderDraftLayout", "readProfileBuilderDraft",
-        "builderDraftUsesSourceLayout", "renderProfileBuilder", "profileReferenceCount",
+        "builderDraftUsesSourceLayout", "renderProfileBuilder", "clearFieldError", "builderValues", "layoutProblem", "profileReferenceCount",
         "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
         "firstBayNumber", "firstBayOf", "builderFirstBay", "padBay", "keptBuilderLayout", "existingBuilderLayout",
       ),

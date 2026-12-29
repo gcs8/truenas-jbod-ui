@@ -19,7 +19,7 @@ function loadAdminFunctions(names, bindings = {}) {
     AbortController, DOMException, setTimeout, clearTimeout,
     DEFAULT_REQUEST_TIMEOUT_MS: 60000, BACKUP_TRANSFER_TIMEOUT_MS: 1800000,
     SERVER_REQUEST_ID_PATTERN: /^[0-9a-f]{32}$/,
-    state: { admin: {} }, ...bindings,
+    state: { admin: {} }, setupValues: () => "", ...bindings,
   });
   // Optional lookup lets new callers' regressions run on the exact predecessor.
   const definitions = names.map((name) => source.match(new RegExp(`^  (?:async )?function ${name}\\([\\s\\S]*?^  }`, "m"))?.[0]).filter(Boolean);

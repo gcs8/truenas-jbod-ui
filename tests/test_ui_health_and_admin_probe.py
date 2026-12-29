@@ -1644,6 +1644,14 @@ class BackupHealthTruthTests(unittest.TestCase):
         )
         self.assertEqual([f.code for f in with_loss], ["lost_history"])
 
+        # A file reader must age out a warning even if the scheduler never rewrites the file.
+        for age, expected in ((-1, []), (1, ["damaged_recent_full"]), (25, [])):
+            findings = evaluate_backup_health(
+                archive={"schema_version": 1, "damaged_recent_full": [t0.isoformat()], "classes": {}, "targets": {}},
+                scheduled=None, archive_expected=True, scheduled_expected=False, now=t0 + timedelta(hours=age),
+            )
+            self.assertEqual([f.code for f in findings], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

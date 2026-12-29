@@ -36,8 +36,8 @@
 
       <div id="history-lost-notice" class="collector-banner" role="status" aria-live="polite"{% if not status.get('history_lost_notice') %} hidden{% endif %}>{{ status.get('history_lost_notice') or '' }}</div>
 
-      <p id="history-collector-freshness" class="note-text" role="status" aria-live="polite">Last checked: page load. Collector status snapshot; live checks require JavaScript.</p>
-      <p id="history-overview-freshness" class="note-text" role="status" aria-live="polite">Last checked: page load. Overview snapshot; live checks require JavaScript.</p>
+      <p id="history-collector-freshness" class="note-text" role="status" aria-live="polite">Last checked: page load. Collector status snapshot.<noscript> Live checks require JavaScript.</noscript></p>
+      <p id="history-overview-freshness" class="note-text" role="status" aria-live="polite">Last checked: page load. Overview snapshot.<noscript> Live checks require JavaScript.</noscript></p>
       <section class="grid">
         <div class="card">
           <div class="label">Collector</div>

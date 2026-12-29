@@ -797,7 +797,7 @@ function criticalNote(fabric, inventory) {
     if (!fabric || fabric.available === false) return null;
     if (judged?.fabric !== fabric || judged.inventory !== inventory) {
       const model = context.buildTopologyModel(fabric, { inventory });
-      const cut = (line) => [...(model.shortBays || [])].sort(([left], [right]) => right.length - left.length).reduce((text, [full, short]) => text.replaceAll(full, short), line);
+      const cut = (line) => [...(model.shortBays || [])].sort(([left], [right]) => right.length - left.length).reduce((text, [full, short]) => text.replaceAll(full, () => short), line);
       const lines = model.checks.filter((check) => check.status === "critical").map((check) => cut(check.lines.join("; ")));
       const note = lines.length ? { chip: ` · ${lines.length} CRITICAL`, text: lines.map((line) => ` Critical: ${line}.`).join("") } : null;
       judged = { fabric, inventory, note };

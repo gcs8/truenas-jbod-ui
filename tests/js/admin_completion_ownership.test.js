@@ -20,7 +20,7 @@ function deferred() {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
-const helpers = ["captureAdminEditorOperation", "retireAdminEditorControls", "recordAdminEditorOutcome", "recordSetupDraftChange",
+const helpers = ["layoutProblem", "builderValues", "clearFieldError", "captureAdminEditorOperation", "retireAdminEditorControls", "recordAdminEditorOutcome", "recordSetupDraftChange",
   "validBootstrapResult", "validSystemDeleteResult", "validGeneratedKeyResult", "validHaNodesResult",
   "validProfileDeleteResult", "fetchBootstrapResult", "showPreflight", "isNonEmptyString", "requireMutationResult",
   "describeMutationFailure", "adminRequestError", "validProfileSaveResult", "renderProfileSetupDependencies",

@@ -3169,6 +3169,34 @@ class HistorySystemSummaryLayoutContractTests(unittest.TestCase):
         assert len(by_system) == len(summaries), summaries
         return by_system
 
+    def test_archived_name_follows_observation_time_not_catalog_order(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hot, newer, older = (root / name for name in ("hot.sqlite3", "segment-0001.sqlite3", "segment-0002.sqlite3"))
+            _populate_history_source(hot, first_id=3)
+            _populate_history_source(newer, first_id=2, events=("2025-01-02T00:00:00+00:00",))
+            _populate_history_source(older, first_id=1, events=("2025-01-01T00:00:00+00:00",))
+            for path, label in ((newer, "Current"), (older, "Old")):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE slot_events SET system_label=?", (label,))
+            catalog = root / "catalog.json"
+            _write_covering_catalog(catalog, [newer, older])
+            store = HistoryStore(str(hot), initialize=False, segment_catalog_path=catalog)
+            self.assertEqual(store.list_history_system_summaries()[0]["system_label"], "Current")
+
+    def test_current_name_wins_over_an_older_segment_after_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.sqlite3"
+            self._populate(source)
+            hot, _, catalog = self._segmented_root(root, source)
+            store = HistoryStore(str(hot), initialize=False, segment_catalog_path=catalog)
+            before = self._by_system(store.list_history_system_summaries())["system-a"]
+            with closing(sqlite3.connect(hot)) as connection, connection:
+                connection.execute("UPDATE slot_state_current SET system_label='A new name' WHERE system_id='system-a'")
+            after = self._by_system(store.list_history_system_summaries())["system-a"]
+            self.assertEqual(after, {**before, "system_label": "A new name"})
+
     def test_segmented_and_unsegmented_summaries_have_the_same_shape_and_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
