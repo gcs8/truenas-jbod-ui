@@ -229,22 +229,33 @@ def lan_settings(output, plan):
 def check_saved_file(name, target):
     # Admin can save a root-owned file that the Docker user cannot open.
     info = target.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in {0, os.getuid()}
-            or info.st_mode & (0o077 if name.startswith('secrets/') or name == SSH_KEY else 0o022)):
+    unsafe = info.st_uid not in {0, os.getuid()} or info.st_mode & (0o077 if name.startswith('secrets/') else 0o022)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (name != SSH_KEY and unsafe):
         refuse('Check the owner and permissions of ' + name + '. Use a regular file, not a link.')
-    if name != 'config/config.yaml' and info.st_size > 1024 * 1024:
+    if name not in ('config/config.yaml', SSH_KEY) and info.st_size > 1024 * 1024:
         refuse('A setup file is too large.')
-    if not info.st_size:
+    if not info.st_size and name != SSH_KEY:
         refuse(name + ' is empty. Restore your saved copy before starting.')
 
 
-def deployment_choices(original, installed):
-    # Accept just these two choices, not extra Docker settings or another file.
-    for field, pattern in ((b'JBOD_UI_IMAGE', rb'[a-zA-Z0-9._:/@-]+'), (b'COMPOSE_PROFILES', rb'[a-z0-9,-]*')):
-        match = re.search(rb'^' + field + b'=' + pattern + rb'$', installed, re.M)
-        if match:
-            original = re.sub(rb'^' + field + b'=.*$', match[0], original, flags=re.M)
-    return original
+def deployment_choices(data):
+    # Compose reads the original bytes. Inspect only simple settings needed for safety and messages.
+    env = {}
+    for line in data.decode('utf-8-sig').splitlines():
+        key, _, value = line.strip().removeprefix('export ').partition('=')
+        key = key.strip()
+        if key.startswith(('DOCKER_', 'COMPOSE_')) and key != 'COMPOSE_PROFILES':
+            refuse('Remove Docker control settings from installation/.env. The installer kept your file.')
+        if key not in {'COMPOSE_PROFILES', 'APP_UID', 'APP_GID', 'ADMIN_PORT', 'ADMIN_AUTH_MODE', 'ADMIN_BIND_ADDRESS', 'JBOD_UI_IMAGE'}:
+            continue
+        match = re.fullmatch(r"""(['"]?)([a-zA-Z0-9._:/@,-]*)\1(?:\s+#.*)?""", value.strip())
+        if not match or (key in {'APP_UID', 'APP_GID', 'ADMIN_PORT'} and match[2] and not match[2].isdigit()):
+            refuse(f'Use a single plain value for {key} in installation/.env. Your file was not changed.')
+        env[key] = match[2]
+    if ('admin' in env.get('COMPOSE_PROFILES', '').split(',') and env.get('ADMIN_AUTH_MODE') != 'basic'
+            and env.get('ADMIN_BIND_ADDRESS') != '127.0.0.1'):
+        refuse('Admin has no password. Set ADMIN_BIND_ADDRESS to 127.0.0.1 in installation/.env before starting it.')
+    return env
 
 
 def prepare(force):
@@ -258,15 +269,13 @@ def prepare(force):
     for name in plan['secrets']:
         path = 'secrets/' + name
         output[path] = files.get(path)
-    for name in (['config/storage-ca.pem'] if plan['ca'] else []) + ([SSH_KEY, 'config/ssh/known_hosts'] if plan['ssh'] else []):
-        try:
-            output[name] = regular(ROOT / name, private=name == SSH_KEY)
-        except FileNotFoundError:
-            refuse('Before installing, place the required file at ' + name + '.')
-        if not output[name]:
-            refuse('The required file is empty: ' + name)
+    env = deployment_choices(output['.env'])
     fresh = not os.path.lexists(DEST)
     if fresh:
+        # publish() creates the key as this user with mode 0600.
+        if plan['ssh'] and int(env['APP_UID']) != os.getuid():
+            refuse('The app cannot read your private SSH key. In Advanced settings set App user ID (APP_UID) '
+                   f'to {os.getuid()}. Shared group ID (APP_GID) can stay as it is. Download and unpack a new package.')
         DEST.mkdir(mode=0o700)
         publish(DEST / RECEIPT, identity)
     else:
@@ -283,8 +292,23 @@ def prepare(force):
                 refuse('An installation folder is no longer a directory. No components were started.')
     for n in ('config', 'config/ssh', 'secrets'):
         ensure_directory(DEST / n)
+    for name in (['config/storage-ca.pem'] if plan['ca'] else []) + ([SSH_KEY, 'config/ssh/known_hosts'] if plan['ssh'] else []):
+        if name.startswith('config/ssh/') and os.path.lexists(DEST / name):
+            check_saved_file(name, DEST / name)
+            continue
+        try:
+            output[name] = regular(ROOT / name)
+        except FileNotFoundError:
+            refuse('Before installing, place the required file at ' + name + '.')
+        if not output[name]:
+            refuse('The required file is empty: ' + name)
+        if name == SSH_KEY and (ROOT / name).lstat().st_mode & stat.S_IRWXO:
+            say('Check who can read the original SSH key. The installed copy will be private.')
+    if os.path.lexists(DEST / '.env'):
+        del output['.env']
+        env = deployment_choices(regular(DEST / '.env'))
     reconfirmed_leaf = False
-    base_config = unpinned_config = factory_config = None
+    user_config, templates = False, ()
     storage_leaf = None
     storage_pinned = False
     managed_ca = DEST / '.managed-storage-ca.sha256'
@@ -307,6 +331,16 @@ def prepare(force):
         factory_config = base_config.replace(
             b'  tls_pin_leaf: true\n', b'  tls_pin_leaf: true\n  tls_server_name: localhost\n', 1)
 
+        cfg = DEST / 'config/config.yaml'
+        saved = None
+        if os.path.lexists(cfg):
+            check_saved_file('config/config.yaml', cfg)
+            info = cfg.lstat()
+            if info.st_uid == os.getuid() and info.st_size <= 1024 * 1024 and os.access(cfg, os.R_OK):
+                saved = regular(cfg)
+        templates = (base_config, factory_config) if managed_ca_digest is None else (unpinned_config,)
+        user_config = os.path.lexists(cfg) and saved not in templates
+
         def prompt_answer():
             if not sys.stdin.isatty():
                 refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
@@ -318,13 +352,22 @@ def prepare(force):
                 truenas=plan.get('platform') in ('core', 'scale'),
             )
         except ValueError as exc:
-            if cached is not None:
+            if cached is None:
+                raise
+            if not user_config:
                 refuse(f'{exc} If you have independently confirmed a legitimate rotation, delete only '
                        'installation/.accepted-storage.pem and rerun ./install.sh to review the new fingerprint.')
-            raise
+            say('Check the storage certificate in Admin. Your saved certificate and settings were kept.')
+            storage_leaf, storage_pinned, server_name = cached, True, None
         reconfirmed_leaf = cached is None
         leaf_digest = hashlib.sha256(storage_leaf).hexdigest().encode('ascii')
-        output['config/storage-ca.pem'] = storage_leaf
+        # A pin added by hand must not silently follow a CA renewal.
+        if (user_config and not storage_pinned and managed_ca_digest and leaf_digest != managed_ca_digest
+                and saved and b'\n  tls_pin_leaf: true' in saved):
+            say('Check the renewed certificate in Admin. Your saved pin was kept.')
+            leaf_digest = managed_ca_digest
+        else:
+            output['config/storage-ca.pem'] = storage_leaf
         if storage_pinned:
             output[witness.name] = storage_leaf
             if server_name:
@@ -343,16 +386,14 @@ def prepare(force):
                     continue
                 # Only a certificate rotation can require changing the original
                 # pin setting. Never restore the template over an Admin save.
-                if not reconfirmed_leaf or (not storage_pinned and leaf_digest == managed_ca_digest):
+                if not reconfirmed_leaf or user_config or (not storage_pinned and leaf_digest == managed_ca_digest):
                     continue
             previous = regular(target)
-            if name == '.env':
-                data = deployment_choices(data, previous)
             if previous == data:
                 continue
             installer_config_change = (
                 name == 'config/config.yaml' and reconfirmed_leaf
-                and previous in ((base_config, factory_config) if managed_ca_digest is None else (unpinned_config,))
+                and previous in templates
             )
             if name == 'config/config.yaml' and not installer_config_change:
                 refuse('An installed file has changed. Review the new storage certificate in Admin. Your settings were kept.')
@@ -360,6 +401,10 @@ def prepare(force):
                 name == 'config/storage-ca.pem' and reconfirmed_leaf
                 and (managed_ca_digest is None or hashlib.sha256(previous).hexdigest().encode('ascii') == managed_ca_digest)
             )
+            if user_config and name == 'config/storage-ca.pem' and not installer_ca_change:
+                say('Check the storage certificate in Admin. Your edited certificate file was kept.')
+                leaf_digest = managed_ca_digest
+                continue
             if not force and not installer_config_change and not installer_ca_change:
                 refuse('An installed file has changed. Keep it, or run ./install.sh --force to restore files from this same package.')
         writes[name] = data
@@ -375,17 +420,20 @@ def prepare(force):
             publish(managed_ca, leaf_digest)
     if plan['ssh']:
         key = (DEST / SSH_KEY).lstat()
-        ids = dict(re.findall(rb'^(APP_UID|APP_GID)=([0-9]+)$', output['.env'], re.M))
-        uid, gid = int(ids[b'APP_UID']), int(ids[b'APP_GID'])
-        if (key.st_uid, key.st_gid) != (uid, gid):
-            refuse(f"The SSH key belongs to user {key.st_uid}, group {key.st_gid}. The app expects APP_UID={uid}, APP_GID={gid}. "
-                   f'In Advanced settings, set App user ID to {key.st_uid} and Shared group ID to {key.st_gid}. '
-                   'Download a new package and unpack it in a new folder. Nothing was started.')
+        uid, gid = int(env.get('APP_UID') or 10001), int(env.get('APP_GID') or 10001)
+        if (not key.st_size or key.st_uid not in (0, uid) or key.st_mode & (stat.S_IRWXO | stat.S_IWGRP)
+                or (key.st_mode & stat.S_IRGRP and key.st_gid != gid)):
+            say('Check the SSH key in Admin. Use the app owner (APP_UID) and limit reading to that user or '
+                'the shared group (APP_GID). Setup kept the key and will continue.')
     if plan['backup']:
         backups(plan['gid'])
     print(f'Your enclosure UI is ready. Open {url} and look for your disks.')
-    port = plan.get('admin_tunnel_port')
-    if type(port) is int and 0 < port <= 65535:
+    port = int(env.get('ADMIN_PORT') or 8082)
+    if 'admin' in env.get('COMPOSE_PROFILES', '').split(',') and env.get('ADMIN_BIND_ADDRESS') == '127.0.0.1':
+        if env.get('ADMIN_AUTH_MODE') != 'basic':
+            print(f'Admin at http://127.0.0.1:{port} is only on this computer. It has no password, so anyone who can '
+                  'use this computer can control Docker through Admin. In installation/.env set ADMIN_AUTH_MODE=basic, '
+                  'put your login name in ADMIN_AUTH_USERNAME and your password in ADMIN_AUTH_PASSWORD, then run ./install.sh again.')
         print(f'To open Admin remotely, run this on your computer (replace USER and DOCKER-HOST):\n'
               f'ssh -N -L {port}:127.0.0.1:{port} USER@DOCKER-HOST\nThen open http://127.0.0.1:{port}.')
 

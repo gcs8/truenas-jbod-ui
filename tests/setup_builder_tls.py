@@ -150,11 +150,11 @@ def _setup_pkg(root, name):
     return folder, home, binary
 
 
-def _run_install(folder, env, *, tty=False):
+def _run_install(folder, env, *, tty=False, force=False):
     if tty:
         return subprocess.run(['script', '-qefc', './install.sh', '/dev/null'], cwd=folder,
                               input=b'yes\n', capture_output=True, timeout=15, env=env)
-    return subprocess.run(['./install.sh'], cwd=folder, stdin=subprocess.DEVNULL,
+    return subprocess.run(['./install.sh'] + (['--force'] if force else []), cwd=folder, stdin=subprocess.DEVNULL,
                           capture_output=True, timeout=15, env=env)
 
 
@@ -307,6 +307,7 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 assert 'TRUENAS_TLS_CA_BUNDLE_PATH=/app/config/storage-ca.pem' in dotenv
                 assert _app_connects(install, pub_1, container_bundle, empty_dir)
                 assert _app_connects(install, pub_2, container_bundle, empty_dir)  # renewal before rerun
+                (install / 'config/config.yaml').write_text(cfg + '# Admin save\n')
                 rerun = _run_install(folder, env)
                 assert rerun.returncode == 0, _out(rerun)
                 assert _der(ca_file.read_bytes()) == _der(pub_2_pem) and not witness.exists()
@@ -328,7 +329,12 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 assert 'TRUENAS_TLS_CA_BUNDLE_PATH=/app/config/storage-ca.pem' in dotenv
                 assert _app_connects(install, host_1, container_bundle, empty_dir)
                 assert not _app_connects(install, host_2, container_bundle, empty_dir)
-                rerun = _run_install(folder, env)
+                config = install / 'config/config.yaml'
+                config.write_text(cfg + '# Admin save\n')
+                config.chmod(0)
+                rerun = _run_install(folder, env, force=True)
+                config.chmod(0o600)
+                assert config.read_text() == cfg + '# Admin save\n'
                 assert rerun.returncode == 0, _out(rerun)
                 assert _der(ca_file.read_bytes()) == _der(host_2_pem) and not witness.exists()
                 assert _app_connects(install, host_2, container_bundle, empty_dir)
@@ -387,16 +393,21 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
         pin_manifest = root / 'contract-pin.json'
         folder, home, binary = _setup_pkg(root, 'protect-cfg')
         env = make_env(home, binary)
-        with server([ss_1, ss_1, ss_1, host_1, host_1, ss_2, ss_2, ss_2]) as origin:
+        with server([ss_1, ss_1, ss_1, ss_2, host_1, host_1, ss_2, ss_2, ss_2]) as origin:
             build_and_unpack(folder, pin_manifest, origin, 'protect-cfg.zip')
             assert _run_install(folder, env, tty=True).returncode == 0
             cfg_path = folder / 'installation/config/config.yaml'
             cfg_path.write_text(cfg_path.read_text() + '# operator edit\n')
             edited = cfg_path.read_bytes()
-            (folder / 'installation/.accepted-storage.pem').unlink()
-            for tty in (False, True):
-                refused = _run_install(folder, env, tty=tty)
-                assert refused.returncode != 0 and 'An installed file has changed' in _out(refused)
+            witness = folder / 'installation/.accepted-storage.pem'
+            switched = _run_install(folder, env)
+            assert switched.returncode == 0 and 'Admin' in _out(switched)
+            assert _der(witness.read_bytes()) == _der(ss_1_pem)
+            witness.unlink()
+            for tty, expected in [(False, host_1_pem), (True, ss_2_pem)]:
+                rerun = _run_install(folder, env, tty=tty)
+                assert rerun.returncode == 0, _out(rerun)
+                assert _der((cfg_path.parent / 'storage-ca.pem').read_bytes()) == _der(expected)
                 assert cfg_path.read_bytes() == edited
 
         folder, home, binary = _setup_pkg(root, 'protect-ca')
@@ -430,8 +441,8 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 assert edited == (folder / 'config/config.yaml').read_bytes()
                 assert _app_connects(install, first_ctx, container_bundle, empty_dir)
                 assert not _app_connects(install, second_ctx, container_bundle, empty_dir)
-                refused = _run_install(folder, env)
-                assert refused.returncode != 0 and 'An installed file has changed' in _out(refused)
+                kept = _run_install(folder, env)
+                assert kept.returncode == 0 and 'Admin' in _out(kept)
                 assert cfg_path.read_bytes() == edited
                 assert _der(ca_path.read_bytes()) == _der(first_pem)
                 assert _app_connects(install, first_ctx, container_bundle, empty_dir)

@@ -170,6 +170,7 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
       + 'For backups it asks for a passphrase and sudo permission to set ownership. Do not run the installer itself with sudo. '
       + 'Run ./install.sh again to retry. Even with --force, your saved systems, keys and passwords stay in place.\n'
       + 'In installation/.env, JBOD_UI_IMAGE selects the version. To add Admin or History, add admin or history to COMPOSE_PROFILES, separated by commas. Run ./install.sh again.\n'
+      + (!o.basic ? `Admin added later is only on this computer at ${env.ADMIN_PUBLIC_ORIGIN}. It has no password, so anyone who can use this computer can control Docker through Admin. In installation/.env set ADMIN_AUTH_MODE=basic and put your login name in ADMIN_AUTH_USERNAME and your password in ADMIN_AUTH_PASSWORD before starting Admin.\n` : '')
       + '\nDoing it by hand / remote Docker host\n\n' + manual.join('\n\n') + '\n';
     return {files, instructions, manual, profiles, uiUrl, settings:{environment:env, config, services:chosen, secrets:Object.keys(compose.secrets || {})}};
   }

@@ -50,11 +50,14 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   fs.writeFileSync(key,'rotated fixture');
   const dotenv = path.join(runtime,'.env');
   const updated = files['.env'].replace(/^JBOD_UI_IMAGE=.*$/m,'JBOD_UI_IMAGE=example.test/ui:v2')
-    .replace('COMPOSE_PROFILES=admin','COMPOSE_PROFILES=admin,history');
+    .replace('ADMIN_AUTO_STOP_SECONDS=0','ADMIN_AUTO_STOP_SECONDS=3600')
+    .concat('COMPOSE_PROFILES="history" # last one wins\nJBOD_UI_IMAGE=\'example.test/ui:v3\'  \nAPP_PORT=8090\n')
+    .replaceAll('\n','\r\n');
   fs.writeFileSync(dotenv,updated);
   for (const args of [[],['--force']]) {
     const rerun = run(...args);
     assert.equal(rerun.status,0,rerun.stderr);
+    assert.doesNotMatch(rerun.stdout,/8082/);
     assert.equal(fs.readFileSync(config,'utf8'),saved);
     assert.equal(fs.readFileSync(key,'utf8'),'rotated fixture');
     assert.equal(fs.readFileSync(dotenv,'utf8'),updated);
@@ -65,6 +68,8 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   fs.unlinkSync(path.join(tmp,'stop')); fs.writeFileSync(log,'');
   fs.appendFileSync(dotenv, 'COMPOSE_FILE=other.yml\n');
   assert.notEqual(run().status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
+  const rejected = fs.readFileSync(dotenv);
+  assert.notEqual(run('--force').status,0); assert.deepEqual(fs.readFileSync(dotenv),rejected);
   fs.writeFileSync(dotenv,updated);
   fs.unlinkSync(config); fs.symlinkSync(key,config);
   assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
@@ -72,6 +77,23 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   fs.appendFileSync(path.join(pkg,'.env'),'# edited\n');
   assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
 });
+
+test('adding Admin later tells local users when it has no password',
+  {skip: !process.env.SETUP_INSTALLER_MANIFEST}, async t => {
+    const m = JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'jbod-admin-'));
+    t.after(() => fs.rmSync(tmp,{recursive:true,force:true}));
+    const opts = {...defaults(m),host:'nas.example.test',trust:'system',key:'fixture'};
+    fs.writeFileSync(path.join(tmp,'setup.zip'),zip(await seal(build(m,opts,'fixture').files,m)));
+    execFileSync('unzip',['-q','setup.zip'],{cwd:tmp});
+    fs.writeFileSync(path.join(tmp,'docker'),'#!/bin/sh\nexit 0\n',{mode:0o700});
+    const run = () => execFileSync('./install.sh',[],{cwd:tmp,env:{HOME:path.join(tmp,'home'),PATH:tmp+':/usr/bin:/bin'},encoding:'utf8'});
+    assert.doesNotMatch(run(),/8082/);
+    fs.appendFileSync(path.join(tmp,'installation/.env'), 'COMPOSE_PROFILES="history,admin" # added\r\n');
+    for (const text of [run(),fs.readFileSync(path.join(tmp,'README.txt'),'utf8')]) {
+      assert.match(text,/127\.0\.0\.1:8082/); assert.match(text,/no password/); assert.match(text,/ADMIN_AUTH_PASSWORD/);
+    }
+  });
 
 test('an SSH key owned by a different user stops setup before Docker',
   {skip: !process.env.SETUP_INSTALLER_MANIFEST}, async t => {
@@ -122,6 +144,15 @@ test('advanced package asks only for missing human inputs and keeps the recovery
     const runtime=path.join(pkg,'installation');
     const key = fs.statSync(path.join(runtime,'config/ssh/id_truenas'));
     assert.deepEqual([key.uid,key.gid,key.mode & 0o777],[process.getuid(),process.getgid(),0o600]);
+    const keyPath = path.join(runtime,'config/ssh/id_truenas');
+    const retry = () => spawnSync('./install.sh',['--force'],{cwd:pkg,env,encoding:'utf8'});
+    fs.chmodSync(keyPath,0o640);
+    const shared = retry(); assert.equal(shared.status,0,shared.stderr); assert.doesNotMatch(shared.stderr,/APP_GID/);
+    fs.chmodSync(keyPath,0o600);
+    fs.appendFileSync(path.join(runtime,'.env'),`APP_GID=${process.getgid()+1}\n`);
+    const privateKey = retry(); assert.equal(privateKey.status,0,privateKey.stderr); assert.doesNotMatch(privateKey.stderr,/APP_GID/);
+    fs.appendFileSync(path.join(runtime,'.env'),`APP_UID=${process.getuid()+1}\n`);
+    const mismatch = retry(); assert.equal(mismatch.status,0,mismatch.stderr); assert.match(mismatch.stderr,/APP_UID/);
     assert.match(fs.readFileSync(path.join(runtime,'.env'),'utf8'), /^APP_PUBLIC_ORIGIN=http:\/\/192\.0\.2\.25:8080$/m);
     assert.match(fs.readFileSync(path.join(runtime,'config/config.yaml'),'utf8'), /public_origin: "http:\/\/192\.0\.2\.25:8080"/);
     if (realOwnership) {
