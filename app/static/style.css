@@ -5996,11 +5996,11 @@ button.fabric-trace-crumb:hover {
 }
 
 .chassis-shell:not([data-face-style="unifi-drive"]) .slot-tile.state-empty:not(.heatmap-active, .heatmap-missing) :is(.slot-device, .slot-pool) {
-  color: #f4f7fb;
+  color: #dfe6ed;
 }
 
 .chassis-shell:not([data-face-style="unifi-drive"]) .slot-tile.state-empty:is(.peer-dimmed, .fabric-dimmed):not(.heatmap-active, .heatmap-missing) :is(.slot-device, .slot-pool) {
-  opacity: 0.92;
+  opacity: 0.72;
   filter: none;
 }
 
