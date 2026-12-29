@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from app.models.domain import SlotState, SlotView
+from app.services.identifier_search import _PLACEHOLDERS
 from app.services.mapping_store import resolve_physical_mapping_scope
 from app.services.parsers import (
     ParsedSSHData,
@@ -197,15 +198,27 @@ def _other_serial(reported: str | None, serial: str | None) -> bool:
     return bool(one and other) and one not in other and other not in one
 
 
+def _drive_id(text: str | None) -> str | None:
+    """A drive's own number (NAA or EUI-64), or None for anything else a source writes there."""
+    found = re.fullmatch(r"(?:scsi-3|wwn-0x|naa\.|0x|3|eui\.)?([235][0-9a-f]{15}|6[0-9a-f]{31}|(?<=eui\.)[0-9a-f]{16})",
+                         (text or "").strip().lower().replace(":", ""))
+    return found[1] if found and found[1].strip("0") else None
+
+
+def _real_serial(disk: DiskRecord) -> str | None:
+    """Without a serial number, sources fill in the LUN ID, a word or zeros."""
+    text = _plain(disk.serial)
+    number = _drive_id(disk.lunid)
+    filled_in = text == _plain(disk.lunid) or _drive_id(disk.serial) or (number and number in text)
+    return None if filled_in or len(set(text)) < 2 or text in _PLACEHOLDERS | {"unknown", "na", "none", "null"} else text
+
+
 def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
-    """Not one disk with two names, and not a record with nothing to compare. A LUN ID in place of a serial is no serial."""
-    # Sources spell one LUN ID in several ways: 0X..., naa...., wwn-0x..., with or without leading zeros.
-    luns = [re.sub(r"^(?:wwn|naa|eui)?(?:0x)?0*", "", _plain(disk.lunid)) for disk in (one, other)]
-    if _same_disk(one, other) or (luns[0] and luns[0] == luns[1]) or (one.identifier and one.identifier == other.identifier):
+    """Only two real serial numbers, or two real drive IDs, can prove that. Everything else proves nothing."""
+    ids, serials = [_drive_id(disk.lunid) for disk in (one, other)], [_real_serial(disk) for disk in (one, other)]
+    if _same_disk(one, other) or (one.identifier and one.identifier == other.identifier) or (ids[0] and ids[0] == ids[1]):
         return False
-    serials = [None if _plain(disk.serial) == _plain(disk.lunid) or lun and lun in _plain(disk.serial) else disk.serial
-               for disk, lun in zip((one, other), luns, strict=True)]
-    return _other_serial(*serials) if all(serials) else all(luns)
+    return _other_serial(*serials) if all(serials) else all(ids)
 
 
 def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], shown: DiskRecord | None) -> None:

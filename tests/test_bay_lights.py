@@ -37,6 +37,11 @@ def sas(letter: str) -> str:
     return "aaaa" + format(ord(letter), "x")
 
 
+def naa(letter: str) -> str:
+    """A made-up drive ID of the usual form."""
+    return "5" + format(ord(letter), "015x")
+
+
 class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
@@ -281,14 +286,16 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             await self.commands(0)
             self.assertIn("the shelf reports disk SER-A here, but TrueNAS reports disk SER-B", self.replies[0]["warning"])
         # The second path to disk A is still disk A, however each source spells the LUN ID.
-        lun = sas("A")
-        nothing = [("0x" + "0" * 16,) * 2, ("0" * 16, "0X0"), ("naa." + "0" * 16, lun)]  # All zeros is no ID.
-        for spelled in (True, *nothing, *itertools.product((lun, f"0X{lun.upper()}", f"naa.{lun}", f"wwn-0x{lun}", f"0x{lun}"), repeat=2)):
+        lun = naa("A")
+        # What sources write when they know nothing, and names that aren't a drive's own number.
+        nothing = [(first, second) for first in (None, lun) for second in (
+            "0" * 16, "0X0", "naa." + "0" * 16, "scsi-3" + "0" * 16, "N/A", "unknown", "none", "To Be Filled By O.E.M.", "-", "1", "mpath3")]
+        for spelled in (True, *nothing, *itertools.product((lun, f"0X{lun.upper()}", f"naa.{lun}", f"wwn-0x{lun}", f"0x{lun}", f"scsi-3{lun}", f"3{lun}"), repeat=2)):
             with self.subTest(spelled=spelled):
                 self.bays("scale", rows="ZB", twin=spelled, bmc=False)
                 await self.commands(0)
                 self.assertNotIn("warning", self.replies[0])
-        self.bays("scale", rows="ZB", twin=(f"naa.{lun}", f"naa.{sas('B')}"), bmc=False)
+        self.bays("scale", rows="ZB", twin=(f"naa.{lun}", f"naa.{naa('B')}"), bmc=False)
         await self.commands(0)
         self.assertIn("the shelf reports disk SER-A here", self.replies[0]["warning"])
 
