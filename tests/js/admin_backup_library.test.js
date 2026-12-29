@@ -329,6 +329,17 @@ test("page lists policies, targets, storage and artifacts grouped by class, newe
   assert.match(elements.status.textContent, /5 backup copies/);
 });
 
+test("a copy that stays because of a mark at another destination says so", async () => {
+  const api = fakeApi();
+  api.data.artifacts.find(({ id }) => id === "full-new").kept_elsewhere = true;
+  const { elements, library } = mount({ api });
+  await library.load();
+  const row = rowFor(elements, "full-new");
+  assert.match(row.textContent, /Marked keep at another destination/);
+  assert.doesNotMatch(row.textContent, /Stop keeping/);
+  assert.doesNotMatch(rowFor(elements, "full-part").textContent, /another destination/);
+});
+
 test("incomplete and unsupported copies are shown but cannot be restored", async () => {
   const { elements, library } = mount();
   await library.load();

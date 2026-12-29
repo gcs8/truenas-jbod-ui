@@ -609,7 +609,7 @@ class FilesystemTargetTests(_TempCase):
             self.assertTrue(all(isinstance(item, RemoteObject) and item.modified.tzinfo for item in listed))
             self.assertEqual([item.name for item in target.list("full/")], ["full/backup-1.tar.zst"])
             target.delete("full/backup-1.tar.zst")
-            target.delete("full/backup-1.tar.zst")  # idempotent
+            self.assertIs(target.delete("full/backup-1.tar.zst"), False)  # idempotent
             self.assertEqual([item.name for item in target.list()], ["config/c-1.tar"])
 
     def test_put_replaces_existing_atomically(self) -> None:
@@ -1691,6 +1691,8 @@ class FakeSmbClient(types.ModuleType):
             data = buffer.getvalue()
             self.files[path] = data[:-1] + b"?" if self.corrupt and data else data
         else:
+            if path not in self.files:
+                raise FileNotFoundError(errno_enoent(), "missing")
             yield io.BytesIO(self.files[path])
 
     def replace(self, src, dst, *, connection_cache=None, port=445):

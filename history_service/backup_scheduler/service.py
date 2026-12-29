@@ -47,6 +47,7 @@ from typing import Any, BinaryIO
 import yaml
 
 from history_service.backup_archive.catalog import (
+    APP_KEEP_ACTOR,
     LOCAL_LOCATION,
     ArtifactCatalog,
     ArtifactRecord,
@@ -447,7 +448,7 @@ class BackupScheduler:
                     size=intent["size"], sha256=intent["sha256"], verified=False,
                     change_ids=tuple(intent["change_ids"]), preserved=True,
                     preserve_reason="Interrupted publication; verify before releasing preservation.",
-                    preserved_by="scheduler-recovery",
+                    preserved_by=APP_KEEP_ACTOR,
                 ))
                 if record.name.split("/")[:1] != [record.backup_class] or len(record.name.split("/")) != 2:
                     raise ValueError("Invalid publication path")
@@ -1489,7 +1490,7 @@ class BackupScheduler:
                 if preserved
                 else ""
             ),
-            preserved_by="scheduler-recovery" if preserved else "",
+            preserved_by=APP_KEEP_ACTOR if preserved else "",
         )
 
     def _catalog_remote(
@@ -1967,6 +1968,7 @@ class BackupScheduler:
                 {item.record.artifact_id for item in self.catalog.tombstones(location=LOCAL_LOCATION)}
                 if any(meta.get("publication") is not None for meta in metadata.values()) else set()
             )
+            kept = self.catalog.kept_elsewhere()
         known = {record.artifact_id for record in records}
         pending_publications = self._pending_publications(metadata)
         if pending_publications:
@@ -2039,7 +2041,7 @@ class BackupScheduler:
                 for target in self.policy.targets
             ],
             "artifacts": [
-                self._serialize(record, metadata.get(record.artifact_id) or {})
+                {"kept_elsewhere": record.artifact_id in kept, **self._serialize(record, metadata.get(record.artifact_id) or {})}
                 for record in reversed(records)
             ],
             "storage": storage,

@@ -427,7 +427,7 @@
         : null;
       const keptReason = artifact.preserved && artifact.preserve_reason
         ? el("span", { className: "subtle backup-kept-reason", text: ` ${scrubText(artifact.preserve_reason)}` })
-        : null;
+        : artifact.kept_elsewhere ? el("span", { className: "subtle", text: "Marked keep at another destination" }) : null;
       const actions = el("div", { className: "backup-row-actions" },
         button("Details", { action: "details", id, disabled: !id }),
         button(busy("verify") ? "Verifying..." : "Verify", { action: "verify", id, disabled: !id || busy("verify") || artifact.state === "missing" }),
