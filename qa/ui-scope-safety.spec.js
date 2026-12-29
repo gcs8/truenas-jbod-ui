@@ -102,6 +102,7 @@ async function openFixture(page) {
   await page.route("https://synthetic.invalid/**", async route => {
     const url = new URL(route.request().url());
     if (url.pathname === "/") return route.fulfill({contentType:"text/html",body:fixture.html.replace('historyConfigured: false', 'historyConfigured: true')});
+    if (url.pathname === "/static/app_requests.js") return route.fulfill({ path: path.join(repoRoot, "app/static/app_requests.js") });
     if (url.pathname === "/static/app_inventory_age.js") return route.fulfill({contentType:"text/javascript",body:inventoryAgeSource});
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({contentType:"text/javascript",body:smartFormattersSource});
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({contentType:"text/javascript",body:storageViewTilesSource});
