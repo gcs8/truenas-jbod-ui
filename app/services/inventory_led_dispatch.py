@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from app.models.domain import InventorySnapshot, SlotView, slot_occupancy
+from app.services.bay_lights import _other_serial
 from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
 from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
@@ -224,7 +225,7 @@ class InventoryLedDispatchMixin:
             return None
         serial = normalize_text(view.serial)
         if serial:
-            if serial.casefold() == shown.casefold():
+            if not _other_serial(serial, shown):  # Sources write one serial with or without dashes and suffixes.
                 return None
             latest = f"disk {serial}" + (f" ({view.device_name})" if view.device_name else "")
         elif slot_occupancy(view) == "empty":

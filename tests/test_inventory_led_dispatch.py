@@ -110,6 +110,7 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
             ("another disk and a notice of the light", "SER-A", {**disk, "led_notices": {"api": "Synthetic notice."}}, f"Synthetic notice. {now_b}"),
             ("empty bay", "SER-A", {"present": False}, "The page was out of date: it showed disk SER-A in bay 00. The latest data has no disk for that bay."),
             ("same disk", "ser-b ", disk, None),
+            ("same disk, written by another source", "SERB", disk, None),
             ("disk without a serial", "SER-A", {"present": True, "device_name": "da7"}, None),
             ("bay not read", "SER-A", {"present": False, "presence_known": False}, None),
             ("no serial on the page", None, disk, None),
