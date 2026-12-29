@@ -210,15 +210,30 @@ def _real_serial(disk: DiskRecord) -> str | None:
     text = _plain(disk.serial)
     number = _drive_id(disk.lunid)
     filled_in = text == _plain(disk.lunid) or _drive_id(disk.serial) or (number and number in text)
-    return None if filled_in or len(set(text)) < 2 or text in _PLACEHOLDERS | {"unknown", "na", "none", "null"} else text
+    return None if filled_in or _says_nothing(text) else text
+
+
+def _says_nothing(text: str) -> bool:
+    return len(set(text)) < 2 or text in _PLACEHOLDERS | {"unknown", "na", "none", "null"}
 
 
 def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
     """Only two real serial numbers, or two real drive IDs, can prove that. Everything else proves nothing."""
+    if one is other or (one.identifier and one.identifier == other.identifier):
+        return False
+    if any(len(text or "") > 200 for disk in (one, other) for text in (disk.serial, disk.lunid)):
+        return False  # No drive has such a name, and every bay would compare it.
     ids, serials = [_drive_id(disk.lunid) for disk in (one, other)], [_real_serial(disk) for disk in (one, other)]
-    if _same_disk(one, other) or (one.identifier and one.identifier == other.identifier) or (ids[0] and ids[0] == ids[1]):
+    # The same serial or LUN ID is the same disk, unless both only say that there is none.
+    alike = [{_plain(disk.serial) for disk in (one, other)}, {_plain(normalize_hex_identifier(disk.lunid)) for disk in (one, other)}]
+    if (ids[0] and ids[0] == ids[1]) or any(len(texts) == 1 and not _says_nothing(*texts) for texts in alike):
         return False
     return _other_serial(*serials) if all(serials) else all(ids)
+
+
+def _short(name: str | None) -> str | None:
+    """A name in a notice. Every bay keeps its notices, and a real serial number is far shorter."""
+    return name if name is None or len(name) <= 80 else f"{name[:77]}..."
 
 
 def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], shown: DiskRecord | None) -> None:
@@ -226,12 +241,12 @@ def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], sho
     disks = list(read)
     if not view.led_supported or shown is None or not disks or any(_same_disk(disk, shown) for disk in disks):
         return
-    found = disks[0].serial or disks[0].device_name
+    found = _short(disks[0].serial or disks[0].device_name)
     note_disk_name(view, source, f"disk {found}" if found else "another disk", shown)
 
 
 def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | None) -> None:
-    page = (shown.serial or shown.device_name if shown else view.serial or view.gptid) or "another disk"
+    page = _short(shown.serial or shown.device_name if shown else view.serial or view.gptid) or "another disk"
     view.led_notices[source] = (
         f"Bay {view.slot_label}: the hardware reports {found} at this light, but the page shows {page}. {CHECK_SERIAL}"
     )
@@ -398,7 +413,7 @@ class BayLights:
         if hint and not readings and view.slot not in self._api_empty and shown is not None and _other_serial(hint, shown.serial):
             # The bay reported a serial that belongs to no known disk.
             for source in ("api", "ses"):
-                note_disk_name(view, source, f"disk {hint}", shown)
+                note_disk_name(view, source, f"disk {_short(hint)}", shown)
         # Which source is right can't be known, so this only says that they disagree. The light stays as it is.
         listed = [reading for reading in readings if view.slot in self._shelf_names and not reading.unscoped]
         truenas = [reading for reading in listed if reading.mapping_source.startswith("api-")]
@@ -406,7 +421,7 @@ class BayLights:
             unclear = other.mapping_source.startswith("device-") and not self._shelf_names[view.slot]
             text = "the sources disagree about this bay: {} or {}" if unclear else "the shelf reports {} here, but TrueNAS reports {}"
             text = "TrueNAS gives two answers for this bay: {} and {}" if other in truenas else text
-            text = text.format(*(f"disk {item.disk.serial or item.disk.device_name}" for item in (other, reading)))
+            text = text.format(*(f"disk {_short(item.disk.serial or item.disk.device_name)}" for item in (other, reading)))
             for source in ("api", "ses", "bmc"):
                 view.led_notices.setdefault(source, f"Bay {view.slot_label}: {text}. {CHECK_SERIAL}")
             break
