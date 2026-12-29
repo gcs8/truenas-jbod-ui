@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -28,6 +28,7 @@ from history_service.hot_summary_counts import (
     sqlite_max,
     sqlite_order,
 )
+from history_service.disk_history import drive_bundle
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -4091,6 +4092,7 @@ class HistoryStore:
         slot: int,
         *,
         event_limit: int = 12,
+        by_drive: bool = False,
         metric_limits: dict[str, int] | None = None,
         since: str | None = None,
     ) -> dict[str, Any]:
@@ -4100,6 +4102,7 @@ class HistoryStore:
                 system_id,
                 enclosure_id,
                 slot,
+                by_drive=by_drive,
                 event_limit=event_limit,
                 metric_limits=metric_limits,
                 since=since,
@@ -4112,6 +4115,7 @@ class HistoryStore:
                 system_id,
                 enclosure_id,
                 slot,
+                by_drive=by_drive,
                 event_limit=event_limit,
                 metric_limits=metric_limits,
                 since=since,
@@ -4125,6 +4129,7 @@ class HistoryStore:
         slot: int,
         *,
         event_limit: int,
+        by_drive: bool,
         metric_limits: dict[str, int],
         since: str | None,
     ) -> dict[str, Any]:
@@ -4137,6 +4142,9 @@ class HistoryStore:
             connection=connection,
         )
 
+        if by_drive:
+            return drive_bundle(asdict(current) if current else {}, events, metric_limits, since,
+                                (nullcontext(connection),), MAX_HISTORY_QUERY_LIMIT)
         metrics: dict[str, list[dict[str, Any]]] = {}
         latest_values: dict[str, Any] = {}
         sample_counts: dict[str, int] = {}
