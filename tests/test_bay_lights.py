@@ -224,6 +224,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     f"Bay {slot.slot_label}: the hardware reports no disk at this light, but the page shows SER-A. "
                     "Check the serial number before you pull a drive.") if empty else None)
                 self.assertNotIn("warning", self.replies[1])
+                # The assignment names a disk, but no reading places it here: a press from an old page must not say it is here.
+                self.assertEqual(
+                    self.service.changed_disk_notice(1, self.shelf, "SER-OLD"),
+                    f"The page was out of date: it showed disk SER-OLD in bay {slot.slot_label}. The latest data has disk SER-A (sda) for that bay.")
         # Without a disk on the page there is nothing to compare.
         self.bays("core", ses="", bmc=False, listed=True, bay_1="Not Installed")
         await self.commands(1)

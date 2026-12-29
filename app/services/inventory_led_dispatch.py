@@ -211,10 +211,12 @@ class InventoryLedDispatchMixin:
         return self._led_slot_targets.get((request_scope, slot))
 
     def changed_disk_notice(self, slot: int, selected_enclosure_id: str | None, shown_serial: str) -> str | None:
-        """Name the disk in a bay when the latest reading no longer has the one that a page showed (#1961).
+        """Name the disk that the latest snapshot has for a bay when a page showed another one (#1961).
 
-        The light belongs to the bay, so this only informs. A bay that was not
-        read, or a disk without a serial, is no proof of a change.
+        The light belongs to the bay, so this only informs. The snapshot's disk
+        can come from a saved assignment, so the text never says that it is in
+        the bay. A bay that was not read, or a disk without a serial, is no
+        proof of a change.
         """
         view = self._resolve_led_slot(slot, selected_enclosure_id)
         shown = normalize_text(shown_serial)
@@ -224,12 +226,12 @@ class InventoryLedDispatchMixin:
         if serial:
             if serial.casefold() == shown.casefold():
                 return None
-            now = f"now holds disk {serial}" + (f" ({view.device_name})" if view.device_name else "")
+            latest = f"disk {serial}" + (f" ({view.device_name})" if view.device_name else "")
         elif slot_occupancy(view) == "empty":
-            now = "is empty now"
+            latest = "no disk"
         else:
             return None
-        return f"Bay {view.slot_label} {now}. The page showed disk {shown}."
+        return f"The page was out of date: it showed disk {shown} in bay {view.slot_label}. The latest data has {latest} for that bay."
 
     @staticmethod
     def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
