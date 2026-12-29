@@ -112,6 +112,7 @@ class CadenceTests(_TempFolder):
 
         with (
             patch.object(collector, "collection_pause", pause),
+            patch.object(collector, "_build_event_index"),  # After a pass, and it asks for the pause too.
             patch.object(collector, "status", return_value={}),
             patch.object(collector, "_enumerate_scopes", enumerate_scopes),
             patch.object(collector, "_wait_stopping", wait),

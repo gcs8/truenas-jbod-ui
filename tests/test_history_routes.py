@@ -26,6 +26,46 @@ from history_service import operation_bounds, refresh_auth
 
 
 class SlotHistoryRouteTests(unittest.TestCase):
+    def test_lookup_permit_precedes_every_source_and_outlives_cleanup(self) -> None:
+        import sqlite3
+        import threading
+        from contextlib import closing, contextmanager
+
+        from history_service import disk_history
+
+        current = dict(present=True, serial="SANITIZED-LIMIT", logical_unit_id="5" + "b" * 15,
+                       disk_identity_key="sanitized-limit|gptid|a")
+        gate = threading.BoundedSemaphore(1)
+        entered = []
+
+        @contextmanager
+        def source(fail):
+            entered.append(True)
+            if fail:
+                raise OSError("optional source disappeared")
+            with closing(sqlite3.connect(":memory:")) as db:
+                try:
+                    yield db
+                finally:
+                    self.assertFalse(gate.acquire(blocking=False))
+
+        def lookup(*sources):
+            baseline = {"events": [1]}
+            disk_history.add_previous(baseline, current, {"temperature_c": 1}, None, sources)
+            self.assertEqual(baseline, {"events": [1]})
+
+        with patch.object(disk_history, "_LOOKUPS", gate):
+            with gate:
+                lookup(source(True))
+                self.assertFalse(entered)
+            lookup(source(False), source(True))
+            with patch.object(disk_history, "_previous", return_value=[]):
+                lookup(source(False))
+            lookup(source(False))  # SQLite error in an admitted lookup.
+            self.assertEqual(len(entered), 4)
+            self.assertTrue(gate.acquire(blocking=False))
+            gate.release()
+
     def test_live_bundle_adds_prior_readings_or_preserves_the_original(self) -> None:
         import tempfile
 

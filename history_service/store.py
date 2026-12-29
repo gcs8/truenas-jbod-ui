@@ -28,7 +28,7 @@ from history_service.hot_summary_counts import (
     sqlite_max,
     sqlite_order,
 )
-from history_service.disk_history import add_previous
+from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -2207,7 +2207,9 @@ class HistoryStore:
         progress callbacks cannot bound a stalled filesystem operation.
         """
 
-        statement = dict(CHRONOLOGICAL_INDEXES)[name]
+        # The optional event index uses this worker but is never part of
+        # startup DDL or the strict set of chronological indexes on segments.
+        statement = EVENT_HOME_SQL if name == EVENT_HOME_INDEX else dict(CHRONOLOGICAL_INDEXES)[name]
         started = time.monotonic()
         if should_continue is not None and not should_continue():
             raise HistoryIndexBuildCancelled()
@@ -2220,6 +2222,10 @@ class HistoryStore:
                         if not should_continue():
                             raise HistoryIndexBuildCancelled()
                         connection.set_progress_handler(lambda: int(not should_continue()), 1000)
+                    if name == EVENT_HOME_INDEX and connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,),
+                    ).fetchone():
+                        return
                     # Bounded memory (#1092): sorter spill goes to disk.
                     self._apply_bulk_maintenance_profile(connection)
                     self._require_index_build_space(connection, statement)
