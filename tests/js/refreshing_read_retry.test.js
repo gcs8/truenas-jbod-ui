@@ -883,6 +883,27 @@ function actionPage() {
 
 const settled = () => new Promise(resolve => setImmediate(resolve));
 
+test("the light warning of a saved assignment and a newer result are both on screen after the readback", async () => {
+  const warning = "Saved mapping, but failed to clear the identify LED; see application logs.";
+  for (const lost of ["", "before", "after"]) {
+    const h = actionPage();
+    if (lost === "before") h.check();
+    h.applyMappingChangeSnapshot({ scope: "scope", epoch: 0 }, { snapshot: {}, warning });
+    if (lost === "after") h.check();
+    if (!lost) h.setStatus("Locate light on for slot 00.");
+    h.calls.at(-1).resolve({ saved: true });
+    await settled();
+    assert.equal(h.state.applied.saved, true);
+    assert.equal(h.statusText.textContent, `${lost ? "Result unknown." : "Locate light on for slot 00."} ${warning}`, lost);
+    assert.equal(h.statusText.dataset.tone, "warning");
+  }
+  const h = actionPage(); // Nothing newer: the warning alone, as before.
+  h.applyMappingChangeSnapshot({ scope: "scope", epoch: 0 }, { snapshot: {}, warning });
+  h.calls[0].resolve({ saved: true });
+  await settled();
+  assert.equal(h.statusText.textContent, warning);
+});
+
 test("a refresh that fails behind a newer result says above the grid that the bays may be old", async () => {
   for (const typed of [false, true]) {
     const h = actionPage();

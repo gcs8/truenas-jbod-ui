@@ -3197,9 +3197,11 @@
   // read that started later has news. The check after an action says nothing there.
   function readStatus(followsAction = false) {
     const started = state.statusOrder = (state.statusOrder || 0) + 1;
-    return (message, tone) => {
-      if (followsAction || started <= (state.actionResult || 0)) return false;
-      setStatus(message, tone, tone === "warning");
+    return (message, tone, ofWrite = false) => {
+      const newerResult = followsAction || started <= (state.actionResult || 0);
+      if (newerResult && !ofWrite) return false;
+      // The warning of a saved assignment waits for its readback. It joins a newer result, neither replaces the other.
+      setStatus(newerResult ? `${statusText.textContent} ${message}`.trim() : message, tone, tone === "warning");
       return true;
     };
   }
@@ -11410,7 +11412,7 @@
       if (!background) {
         setStatus(state.inventoryStale ? "" : "Up to date.");
       } else if (state.refreshErrorShown) setStatus(state.inventoryStale ? "" : "Up to date.");
-      if (readback && (readback.light || readback.scope === currentUiScopeKey())) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
+      if (readback && (readback.light || readback.scope === currentUiScopeKey())) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info", Boolean(readback.light));
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
