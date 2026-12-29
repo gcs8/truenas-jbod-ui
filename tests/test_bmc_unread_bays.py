@@ -202,6 +202,21 @@ class UnreadBmcBayTests(BmcHost):
                     self.assertIn("not complete", snapshot.sources["bmc"].message)
                 self.assertEqual((snapshot.summary.disk_count, snapshot.summary.mapped_slot_count), (expected.count("D"),) * 2)
 
+    async def test_a_list_with_a_gap_is_marked_partial_even_if_every_bay_has_a_disk(self) -> None:
+        six = [0, 1, 2, 3, 4, 5]
+        fails, web_fails = FakeBMC([six, [6]]), FakeBMC([six], redfish_devices=UNNUMBERED)
+        fails.fail, web_fails.fail = {f"{DRIVES} (1,0)": 500}, WEB_DOWN
+        for name, bmc, expected, census in (
+            ("complete", FakeBMC([six, [6]]), "DDDDDD", None),
+            ("complete, no disks at all", FakeBMC([[]]), "------", None),
+            ("second controller fails", fails, "DDDDDD", "partial"),
+            ("second controller sends no list", FakeBMC([six, None]), "DDDDDD", "partial"),
+            ("Redfish without bay numbers", web_fails, "??????", "partial"),
+        ):
+            with self.subTest(name):
+                bays, snapshot = await self.read(self.build("ipmi", bmc))
+                self.assertEqual((bays, snapshot.platform_context.get("disk_census")), (expected, census))
+
     async def test_a_bmc_list_with_a_gap_does_not_renumber_the_other_disks(self) -> None:
         numbered = [{"Name": f"Physical Drive {slot}", "Model": "SYN-DISK"} for slot in (4, 5)]
         for name, controllers, fail, reason in (
