@@ -2012,7 +2012,9 @@ test("saving sends edits, file-path secret changes and clears, never locked valu
   elements.dialog.querySelector("#backup-edit-target-0-label").value = "Office NAS 2";
   elements.dialog.querySelector("#backup-edit-target-0-password_file").value = " /run/backup-secrets/new_password ";
   elements.dialog.querySelector("#backup-edit-target-0-private_key_file-clear").checked = true;
+  assert.equal(library.hasUnsavedChanges(), true);
   await library.actions.savePolicy();
+  assert.equal(library.hasUnsavedChanges(), false);
   assert.equal(sent.revision, "rev-1");
   assert.equal(sent.classes.config.local_keep, 12);
   assert.equal(sent.classes.config.remote_keep, null);
