@@ -68,7 +68,7 @@ def decide(bays: dict[int, Bay], disks: list[DiskRecord], manual_only: bool) -> 
                 bay.reason = "The saved serial was not found."
         elif bay.mapping and slot in clear and (reason := reported_instead(clear[slot].disk, disk)):
             # Saved by ID or device name, which can name another disk after a restart. Both disks are read now.
-            bay.reported, bay.reason = (clear[slot].disk.serial,), reason
+            bay.reported, bay.reason = tuple(filter(None, (clear[slot].disk.serial,))), reason
 
     # An unchanged occurrence of the very same record must survive, not just a similar serial.
     changes = {}
@@ -94,7 +94,8 @@ def reported_instead(reported: DiskRecord | None, shown: DiskRecord | None) -> s
     """Name both disks if the bay reads one and the page shows another."""
     if reported is None or shown is None or not certainly_different(reported, shown):
         return ""
-    return f"Reported here: {reported.serial}. This page shows {shown.serial}."
+    here, page = (disk.serial or disk.device_name or "another disk" for disk in (reported, shown))  # nvd disks have no serial on CORE.
+    return f"Reported here: {here}. This page shows {page}."
 
 
 def named_in_empty_bay(view: SlotView, mapping: ManualMapping | None, disk: DiskRecord | None) -> bool:

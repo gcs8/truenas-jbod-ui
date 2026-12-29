@@ -41,7 +41,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None,
+             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None, path="sdz",
              rows="", twin=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -97,7 +97,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 disk["serial"] = serials[disk["serial"][-1:]]
         if lun:  # A second record, "sdz", with this LUN ID and no serial number. Disk A has the first one.
             raw.disks[0]["lunid"] = lun[0]
-            raw.disks.append(dict(name="sdz", lunid=lun[1]))
+            raw.disks.append(dict(name=path, lunid=lun[1]))
         if listed or (platform == "core" and not ses.strip()):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
         if twin:  # The second path to disk A, read without a serial number.
@@ -422,6 +422,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     def test_a_second_path_to_the_disk_in_the_bay_is_no_other_disk(self) -> None:
         for platform in ("core", "scale"):
             for case, lun in (("same LUN ID", (sas("A"), sas("A"))), ("written differently", (sas("A"), f"0x{sas('A').upper()}")),
+                              ("0X on both", (f"0X{sas('A').upper()}",) * 2), ("naa. on both", (f"naa.{sas('A')}",) * 2),
                               ("nothing to compare", (None, sas("B"))), ("no ID at all", (None, None))):
                 with self.subTest(platform=platform, case=case):
                     slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=lun)[0]
@@ -435,6 +436,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=(sas("A"), sas("B")))[0]
             self.assertEqual(slot.raw_status["assignment_readings"], {"serials": ["SER-A"]})
             self.assertEqual(len(self.assignment_warnings()), 1)
+        self.bays("core", {0: "nvd0"}, saved_as="device_name", lun=(sas("A"), sas("B")), path="nvd0")  # CORE reads no serial for it.
+        self.assertIn("Reported here: SER-A. This page shows nvd0.", self.assignment_warnings()[0])
 
     def test_esxi_warns_when_storcli_leaves_out_the_bay_and_the_bmc_names_another_disk(self) -> None:
         for assigned, warned in (("SER-B", True), ("SER-A", False)):
