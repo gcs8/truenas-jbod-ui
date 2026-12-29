@@ -11300,10 +11300,11 @@
       setStatus("Offline snapshot export. Live refresh is disabled.", "error");
       return;
     }
-    // A follow-up can replace another follow-up, never a required read or the
-    // generation that an outstanding save uses to recognise its result.
+    // One outstanding check per selection. A read can only cover answers lost
+    // before it started, never a newer one, even on the same shelf.
     const followsAction = reason === "check-change";
-    if (followsAction && (state.mappingReadback || state.inventoryRead?.primary)) {
+    if (followsAction) state.pendingCheck = { scope: currentUiScopeKey(), reason };
+    if (followsAction && (state.mappingReadback || state.inventoryRead)) {
       if (state.inventoryRead?.reason === "mapping-readback") state.inventoryRead.keepResult = true;
       return;
     }
@@ -11328,9 +11329,11 @@
       }
       const params = buildSelectionParams();
       params.set("force", force ? "true" : "false");
-      const readInventory = () => fetchJson(`/api/inventory?${params.toString()}`, {
-        waitStatus: () => force && reason === "manual-refresh" && refreshToken === state.latestRefreshToken && statusText,
-      });
+      const readInventory = () => {
+        read.check = state.pendingCheck;
+        const waitStatus = () => force && reason === "manual-refresh" && refreshToken === state.latestRefreshToken && statusText;
+        return fetchJson(`/api/inventory?${params.toString()}`, { waitStatus });
+      };
       // A page load or scope switch answered "still refreshing" (no cached
       // view of this scope yet) is retried with the wait shown (#1144). A
       // forced Refresh already joins the running refresh and is never sent
@@ -11369,6 +11372,7 @@
       }
       const readback = state.mappingReadback;
       applySnapshot(snapshot);
+      if (state.pendingCheck === read.check) state.pendingCheck = null;
       invalidateHistoryCaches();
       renderAll();
       if (!viewsInFlight()) void fetchStorageViewRuntime(force, true, followsAction);
@@ -11438,7 +11442,12 @@
         if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
       }
     } finally {
-      if (state.inventoryRead === read) state.inventoryRead = null;
+      if (state.inventoryRead === read) {
+        state.inventoryRead = null;
+        if (followsAction && (!read.check || state.pendingCheck === read.check)) state.pendingCheck = null;
+        if (state.pendingCheck && state.pendingCheck.scope !== currentUiScopeKey()) state.pendingCheck = null;
+        if (state.pendingCheck && !state.mappingReadback) void refreshSnapshot(false, state.pendingCheck.reason);
+      }
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
       if (state.refreshesInFlight === 0) {
         scheduleAutoRefresh();
@@ -11609,6 +11618,9 @@
           state.snapshotReuseCache[autoKey] = autoBeforeFinish;
         }
       }
+    }
+    if (state.pendingCheck && !state.inventoryRead && state.pendingCheck.scope === currentUiScopeKey()) {
+      void refreshSnapshot(false, state.pendingCheck.reason);
     }
   }
 

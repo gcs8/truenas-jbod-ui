@@ -745,7 +745,7 @@ test("a forced refresh can outlive a worker and a full source round, then checks
   const state = refreshState(), calls = [], statuses = [];
   let tick;
   const { refreshSnapshot, sandbox } = load(["refreshSnapshot", "checkChange", "fetchJson"], {
-    ...refreshContext(state, null, statuses), statusText: { dataset: {} },
+    ...refreshContext(state, null, statuses), currentUiScopeKey: () => "scope", statusText: { dataset: {} },
     setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
     fetch(url) {
       calls.push(url);
@@ -922,17 +922,93 @@ for (const first of [true, false]) {
     h.applyMappingChangeSnapshot({ scope: "scope" }, { snapshot: {} });
     assert.ok(h.state.mappingReadback);
     const required = h.calls.at(-1);
-    if (!first) h.check();
+    if (!first) {
+      h.check();
+      h.check();
+      assert.equal(h.calls.length, 1, "no extra read with the grid hidden");
+    }
     for (const call of h.calls) if (call !== required) call.reject(busy(1));
     await settled();
     required.resolve({ saved: true });
     await settled();
     assert.equal(h.state.mappingReadback, null);
     assert.equal(h.state.applied.saved, true);
-    if (!first) assert.equal(h.statusText.textContent, "Result unknown.");
-    assert.equal(h.calls.filter(c => c.url.includes("/inventory")).length, first ? 2 : 1);
+    const inventory = h.calls.filter(c => c.url.includes("/inventory"));
+    assert.equal(inventory.length, 2, "one check plus one readback, in either order");
+    if (!first) {
+      inventory[1].resolve({ saved: true, checked: true });
+      await settled();
+      assert.equal(h.state.applied.checked, true);
+      assert.equal(h.statusText.textContent, "Result unknown.");
+    }
+    assert.equal(h.state.refreshesInFlight, 0);
   });
 }
+
+test("a successful assignment retry started after the lost reply covers the check", async () => {
+  const h = actionPage();
+  h.applyMappingChangeSnapshot({ scope: "scope" }, { snapshot: {} });
+  h.check();
+  h.calls[0].reject(busy(1));
+  await settled();
+  h.calls[1].resolve({ saved: true });
+  await settled();
+  assert.equal(h.state.mappingReadback, null);
+  assert.equal(h.calls.filter(c => c.url.includes("/inventory")).length, 2);
+});
+
+for (const newer of ["none", "success", "failure"]) {
+  test(`lost answers share one check after an older refresh; newer refresh: ${newer}`, async () => {
+    const h = actionPage();
+    const first = h.refreshSnapshot(false, "auto-refresh");
+    h.check();
+    h.check();
+    assert.equal(h.calls.length, 1);
+    const later = newer !== "none" && h.refreshSnapshot(true);
+    h.calls[0].resolve({ old: true });
+    await first;
+    if (later) {
+      if (newer === "success") h.calls[1].resolve({ current: true });
+      else h.calls[1].reject(new Error("No inventory"));
+      await later;
+    }
+    const reads = h.calls.filter(c => c.url.startsWith("/api/inventory"));
+    assert.equal(reads.length, newer === "failure" ? 3 : 2);
+    if (newer !== "success") {
+      assert.match(reads.at(-1).url, /force=false/);
+      reads.at(-1).resolve({ current: true });
+      await settled();
+    }
+    assert.equal(h.state.applied.current, true);
+    assert.equal(h.state.refreshesInFlight, 0);
+  });
+}
+
+test("a confirmed light replaces an older check of a different bay, not its result", async () => {
+  const { state, sandbox, check, calls } = actionPage();
+  const slot = { slot: 1, slot_label: "01", led_supported: true };
+  state.snapshot = { slots: [slot], selected_system_id: state.selectedSystemId, selected_enclosure_id: state.selectedEnclosureId };
+  state.selectedSlot = 0;
+  check();
+  state.selectedSlot = 1;
+  Object.assign(sandbox, { getSelectedLiveSlot: () => slot, writeBlockedByPolicy: () => false,
+    ledBootstrapWriteReason: () => "", captureMutationContext: () => ({scope: "scope", systemId: state.selectedSystemId}),
+    inventoryScopeMatchesSelection: () => true, isSelectedBay: () => false, finishMutationContext() {},
+    detailLedControls: { getBoundingClientRect: () => ({top: -1}) }, locateLightSourceLabel: () => "test",
+    sendScopedRequest: async () => ({slot: 1, confirmed: true, identify_active: true}),
+  });
+  vm.runInContext(["cloneJsonValue", "snapshotReuseCacheKey", "sendLedAction"].map(functionSource).join("\n"), sandbox);
+  await sandbox.sendLedAction("IDENTIFY");
+  calls[0].resolve({ old: true });
+  await settled();
+  assert.equal(slot.identify_active, true);
+  assert.equal(state.applied, undefined);
+  assert.equal(calls.length, 2);
+  calls[1].resolve({ checkedBoth: true });
+  await settled();
+  assert.equal(state.applied.checkedBoth, true);
+  assert.equal(state.refreshesInFlight, 0);
+});
 
 test("a check leaves another action and an active view read in charge", async () => {
   const h = actionPage();
@@ -956,6 +1032,7 @@ for (const first of [true, false]) {
     const switching = h.refreshSnapshot(false, "enclosure-switch");
     const shelf = h.calls.at(-1);
     if (!first) h.check();
+    h.sandbox.currentUiScopeKey = () => "new shelf";
     shelf.resolve({ shelf: "new" });
     await switching;
     for (const call of h.calls) if (call !== shelf) call.reject(busy(1));
