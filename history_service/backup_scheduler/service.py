@@ -694,6 +694,7 @@ class BackupScheduler:
             or payload.get("full_schedule") != self._full_schedule_payload()
             or payload.get("config_enabled") != self.policy.config.enabled
             or payload.get("no_usable_history") != self._no_usable_history_backup()
+            or payload.get("damaged_recent_full") != len(self._recent_failed_fulls())
         ):
             self._write_status()
 
@@ -739,6 +740,7 @@ class BackupScheduler:
                 "config_enabled": self.policy.config.enabled,
                 "full_schedule": self._full_schedule_payload(),
                 "no_usable_history": self._no_usable_history_backup(),
+                "damaged_recent_full": len(self._recent_failed_fulls()),
                 "classes": self._status["classes"],
                 "targets": {
                     target.target_id: {
@@ -1757,15 +1759,26 @@ class BackupScheduler:
         return result
 
     def _recent_failed_fulls(self) -> set[str]:
-        """FULLs found damaged or missing that are still too new for clean-up to try again."""
+        """FULLs of the last 24 hours whose last check failed, with no newer good FULL there."""
         failed, now = self.catalog.failed_checks(), self._clock()
-        return {
-            record.artifact_id
-            for record in self.catalog.list(backup_class="full")
-            if record.artifact_id in failed
-            and not record.preserved
-            and now - record.created_at <= DEFAULT_UNVERIFIED_GRACE
-        }
+        claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
+        found: set[str] = set()
+        for location in (LOCAL_LOCATION, *(t.target_id for t in self.policy.enabled_targets())):
+            for record in reversed(self.catalog.list(backup_class="full", location=location)):
+                if record.artifact_id in claimed:
+                    continue
+                if record.verified:
+                    break
+                if record.artifact_id in failed and now - record.created_at <= DEFAULT_UNVERIFIED_GRACE:
+                    found.add(record.artifact_id)
+        return found
+
+    @staticmethod
+    def _downgraded_note(count: int) -> str:
+        return (
+            f"{count} of the copies it kept failed the size and SHA-256 "
+            f"check and {'was' if count == 1 else 'were'} marked unverified."
+        )
 
     def _record_grooming_result(self, result: Any, *, retry_fulls: bool = True) -> None:
         with self._state_lock:
@@ -1779,18 +1792,11 @@ class BackupScheduler:
             failed_locations[result.failed.record.location] = result.error
         detail = result.error
         downgraded = getattr(result, "downgraded", ())
-        count = len(downgraded)
-        if not retry_fulls:
-            # A settings backup does not read these again, so it must not clear the finding either.
-            count += len(self._recent_failed_fulls() - {record.artifact_id for record in downgraded})
+        count = len(downgraded) + len(self._recent_failed_fulls() - {getattr(r, "artifact_id", None) for r in downgraded})
         if count:
             # #1188: a kept copy failed its payload check; say so even when the
             # replanned run otherwise completed.
-            # "N of the copies it kept", so the count cannot read as a tally of kept copies.
-            note = (
-                f"{count} of the copies it kept failed the size and SHA-256 "
-                f"check and {'was' if count == 1 else 'were'} marked unverified."
-            )
+            note = self._downgraded_note(count)
             detail = note if detail is None else f"{detail} {note}"
         if downgraded:
             count = len(downgraded)
@@ -1997,7 +2003,8 @@ class BackupScheduler:
         full = self.policy.full
         lost = self._lost_history()
         findings = self.health_findings()
-        warnings = [f.message for f in findings if f.code in {"class_late", "keys_unreadable"}]
+        has_note = isinstance(grooming, dict) and bool(grooming.get("detail"))
+        warnings = [f.message for f in findings if f.code in {"class_late", "keys_unreadable"} or (f.code == "damaged_recent_full" and not has_note)]
         problems = [f.message for f in findings if f.code == "no_usable_history"]
         return {
             "available": True,
@@ -2240,6 +2247,12 @@ class BackupScheduler:
             if outcome is not None:
                 meta["last_verify"]["outcome"] = outcome
             self._save_meta()
+        if ok and record.backup_class == "full" and not record.verified:
+            recent = len(self._recent_failed_fulls())
+            with self._state_lock:
+                grooming = self._status.get("grooming")
+                if isinstance(grooming, dict) and grooming.get("ok") is True and grooming.get("detail"):
+                    self._status["grooming"] = {**grooming, "detail": self._downgraded_note(recent) if recent else None}
         # Re-publish (or clear) verified_full from the catalog's current flag so
         # the history sidecar never suppresses its own copy after a failed
         # readback of the replacement artifact.

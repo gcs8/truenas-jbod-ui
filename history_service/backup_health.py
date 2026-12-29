@@ -141,6 +141,13 @@ def evaluate_backup_health(
             findings.append(BackupFinding("lost_history", "error", describe(lost)))
         elif not restore_paused and archive.get("no_usable_history") is True:
             findings.append(BackupFinding("no_usable_history", "error", NO_USABLE_HISTORY_MESSAGE))
+        elif not restore_paused and type(damaged := archive.get("damaged_recent_full")) is int and damaged > 0:
+            findings.append(BackupFinding(
+                "damaged_recent_full", "warning",
+                "A recent full backup failed its check. Run Verify on it or make a new full backup in Admin."
+                if damaged == 1
+                else f"{damaged} recent full backups failed their check. Run Verify on them or make a new full backup in Admin.",
+            ))
 
     error_code = scheduled.get("last_error_code") if isinstance(scheduled, dict) else None
     # The scheduler's full class and the one-shot job write the same file, each run with its

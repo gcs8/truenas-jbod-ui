@@ -434,6 +434,78 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
                 self.assertEqual([r.name for r in scheduler.catalog.list(backup_class="full", location="away")], [last])
                 scheduler.close()
 
+    def test_damaged_recent_full_stays_yellow_until_verified_or_replaced(self) -> None:
+        from app.services.backup_health import backup_archive_problems
+
+        def health() -> list[str]:
+            with mock.patch.dict(os.environ, {"BACKUP_ARCHIVE_STATUS_FILE": str(self._paths.status_file)}, clear=True):
+                return backup_archive_problems(self._paths.status_file, now=self.now)
+
+        first = self.make({"config": {"enabled": True}, "full": {"enabled": True, "local_keep": 2}})
+        self.nights(first, 2)
+        first.close()
+        scheduler = self.make({"config": {"enabled": True}, "full": {"enabled": True, "local_keep": 1}})
+        _, full2 = scheduler.catalog.list(backup_class="full", location="local")
+        full2_path = self._paths.local_dir / full2.name
+        good_bytes = full2_path.read_bytes()
+
+        # Clean-up finds the recent FULL damaged while an older good FULL still exists.
+        full2_path.write_bytes(b"X" * len(good_bytes))
+        scheduler.apply(scheduler.plan()[0])
+        note = "1 of the copies it kept failed the size and SHA-256 check and was marked unverified."
+        findings = scheduler.health_findings()
+        self.assertEqual([(f.code, f.tone) for f in findings], [("damaged_recent_full", "warning")])
+        self.assertEqual(health(), [findings[0].message])
+        self.assertEqual(scheduler.library()["grooming"]["detail"], note)
+
+        # Pressing Clean up again or taking a settings backup keeps both without repeating the note.
+        self.now += timedelta(hours=1)
+        scheduler.apply(scheduler.plan()[0])
+        self.assertEqual(scheduler.library()["grooming"]["detail"], note)
+        self.assertEqual([(f.code, f.tone) for f in scheduler.health_findings()], [("damaged_recent_full", "warning")])
+        self.now += timedelta(hours=1)
+        scheduler.run_now("config")
+        self.assertEqual(scheduler.library()["grooming"]["detail"], note)
+        self.assertEqual([(f.code, f.tone) for f in scheduler.health_findings()], [("damaged_recent_full", "warning")])
+
+        # Verify passing clears both health and the Backups page note.
+        full2_path.write_bytes(good_bytes)
+        self.assertTrue(scheduler.verify(full2.artifact_id)["ok"])
+        self.assertEqual(scheduler.health_findings(), [])
+        self.assertEqual(health(), [])
+        self.assertIsNone(scheduler.library()["grooming"]["detail"])
+
+        # Damage again; a newer good FULL clears it, and a settings backup afterwards does not repeat it.
+        full2_path.write_bytes(b"Y" * len(good_bytes))
+        scheduler.apply(scheduler.plan()[0])
+        self.assertEqual([(f.code, f.tone) for f in scheduler.health_findings()], [("damaged_recent_full", "warning")])
+        self.now += timedelta(hours=1)
+        scheduler.run_now("full")
+        self.assertEqual(scheduler.health_findings(), [])
+        self.assertEqual(health(), [])
+        self.assertIsNone(scheduler.library()["grooming"]["detail"])
+        self.now += timedelta(hours=1)
+        scheduler.run_now("config")
+        self.assertEqual(scheduler.health_findings(), [])
+        self.assertIsNone(scheduler.library()["grooming"]["detail"])
+        scheduler.close()
+
+        # A copy deferred only because it wasn't found (#2197) has no failed check and raises nothing.
+        with tempfile.TemporaryDirectory(dir=self.root) as case:
+            self.reset(case)
+            deferred = self.make({"config": {"enabled": True}, "full": {"enabled": True, "local_keep": 2}})
+            self.nights(deferred, 2)
+            latest = deferred.catalog.list(backup_class="full", location="local")[-1]
+            deferred.catalog.defer_deletion(latest.artifact_id)
+            self.assertEqual(deferred.catalog.failed_checks(), set())
+            deferred.apply(deferred.plan()[0])
+            self.assertEqual(deferred.health_findings(), [])
+            self.assertIsNone(deferred.library()["grooming"]["detail"])
+            deferred.run_now("config")
+            self.assertEqual(deferred.health_findings(), [])
+            self.assertIsNone(deferred.library()["grooming"]["detail"])
+            deferred.close()
+
     def test_a_share_that_is_empty_from_the_first_deletion_on_forgets_nothing(self) -> None:
         """One old copy is really gone. The share empties after that is noticed, until the next night."""
         self.opener = self.open_target = transport.open_target
