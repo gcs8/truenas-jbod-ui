@@ -144,6 +144,7 @@
     mappingFocus: null,
     layoutRows: bootstrap.layoutRows || [],
     selectedSlot: initialSelectedSlot,
+    pendingInitialScroll: initialSelectedSlot !== null,
     hoveredSlot: null,
     selectedSystemId: bootstrap.snapshot?.selected_system_id || null,
     selectedEnclosureId: bootstrap.snapshot?.selected_enclosure_id || null,
@@ -965,7 +966,7 @@
           : `
             <span class="slot-status-led" aria-hidden="true"></span>
             <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
-            <span class="slot-device">${escapeHtml(storageViewRuntimeShortLabel(slot))}</span>
+            <span class="slot-device"><bdi>${escapeHtml(storageViewRuntimeShortLabel(slot))}</bdi></span>
             <span class="slot-pool">${escapeHtml(storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
@@ -4062,7 +4063,7 @@
     return `
       <span class="slot-status-led" aria-hidden="true"></span>
       <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
-      <span class="slot-device">${escapeHtml(slotPrimaryLabel(slot))}</span>
+      <span class="slot-device"><bdi>${escapeHtml(slotPrimaryLabel(slot))}</bdi></span>
       <span class="slot-pool">${escapeHtml(liveSlotSecondaryLabel(slot, sharedMount))}</span>
       <span class="slot-latch" aria-hidden="true"></span>
     `;
@@ -4526,6 +4527,7 @@
       data,
       readAt: data ? entry.readAt : undefined,
       keptAfter: entry?.keptAfter,
+      wasBusy: Boolean(entry?.transient),
       requestedAt: Date.now(),
       generation: state.smartSummaryGeneration,
     };
@@ -4554,7 +4556,7 @@
       ...(failure && owner.data ? { keptAfter: failure } : {}),
       ...(isSmartSummaryTimeout(error) ? { timedOut: true, timeoutMs } : {}),
       ...(busyReadRetryDelayMs(error) === null ? {}
-        : { transient: true, retryNotBefore: now + Math.max(1000, error.retryAfterSeconds * 1000) }),
+        : { transient: true, retryNotBefore: now + Math.min(300_000, Math.max(1000, error.retryAfterSeconds * 1000)) }),
     };
     return true;
   }
@@ -4651,6 +4653,7 @@
         max_concurrency: Math.min(SMART_BATCH_REQUEST_MAX_CONCURRENCY, slots.length),
       }),
     });
+    const alreadyBusy = slots.filter((slot) => slot.owner?.wasBusy);
     // One timeout retry per batch, independent of the existing 503 budget.
     let retriedTimeout = false;
     return retryBusyRead(async () => {
@@ -4663,7 +4666,17 @@
         if (!isCurrent()) throw error;
         return read();
       }
-    }, { isCurrent });
+    }, {
+      isCurrent,
+      limit: alreadyBusy.length === slots.length ? 0 : undefined,
+      onRetry(attempt, _delay, error) {
+        // A 503 retries only the new bays. Settle the others under their
+        // original owners so a later reply cannot overwrite another read.
+        if (attempt !== 1 || !alreadyBusy.length) return;
+        applySmartPrefetchError(alreadyBusy, error);
+        slots = slots.filter((slot) => !slot.owner?.wasBusy);
+      },
+    });
   }
 
   function applySmartPrefetchPayload(slots, payload, error = null) {
@@ -4786,12 +4799,35 @@
 
   // The next refresh, a click or a hover reads the disks that were busy. With
   // automatic refresh off there may be none of these, so ask one more time after a longer pause.
-  function readBusySmartLater(entries, isCurrent, read) {
+  function readBusySmartLater(entries, isCurrent, read, kind = "live") {
+    if (!isCurrent()) return;
+    const pending = state.busySmartReads ||= {};
+    if (pending[kind]) window.clearTimeout(pending[kind].timer);
+    delete pending[kind];
     const busyUntil = entries.reduce((latest, entry) => (entry?.transient ? Math.max(latest, entry.retryNotBefore) : latest), 0);
     if (!busyUntil) return;
-    window.setTimeout(() => {
-      if (!state.autoRefresh && isCurrent()) read();
-    }, Math.max(SMART_BUSY_PAUSE_MS, busyUntil - Date.now() + 1000));
+    // Keep one deadline per source. The existing visibility and refresh
+    // controls resume it without starting a timer per disk or per toggle.
+    const due = Math.max(Date.now() + SMART_BUSY_PAUSE_MS, busyUntil + 1000);
+    const task = { timer: null, resume };
+    pending[kind] = task;
+    function resume() {
+      if (task.timer !== null) window.clearTimeout(task.timer);
+      task.timer = null;
+      if (!isCurrent()) {
+        delete pending[kind];
+        return;
+      }
+      if (state.autoRefresh || globalThis.document?.hidden) return;
+      const remaining = due - Date.now();
+      if (remaining > 0) {
+        task.timer = window.setTimeout(resume, remaining);
+        return;
+      }
+      delete pending[kind];
+      read();
+    }
+    resume();
   }
 
   function smartPrefetchPending() {
@@ -6472,7 +6508,7 @@
       await readNext(); // One slot first; reads finish before follow-ups so three connections stay free.
       await Promise.allSettled(Array.from({ length: Math.min(STORAGE_VIEW_SMART_READS, waiting.length) }, async () => { while (waiting.length && isCurrent()) await readNext(); }));
     } finally { readsDone(); run.done = true; }
-    if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true));
+    if (!isLastAttempt) readBusySmartLater(slots.map(entryOf), isCurrent, () => readStorageViewSmart(view, slots, true), "view");
   }
 
   function buildStorageViewTooltipLines(slot, selectedView, smartEntry, heatmapContext = null) {
@@ -7299,10 +7335,35 @@
     }
   }
 
+  function clearSlotNumberFromLed() {
+    // Only labels of four or more characters. A lowered number leaves less room for the state sign,
+    // so a faulty or blinking bay and the heat map keep their place for it.
+    const tiles = Array.from(grid.querySelectorAll(".slot-tile[data-slot]"))
+      .map((tile) => [tile, tile.querySelector(":scope > .slot-number"), tile.querySelector(":scope > .slot-status-led")])
+      .filter(([tile, num, led]) => num && led && num.textContent.trim().length > 3
+        && !["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].some((name) => tile.classList.contains(name)));
+    tiles.forEach(([tile]) => tile.classList.remove("slot-number-below-led"));
+    const colliding = [];
+    tiles.forEach(([tile, num, led]) => {
+      if (!num.clientWidth || !led.clientWidth) {
+        return;
+      }
+      const nr = num.getBoundingClientRect();
+      const lr = led.getBoundingClientRect();
+      if (nr.right > lr.left - 2 && nr.left < lr.right + 2 && nr.top < lr.bottom + 2 && nr.bottom > lr.top - 2) {
+        colliding.push(tile);
+      }
+    });
+    colliding.forEach((tile) => tile.classList.add("slot-number-below-led"));
+  }
+
   function placeStateChips() {
     stateChipFrameId = null;
     if (!chassisShell) {
       return;
+    }
+    if (typeof clearSlotNumberFromLed === "function") {
+      clearSlotNumberFromLed();
     }
     const tileMetricsCache = new Map();
     fitHeatmapBadges(tileMetricsCache);
@@ -8047,14 +8108,12 @@
       exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
       return;
     }
-    const selectedTone = estimate.selected_within_limit
+    const selectedTone = !estimate.selected_packaging || estimate.selected_within_limit
       ? "ok"
-      : estimate.selected_allowed
-        ? "warning"
-        : "error";
-    const adviceClass = estimate.selected_within_limit
+      : estimate.selected_allowed ? "warning" : "error";
+    const adviceClass = selectedTone === "ok"
       ? "snapshot-export-estimate-message"
-      : `snapshot-export-estimate-message ${selectedTone === "error" ? "error" : "warning"}`;
+      : `snapshot-export-estimate-message ${selectedTone}`;
     exportSnapshotEstimate.innerHTML = `
       <div class="snapshot-export-estimate-grid">
         <div class="snapshot-export-estimate-card">
@@ -9516,6 +9575,11 @@
       return;
     }
 
+    if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+      topologyContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
+      return;
+    }
+
     if (!hasStoragePeerGroup(slot)) {
       topologyContext.innerHTML = currentPlatform() === "linux"
         ? '<div class="warning-item muted">This disk is not in a RAID array.</div>'
@@ -9585,6 +9649,10 @@
 
     const multipath = slot.multipath;
     if (!multipath) {
+      if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+        multipathContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
+        return;
+      }
       let message = state.snapshotMode
         ? "This disk had a single path when the copy was saved."
         : "This disk has a single path.";
@@ -9684,6 +9752,10 @@
     const clusterContext = currentPlatformContext();
     if (!slot) {
       multipathContext.innerHTML = '<div class="warning-item muted">Select a slot to inspect Quantastor ownership and fencing context.</div>';
+      return;
+    }
+    if (typeof slotOccupancy === "function" && slotOccupancy(slot) === "empty") {
+      multipathContext.innerHTML = '<div class="warning-item muted">This bay is empty.</div>';
       return;
     }
 
@@ -9917,7 +9989,8 @@
       }
     }
 
-    const sshMessage = typeof ssh.message === "string" ? ssh.message : "";
+    const rawSshMessage = typeof ssh.message === "string" ? ssh.message : "";
+    const sshMessage = globalThis.localInventoryTimes?.(rawSshMessage) ?? rawSshMessage;
     if (state.snapshotMode) {
       const snapshotSsh = snapshotSshStatus(ssh);
       sshStatusChip.className = snapshotSsh.className;
@@ -10891,6 +10964,24 @@
     renderStorageViewRuntimeStatus();
   }
 
+  function scrollInitiallySelectedBayIntoView() {
+    if (!state.pendingInitialScroll || !Number.isInteger(state.selectedSlot)) {
+      return false;
+    }
+    const selectedTile = grid?.querySelector?.(".slot-tile.selected[data-slot]") || null;
+    if (!selectedTile) {
+      return false;
+    }
+    state.pendingInitialScroll = false;
+    scrollTileIntoShell(chassisShell, selectedTile);
+    const rect = selectedTile.getBoundingClientRect?.();
+    const viewHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+    if (!rect || !viewHeight || rect.top < 0 || rect.bottom > viewHeight) {
+      selectedTile.scrollIntoView?.({ block: "center", inline: "nearest" });
+    }
+    return true;
+  }
+
   // `sasFabricSlot` is a physical bay; by default the selected slot's bay.
   function selectSlot(slotNumber, { sasFabricSlot } = {}) {
     if (!inventoryScopeMatchesSelection() || (state.selectedStorageViewRuntimeId
@@ -10898,6 +10989,7 @@
     if (state.selectedSlot !== slotNumber && !confirmMappingDraftDiscard()) {
       return false;
     }
+    state.pendingInitialScroll = false;
     if (state.selectedSlot !== slotNumber) state.selectionEpoch = (state.selectionEpoch || 0) + 1;
     state.selectedSlot = slotNumber;
     state.history.panelError = null;
@@ -10912,6 +11004,7 @@
     if (state.selectedSlot !== null && !confirmMappingDraftDiscard()) {
       return false;
     }
+    state.pendingInitialScroll = false;
     if (state.selectedSlot !== null) state.selectionEpoch = (state.selectionEpoch || 0) + 1;
     state.selectedSlot = null;
     state.history.panelError = null;
@@ -10992,7 +11085,7 @@
     const isCurrent = options.isCurrent || (() => true);
     const onRetry = options.onRetry || null;
     const wait = options.wait || waitMs;
-    const limit = options.limit || BUSY_READ_RETRY_LIMIT;
+    const limit = options.limit ?? BUSY_READ_RETRY_LIMIT;
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await read();
@@ -11096,13 +11189,16 @@
       state.storageViewsRuntimeError = error.message || String(error);
       // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
       if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
-        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+        const detail = String(state.storageViewsRuntimeError).trim().replace(/\.+$/, "");
+        setStatus(`Storage view refresh failed: ${detail}${/[!?]$/.test(detail) ? "" : "."} Retry storage views.`, "error");
       }
     } finally {
       if (isCurrent()) {
         state.storageViewsRuntimeLoading = false;
-        if (selectedViewAtStart || state.selectedStorageViewRuntimeId) renderAll();
-        else renderSelectors();
+        if (selectedViewAtStart || state.selectedStorageViewRuntimeId) {
+          renderAll();
+          if (typeof scrollInitiallySelectedBayIntoView === "function") scrollInitiallySelectedBayIntoView();
+        } else renderSelectors();
         if (replacingBays && !state.storageViewsOutdated && state.selectedStorageViewRuntimeId) ensureHeatmapData();
         else if (!state.storageViewsRuntimeError && state.selectedStorageViewRuntimeId) ensureHeatmapSmart();
         renderStorageViewRuntimeStatus();
@@ -12218,6 +12314,7 @@
     let payload = null;
     try {
       payload = await retryBusyRead(() => sendScopedRequest(`/api/slots/${slot.slot}/smart`, { signal: smartSummaryRequestSignal() }), {
+        limit: owner.wasBusy ? 0 : undefined,
         isCurrent: () => state.smartSummaries[cacheKey] === owner,
         onRetry: (attempt, delayMs) => {
           owner.retryNote = busyReadRetryMessage(attempt, delayMs);
@@ -12269,6 +12366,7 @@
       // "still refreshing". Retry it like the page's other reads, showing
       // the wait, while this request still owns the slot (#1144).
       payload = await retryBusyRead(() => fetchJson(scopedUrl, { signal: smartSummaryRequestSignal(), smartPickup }), {
+        limit: owner.wasBusy ? 0 : undefined,
         isCurrent: () => state.smartSummaries[cacheKey] === owner && state.selectedStorageViewRuntimeId === view.id
           && buildSelectionParams().toString() === requestScope,
         onRetry: (attempt, delayMs) => {
@@ -12360,6 +12458,7 @@
 
   function scheduleAutoRefresh(delayMs = state.refreshIntervalSeconds * 1000) {
     cancelAutoRefreshTimer();
+    for (const task of Object.values(state.busySmartReads || {})) task.resume();
     if (state.snapshotMode || !state.autoRefresh) {
       return;
     }
@@ -12939,6 +13038,7 @@
   renderHeatmapControls();
   ensureHeatmapData();
   renderUiPerfPanel();
+  scrollInitiallySelectedBayIntoView();
   if (state.snapshotMode) {
     setStatus("Offline copy. Live actions are off.");
   }

@@ -37,6 +37,7 @@ MAX_HISTORY_HOURS = 8760
 # A one-year request ages while it waits for a worker and crosses to this
 # service (#1988). Another minute of history adds no meaningful work.
 HISTORY_WINDOW_TRANSIT_TOLERANCE_SECONDS = 60
+HISTORY_CLOCK_SKEW_SECONDS = 5
 MAX_REQUEST_BYTES = 65536
 MAX_RESPONSE_BYTES = 25165824
 MAX_METRIC_LIMIT = 96
@@ -166,9 +167,9 @@ def _normalize_since(value: object, *, now: datetime) -> tuple[str, int]:
         current = current.replace(tzinfo=timezone.utc)
     elapsed_seconds = (current.astimezone(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()
     maximum_elapsed_seconds = MAX_HISTORY_HOURS * 3600 + HISTORY_WINDOW_TRANSIT_TOLERANCE_SECONDS
-    if elapsed_seconds < 3600 or elapsed_seconds > maximum_elapsed_seconds:
+    if elapsed_seconds < 3600 - HISTORY_CLOCK_SKEW_SECONDS or elapsed_seconds > maximum_elapsed_seconds:
         raise HistoryRequestShapeError(f"since must bound history to between 1 and {MAX_HISTORY_HOURS} hours.")
-    return parsed.astimezone(timezone.utc).isoformat(), min(int(elapsed_seconds // 3600), MAX_HISTORY_HOURS)
+    return parsed.astimezone(timezone.utc).isoformat(), max(1, min(int(elapsed_seconds // 3600), MAX_HISTORY_HOURS))
 
 
 def _normalize_scope(raw_scope: object) -> tuple[HistoryScope, int]:
