@@ -8,7 +8,7 @@ import signal
 import stat
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 APP_RECURSIVE_ROOTS = ("data", "history", "logs")
@@ -430,6 +430,7 @@ def apply_ownership(
     *,
     uid: int,
     gid: int,
+    check_interrupt: Callable[[], None] | None = None,
 ) -> None:
     import resource
 
@@ -482,6 +483,8 @@ def apply_ownership(
                 raise ValueError(f"runtime descriptor changed before ownership migration: {path}")
 
         try:
+            if check_interrupt:
+                check_interrupt()
             for descriptor, path, metadata in opened[1:]:
                 desired_mode = _target_mode(path.relative_to(root), metadata)
                 if (
@@ -493,12 +496,12 @@ def apply_ownership(
                 changed.append((descriptor, path, metadata))
                 os.fchown(descriptor, uid, gid)
                 os.fchmod(descriptor, desired_mode)
+                if check_interrupt:
+                    check_interrupt()
         except BaseException as apply_error:
             rollback_failures = _restore_changed(changed)
             if rollback_failures:
-                failed_paths = ", ".join(str(path) for path, _ in rollback_failures[:20])
-                if len(rollback_failures) > 20:
-                    failed_paths += f" (and {len(rollback_failures) - 20} more)"
+                failed_paths = ", ".join(str(path) for path, _ in rollback_failures)
                 if isinstance(apply_error, KeyboardInterrupt):
                     raise KeyboardInterrupt(
                         f"ownership migration interrupted and rollback was incomplete; could not restore: {failed_paths}"
@@ -506,6 +509,8 @@ def apply_ownership(
                 raise RuntimeError(
                     f"ownership migration failed and rollback was incomplete; could not restore: {failed_paths}"
                 ) from rollback_failures[0][1]
+            if isinstance(apply_error, KeyboardInterrupt):
+                raise KeyboardInterrupt("all changes to runtime files and folders were restored") from apply_error
             raise
     finally:
         _close_opened_descriptors(opened)
@@ -562,14 +567,48 @@ def writer_fence(root: Path, *, gid: int | None = None) -> Iterator[os.stat_resu
         _close_descriptor(fence_descriptor)
 
 
-def apply_with_writer_fence(root: Path, *, uid: int, gid: int) -> OwnershipEntries:
+def apply_with_writer_fence(
+    root: Path, *, uid: int, gid: int, check_interrupt: Callable[[], None] | None = None,
+) -> OwnershipEntries:
     """Inventory and apply ownership inside one exclusive writer-fence window."""
     with writer_fence(root, gid=gid) as fenced_root:
         entries = inventory(root)
         if not _same_inode(entries.root_metadata, fenced_root):
             raise ValueError(f"deployment root changed after the writer fence was taken: {entries.root}")
-        apply_ownership(entries, uid=uid, gid=gid)
+        apply_ownership(entries, uid=uid, gid=gid, check_interrupt=check_interrupt)
     return entries
+
+
+@contextlib.contextmanager
+def _apply_signals(received: list[int]) -> Iterator[Callable[[], None]]:
+    # The CLI is single threaded. Keep signals blocked through rollback and
+    # fence release; raise only where the undo list and descriptors are intact.
+    stops = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    watched = stops - previous
+    handlers = {}
+
+    def remember(signum, _frame=None):
+        if not received:
+            received.append(signum)
+
+    def check() -> None:
+        pending = signal.sigpending() & watched
+        if pending:
+            remember(min(pending))
+        if received:
+            raise KeyboardInterrupt
+
+    try:
+        for sig in watched:
+            handlers[sig] = signal.signal(sig, remember)
+        yield check
+    finally:
+        # Deliver pending signals to the non-raising handler, including a
+        # second Ctrl-C or a stop that arrived after the last change.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
 
 
 def main() -> int:
@@ -587,12 +626,18 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    received: list[int] = []
+    completed = False
     try:
         if args.apply:
             if os.geteuid() != 0:
                 raise PermissionError("--apply requires root so rollback can restore every original owner")
             try:
-                entries = apply_with_writer_fence(args.root, uid=args.uid, gid=args.gid)
+                with _apply_signals(received) as check:
+                    entries = apply_with_writer_fence(args.root, uid=args.uid, gid=args.gid, check_interrupt=check)
+                    completed = True
+                if received:
+                    raise KeyboardInterrupt
             except WriterFenceBusy as exc:
                 print(f"writer fence busy: {exc}", file=sys.stderr)
                 return 1
@@ -600,8 +645,17 @@ def main() -> int:
             entries = inventory(args.root)
     except KeyboardInterrupt as exc:
         detail = str(exc).strip()
+        if args.apply:
+            if completed:
+                detail = "ownership and mode changes completed"
+            elif not detail:
+                detail = "no runtime files or folders changed"
+            detail += (
+                ". The writer-fence folder may remain prepared. Keep writers stopped, check any listed paths "
+                "and rerun the same --apply command to finish or verify the change."
+            )
         print(f"interrupted: {detail}" if detail else "interrupted", file=sys.stderr)
-        return 128 + signal.SIGINT
+        return 128 + (received[0] if received else signal.SIGINT)
     print(f"preflight=ok entries={len(entries)} apply={str(args.apply).lower()} uid={args.uid} gid={args.gid}")
     return 0
 
