@@ -266,7 +266,7 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     expect(p.posts[0]).toMatchObject({ system_id: "a2", replace_existing: false, api_key: null, ssh_password: null, bmc_password: "synthetic-new-bmc" });
     expect(p.config.stored).toMatchObject({ a: secrets, a2: ["", "", "synthetic-new-bmc"] });
     await expect(page.locator("#setup-system-id")).toHaveValue("a2");
-    await expect(boxes.key).toHaveAttribute("placeholder", "Not visible to Admin");
+    await expect(boxes.key).toHaveAttribute("placeholder", "");
     // The copy is a saved system now, with nothing more to leave behind.
     await p.save();
     await expect(confirmDialog).toBeHidden();

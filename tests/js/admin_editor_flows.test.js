@@ -397,6 +397,7 @@ test("Quantastor discovery uses canonical preserved secrets and SSH timeout", as
         return setupPayload;
       },
       collectTlsServerName: () => null,
+      credentialsCanBeExternal: () => false,
       currentSetupPlatform: () => "quantastor",
       elements,
       fetchJson: async (_url, options) => {
