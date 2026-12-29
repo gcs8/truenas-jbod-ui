@@ -953,7 +953,7 @@ for (const [name, backing, slot, expected] of [
 }
 
 function lightNoticeFixture() {
-  const status = [], detailLightNotice = {textContent: "", dataset: {}}, scrolls = [];
+  const status = [], detailLightNotice = {textContent: "", dataset: {}}, scrolls = [], sent = [], refreshes = [];
   const slot = {slot: 0, slot_label: "00", led_supported: true, state: "healthy", present: true};
   const state = {snapshotMode: false, snapshot: {selected_system_id: "a", selected_enclosure_id: "one", slots: [slot]},
     selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0, latestRefreshToken: 1, selectionEpoch: 0,
@@ -961,13 +961,14 @@ function lightNoticeFixture() {
   let reply;
   const c = load(["cloneJsonValue", "snapshotReuseCacheKey", "snapshotUpdatedMs", ...guardNames, "applyMappingChangeSnapshot", "showLightNotice", "sendLedAction"], {
     state, detailLightNotice, URLSearchParams, writeBlockedByPolicy: () => false, getSlotById: () => slot, renderAll() {}, handleWriteRejection() {},
+    refreshSnapshot: (...args) => { refreshes.push(args); },
     detailLedControls: {getBoundingClientRect: () => ({top: 100})},
     window: {innerHeight: 800, scrollBy: () => scrolls.push("page")},
     setTextIfChanged: (node, text) => { node.textContent = text; },
     setStatus: (message, tone) => status.push([message, tone]), locateLightSourceLabel: () => "synthetic enclosure",
-    sendScopedRequest: async () => { if (reply instanceof Error) throw reply; return reply; },
+    sendScopedRequest: async (_path, {body}) => { sent.push(JSON.parse(body)); if (reply instanceof Error) throw reply; return reply; },
     applySnapshot() {}, invalidateHistoryCaches() {}, invalidateSmartRequests() {}, resetSasFabricData() {}, renderScopeAvailability() {},
-    fetchStorageViewRuntime() {}, scheduleSmartPrefetch() {}, refreshSnapshot() {},
+    fetchStorageViewRuntime() {}, scheduleSmartPrefetch() {},
   });
   detailLightNotice.scrollIntoView = () => scrolls.push("notice");
   const light = (action, fields = {}) => {
@@ -976,7 +977,7 @@ function lightNoticeFixture() {
     return c.sendLedAction(action);
   };
   const shown = () => detailLightNotice.textContent;
-  return {c, state, status, scrolls, light, shown};
+  return {c, state, slot, status, scrolls, sent, refreshes, light, shown};
 }
 const NOTICE = "Bay 00: synthetic notice.";
 
@@ -999,6 +1000,23 @@ test("a light reply shows its warning once in the status line and below the butt
   assert.deepEqual([f.shown(), f.status.at(-1)[1]], ["", undefined]);
   await f.light("IDENTIFY", new Error("synthetic"));
   assert.match(f.shown(), /Could not change/);
+});
+
+test("a light tells the server which disk the page shows, and a notice about the disk names its shelf", async () => {
+  const f = lightNoticeFixture();
+  Object.assign(f.state.snapshot, {selected_system_label: "Box", selected_enclosure_label: "Shelf"});
+  f.slot.serial = "SER-A";
+  await f.light("IDENTIFY", {warning: NOTICE});
+  assert.deepEqual(f.sent, [{action: "IDENTIFY", shown_serial: "SER-A"}]);
+  assert.deepEqual(f.refreshes, [], "no read of its own, which could overtake one that the page needs");
+  // The status line stays when a person opens a view of other bays, so it says where the light is.
+  assert.match(f.status.at(-1)[0], /^Box \/ Shelf: Locate light on .* synthetic notice\.$/);
+  assert.equal(f.shown(), NOTICE);
+  await f.light("IDENTIFY");
+  assert.match(f.status.at(-1)[0], /^Locate light on/, "an ordinary result reads as before");
+  f.slot.serial = undefined;
+  await f.light("CLEAR");
+  assert.deepEqual(f.sent.at(-1), {action: "CLEAR", shown_serial: null});
 });
 
 test("the light notice belongs to one bay and a late reply for another bay leaves it alone", async () => {

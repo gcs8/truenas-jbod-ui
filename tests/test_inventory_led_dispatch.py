@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from app.models.domain import LedAction, SlotView
+from fastapi import Request
+
+from app import routes
+from app.models.domain import LedAction, LedRequest, SlotView
 from app.services import inventory as inventory_module
 from app.services.ssh_probe import SSHCommandResult
 from app.services.truenas_ws import TrueNASAPIError
@@ -95,3 +99,61 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
         with self.assertRaises(inventory_module.LedTargetMovedError) as api_refused:
             await api_service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
         self.assertFalse(api_refused.exception.not_dispatched)
+
+    async def test_a_press_from_an_outdated_page_lights_the_bay_and_names_the_disk_there_now(self) -> None:
+        endpoint = next(route.endpoint for route in routes.build_router().routes if getattr(route, "path", "") == "/api/slots/{slot}/led")
+        disk = {"present": True, "device_name": "da7", "serial": "SER-B"}
+        now_b = "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B (da7) for that bay. Use Refresh to update the page."
+        cases = (
+            ("another disk", "SER-A", disk, now_b),
+            ("another disk, no name", "SER-A", {**disk, "device_name": None}, "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B for that bay. Use Refresh to update the page."),
+            ("another disk and a notice of the light", "SER-A", {**disk, "led_notices": {"api": "Synthetic notice."}}, f"Synthetic notice. {now_b}"),
+            ("empty bay", "SER-A", {"present": False}, "The page was out of date: it showed disk SER-A in bay 00. When you pressed, the last reading had no disk for that bay. Use Refresh to update the page."),
+            ("same disk", "ser-b ", disk, None),
+            ("same disk, written by another source", "SERB", disk, None),
+            ("perhaps the same, one is longer", "SER-B7", disk, None),
+            ("no real serial on the page", "unknown", disk, None),
+            ("no real serial on the page, empty bay", "N/A", {"present": False}, None),
+            ("disk without a serial", "SER-A", {"present": True, "device_name": "da7"}, None),
+            ("bay not read", "SER-A", {"present": False, "presence_known": False}, None),
+            ("no serial on the page", None, disk, None),
+        )
+        for label, shown, bay, warning in cases:
+            for action in (LedAction.identify, LedAction.clear):
+                with self.subTest(case=label, action=action.value):
+                    service = self.led_service("core", SlotView(
+                        slot=0, slot_label="00", row_index=0, column_index=0, enclosure_id="shelf-a",
+                        led_supported=True, led_backend="api", **bay,
+                    ))
+                    service.schedule_led_snapshot_refresh = Mock()
+                    registry = Mock()
+                    registry.get_service.return_value = service
+                    with patch.object(routes, "get_inventory_registry", return_value=registry):
+                        response = await endpoint(
+                            request=Request({"type": "http"}), slot=0, system_id=service.system.id, enclosure_id="shelf-a",
+                            payload=LedRequest.model_validate({"action": action, "shown_serial": shown}),
+                        )
+                    reply = json.loads(response.body)
+                    service.truenas_client.set_slot_status.assert_awaited_once_with("shelf-a", 1, action.value)
+                    if action == LedAction.clear and warning:
+                        warning = warning.removeprefix("Synthetic notice. ")
+                    self.assertEqual(reply.get("warning"), warning)
+
+    async def test_the_disk_is_the_one_read_before_the_command_not_one_that_arrives_meanwhile(self) -> None:
+        def bay(serial: str) -> SlotView:
+            return SlotView(
+                slot=0, slot_label="00", row_index=0, column_index=0, enclosure_id="shelf-a",
+                led_supported=True, led_backend="api", present=True, serial=serial,
+            )
+
+        for shown, warning in (("SER-B", None), ("SER-A", "it showed disk SER-A in bay 00. When you pressed, the last reading had disk SER-B")):
+            with self.subTest(shown=shown):
+                service = self.led_service("core", bay("SER-B"))
+
+                async def newer_reading(*_: object, service=service) -> None:
+                    service._resolve_led_slot = Mock(return_value=bay("SER-C"))
+
+                service.truenas_client.set_slot_status.side_effect = newer_reading
+                reply = await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False, shown_serial=shown)
+                self.assertIn(warning or "", reply.get("warning", ""))
+                self.assertNotIn("SER-C", str(reply))

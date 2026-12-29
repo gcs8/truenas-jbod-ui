@@ -1226,6 +1226,7 @@ def build_router() -> APIRouter:
                 payload.action,
                 selected_enclosure_id=enclosure_id,
                 invalidate_snapshot=False,
+                **({"shown_serial": payload.shown_serial} if payload.shown_serial else {}),
             )
 
         caller = request.client.host if request.client else ""

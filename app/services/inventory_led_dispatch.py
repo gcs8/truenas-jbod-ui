@@ -8,7 +8,8 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 
-from app.models.domain import InventorySnapshot, SlotView
+from app.models.domain import InventorySnapshot, SlotView, slot_occupancy
+from app.services.bay_lights import _other_serial, _plain, _says_nothing, _short
 from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
 from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
@@ -212,6 +213,30 @@ class InventoryLedDispatchMixin:
             self._remember_led_snapshot(request_scope, snapshot)
             request_scope = snapshot.selected_enclosure_id or request_scope
         return self._led_slot_targets.get((request_scope, slot))
+
+    @staticmethod
+    def changed_disk_notice(view: SlotView, shown_serial: str | None) -> str | None:
+        """Name the disk that the reading behind this press has for a bay when the page showed another one (#1961).
+
+        The light belongs to the bay, so this only informs. The disk can come
+        from a saved assignment, so the text never says that it is in the bay.
+        A bay that was not read, or a disk without a serial, is no proof of a
+        change.
+        """
+        shown = normalize_text(shown_serial)
+        if not shown:
+            return None
+        serial = normalize_text(view.serial)
+        if serial:
+            # Sources write one serial with or without dashes or a suffix, or have a word instead. That proves nothing.
+            if not _other_serial(serial, shown) or _says_nothing(_plain(serial)) or _says_nothing(_plain(shown)):
+                return None
+            latest = f"disk {_short(serial)}" + (f" ({view.device_name})" if view.device_name else "")
+        elif slot_occupancy(view) == "empty" and not _says_nothing(_plain(shown)):
+            latest = "no disk"
+        else:
+            return None
+        return f"The page was out of date: it showed disk {_short(shown)} in bay {view.slot_label}. When you pressed, the last reading had {latest} for that bay. Use Refresh to update the page."
 
     @staticmethod
     def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:

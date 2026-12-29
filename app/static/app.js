@@ -11521,7 +11521,8 @@
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
       const text = notice ? `${message} ${notice}` : message;
       const buttonTop = detailLedControls.getBoundingClientRect().top;
-      setStatus(stillCurrent || !mutation.label ? text : `${mutation.label}: ${text}`, notice ? "warning" : tone);
+      // A notice about this bay's disk always names the shelf: the line stays when a person opens another view.
+      setStatus((stillCurrent && !notice) || !mutation.label ? text : `${mutation.label}: ${text}`, notice ? "warning" : tone);
       // A failed request says nothing new about the light, so an earlier warning stays.
       if (!isSelectedBay(mutation) || (tone === "error" && state.lightNotice?.tone === "warning")) return;
       showLightNotice(notice || tone ? { ...mutation, text: notice || message, tone: notice ? "warning" : tone } : null);
@@ -11538,7 +11539,7 @@
         waitStatus: () => isSelectedBay(mutation) && statusText,
         method: "POST",
         readUiAuth: true,
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, shown_serial: slot.serial || null }),
       });
       succeeded = true;
       notice = payload.warning || "";
