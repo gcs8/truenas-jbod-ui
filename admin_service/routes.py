@@ -405,6 +405,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 "app_version": bootstrap["app_version"],
                 "admin_bootstrap_json": json.dumps(bootstrap),
                 "config_managed": admin_settings.config_managed,
+                "runtime_mode": bootstrap["runtime"].get("mode"),
                 "unwritable_settings_folder": unwritable_settings_folder(bootstrap["paths"]["config_file"]),
                 "write_origin_notice": bootstrap["admin"].get("write_origin_notice"),
             },

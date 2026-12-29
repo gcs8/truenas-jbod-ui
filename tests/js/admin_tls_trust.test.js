@@ -594,6 +594,7 @@ function reentryHarness(system, { apiKey = "", apiPassword = "" } = {}) {
       "apiEndpointIdentity",
       "apiCredentialSettingsChanged",
       "syncApiSecretReentry",
+      "credentialsCanBeExternal",
       "savedSecretPlaceholder",
       "secretFields",
       "currentSetupPlatform",
