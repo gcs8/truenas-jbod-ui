@@ -344,19 +344,11 @@ class BackupScheduler:
             metadata = self._meta if artifact_id is None else self._meta.get(artifact_id) or {}
             return copy.deepcopy(metadata)
 
-    def _save_meta(self, metadata: dict[str, dict[str, Any]] | None = None) -> None:
+    def _save_meta(self, metadata: dict[str, dict[str, Any]]) -> None:
         # Serialize snapshots through rename and directory durability, so a
         # concurrent verification cannot replace a newer ownership intent.
         with self._state_lock:
-            try:
-                self._write_meta(self._meta if metadata is None else metadata)
-            except BaseException:
-                if metadata is None:
-                    # The caller changed the live details first. Go back to what
-                    # a restart would read; keep them if that can't be read (#2045).
-                    with contextlib.suppress(OSError, ValueError):
-                        self._meta = self._load_meta()
-                raise
+            self._write_meta(metadata)
 
     def _current_meta(self) -> dict[str, dict[str, Any]]:
         """The details without those of copies that are gone. Recovery intents always stay (#2045)."""
@@ -1059,8 +1051,7 @@ class BackupScheduler:
             if can_replace_history:
                 artifact_meta |= {"history_checked": True, "history_started_at": history_started_at}
             with self._state_lock:
-                self._meta[record.artifact_id] = artifact_meta
-                self._save_meta()
+                self._save_meta({**self._meta, record.artifact_id: artifact_meta})
             if can_replace_history:
                 with self._state_lock:
                     self._status["verified_full"] = {
@@ -1136,12 +1127,14 @@ class BackupScheduler:
             if HISTORY_GROUP not in found["contents"]:
                 continue
             with self._state_lock:
+                staged = self._meta.copy()
                 for copy_ in self.catalog.list(backup_class="full"):
                     if (copy_.name, copy_.sha256) == (record.name, record.sha256):
-                        self._meta.setdefault(copy_.artifact_id, {}).update(
+                        staged[copy_.artifact_id] = dict(
+                            staged.get(copy_.artifact_id, {}),
                             history_checked=True, history_started_at=found["history_started_at"],
                         )
-                self._save_meta()
+                self._save_meta(staged)
             return
 
     def _history_backups(self) -> list[Backup]:
@@ -1519,8 +1512,7 @@ class BackupScheduler:
             # from this copy's record and never from the target's current settings.
             if upload_provider is not None:
                 meta["upload_provider"] = upload_provider
-            self._meta[remote_record.artifact_id] = meta
-            self._save_meta()
+            self._save_meta({**self._meta, remote_record.artifact_id: meta})
 
     def _ship(self, record: ArtifactRecord) -> list[str]:
         failures: list[str] = []
@@ -1674,8 +1666,8 @@ class BackupScheduler:
         Local copies are hashed in place. A remote copy is read back through
         the target's streaming ``get`` into a private scratch file under the
         state directory with a hard limit of the recorded size, the same
-        bounded readback an explicit verify uses; the target is never listed,
-        so a large or hostile namespace adds no work. Nothing is buffered in
+        bounded readback an explicit verify uses. Only FTP checks a parent
+        listing after a missing-file reply. Nothing is buffered in
         memory and the scratch file is removed at once. The transports have no
         digest-only read, so the scratch file stays: leftover ``keeper-check-*``
         directories from an interrupted run are removed first, and the check
@@ -2244,12 +2236,12 @@ class BackupScheduler:
                 updated = self.catalog.mark_unverified(artifact_id, mismatch=True)
                 outcome, detail = "mismatch", str(rejection)
         with self._state_lock:
-            meta = self._meta.setdefault(artifact_id, {})
+            meta = self._meta.get(artifact_id, {}).copy()
             # The result names the copy it read, so it never counts for another (#1202).
             meta["last_verify"] = {"at": at, "ok": ok, "detail": detail, "artifact_id": artifact_id}
             if outcome is not None:
                 meta["last_verify"]["outcome"] = outcome
-            self._save_meta()
+            self._save_meta({**self._meta, artifact_id: meta})
         # Re-publish (or clear) verified_full from the catalog's current flag so
         # the history sidecar never suppresses its own copy after a failed
         # readback of the replacement artifact.
