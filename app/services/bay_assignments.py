@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from app.models.domain import ManualMapping, SlotView, slot_occupancy
-from app.services.bay_lights import API_ROW, SERIAL_TEXT, BayReading, _other_serial, _plain
+from app.services.bay_lights import API_ROW, SERIAL_TEXT, BayReading, _other_serial, _plain, certainly_different
 from app.services.parsers import normalize_lookup_keys
 
 if TYPE_CHECKING:
@@ -66,8 +66,8 @@ def decide(bays: dict[int, Bay], disks: list[DiskRecord], manual_only: bool) -> 
                 bay.reason = "The disk has no serial to check against the assignment."
             elif not disk and not known[_plain(bay.mapping.serial)]:
                 bay.reason = "The saved serial was not found."
-        elif bay.mapping and slot in clear and (reason := reported_instead(clear[slot].disk.serial, disk)):
-            # Saved by ID or device name, which can name another disk after a restart. Both disks are read now, so both are certain.
+        elif bay.mapping and slot in clear and (reason := reported_instead(clear[slot].disk, disk)):
+            # Saved by ID or device name, which can name another disk after a restart. Both disks are read now.
             bay.reported, bay.reason = (clear[slot].disk.serial,), reason
 
     # An unchanged occurrence of the very same record must survive, not just a similar serial.
@@ -90,11 +90,19 @@ def decide(bays: dict[int, Bay], disks: list[DiskRecord], manual_only: bool) -> 
             bay.resolution = replace(bay.resolution, disk=reading.disk, source=reading.mapping_source)
 
 
-def reported_instead(reported: str | None, shown: DiskRecord | None) -> str:
+def reported_instead(reported: DiskRecord | None, shown: DiskRecord | None) -> str:
     """Name both disks if the bay reads one and the page shows another."""
-    if shown is None or not _other_serial(reported, shown.serial):
+    if reported is None or shown is None or not certainly_different(reported, shown):
         return ""
-    return f"Reported here: {reported}. This page shows {shown.serial}."
+    return f"Reported here: {reported.serial}. This page shows {shown.serial}."
+
+
+def warning_without_names(slot: SlotView) -> str:
+    """The assignment warning for a redacted copy: which kind it is, and no value of any disk."""
+    said = ("This bay is shown as empty, but has a saved assignment." if slot.non_identify_state == "empty" else
+            "This bay reads another disk than the one assigned." if slot.raw_status.get("assignment_readings") else
+            "The saved assignment doesn't match what this page shows, or couldn't be checked.")
+    return f"Bay {slot.slot_label}: {said}"
 
 
 def named_in_empty_bay(view: SlotView, mapping: ManualMapping | None, disk: DiskRecord | None) -> bool:
@@ -120,7 +128,7 @@ def warn(warnings: list[str], view: SlotView, mapping: ManualMapping | None, dis
         note = f" The note was saved for {saved}." if mapping.notes else ""
         message = f"Bay {view.slot_label}: saved assignment {saved}. {reason}{note}"
         view.raw_status["assignment_warning"] = message
-        view.raw_status["saved_assignment"] = mapping.model_dump(include={"serial", "device_name", "gptid"})
+        view.raw_status["saved_assignment"] = mapping.model_dump(include={"serial", "device_name", "gptid", "notes"})
         warnings.append(message)
 
 

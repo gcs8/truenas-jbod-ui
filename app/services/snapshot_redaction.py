@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 from app.models.domain import InventorySnapshot
 import app.services.profile_registry as profile_registry
-from app.services.identifier_search import _PLACEHOLDERS, IdentifierSearch, _lower
+from app.services.bay_assignments import warning_without_names
+from app.services.identifier_search import _KERNEL_NAME, _PLACEHOLDERS, IdentifierSearch, _lower
 
 
 # Locate whole address candidates; ip_address validates them before masking.
@@ -59,8 +60,6 @@ BUILT_IN_PROFILES = {value for name, value in vars(profile_registry).items() if 
 # In a device name every known serial number counts, also a short one or a word.
 DEVICE_NAME = re.compile(
     r"(?:diskid/disk-|(?:ata|scsi|nvme|usb)-|t10\.|mpath-|(?:multipath|mapper)/|\{\$?serial(?:_lunid)?\}\$?)[^\s,;()'\"|]+", re.IGNORECASE)
-# An assignment can be saved by one of these. The whole name counts as an ID, also with a serial number that has only digits.
-SAVED_DISK_NAME = re.compile(r"(?:/dev/|/vmfs/devices/disks/)?(?:disk/by-id/|(?:ata|scsi|nvme|usb|wwn)-|(?:vml|naa|eui|t10)\.)", re.IGNORECASE)
 DEVICE_NAME_FIELDS = {"serial_lunid", "Inquiry Data"}
 SHORTEST_SERIAL = 5
 SEARCHED_FIELDS = (
@@ -99,6 +98,9 @@ class SnapshotRedactor(IdentifierSearch):
         self._compiled_token_count = -1
         self._non_system_dotted_tokens: set[str] = set()
         alias_snapshots = [snapshot, *(extra_snapshots or [])]
+        self._assignment_warnings = {
+            text: warning_without_names(slot) for source in alias_snapshots for slot in source.slots
+            if (text := slot.raw_status.get("assignment_warning"))}
         self.configured_hostname_values = list(dict.fromkeys(configured_hostnames or []))
         self.configured_hostname_keys = {hostname.casefold() for hostname in self.configured_hostname_values}
         self.raw_identifier_reservations = {
@@ -310,8 +312,6 @@ class SnapshotRedactor(IdentifierSearch):
                 yield bucket, text, value
             elif bucket is not None:
                 self._learn("serial" if bucket == "serial" else "gptid", text)
-                if field == "device_name":  # The ID inside the name can stand alone elsewhere.
-                    self._learn_from_text(text)
             elif field == "disk_identity_key":
                 self._learn("disk_identity_key", text)
             else:
@@ -327,8 +327,6 @@ class SnapshotRedactor(IdentifierSearch):
 
     def _bucket(self, path: tuple[Any, ...], text: str) -> str | None:
         bucket = self._classify_path(path[-3:])
-        if path[-2:] == ("saved_assignment", "device_name") and SAVED_DISK_NAME.match(text):
-            return "partial_id"
         if bucket == "host":
             return None if text == "localhost" or IP_ADDRESS_PATTERN.search(text) else "system"
         return bucket
@@ -677,6 +675,10 @@ class SnapshotRedactor(IdentifierSearch):
         normalized = value.strip()
         if not normalized:
             return value
+        if value in self._assignment_warnings:
+            return self._redact_string(self._assignment_warnings[value], ())
+        if path[-2:] == ("saved_assignment", "device_name") and not _KERNEL_NAME.fullmatch(_lower(normalized).removeprefix("/dev/")):
+            return self._mask_field("gptid", normalized)  # Masked here only, never searched for in the rest of the copy.
 
         bucket = self._bucket(path, normalized)
         if bucket == "system":

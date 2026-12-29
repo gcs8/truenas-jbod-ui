@@ -40,7 +40,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial"):
+             serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -89,6 +89,12 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     **({} if letter == " " else dict(presence_source="sesutil_show") if letter == "-" else dict(sas_address=sas(letter)) if platform == "quantastor"
                        else dict(serial=f"SER_{letter}") if serial_text else dict(device_names=[f"sd{letter.lower()}"])),
                 ) for bay, letter in enumerate(ses)}))
+        for disk in raw.disks:
+            if serials and disk.get("serial", "")[-1:] in serials:
+                disk["serial"] = serials[disk["serial"][-1:]]
+        if lun:  # A second record, "sdz", with this LUN ID and no serial number. Disk A has the first one.
+            raw.disks[0]["lunid"] = lun[0]
+            raw.disks.append(dict(name="sdz", lunid=lun[1]))
         if listed or (platform == "core" and not ses.strip()):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
         if platform == "quantastor":
@@ -318,6 +324,23 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     self.bays(platform, assigned, saved_as="device_name", **setup)
                     self.assertEqual(self.assignment_warnings(), [])
 
+    def test_a_second_path_to_the_disk_in_the_bay_is_no_other_disk(self) -> None:
+        for platform in ("core", "scale"):
+            for case, lun in (("same LUN ID", (sas("A"), sas("A"))), ("written differently", (sas("A"), f"0x{sas('A').upper()}")),
+                              ("nothing to compare", (None, sas("B"))), ("no ID at all", (None, None))):
+                with self.subTest(platform=platform, case=case):
+                    slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=lun)[0]
+                    self.assertEqual(slot.device_name, "sdz")
+                    self.assertEqual(self.assignment_warnings(), [])
+                    # The summary line counts a disk that a bay reports but the page doesn't show from this.
+                    self.assertNotIn("assignment_readings", slot.raw_status)
+            # The other way round: the bay reads the second path, and the first one is assigned.
+            self.bays(platform, {0: "sda"}, saved_as="device_name", ses="ZB", lun=(sas("A"), sas("A")))
+            self.assertEqual(self.assignment_warnings(), [])
+            slot = self.bays(platform, {0: "sdz"}, saved_as="device_name", lun=(sas("A"), sas("B")))[0]
+            self.assertEqual(slot.raw_status["assignment_readings"], {"serials": ["SER-A"]})
+            self.assertEqual(len(self.assignment_warnings()), 1)
+
     def test_esxi_warns_when_storcli_leaves_out_the_bay_and_the_bmc_names_another_disk(self) -> None:
         for assigned, warned in (("SER-B", True), ("SER-A", False)):
             slot = self.bays("esxi", {0: assigned}, ses=" B")[0]
@@ -335,6 +358,9 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(platform=platform, value=value):
                     slot = self.bays(platform, {0: value}, ses="-B", saved_as=saved_as, bmc=False)[0]
                     self.assertEqual((slot.state.value, slot.serial), ("empty", None))
+                    # The form starts with the person's own note, not with the sentence that the page adds to it.
+                    self.assertIn("assigned by hand, but the enclosure reports it empty", slot.notes)
+                    self.assertEqual(slot.raw_status["saved_assignment"]["notes"], "note 0")
                     self.assertEqual(self.assignment_warnings(), [
                         f"Bay 00: saved assignment {value}. This bay is shown as empty.{more} The note was saved for {value}."])
                     self.assertEqual(slot.raw_status["assignment_warning"], self.assignment_warnings()[0])

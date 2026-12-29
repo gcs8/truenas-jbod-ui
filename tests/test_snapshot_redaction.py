@@ -281,24 +281,50 @@ class SharedCopyTests(unittest.TestCase):
                         for shown in ("...3311", "...9887", "...UN88", "...K45Z", "SYN16000NM", " / DEGRADED / active da0 / failed da1"):
                             self.assertIn(shown, text)
 
-    def test_the_saved_device_name_of_an_assignment_is_masked_like_an_id(self) -> None:
-        digits, short, wwn = "704918265337", "Q7X31", "5000c500" + "a1b2c3d4"
-        for name, secret in (
-            (f"/dev/disk/by-id/ata-SYNDISK_{digits}", digits), (f"/dev/disk/by-id/usb-SYN_{short}-0:0", short),
-            (f"/dev/disk/by-id/wwn-0x{wwn}", wwn), (f"vml.0200000000{wwn}535432303030", wwn), (f"naa.{wwn}", wwn), (f"eui.{wwn}", wwn),
+    def test_an_assignment_warning_names_no_disk_in_a_redacted_copy(self) -> None:
+        """The real warnings of real shelves, through the real export."""
+        from tests.test_bay_lights import BayLightTests
+
+        shelf = BayLightTests()
+        self.addCleanup(shelf.doCleanups)
+        wwn, short, word = "5000c500" + "a1b2c3d4", "Q7X31", "SYNTHETICTEST"
+        for platform, assigned, setup, secrets, said in (
+            *(("core", {0: name}, dict(saved_as="device_name", ses="-B"), [secret], "This bay is shown as empty, but has a saved assignment.")
+              for name, secret in ((f"/dev/disk/by-id/ata-SYNDISK_{word}", word), ("/dev/disk/by-id/ata-SYNDISK_704918265337", "704918265337"),
+                                   ("/dev/disk/by-id/dm-name-70491", "70491"), (f"/dev/disk/by-id/usb-SYN_{short}-0:0", short),
+                                   (f"/dev/disk/by-id/wwn-0x{wwn}", wwn), (f"vml.0200000000{wwn}535432303030", wwn), (f"diskid/DISK-{short}", short),
+                                   (f"/dev/disk/by-path/pci-0000:03:00.0-sas-0x{wwn}-lun-0", wwn), (f"multipath/disk-{short}", short),
+                                   (f"/dev/mapper/{word}", word), ("/dev/disk/by-uuid/70491-SYN", "70491"),
+                                   ("/dev/disk/by-partuuid/0a1b2c3d-01", "0a1b2c3d"), ("gptid/0a1b2c3d-4e5f", "0a1b2c3d"),
+                                   (f"{{serial_lunid}}{short}_{wwn}", short))),
+            *((platform, {0: saved}, dict(saved_as=saved_as, serials={"A": secret}, **setup), [secret], "This bay reads another disk than the one assigned.")
+              for secret in (short, word) for platform, saved_as, saved, setup in (
+                  ("core", "device_name", "sdb", {}), ("scale", "gptid", "sdb", {}), ("core", "serial", "SER-B", dict(ses="A ")))),
+            *(("core", {0: secret}, dict(saved_as=saved_as, ses="-B"), [secret], "This bay is shown as empty, but has a saved assignment.")
+              for secret in (short, word) for saved_as in ("serial", "gptid")),
         ):
+            slots = shelf.bays(platform, assigned, bmc=False, **setup)
+            snapshot = build_snapshot()
+            snapshot.slots, snapshot.warnings, snapshot.layout_rows = slots[:2], list(shelf.warnings), [[0, 1]]
             for packaging in ("html", "zip"):
-                with self.subTest(name=name, packaging=packaging):
-                    snapshot = build_snapshot()
-                    snapshot.slots[0].raw_status = {
-                        "assignment_warning": f"Bay 00: saved assignment {name}. Showing SYNSHOWN1.",
-                        "saved_assignment": {"serial": None, "device_name": name, "gptid": None}}
-                    snapshot.warnings = [snapshot.slots[0].raw_status["assignment_warning"]]
-                    self.assertNotIn(secret.lower(), self.finish(snapshot, packaging).lower())
-                    self.assertIn(secret.lower(), self.finish(snapshot, packaging, redact=False).lower())
-        for name in ("sda", "nvme0n1", "da12"):  # These name no disk.
-            snapshot.slots[0].raw_status["saved_assignment"]["device_name"] = name
-            self.assertIn(f'"device_name": "{name}", "gptid": null', self.finish(snapshot, "html"))
+                with self.subTest(platform=platform, assigned=assigned, secrets=secrets, packaging=packaging):
+                    text = self.finish(snapshot, packaging)
+                    self.assertEqual([secret for secret in secrets if secret.lower() in text.lower()], [])
+                    self.assertGreaterEqual(text.count(f"Bay 00: {said}"), 2)  # On the page and in the details.
+                    self.assertNotIn("The note was saved for", text)
+                    full = self.finish(snapshot, packaging, redact=False)
+                    self.assertTrue(all(secret.lower() in full.lower() for secret in secrets))
+
+    def test_a_saved_device_name_hides_nothing_else(self) -> None:
+        for name in ("/dev/disk/by-id/dm-name-nvme0n1", "nvme0n1", "/dev/nvme0n1", "sda", "da1"):
+            snapshot = build_snapshot()
+            kernel = name.rsplit("/", 1)[-1].removeprefix("dm-name-")
+            snapshot.slots[0].device_name = kernel
+            snapshot.slots[0].raw_status = {
+                "assignment_warning": f"Bay 00: saved assignment {name}.", "saved_assignment": {"serial": None, "device_name": name, "gptid": None}}
+            slot = SnapshotRedactor(snapshot, {}, {}).redact_snapshot(snapshot).slots[0]
+            self.assertEqual(slot.device_name, kernel)
+            self.assertEqual(slot.raw_status["saved_assignment"]["device_name"], "/dev...e0n1" if "by-id" in name else name)
 
     def test_a_storage_fabric_in_the_copy_is_masked_too(self) -> None:
         serial, wwn = "SYNFABRIC4417", f"{'5000c500'}{4417:08x}"

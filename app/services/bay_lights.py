@@ -196,6 +196,15 @@ def _other_serial(reported: str | None, serial: str | None) -> bool:
     return bool(one and other) and one not in other and other not in one
 
 
+def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
+    """Not one disk with two names, and not a record with nothing to compare. A LUN ID in place of a serial is no serial."""
+    if _same_disk(one, other) or (one.identifier and one.identifier == other.identifier):
+        return False
+    luns = [normalize_hex_identifier(disk.lunid) for disk in (one, other)]
+    serials = [None if lun and lun in _plain(disk.serial) else disk.serial for disk, lun in zip((one, other), luns, strict=True)]
+    return _other_serial(*serials) if all(serials) else all(luns)
+
+
 def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], shown: DiskRecord | None) -> None:
     """Remember what to say when this light is turned on at a bay that holds another disk than the page shows."""
     disks = list(read)

@@ -9753,7 +9753,7 @@ class InventoryService(
             note_card_drive(slot_view, disk)
             _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member", slot_view)
             # StorCLI left this bay out, and the BMC reads another disk here than the page shows for the assignment.
-            reported = bmc_disk.serial if bmc_disk is not None and disk is not None and bmc_bay_known else None
+            reported = bmc_disk if bmc_disk is not None and bmc_bay_known else None
             bay_assignments.warn(warnings, slot_view, mapping, disk, bay_assignments.reported_instead(reported, disk))
             if bmc_disk is not None:
                 note_other_disk(slot_view, "bmc", [bmc_disk], disk)
