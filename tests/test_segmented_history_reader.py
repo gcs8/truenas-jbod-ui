@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -2721,6 +2722,12 @@ class SegmentedHistoryReaderCliTests(unittest.TestCase):
                         connection.execute("UPDATE slot_events SET event_type='other_change'")
                     self.assertEqual(segment.stat().st_size, metadata.st_size)
                     os.utime(segment, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+                    # Only the change time tells, and a file system moves it in steps of some milliseconds.
+                    deadline = time.monotonic() + 5
+                    while segment.stat().st_ctime_ns == metadata.st_ctime_ns and time.monotonic() < deadline:
+                        time.sleep(0.001)
+                        os.utime(segment, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+                    self.assertNotEqual(segment.stat().st_ctime_ns, metadata.st_ctime_ns)
                 elif damage == "sidecar":
                     Path(f"{segment}-wal").write_bytes(b"")
                 else:
