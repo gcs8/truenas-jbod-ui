@@ -1514,6 +1514,77 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 self._both_jobs(success=False)
                 self.assertEqual(self.db.read_bytes(), payload)
 
+    def _manual_export(self):
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        settings = get_history_settings()
+        store = HistoryStore(
+            str(self.db), recover_unreadable_database=False, initialize=False,
+            segment_catalog_path=settings.segment_catalog_path,
+        )
+        return SystemBackupService(settings, store).export_bundle(packaging="tar.zst")
+
+    def test_a_manual_export_refuses_the_damage_that_the_jobs_refuse(self) -> None:
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        self.assertTrue(self._manual_export())
+        with closing(sqlite3.connect(self.db)) as history:
+            root = history.execute("SELECT rootpage FROM sqlite_master WHERE name = 'slot_events'").fetchone()[0]
+        content = bytearray(self.db.read_bytes())
+        content[(root - 1) * 4096:(root - 1) * 4096 + 100] = b"\xff" * 100
+        self.db.write_bytes(content)
+        with self.assertRaisesRegex(ValueError, "Restore a backup in Admin"):
+            self._manual_export()
+        self.assertEqual(self.db.read_bytes(), content)
+
+    def test_history_of_a_newer_release_asks_for_that_release_and_for_no_restore(self) -> None:
+        from history_service.store import CURRENT_SCHEMA_VERSION, HistoryStore
+
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history:
+            history.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION + 1}")
+        with self.assertRaisesRegex(ValueError, "too old for this History"):
+            self._manual_export()
+        self._both_jobs(success=False, advice=False)
+
+    def test_a_missing_or_damaged_segment_gets_the_advice_for_segmented_history(self) -> None:
+        from history_service.config import get_history_settings
+        from history_service.segment_reader import HistoryStorageUnavailableError, SegmentLimitError
+        from history_service.store import HistoryStore
+        from history_service.store_backup import is_damage
+        from tests.test_segmented_history_reader import _populate_history_source, _write_covering_catalog
+
+        HistoryStore(str(self.db))
+        folder = self.db.parent / "segments"
+        folder.mkdir(mode=0o700)
+        segment, catalog = folder / "segment-1.sqlite3", folder / "catalog.json"
+        _populate_history_source(segment, first_id=1, samples=(("2025-01-01T00:00:00+00:00", "temperature_c"),))
+        _write_covering_catalog(catalog, [segment])
+        content = json.loads(catalog.read_text(encoding="utf-8"))
+        content["segments"][0]["sealed_at"] = "2025-02-01T00:00:00+00:00"
+        catalog.write_text(json.dumps(content), encoding="utf-8")
+        healthy = segment.read_bytes()
+        self.enterContext(patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=str(catalog)))
+        get_history_settings.cache_clear()
+        self._both_jobs(success=True)
+        self.assertTrue(self._manual_export())
+        for damage, left in (("missing", None), ("cut", healthy[:-1]), ("changed", healthy[:-1] + b"\xff")):
+            with self.subTest(damage):
+                segment.unlink(missing_ok=True)
+                if left is not None:
+                    segment.write_bytes(left)
+                self._both_jobs(success=False)
+                with self.assertRaisesRegex(ValueError, "A restart can't start a new one"):
+                    self._manual_export()
+        segment.write_bytes(healthy)
+        limit = HistoryStorageUnavailableError("synthetic")
+        limit.__cause__ = SegmentLimitError("synthetic")
+        for no_damage in (limit, OSError(28, "No space left on device")):
+            self.assertFalse(is_damage(no_damage))
+
     def test_locked_database_is_a_recorded_failure_not_an_endless_wait(self) -> None:
         from history_service.store import HistoryStore
 

@@ -20,6 +20,13 @@ HISTORY_UNUSABLE = (
     "History is missing, empty or damaged. Restore a backup in Admin. "
     "If there is none, restart History to start a new one."
 )
+SEGMENTED_HISTORY_UNUSABLE = (
+    "Segmented History is missing, empty or damaged. Restore a backup in Admin. A restart can't start a new one."
+)
+HISTORY_TOO_NEW = (
+    "This version is too old for this History, which a newer release wrote. "
+    "Run the newer release again, then make the backup."
+)
 
 
 class HistoryBackupError(ValueError):
@@ -28,6 +35,20 @@ class HistoryBackupError(ValueError):
 
 class HistoryCheckError(ValueError):
     """The check of a History copy failed, which says nothing about the data (#2102)."""
+
+
+def unusable(store: HistoryStore) -> HistoryBackupError:
+    return HistoryBackupError(HISTORY_UNUSABLE if store.segment_catalog_path is None else SEGMENTED_HISTORY_UNUSABLE)
+
+
+def is_damage(exc: BaseException) -> bool:
+    """Whether reading segmented History failed because of its files, not because of a limit, the disk or a lock."""
+    from history_service.segment_reader import SegmentLimitError
+
+    cause = exc.__cause__ or exc
+    if type(cause) is sqlite3.DatabaseError:
+        return True
+    return isinstance(cause, (ValueError, FileNotFoundError)) and not isinstance(cause, SegmentLimitError)
 
 
 def member_error(exc: Exception) -> ValueError:
@@ -63,7 +84,7 @@ def has_history(store: HistoryStore) -> bool:
         # Only used History is ever segmented, and a log, a set-aside copy or a
         # pause marker outlives a lost database.
         if catalog is not None or any(name.startswith(db.name) for name in os.listdir(db.parent)):
-            raise HistoryBackupError(HISTORY_UNUSABLE)
+            raise unusable(store)
     return False
 
 
@@ -111,6 +132,6 @@ def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = 
                 source.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             # sqlite3 raises exactly DatabaseError for a damaged file; its subclasses mean locked, full and so on.
             if type(exc) is sqlite3.DatabaseError:
-                raise HistoryBackupError(HISTORY_UNUSABLE) from exc
+                raise unusable(store) from exc
             raise
     return identity

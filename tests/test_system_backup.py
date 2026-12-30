@@ -18,7 +18,7 @@ import time
 import unittest
 import warnings
 import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -6684,19 +6684,13 @@ sys.stdout.flush()
         self.assertLess(abs(peaks[1] - peaks[0]), 1024 * 1024)
 
     def test_file_export_peak_python_memory_is_not_archive_sized(self) -> None:
-        large_snapshot = self.temp_dir / "large-history.sqlite3"
-        with large_snapshot.open("wb") as output:
-            for _ in range(32):
-                output.write(os.urandom(1024 * 1024))
+        with closing(sqlite3.connect(self.history_db_path)) as connection, connection:
+            connection.execute("CREATE TABLE qa_synthetic_filler (payload BLOB NOT NULL)")
+            connection.executemany(
+                "INSERT INTO qa_synthetic_filler(payload) VALUES (randomblob(?))", [(1024 * 1024,)] * 32
+            )
 
-        with (
-            patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False),
-            patch.object(
-                self.backup_service,
-                "_build_history_snapshot_to_directory",
-                return_value=large_snapshot,
-            ),
-        ):
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False):
             get_settings.cache_clear()
             heap_probe.start()
             artifact = self.backup_service.export_bundle_to_file(
@@ -6844,18 +6838,11 @@ sys.stdout.flush()
             )
 
     def test_file_export_rejects_incompatible_compression_ratio(self) -> None:
-        compressible_snapshot = self.temp_dir / "compressible-history.sqlite3"
-        with compressible_snapshot.open("wb") as output:
-            output.truncate(4 * 1024 * 1024)
+        with closing(sqlite3.connect(self.history_db_path)) as connection, connection:
+            connection.execute("CREATE TABLE qa_synthetic_filler (payload BLOB NOT NULL)")
+            connection.execute("INSERT INTO qa_synthetic_filler(payload) VALUES (zeroblob(?))", (64 * 1024 * 1024,))
 
-        with (
-            patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False),
-            patch.object(
-                self.backup_service,
-                "_build_history_snapshot_to_directory",
-                return_value=compressible_snapshot,
-            ),
-        ):
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False):
             get_settings.cache_clear()
             with self.assertRaisesRegex(ValueError, "compression ratio"):
                 self.backup_service.export_bundle_to_file(
@@ -8404,7 +8391,7 @@ sys.stdout.flush()
         corrupted = bytearray(segment_path.read_bytes())
         corrupted[-1] ^= 0xFF
         segment_path.write_bytes(bytes(corrupted))
-        with self.assertRaisesRegex(ValueError, "integrity check failed"):
+        with self.assertRaisesRegex(ValueError, "Segmented History is missing, empty or damaged"):
             service._build_segmented_history_snapshot_to_directory(self.temp_dir / "corrupted-seg-snap")
 
     def test_file_backed_tar_zst_restore_streams_without_bundle_tar_and_preserves_security_guards(self) -> None:

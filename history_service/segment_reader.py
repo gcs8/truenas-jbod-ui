@@ -102,6 +102,10 @@ class _VerifiedSegmentDigest:
     identity: _AuthenticatedFileIdentity
 
 
+class SegmentLimitError(ValueError):
+    """The catalog names more segments than one query may read."""
+
+
 class HistoryStorageUnavailableError(ValueError):
     """Stored history cannot be safely read, independently of request shape."""
 
@@ -342,7 +346,7 @@ class SegmentedHistoryReader:
                 )
             )
         if enforce_segment_limit and len(catalog_segments) > max_segments_per_query:
-            raise ValueError("Segmented history query exceeds its segment limit.")
+            raise SegmentLimitError("Segmented history query exceeds its segment limit.")
         if (
             len(catalog_segments) > max_segments_per_query
             and any(segment.coverage_start is None for segment in catalog_segments)

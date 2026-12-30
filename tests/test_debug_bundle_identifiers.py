@@ -502,9 +502,11 @@ class DebugBundleIdentifierTests(unittest.TestCase):
 
     def test_a_full_backup_is_never_scrubbed(self) -> None:
         planter = self.plant_everywhere()
-        # A restorable config: the full backup checks it, a debug bundle only copies it.
+        # Restorable files: the full backup checks them, a debug bundle only copies them.
         for name in ("config.yaml", "overrides.yaml", "profiles.yaml", "mappings.json", "aliases.json"):
             (self.root / name).unlink()
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE slot_state_current SET metric_observations_json = '{}'")
         root = self.unpack(self.service().export_bundle_to_file(
             packaging="zip", included_paths=["slot_detail_file", "history_db"]))
         self.assertEqual((root / "data/slot_detail_cache.json").read_bytes(), (self.root / "details.json").read_bytes())
