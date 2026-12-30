@@ -721,6 +721,22 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     self.assertEqual(event == device, whole)
                     self.assertEqual(scrubber.sweep(f"bay 3: {serial}, ok"), f"bay 3: {event}, ok")
 
+    def test_an_id_of_an_event_that_else_only_a_transport_address_holds(self) -> None:
+        """A transport address is replaced in its own field only, but a note can name the ID of the event."""
+        disk_id = "5000c5" + "0a" * 5
+        for value in (disk_id, f"0x{disk_id}", f"naa.{disk_id}"):
+            for event_first in (True, False):
+                with self.subTest(value, event_first=event_first):
+                    scrubber = DebugScrubber()
+                    learn = [lambda: scrubber._event_value("slot_identity_changed", value, scrubber._learn, learning=True),
+                             lambda: scrubber.scrub_payload({"raw_status": {"transport_address": f"0x{disk_id}"}})]
+                    for step in learn if event_first else reversed(learn):
+                        step()
+                    event = scrubber._scrub_event("slot_identity_changed", value)
+                    self.assertNotIn(disk_id, event)
+                    self.assertEqual(scrubber.sweep(f"removed {disk_id}"), f"removed {event}")
+                    self.assertNotIn(disk_id, str(scrubber.sweep({"transport_address": f"0x{disk_id}"})))
+
     def test_file_names_and_files_that_are_not_utf8(self) -> None:
         if shutil.which("7z") is None:
             self.skipTest("7z is not installed")

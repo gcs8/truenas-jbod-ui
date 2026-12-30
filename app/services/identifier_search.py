@@ -128,8 +128,9 @@ class IdentifierSearch:
         self._search = None
         fields = sorted(self._fields)
         self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
-        # What only an event names is a serial number, too.
-        held = {form for kind, text in fields if kind != "event" for form in (_lower(text), self._unwrapped(text))}
+        # What only an event names is a serial number, too, also when a field that no text is searched for has it.
+        held = {form for kind, text in fields if kind not in _ONLY_IN_ITS_FIELD | {"event"}
+                for form in (_lower(text), self._unwrapped(text))}
         fields = sorted(
             ("serial" if kind == "event" and self._is_a_new_serial(text, held) else kind, text) for kind, text in fields
         )
@@ -359,5 +360,7 @@ class IdentifierSearch:
     def _event_kind(self, value: str) -> str:
         """The event doesn't say which field of the disk this is. A wrapped value is no serial number."""
         key = self._key("identifier", value)
-        kind = self._known[key][2] if key in self._known else "device" if _KERNEL_NAME.fullmatch(key) else "serial"
+        kind = self._known[key][2] if key in self._known else None
+        if kind is None or kind in _ONLY_IN_ITS_FIELD:
+            kind = "device" if _KERNEL_NAME.fullmatch(key) else "serial"
         return "gptid" if kind == "serial" and key != _lower(value.strip()) else kind
