@@ -27,6 +27,7 @@ import json
 import re
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1251,6 +1252,8 @@ class SavedViewStableSlotTests(unittest.TestCase):
              [dict(a, device_names=["nvd2"]), dict(b, device_names=["nvd3"])], "AB--", ""),
             ("moved, serials saved", "nvme-carrier-4", two, [a, b], "AB--", [a, dict(b, transport_address=paths[3])], "AB--", ""),
             ("serial in another case", "nvme-carrier-4", two, [a, b], "AB--", [dict(a, serial="sanitized-a"), b], "AB--", ""),
+            ("serial saved twice, in two cases", "nvme-carrier-4", {"serials": [serials[0], serials[1], "sanitized-b"]},
+             [a, b], "AB--", [a], "A?--", "B"),
             ("serial not read", "nvme-carrier-4", full, disks, "ABCD", [dict(a, serial=None), b, c, d], "ABCD", "A"),
             ("boot pair, one dies", dom, {**pool, "serials": serials[1::-1]}, [a, b], "BA", [a], "A-", ""),
             ("boot pair, one replaced", dom, two, [a, b], "AB", [a, n], "AN", "B"),
@@ -1279,6 +1282,42 @@ class SavedViewStableSlotTests(unittest.TestCase):
         runtime = self.draw(view, [a, b], claimed={a["serial"]})
         self.assertEqual([slot.serial for slot in runtime.slots], [b["serial"], None, None, None])
         self.assertEqual(runtime.warnings, [])
+
+    def test_only_a_bay_known_to_hold_a_disk_shows_a_saved_drive_elsewhere(self) -> None:
+        row = "Slot 00  -  -  -  Unknown"
+        for name, bay, drawn, warnings in (
+            ("assigned by hand, bay not read", _core_view(row, MAPPING), [True, True], 1),
+            ("read in the bay", KNOWN_PRESENT(), [True, False], 0),
+        ):
+            with self.subTest(name):
+                a = self.drive("A", 0)
+                self.assertEqual(bay.serial, MAPPING.serial)
+                runtime = self.service._build_candidate_storage_view_runtime(
+                    self.view(serials=[a["serial"], bay.serial]), _snapshot(bay), [a], set(),
+                )
+                self.assertEqual([slot.occupied or slot.held_for_missing_drive for slot in runtime.slots[:2]], drawn)
+                self.assertEqual(len(runtime.warnings), warnings)
+
+    def test_a_saved_drive_in_a_bay_of_another_shelf_is_not_missing(self) -> None:
+        def record(letter: str, **changes: Any) -> Any:
+            serial = f"SANITIZED-{letter}"
+            return replace(presence_cases._disk(), serial=serial, lookup_keys={serial.lower()},
+                           device_name=f"da{letter}", path_device_name=f"da{letter}", smart_devices=[], **changes)
+
+        for name, records, drawn, warnings in (
+            ("in a bay of the other shelf", [record("A"), record("B", enclosure_id="enc-b", slot=3)], "A---", 0),
+            ("nowhere", [record("A")], "A?--", 1),
+        ):
+            with self.subTest(name):
+                self.service.system.storage_views = [self.view(serials=["SANITIZED-A", "SANITIZED-B"])]
+                self.service.get_snapshot = AsyncMock(return_value=_snapshot())  # type: ignore[method-assign]
+                self.service._get_inventory_source_bundle = AsyncMock(return_value=MagicMock(ssh_outputs={}))  # type: ignore[method-assign]
+                self.service._build_storage_view_candidate_records = MagicMock(return_value=records)  # type: ignore[method-assign]
+                (runtime,) = asyncio.run(self.service.get_storage_view_runtime(include_view_order=False)).views
+                self.assertEqual("".join(
+                    slot.serial[-1] if slot.serial else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                ), drawn)
+                self.assertEqual(len(runtime.warnings), warnings)
 
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
         from app import main as app_main

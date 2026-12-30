@@ -18,7 +18,11 @@ Candidate = dict[str, Any]
 
 def saved_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
     """Every saved value in matching order: serials, addresses, device names, then pools."""
-    values = [("serial", normalize_text(value)) for value in binding.serials]
+    # Serials match in any case, so one saved twice in two cases is one drive.
+    serials: dict[str, str] = {}
+    for value in filter(None, map(normalize_text, binding.serials)):
+        serials.setdefault(value.casefold(), value)
+    values: list[tuple[str, str | None]] = [("serial", value) for value in serials.values()]
     values += [("pcie", normalize_text(value)) for value in binding.pcie_addresses]
     values += [("device", normalize_device_name(value) or normalize_text(value)) for value in binding.device_names]
     values += [("pool", normalize_text(value)) for value in binding.pool_names]
