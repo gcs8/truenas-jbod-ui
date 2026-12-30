@@ -965,6 +965,53 @@ test("a draft that changed behind the secrets question is not sent", async () =>
   assert.match(banners[0][0], /changed while the question was open/);
 });
 
+// The first save of a system outside the systems list asks about credentials that Admin can't see (#2236).
+
+for (const { name, system = {}, payload = {}, question = null } of [
+  { name: "no API key", question: /Admin sees no API key for Primary\..*main UI/s },
+  { name: "no API key, SSH without a password or key", payload: { ssh_enabled: true, ssh_key_path: undefined }, question: /no API key and no SSH password or key for/ },
+  { name: "QuantaStor without a password", payload: { platform: "quantastor" }, question: /no API password for/ },
+  { name: "Linux without a password or key", payload: { platform: "linux", ssh_enabled: true, ssh_key_path: "" }, question: /no SSH password or key for/ },
+  { name: "Linux with a key", payload: { platform: "linux", ssh_enabled: true, ssh_key_path: "/run/ssh/id" } },
+  { name: "a platform key that Admin can't see", system: { ssh_key_id: "reader" }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined } },
+  { name: "an API key that is kept or typed", payload: { api_key: "kept" } },
+  { name: "a system in the list", system: { in_systems_list: true } },
+  { name: "a system of an older reply", system: { in_systems_list: undefined } },
+]) {
+  test(`first save, ${name}: ${question ? "asks and keeps the draft on Cancel" : "is sent at once"}`, async () => {
+    const questions = [];
+    let requests = 0;
+    const saved = { id: "default", in_systems_list: false, ...system };
+    const { createSystem } = loadFunctions(["setupProblem", "setupValues", "unseenCredentials", "createSystem", "describeMutationFailure"], {
+      state: { sshKeys: [], loadedSystemId: "default", setupEditorGeneration: 1, setupDraftRevision: 1 },
+      elements: sparseElements({
+        setupSystemId: new FakeElement({ value: "default" }),
+        setupSshKeyMode: new FakeElement({ value: "none" }),
+        setupCreateButton: new FakeElement(),
+        setupResult: new FakeElement(),
+      }),
+      secretFields: () => [],
+      collectSetupPayload: () => ({
+        system_id: "default", label: "Primary", platform: "core", truenas_host: "https://nas.example.test",
+        api_key: null, api_password: null, ssh_enabled: false, ssh_password: null, replace_existing: true, ...payload,
+      }),
+      normalizeKeyMode: (value) => value,
+      setupPlatformUsesSshOnlyHost: () => false,
+      getSystemById: (id) => (id === saved.id ? saved : null),
+      syncApiSecretReentry: () => "",
+      confirmActionDialog: async (_title, message) => { questions.push(message); return false; },
+      setBanner() {},
+      fetchJson: async () => { requests += 1; throw new Error("stop here"); },
+    });
+
+    await createSystem();
+
+    assert.equal(questions.length, question ? 1 : 0);
+    if (question) assert.match(questions[0], question);
+    assert.equal(requests, question ? 0 : 1);
+  });
+}
+
 // A rejected save keeps the draft.
 
 test("a cross-origin rejection keeps the form draft and says so", async () => {

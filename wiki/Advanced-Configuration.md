@@ -311,8 +311,14 @@ SSH hosts, the known-hosts file and the command list) and writes user names
 exactly as they are in effect, spaces included. For each key or password the
 form keeps, the save copies the value in effect into `config.yaml`, including
 one that comes from a `TRUENAS_*` or `SSH_*` variable or the file a `_FILE`
-variable names. It does not ask first. Admin never shows the value, and the
-same rules as for a hand edit below decide which value that is.
+variable names. Admin never shows the value, and the same rules as for a hand
+edit below decide which value that is.
+
+The save can only copy what Admin gets itself. Start Admin and the main UI with
+the same settings and secret files, as the published Compose files do. If only
+the main UI gets a key or password, it can't use it anymore after the save.
+Admin asks before it saves `default` without an API key or password, or with SSH
+turned on and no SSH password or key that it can see.
 
 **By hand.** Take a backup of `config/config.yaml`, then make the whole change
 in one edit:
