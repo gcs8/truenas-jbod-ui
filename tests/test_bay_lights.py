@@ -452,6 +452,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             # Namespaces of one NVMe drive have IDs of their own.
             (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme0n2"), False),
             (disk("SER-A1", a, "nvme0n1"), disk(None, b, "nvme0n2"), False),
+            # A source that was read before a swap can still give the old drive's name.
+            (disk("SER-A1", a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), True),
             (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme1n1"), True),
             (disk("N/A", a, "nvme1n1"), disk("N/A", b, "nvme11n1"), True),
             # No drive has such a name. Every bay would compare it and keep it in its notices.

@@ -229,8 +229,6 @@ def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
     """Only two real serial numbers, or two real drive IDs, can prove that. Everything else proves nothing."""
     if one is other or (one.identifier and one.identifier == other.identifier):
         return False
-    if (drive := _nvme_drive(one)) and drive == _nvme_drive(other):
-        return False
     if any(len(text or "") > 200 for disk in (one, other) for text in (disk.serial, disk.lunid)):
         return False  # No drive has such a name, and every bay would compare it.
     ids, serials = [_drive_id(disk.lunid) for disk in (one, other)], [_real_serial(disk) for disk in (one, other)]
@@ -238,7 +236,10 @@ def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
     alike = [{_plain(disk.serial) for disk in (one, other)}, {_plain(normalize_hex_identifier(disk.lunid)) for disk in (one, other)}]
     if (ids[0] and ids[0] == ids[1]) or any(len(texts) == 1 and not _says_nothing(*texts) for texts in alike):
         return False
-    return _other_serial(*serials) if all(serials) else all(ids)
+    if all(serials):
+        return _other_serial(*serials)
+    # Two namespaces of one NVMe drive have two IDs, but one serial number.
+    return all(ids) and not ((drive := _nvme_drive(one)) and drive == _nvme_drive(other))
 
 
 def _short(name: str | None) -> str | None:
