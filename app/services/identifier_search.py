@@ -88,10 +88,15 @@ def _lower(text: str) -> str:
 
 class IdentifierSearch:
     def __init__(self) -> None:
-        # Plain spelling -> (order of its kind, spelling as read, kind), and the alias once it is used.
-        self._known: dict[str, tuple[int, str, str]] = {}
+        self._fields: set[tuple[str, str]] = set()  # Kind and value of each disk field, as read.
+        self._shelf_names: set[str] = set()
         self._aliases: dict[str, str] = {}
-        self._spellings: dict[str, tuple[str, str]] = {}  # Lower case, without the path -> kind and value as read.
+        # What _sort_out makes of them, once something asks for it.
+        self._values: dict[str, tuple[int, str, str]] | None = None
+        self._serials: dict[str, str] = {}  # Lower case -> as read.
+        self._whole: set[str] = set()  # Never unwrapped.
+        self._same: dict[str, str] = {}  # What is left of a wrapped value -> the serial number that is written like it.
+        self._spellings: dict[str, str] = {}  # Lower case, without the path -> plain spelling.
         self._from_names: set[str] = set()  # Serial numbers read from the end of a longer name.
         self._read: set[str] = set()
         self._systems: set[str] = set()
@@ -106,30 +111,74 @@ class IdentifierSearch:
         """What stands in place of the value known as ``key``."""
         raise NotImplementedError
 
+    @property
+    def _known(self) -> dict[str, tuple[int, str, str]]:
+        """Plain spelling -> (order of its kind, spelling as read, kind)."""
+        return self._sort_out() if self._values is None else self._values
+
+    def _sort_out(self) -> dict[str, tuple[int, str, str]]:
+        """Decide what each value is once all are read, so that the order of reading doesn't matter."""
+        known = self._values = {}
+        self._search = None
+        fields = sorted(self._fields)
+        self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
+        others = [text for kind, text in fields if kind != "serial"]
+        self._whole = set(self._serials)
+        # "{serial}0x…" says that this is all of a serial number.
+        self._whole.update([self._unwrapped(text) for text in others if _WRAPPED_SERIAL.fullmatch(text)])
+        self._same = {}
+        for text in others:
+            plain = self._unwrapped(text)
+            if _lower(text) in self._whole and plain not in self._whole:
+                self._same.setdefault(plain, _lower(text))
+        self._spellings = {}
+        # What an event names depends on all the others.
+        for event in (False, True):
+            for kind, text in fields:
+                if (kind == "event") is event:
+                    kind = self._event_kind(text) if event else kind
+                    plain = self._plain(kind, text)
+                    # The smallest spelling, so that every bundle has the same alias.
+                    entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
+                    for key in {plain} if kind == "serial" else {plain, self._unwrapped(text), self._key(kind, text)}:
+                        known[key] = min(known.get(key, entry), entry)
+                    spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
+                    self._spellings.setdefault(spelling, plain)
+        self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
+        return known
+
     def _key(self, kind: str, text: str) -> str:
         """The spelling under which a value is known.
 
         A serial number is never unwrapped, so two of them always differ. Any other value loses its known
         wrappers. If what is left is known, it is that serial number or ID.
         """
-        text = text.strip()
+        if self._values is None:
+            self._sort_out()
+        plain = self._plain(kind, text.strip())
+        return self._same.get(plain, plain)
+
+    def _plain(self, kind: str, text: str) -> str:
         lowered = _lower(text)
-        if kind == "serial" or lowered in self._known or len(text) > _LONGEST_NAME:
+        return lowered if kind == "serial" or lowered in self._whole else self._unwrapped(text)
+
+    def _unwrapped(self, text: str) -> str:
+        lowered = _lower(text)
+        if len(text) > _LONGEST_NAME:
             return lowered
         if match := _WRAPPED_SERIAL.fullmatch(text):
             # "…p1" is a partition unless a serial number is written exactly so.
-            known = self._known.get(_lower(match["whole"]))
-            return _lower(match["whole" if known and known[1] == match["whole"] else "serial"])
+            return _lower(match["whole" if self._serials.get(_lower(match["whole"])) == match["whole"] else "serial"])
         if match := _WRAPPED_ID.fullmatch(text):
             written = _lower(match["id"])
-            return written if written in self._known else _GROUP_SEPARATORS.sub("", written)
+            return written if written in self._serials else _GROUP_SEPARATORS.sub("", written)
         name = _PATH_PREFIX.sub("", _PART_OF_NAME.sub(r"\1", lowered), count=1)
         match = _OTHER_HEX.fullmatch(name)
         return match[1] if match else name
 
     def _learn(self, kind: str, value: Any) -> None:
         text = str(value or "").strip()
-        if not text:
+        if not text or (kind, text) in self._fields:
             return
         if kind == "device" and ", " in text:
             for name in text.split(", "):
@@ -147,16 +196,8 @@ class IdentifierSearch:
         elif match := _SERIAL_AT_END.fullmatch(text):
             self._from_names.add(_lower(match[1]))
             self._learn("serial", match[1])
-        key = self._key(kind, text)
-        # The smallest spelling, so that the alias doesn't depend on the order of reading.
-        entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
-        if key not in self._known or entry < self._known[key]:
-            self._known[key] = entry
-            self._search = None
-        spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
-        if spelling not in self._spellings:
-            self._spellings[spelling] = kind, text
-            self._search = None
+        self._fields.add((kind, text))
+        self._values = None
 
     def _learn_from_text(self, text: str) -> None:
         """Learn the serial numbers and IDs in the device names of a text, such as "naa.5000c5..." or "ata-MODEL_SERIAL"."""
@@ -179,13 +220,13 @@ class IdentifierSearch:
         """Names that an ordinary text may hold, although a disk field holds the same."""
         names = {
             "system_id": self._systems, "default_system_id": self._systems, "model": self._models,
-            "enclosure_identifier": self._shelves,
+            "enclosure_identifier": self._shelf_names,
         }.get(field)
         if names is not None and isinstance(value, str):
-            name = self._key("identifier", value) if names is self._shelves else _lower(value.strip())
+            name = value.strip() if names is self._shelf_names else _lower(value.strip())
             if name not in names:
                 names.add(name)
-                self._search = None
+                self._values = None
 
     # --- The search for those values in everything else ---
 
@@ -214,12 +255,13 @@ class IdentifierSearch:
 
     def _searched(self) -> dict[str, list[int]]:
         """The first characters of the values to search for, with the lengths that start so, longest first."""
+        known = self._known
         if self._search is None:
-            how = {plain: self._how_to_find(plain) for plain in self._known}
-            self._keys = {spelling: self._key(*read) for spelling, read in self._spellings.items()}
-            self._keys.update({plain: plain for plain in self._known})
+            how = {plain: self._how_to_find(plain) for plain in known}
+            plain_of = self._spellings | {plain: plain for plain in known}
+            self._keys = {spelling: self._same.get(plain, plain) for spelling, plain in plain_of.items()}
             self._inside_words = {
-                spelling: bool(how[plain]) for spelling, plain in self._keys.items() if how[plain] is not None
+                spelling: bool(how[plain]) for spelling, plain in plain_of.items() if how[plain] is not None
             }
             lengths: dict[str, set[int]] = {}
             for spelling in self._inside_words:
@@ -258,24 +300,26 @@ class IdentifierSearch:
         end, position, parts = 0, 0, []
         last = len(text) - _SEED
         while position <= last:
+            stop, value = grouped.get(position, (position, ""))
             for length in search.get(lowered[position:position + _SEED], ()):
-                stop = position + length
-                value = lowered[position:stop]
-                if (inside_words := self._inside_words.get(value)) is not None and (inside_words or not (
-                    lowered[max(position - 1, 0):position].isalnum() or lowered[stop:stop + 1].isalnum()
-                )):
+                after = position + length
+                if after < stop:
                     break
-            else:
-                if position not in grouped:
-                    position += 1
-                    continue
-                stop, value = grouped[position]
+                found = lowered[position:after]
+                if (inside_words := self._inside_words.get(found)) is not None and (inside_words or not (
+                    lowered[max(position - 1, 0):position].isalnum() or lowered[after:after + 1].isalnum()
+                )):
+                    stop, value = after, found
+                    break
+            if not value:
+                position += 1
+                continue
             prefix = _PREFIX_BEFORE.search(lowered, max(end, position - 7), position)
             parts += text[end:prefix.start() if prefix else position], self._alias(self._keys[value])
             end = position = stop
         return "".join((*parts, text[end:])) if parts else text
 
-    def _event_value(self, event_type: Any, value: Any, change: Callable[[str, Any], Any]) -> Any:
+    def _event_value(self, event_type: Any, value: Any, change: Callable[[str, Any], Any], *, learning: bool = False) -> Any:
         """The old or new value of an event, as ``summarize_record`` in domain.py writes it."""
         if not isinstance(value, str) or not value or event_type in _EVENTS_WITHOUT_A_DISK:
             return value
@@ -290,7 +334,10 @@ class IdentifierSearch:
             return " / ".join((str(first), *rest))
         if value == "unknown disk":
             return value
-        # The event doesn't say which of its fields this is. A wrapped value is no serial number.
+        return change("event" if learning else self._event_kind(value), value)
+
+    def _event_kind(self, value: str) -> str:
+        """The event doesn't say which field of the disk this is. A wrapped value is no serial number."""
         key = self._key("identifier", value)
         kind = self._known[key][2] if key in self._known else "device" if _KERNEL_NAME.fullmatch(key) else "serial"
-        return change("gptid" if kind == "serial" and key != _lower(value.strip()) else kind, value)
+        return "gptid" if kind == "serial" and key != _lower(value.strip()) else kind

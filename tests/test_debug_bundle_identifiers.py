@@ -659,6 +659,34 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 scrubber.scrub_payload({"device_name": name, "model": model})
                 self.assertEqual(scrubber.sweep(note), note)
 
+    def test_the_order_of_reading_changes_nothing(self) -> None:
+        """Also when a serial number is written like a wrapped ID: a note with the plain form gets the same alias."""
+        rng = random.Random(2121)
+        kinds = ("serial", "serial", "lunid", "gptid", "device_name", "identifiers")
+        forms = ("0x{}", "0x{}", "{}", "naa.{}", "scsi-3{}", "/dev/disk/by-id/wwn-0x{}-part1", "{{serial}}0x{}", "diskid/DISK-{}p1", "{}p1")
+        for turn in range(150):
+            ids = f"5000c5{rng.getrandbits(40):010x}", f"{rng.getrandbits(128):032x}"
+            rows = [{rng.choice(kinds): rng.choice(forms).format(rng.choice(ids))} for _ in range(rng.randint(2, 6))]
+            notes = [f"bay 3: {value}, ok" for value in (*ids, *(value for row in rows for value in row.values()))]
+            results = []
+            for _ in range(6):
+                scrubber = DebugScrubber()
+                scrubber.scrub_payload(rng.sample(rows, len(rows)))
+                results.append((scrubber.sweep(notes), scrubber.sweep(rows)))
+            with self.subTest(turn, rows=rows):
+                self.assertTrue(all(result == results[0] for result in results))
+                for value, note in zip(ids, results[0][0], strict=False):
+                    if {"serial": f"0x{value}"} in rows and any(f"0x{value}" in row.values() and "serial" not in row for row in rows):
+                        self.assertNotIn(value, note)
+
+    def test_the_longest_value_at_a_place_is_replaced(self) -> None:
+        uuid = "12345678-aaaa-4bbb-8ccc-" + "0a" * 6
+        scrubber = DebugScrubber()
+        fields, = scrubbed(scrubber, {"serial": "12345678", "uuid": uuid})
+        for note in (uuid, uuid.replace("-", ":"), uuid.replace("-", " "), uuid.replace("-", "")):
+            with self.subTest(note):
+                self.assertEqual(scrubber.sweep(f"id {note}, bay 12345678"), f"id {fields['uuid']}, bay {fields['serial']}")
+
     def test_file_names_and_files_that_are_not_utf8(self) -> None:
         if shutil.which("7z") is None:
             self.skipTest("7z is not installed")
