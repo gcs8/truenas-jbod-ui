@@ -305,7 +305,7 @@ class SnapshotRedactor(IdentifierSearch):
             if value.get("event_type") in _DISK_EVENTS:
                 found: list[tuple[str, str]] = []
                 for name in ("previous_value", "current_value"):
-                    self._event_value(value["event_type"], value.get(name), lambda *part: found.append(part) or part[1])
+                    self._event_value(value["event_type"], value.get(name), lambda *part: found.append(part) or part[1], learning=True)
                 yield from (((kind,), text) for kind, text in found)
 
     def _learn_payload(self, payload: Any) -> Iterator[tuple[str, str, str]]:
@@ -313,6 +313,9 @@ class SnapshotRedactor(IdentifierSearch):
         for path, value in self._strings_in(payload):
             text = value.strip()
             if not text or self._is_zero_identifier_sentinel(text):
+                continue
+            if path == ("event",):
+                self._learn("event", text)
                 continue
             bucket, field = self._bucket(path, text), path[-1] if path else None
             if bucket in {"system", "enclosure"}:

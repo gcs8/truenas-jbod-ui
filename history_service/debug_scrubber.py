@@ -432,7 +432,7 @@ class DebugScrubber(IdentifierSearch):
                         "SELECT DISTINCT event_type, previous_value, current_value FROM slot_events"
                     ):
                         for value in (old, new):
-                            self._event_value(event_type, value, self._learn)
+                            self._event_value(event_type, value, self._learn, learning=True)
 
     @staticmethod
     def _read_values(connection: sqlite3.Connection, table: str) -> dict[str, set[Any]]:
