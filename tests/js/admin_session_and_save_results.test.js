@@ -973,6 +973,7 @@ for (const { name, system = {}, payload = {}, question = null } of [
   { name: "QuantaStor without a password", payload: { platform: "quantastor" }, question: /no API password for/ },
   { name: "Linux without a password or key", payload: { platform: "linux", ssh_enabled: true, ssh_key_path: "" }, question: /no SSH password or key for/ },
   { name: "Linux with a key", payload: { platform: "linux", ssh_enabled: true, ssh_key_path: "/run/ssh/id" } },
+  { name: "a platform key that Admin can't see", system: { ssh_key_id: "reader" }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined } },
   { name: "an API key that is kept or typed", payload: { api_key: "kept" } },
   { name: "a system in the list", system: { in_systems_list: true } },
   { name: "a system of an older reply", system: { in_systems_list: undefined } },

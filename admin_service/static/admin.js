@@ -1177,11 +1177,14 @@
   // The first save of the one system without a `systems:` list writes that list, and the list wins over
   // the variables and secret files of the main UI (#2236). Names what the form uses and Admin can't see.
   function unseenCredentials(payload) {
-    if (getSystemById(state.loadedSystemId)?.in_systems_list !== false) return "";
+    const saved = getSystemById(state.loadedSystemId);
+    if (saved?.in_systems_list !== false) return "";
+    // Left out, the save keeps the key that the platform provides under this ID.
+    const keepsKey = payload.ssh_key_path === undefined && saved.ssh_key_id;
     return [
       ["core", "scale"].includes(payload.platform) && !payload.api_key && "API key",
       payload.platform === "quantastor" && !payload.api_password && "API password",
-      payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path && "SSH password or key",
+      payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path && !keepsKey && "SSH password or key",
     ].filter(Boolean).join(" and no ");
   }
 
@@ -8475,7 +8478,7 @@
     const unseen = payload.replace_existing ? unseenCredentials(payload) : "";
     if (unseen && !(await confirmActionDialog(
       "Save without credentials?",
-      `Admin sees no ${unseen} for ${payload.label}.\n\nIf only the main UI gets one, from its own settings or secret files, it can't use it anymore after this save. Press Cancel to enter it here, or start Admin with the same settings and secret files first.`,
+      `Admin sees no ${unseen} for ${payload.label}.\n\nIf only the main UI gets one, from its own settings or secret files, it can't use it anymore after this save. Press Cancel to enter it here. Or start Admin with the same settings and secret files, then reload this page before you save.`,
       "Save anyway",
       elements.setupCreateButton
     ))) {
