@@ -944,6 +944,7 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "platform": system.truenas.platform,
             "default_profile_id": system.default_profile_id,
             "is_default": system.id == settings.default_system_id,
+            "in_systems_list": has_saved,
             **({"from_env": not has_saved, "delete_blocked_reason": blocked}
                if (blocked := legacy_delete_blocked_reason(raw_config, system.id)) else {}),
             "truenas_host": system.truenas.host,
