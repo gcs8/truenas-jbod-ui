@@ -4589,8 +4589,10 @@ class SystemBackupService:
                 if copy.execute("PRAGMA user_version").fetchone()[0] > CURRENT_SCHEMA_VERSION:
                     raise store_backup.HistoryBackupError(store_backup.HISTORY_TOO_NEW)
                 if contents:
+                    if self.store.segment_catalog_path is None:  # A restore counts only the rows of unsegmented History.
+                        validated_import_counts(copy)
                     self._check_history_connection(copy)
-        except (store_backup.HistoryBackupError, MetricObservationValidationError):
+        except (store_backup.HistoryBackupError, ImportCountError, MetricObservationValidationError):
             raise
         except (sqlite3.Error, TypeError, ValueError) as exc:
             error = store_backup.member_error(exc)

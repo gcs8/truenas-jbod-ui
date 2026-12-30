@@ -41,14 +41,19 @@ def unusable(store: HistoryStore) -> HistoryBackupError:
     return HistoryBackupError(HISTORY_UNUSABLE if store.segment_catalog_path is None else SEGMENTED_HISTORY_UNUSABLE)
 
 
-def is_damage(exc: BaseException) -> bool:
+def is_damage(exc: BaseException | None) -> bool:
     """Whether reading segmented History failed because of its files, not because of a limit, the disk or a lock."""
     from history_service.segment_reader import SegmentLimitError
 
-    cause = exc.__cause__ or exc
-    if type(cause) is sqlite3.DatabaseError:
-        return True
-    return isinstance(cause, (ValueError, FileNotFoundError)) and not isinstance(cause, SegmentLimitError)
+    damage = False
+    while exc is not None:  # The readers wrap an error more than once.
+        if type(exc) is sqlite3.DatabaseError or isinstance(exc, FileNotFoundError):
+            return True
+        if isinstance(exc, (SegmentLimitError, OSError, sqlite3.Error)):
+            return False
+        damage = damage or isinstance(exc, ValueError)
+        exc = exc.__cause__
+    return damage
 
 
 def member_error(exc: Exception) -> ValueError:

@@ -1540,6 +1540,16 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             self._manual_export()
         self.assertEqual(self.db.read_bytes(), content)
 
+    def test_a_manual_export_refuses_row_counts_that_a_restore_refuses(self) -> None:
+        from history_service.store import HistoryStore, ImportCountError
+
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history, history:
+            history.execute("UPDATE history_table_counts SET row_count = 1 WHERE table_name = 'slot_events'")
+        with self.assertRaisesRegex(ImportCountError, "row counts do not match"):
+            self._manual_export()
+        self._both_jobs(success=False, advice=False)
+
     def test_history_of_a_newer_release_asks_for_that_release_and_for_no_restore(self) -> None:
         from history_service.store import CURRENT_SCHEMA_VERSION, HistoryStore
 
@@ -1584,6 +1594,14 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         limit.__cause__ = SegmentLimitError("synthetic")
         for no_damage in (limit, OSError(28, "No space left on device")):
             self.assertFalse(is_damage(no_damage))
+        # A failed read of the catalog says nothing about its content; a cut one is damage.
+        failed_read = OSError(5, "Input/output error")
+        with patch("history_service.segment_reader.read_descriptor", side_effect=failed_read):
+            with self.assertRaises(HistoryStorageUnavailableError):
+                self._manual_export()
+        catalog.write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "A restart can't start a new one"):
+            self._manual_export()
 
     def test_locked_database_is_a_recorded_failure_not_an_endless_wait(self) -> None:
         from history_service.store import HistoryStore
