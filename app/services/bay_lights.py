@@ -186,6 +186,8 @@ def _plain(serial: str | None) -> str:
 def _same_disk(one: DiskRecord, other: DiskRecord) -> bool:
     if one is other:
         return True
+    if certainly_different(one, other):
+        return False  # Two placeholders are alike, too.
     return any(left and left == right for left, right in (
         (_plain(one.serial), _plain(other.serial)),
         (normalize_hex_identifier(one.lunid), normalize_hex_identifier(other.lunid)),
@@ -217,9 +219,17 @@ def _says_nothing(text: str) -> bool:
     return len(set(text)) < 2 or text in _PLACEHOLDERS | {"unknown", "na", "none", "null"}
 
 
+def _nvme_drive(disk: DiskRecord) -> str | None:
+    """The drive that an NVMe namespace is part of: nvme0 for nvme0n2. Each namespace has an ID of its own."""
+    found = re.fullmatch(r"(nvme\d+)n\d+", disk.device_name or "")
+    return found[1] if found else None
+
+
 def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
     """Only two real serial numbers, or two real drive IDs, can prove that. Everything else proves nothing."""
     if one is other or (one.identifier and one.identifier == other.identifier):
+        return False
+    if (drive := _nvme_drive(one)) and drive == _nvme_drive(other):
         return False
     if any(len(text or "") > 200 for disk in (one, other) for text in (disk.serial, disk.lunid)):
         return False  # No drive has such a name, and every bay would compare it.
@@ -233,7 +243,13 @@ def certainly_different(one: DiskRecord, other: DiskRecord) -> bool:
 
 def _short(name: str | None) -> str | None:
     """A name in a notice. Every bay keeps its notices, and a real serial number is far shorter."""
-    return name if name is None or len(name) <= 80 else f"{name[:77]}..."
+    return name if name is None or len(name) <= 80 else f"{name[:38]}...{name[-39:]}"
+
+
+def _called(disk: DiskRecord) -> str | None:
+    """What a notice calls a disk: its serial number, unless that only says that there is none."""
+    serial = None if _says_nothing(_plain(disk.serial)) else disk.serial
+    return _short(serial or disk.device_name or disk.lunid or disk.serial)
 
 
 def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], shown: DiskRecord | None) -> None:
@@ -241,12 +257,12 @@ def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], sho
     disks = list(read)
     if not view.led_supported or shown is None or not disks or any(_same_disk(disk, shown) for disk in disks):
         return
-    found = _short(disks[0].serial or disks[0].device_name)
+    found = _called(disks[0])
     note_disk_name(view, source, f"disk {found}" if found else "another disk", shown)
 
 
 def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | None) -> None:
-    page = _short(shown.serial or shown.device_name if shown else view.serial or view.gptid) or "another disk"
+    page = (_called(shown) if shown else _short(view.serial or view.gptid)) or "another disk"
     view.led_notices[source] = (
         f"Bay {view.slot_label}: the hardware reports {found} at this light, but the page shows {page}. {CHECK_SERIAL}"
     )
@@ -421,7 +437,7 @@ class BayLights:
             unclear = other.mapping_source.startswith("device-") and not self._shelf_names[view.slot]
             text = "the sources disagree about this bay: {} or {}" if unclear else "the shelf reports {} here, but TrueNAS reports {}"
             text = "TrueNAS gives two answers for this bay: {} and {}" if other in truenas else text
-            text = text.format(*(f"disk {_short(item.disk.serial or item.disk.device_name)}" for item in (other, reading)))
+            text = text.format(*(f"disk {_called(item.disk)}" for item in (other, reading)))
             for source in ("api", "ses", "bmc"):
                 view.led_notices.setdefault(source, f"Bay {view.slot_label}: {text}. {CHECK_SERIAL}")
             break

@@ -109,7 +109,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
         if twin:  # The second path to disk A, read without a serial number.
             raw.disks[0]["lunid"], second = twin if isinstance(twin, tuple) else (sas("A"), sas("A"))
-            raw.disks.append(dict(name="sdz", lunid=second))
+            raw.disks.append(dict(name="sdz", lunid=second, serial=(serials or {}).get("Z")))
         if rows:  # TrueNAS's own bay list. `disk.query` can leave the shelf out all the same.
             raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[
                 dict(slot=bay + 1, status="OK", **({} if letter == " " else dict(dev=f"sd{letter.lower()}")))
@@ -383,6 +383,22 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         await self.commands(0)
         self.assertIn("the shelf reports disk SER-A here", self.replies[0]["warning"])
 
+    async def test_a_notice_tells_two_disks_apart(self) -> None:
+        long = "S" * 90
+        for case, setup, names in (
+            ("no serial numbers", dict(rows="ZB", twin=(naa("A"), naa("B")), serials=dict(A="unknown", Z="unknown")), ("sda", "sdz")),
+            ("one serial number", dict(rows="ZB", twin=(naa("A"), naa("B")), serials=dict(A="0000", Z=None)), ("sda", naa("B"))),
+            ("long serial numbers", dict(rows="BA", serials=dict(A=f"{long}1", B=f"{long}2")), (f"{'S' * 38}...{'S' * 38}1", f"{'S' * 38}...{'S' * 38}2")),
+        ):
+            with self.subTest(case=case):
+                self.bays("scale", bmc=False, **setup)
+                await self.commands(0)
+                self.assertIn("the shelf reports disk {} here, but TrueNAS reports disk {}.".format(*names), self.replies[0]["warning"])
+        # The page shows an assigned disk without a serial number, and the shelf reads another one.
+        self.bays("scale", {0: "sdz"}, saved_as="device_name", bmc=False, twin=(naa("A"), naa("B")), serials=dict(A="unknown", Z="unknown"))
+        await self.commands(0)
+        self.assertIn("reports disk sda at this light, but the page shows sdz.", self.replies[0]["warning"])
+
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
             ("core", "Not Installed", {1: "SER-GONE"}, True), ("linux", "nodisk", {1: "SER-GONE"}, True),
@@ -420,8 +436,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("warning", self.replies[0])
 
     def test_a_missing_name_in_common_does_not_make_two_disks_one(self) -> None:
-        def disk(serial, lunid):
-            return SimpleNamespace(serial=serial, lunid=lunid, identifier=f"synthetic-{serial}-{lunid}")
+        def disk(serial, lunid, name=None):
+            return SimpleNamespace(serial=serial, lunid=lunid, device_name=name, identifier=f"synthetic-{serial}-{lunid}")
 
         zeros, a, b = "0" * 16, naa("A"), naa("B")
         for one, other, different in (
@@ -433,6 +449,11 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             (disk("SER-A1", a), disk("SER-B2", a), False),
             (disk("N/A", zeros), disk("N/A", zeros), False),
             (disk("N/A", a), disk("SER-B2", None), False),
+            # Namespaces of one NVMe drive have IDs of their own.
+            (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme0n2"), False),
+            (disk("SER-A1", a, "nvme0n1"), disk(None, b, "nvme0n2"), False),
+            (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme1n1"), True),
+            (disk("N/A", a, "nvme1n1"), disk("N/A", b, "nvme11n1"), True),
             # No drive has such a name. Every bay would compare it and keep it in its notices.
             (disk("SER-A1" * 99, a), disk("SER-B2" * 99, b), False),
         ):
