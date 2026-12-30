@@ -86,6 +86,12 @@ def _lower(text: str) -> str:
     return text.lower() if text.isascii() else text.translate(_ASCII_LOWER)
 
 
+def _ungrouped(plain: str) -> str:
+    """An ID without the separators of its groups. Anything else stays."""
+    digits = _GROUP_SEPARATORS.sub("", plain)
+    return digits if _HEX_ID.fullmatch(digits) else plain
+
+
 class IdentifierSearch:
     def __init__(self) -> None:
         self._fields: set[tuple[str, str]] = set()  # Kind and value of each disk field, as read.
@@ -122,6 +128,12 @@ class IdentifierSearch:
         self._search = None
         fields = sorted(self._fields)
         self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
+        # What only an event names is a serial number, too.
+        held = {form for kind, text in fields if kind != "event" for form in (_lower(text), self._unwrapped(text))}
+        fields = sorted(
+            ("serial" if kind == "event" and self._is_a_new_serial(text, held) else kind, text) for kind, text in fields
+        )
+        self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
         others = [text for kind, text in fields if kind != "serial"]
         self._whole = set(self._serials)
         # "{serial}0x…" says that this is all of a serial number.
@@ -129,8 +141,9 @@ class IdentifierSearch:
         self._same = {}
         for text in others:
             plain = self._unwrapped(text)
-            if _lower(text) in self._whole and plain not in self._whole:
-                self._same.setdefault(plain, _lower(text))
+            for left, whole in ((plain, _lower(text)), (_ungrouped(plain), plain)):
+                if whole in self._whole and left not in self._whole:
+                    self._same.setdefault(left, whole)
         self._spellings = {}
         # What an event names depends on all the others.
         for event in (False, True):
@@ -140,12 +153,19 @@ class IdentifierSearch:
                     plain = self._plain(kind, text)
                     # The smallest spelling, so that every bundle has the same alias.
                     entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
-                    for key in {plain} if kind == "serial" else {plain, self._unwrapped(text), self._key(kind, text)}:
+                    keys = {plain}
+                    if event or kind != "serial":
+                        keys |= {self._unwrapped(text), _ungrouped(self._unwrapped(text)), self._key(kind, text)}
+                    for key in keys:
                         known[key] = min(known.get(key, entry), entry)
                     spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
                     self._spellings.setdefault(spelling, plain)
         self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
         return known
+
+    def _is_a_new_serial(self, text: str, held: set[str]) -> bool:
+        lowered = _lower(text)
+        return lowered not in held and lowered == self._unwrapped(text) and not _KERNEL_NAME.fullmatch(lowered)
 
     def _key(self, kind: str, text: str) -> str:
         """The spelling under which a value is known.

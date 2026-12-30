@@ -662,7 +662,7 @@ class DebugBundleIdentifierTests(unittest.TestCase):
     def test_the_order_of_reading_changes_nothing(self) -> None:
         """Also when a serial number is written like a wrapped ID: a note with the plain form gets the same alias."""
         rng = random.Random(2121)
-        kinds = ("serial", "serial", "lunid", "gptid", "device_name", "identifiers")
+        kinds = ("serial", "serial", "lunid", "gptid", "device_name", "identifiers", "event")
         forms = ("0x{}", "0x{}", "{}", "naa.{}", "scsi-3{}", "/dev/disk/by-id/wwn-0x{}-part1", "{{serial}}0x{}", "diskid/DISK-{}p1", "{}p1")
         for turn in range(150):
             ids = f"5000c5{rng.getrandbits(40):010x}", f"{rng.getrandbits(128):032x}"
@@ -671,8 +671,13 @@ class DebugBundleIdentifierTests(unittest.TestCase):
             results = []
             for _ in range(6):
                 scrubber = DebugScrubber()
-                scrubber.scrub_payload(rng.sample(rows, len(rows)))
-                results.append((scrubber.sweep(notes), scrubber.sweep(rows)))
+                for row in rng.sample(rows, len(rows)):
+                    if "event" in row:
+                        scrubber._event_value("slot_identity_changed", row["event"], scrubber._learn, learning=True)
+                    else:
+                        scrubber.scrub_payload(row)
+                events = [scrubber._scrub_event("slot_identity_changed", row["event"]) for row in rows if "event" in row]
+                results.append((scrubber.sweep(notes), scrubber.sweep(rows), events))
             with self.subTest(turn, rows=rows):
                 self.assertTrue(all(result == results[0] for result in results))
                 for value, note in zip(ids, results[0][0], strict=False):
@@ -686,6 +691,35 @@ class DebugBundleIdentifierTests(unittest.TestCase):
         for note in (uuid, uuid.replace("-", ":"), uuid.replace("-", " "), uuid.replace("-", "")):
             with self.subTest(note):
                 self.assertEqual(scrubber.sweep(f"id {note}, bay 12345678"), f"id {fields['uuid']}, bay {fields['serial']}")
+
+    def test_an_id_that_is_also_a_serial_number_is_found_in_any_groups(self) -> None:
+        for sizes in ((8, 4, 4, 4, 12), (2,) * 16, (2,) * 8, (1, 6, 9)):
+            digits = "50a0c5" + "0b" * (sum(sizes) // 2 - 3)
+            groups = [digits[sum(sizes[:number]):sum(sizes[:number + 1])] for number in range(len(sizes))]
+            spellings = [separator.join(groups) for separator in ("-", ":", " ", "")]
+            for value in spellings:
+                for rows in ([{"uuid": value}, {"serial": value}], [{"serial": value}, {"uuid": f"naa.{value}"}]):
+                    with self.subTest(rows=rows):
+                        scrubber = DebugScrubber()
+                        alias, = {found for row in scrubbed(scrubber, *rows) for found in row.values()}
+                        for spelling in spellings:
+                            self.assertEqual(scrubber.sweep(f"id {spelling}, ok"), f"id {alias}, ok")
+
+    def test_a_serial_number_that_only_an_event_has(self) -> None:
+        """Whether "…p1" is a partition depends on it, as on one in a disk field."""
+        for serial, disk, whole in (("SYN-AB1234p1", "SYN-AB1234p1", True), ("SYN-AB1234", "SYN-AB1234p1", True),
+                                    ("SYN-AB1234P1", "SYN-AB1234p1", False)):
+            for event_first in (True, False):
+                with self.subTest(serial, event_first=event_first):
+                    scrubber = DebugScrubber()
+                    learn = [lambda: scrubber._event_value("slot_identity_changed", serial, scrubber._learn, learning=True),
+                             lambda: scrubber.scrub_payload({"device_name": f"diskid/DISK-{disk}"})]
+                    for step in learn if event_first else reversed(learn):
+                        step()
+                    event = scrubber._scrub_event("slot_identity_changed", serial)
+                    device = scrubber.sweep({"device_name": f"diskid/DISK-{disk}"})["device_name"]
+                    self.assertEqual(event == device, whole)
+                    self.assertEqual(scrubber.sweep(f"bay 3: {serial}, ok"), f"bay 3: {event}, ok")
 
     def test_file_names_and_files_that_are_not_utf8(self) -> None:
         if shutil.which("7z") is None:
