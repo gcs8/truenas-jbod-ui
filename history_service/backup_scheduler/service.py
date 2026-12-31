@@ -793,9 +793,14 @@ class BackupScheduler:
             self._status["classes"][backup_class] = record.as_dict()
         self._write_status()
 
-    def _record_target(self, target_id: str, record: RunRecord) -> None:
+    def _record_target(self, target_id: str, backup_class: str, record: RunRecord) -> None:
+        """A settings copy doesn't replace a FULL that failed there: the target still lacks that FULL."""
         with self._state_lock:
-            self._status["targets"][target_id] = record.as_dict()
+            last = self._status["targets"].get(target_id)
+            if backup_class == "config" and isinstance(last, dict) and last.get("ok") is False:
+                if last.get("backup_class") != "config":  # Earlier releases didn't write it: it may be the FULL.
+                    return
+            self._status["targets"][target_id] = {**record.as_dict(), "backup_class": backup_class}
 
     # -- scheduling --------------------------------------------------------------------
 
@@ -1535,7 +1540,7 @@ class BackupScheduler:
                 self._catalog_remote(
                     record, remote_record, upload_check=stored.upload_check, upload_provider=target.settings.provider
                 )
-                self._record_target(target.target_id, RunRecord(at=at, ok=True, artifact_id=remote_record.artifact_id))
+                self._record_target(target.target_id, record.backup_class, RunRecord(at=at, ok=True, artifact_id=remote_record.artifact_id))
             except ArchivePublicationUncertainError as exc:
                 remote_record = self._remote_record(record, target, exc.stored, preserved=True)
                 try:
@@ -1559,6 +1564,7 @@ class BackupScheduler:
                 )
                 self._record_target(
                     target.target_id,
+                    record.backup_class,
                     RunRecord(
                         at=at,
                         ok=False,
@@ -1569,7 +1575,7 @@ class BackupScheduler:
                 failures.append(target.target_id)
             except Exception as exc:  # noqa: BLE001 - one target failing must not stop the others
                 logger.warning("Remote backup copy to %s failed (%s).", target.target_id, type(exc).__name__)
-                self._record_target(target.target_id, RunRecord(at=at, ok=False, detail=describe_error(exc)))
+                self._record_target(target.target_id, record.backup_class, RunRecord(at=at, ok=False, detail=describe_error(exc)))
                 failures.append(target.target_id)
         self._write_status()
         return failures
