@@ -736,5 +736,42 @@ class UnmountedDiskTests(SchedulerTestBase):
             self.assertEqual(json.loads(record.read_text()), {"nas": str(self.folder / "jbod")})
 
 
+class FailedFullCopyTests(SchedulerTestBase):
+    def test_only_a_full_clears_the_failed_copy_of_a_full(self) -> None:
+        from app.services.backup_health import backup_archive_problems
+
+        policy = {"config": {"enabled": True}, "full": {"enabled": True}, "targets": [TARGET]}
+
+        def failed_after(scheduler, backup_class: str, *, reachable: bool) -> bool:
+            self.now += timedelta(minutes=5)
+            self.broken_targets = set() if reachable else {"nas"}
+            scheduler.run_now(backup_class)
+            problems = backup_archive_problems(self._paths.status_file, now=self.now)
+            self.assertEqual(scheduler.library()["targets"][0]["last_run"]["ok"], not problems)
+            return bool(problems)
+
+        scheduler = self.make(policy)
+        self.assertTrue(failed_after(scheduler, "config", reachable=False))
+        self.assertFalse(failed_after(scheduler, "config", reachable=True))
+        self.assertTrue(failed_after(scheduler, "full", reachable=False))
+        self.assertTrue(failed_after(scheduler, "config", reachable=True))
+        scheduler = self.make(policy)
+        self.assertTrue(failed_after(scheduler, "config", reachable=True), "a restart forgot the FULL")
+        self.assertFalse(failed_after(scheduler, "full", reachable=True))
+
+        # An earlier release didn't write which backup failed. It counts as a FULL.
+        for failed in ("full", "config"):
+            for scheduled in (True, False):
+                with self.subTest(failed=failed, scheduled=scheduled):
+                    failed_after(scheduler, "full", reachable=True)
+                    failed_after(scheduler, failed, reachable=False)
+                    status = json.loads(self._paths.status_file.read_text(encoding="utf-8"))
+                    del status["targets"]["nas"]["backup_class"]
+                    self._paths.status_file.write_text(json.dumps(status), encoding="utf-8")
+                    scheduler = self.make({**policy, "full": {"enabled": scheduled}})
+                    self.assertTrue(failed_after(scheduler, "config", reachable=True))
+                    self.assertFalse(failed_after(scheduler, "full", reachable=True))
+
+
 if __name__ == "__main__":
     unittest.main()
