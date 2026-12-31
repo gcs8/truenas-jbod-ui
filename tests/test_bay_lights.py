@@ -49,7 +49,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
              serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None, path="sdz",
-             rows="", twin=False):
+             rows="", twin=False, names=None):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -114,6 +114,11 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[
                 dict(slot=bay + 1, status="OK", **({} if letter == " " else dict(dev=f"sd{letter.lower()}")))
                 for bay, letter in enumerate(rows)])]
+        if names:  # Two rows of `disk.query`: TrueNAS's own bay list names the disk of bay 0, and the first row has that slot.
+            first, second = raw.disks[0], raw.disks[-1]
+            first.update(name=names[0], enclosure=dict(id=SHELF, slot=1))
+            second.update(name=names[1])
+            raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[dict(slot=1, status="OK", dev=names[0])])]
         if platform == "quantastor":
             raw.systems = [dict(id="node", name="Node")]
             raw.hw_enclosures = [dict(id=name, name=name, logicalId=name, storageSystemId="node") for name in (SHELF, "shelf-b")]
@@ -399,6 +404,24 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         await self.commands(0)
         self.assertIn("reports disk sda at this light, but the page shows sdz.", self.replies[0]["warning"])
 
+    async def test_two_ids_under_one_nvme_name_give_a_notice_and_two_namespaces_give_none(self) -> None:
+        a, b = naa("A"), naa("B")
+        for serials, names in (
+            (dict(A="SER-A", Z=None), {"SER-A", b}), (dict(A=None, Z="SER-Z"), {a, "SER-Z"}),
+            (dict(A="unknown", Z="SER-Z"), {"nvme0n1", "SER-Z"}), (dict(A="unknown", Z="unknown"), {a, b}),
+        ):
+            for saved in ({}, {0: "nvme0n1"}, {0: "nvme0n2"}):
+                setup = dict(saved_as="device_name", bmc=False, ses=" B", twin=(a, b), serials=serials)
+                with self.subTest(serials=serials, saved=saved):
+                    self.bays("scale", saved, names=("nvme0n1", "nvme0n1"), **setup)
+                    await self.commands(0)
+                    self.assertRegex(self.replies[0].get("warning") or "", "|".join(
+                        f"TrueNAS gives two answers for this bay: disk {one} and disk {other}[.]" for one, other in itertools.permutations(names)))
+                    # Two namespaces of one drive share its serial number and its light.
+                    self.bays("scale", saved, names=("nvme0n1", "nvme0n2"), **setup)
+                    await self.commands(0)
+                    self.assertNotIn("warning", self.replies[0])
+
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
             ("core", "Not Installed", {1: "SER-GONE"}, True), ("linux", "nodisk", {1: "SER-GONE"}, True),
@@ -452,6 +475,9 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             # Namespaces of one NVMe drive have IDs of their own.
             (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme0n2"), False),
             (disk("SER-A1", a, "nvme0n1"), disk(None, b, "nvme0n2"), False),
+            # One name with two IDs is no pair of namespaces.
+            (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme0n1"), True),
+            (disk("SER-A1", a, "nvme0n1"), disk(None, b, "nvme0n1"), True),
             # A source that was read before a swap can still give the old drive's name.
             (disk("SER-A1", a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), True),
             (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme1n1"), True),
