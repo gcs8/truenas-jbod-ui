@@ -663,9 +663,6 @@ class BackupScheduler:
         previous = {key for key, run in runs.items() if isinstance(run, dict) and run.get("duplicate_of")}
         for key in previous:
             del runs[key]
-        for run in runs.values():
-            if isinstance(run, dict) and run.get("ok") is False and "backup_class" not in run:
-                run["backup_class"] = self._class_of_failed_copy(run)
         for target in self.policy.targets:
             if target.duplicate_of:
                 detail = f"Choose another folder for {target.target_id} or disable it. It shares a folder with {target.duplicate_of}."
@@ -694,17 +691,6 @@ class BackupScheduler:
             or payload.get("damaged_recent_full", []) != self._damaged_full_dates()
         ):
             self._write_status()
-
-    def _class_of_failed_copy(self, run: dict[str, Any]) -> str:
-        """Earlier releases didn't write it. "config" only if a settings backup was the last one to start before."""
-        config, full = (self._status["classes"].get(name) for name in ("config", "full"))
-        if not isinstance(config, dict) or _is_journal_check_record(config):
-            return "full"
-        copied, config_at = _parse_status_utc(run.get("at")), _parse_status_utc(config.get("at"))
-        full_at = _parse_status_utc(full.get("at")) if isinstance(full, dict) else None
-        if copied is None or config_at is None or config_at > copied or (full is not None and full_at is None):
-            return "full"
-        return "config" if full_at is None or full_at < config_at else "full"
 
     def _validated_verified_full_receipt(self, value: Any) -> dict[str, Any] | None:
         if not isinstance(value, dict):
@@ -812,7 +798,7 @@ class BackupScheduler:
         with self._state_lock:
             last = self._status["targets"].get(target_id)
             if backup_class == "config" and isinstance(last, dict) and last.get("ok") is False:
-                if last.get("backup_class") != "config":
+                if last.get("backup_class") != "config":  # Earlier releases didn't write it: it may be the FULL.
                     return
             self._status["targets"][target_id] = {**record.as_dict(), "backup_class": backup_class}
 

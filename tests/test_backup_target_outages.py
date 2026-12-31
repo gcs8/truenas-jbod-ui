@@ -759,7 +759,7 @@ class FailedFullCopyTests(SchedulerTestBase):
         self.assertTrue(failed_after(scheduler, "config", reachable=True), "a restart forgot the FULL")
         self.assertFalse(failed_after(scheduler, "full", reachable=True))
 
-        # An earlier release didn't write which backup failed. The times of the runs tell, not the schedule.
+        # An earlier release didn't write which backup failed. It counts as a FULL.
         for failed in ("full", "config"):
             for scheduled in (True, False):
                 with self.subTest(failed=failed, scheduled=scheduled):
@@ -769,7 +769,7 @@ class FailedFullCopyTests(SchedulerTestBase):
                     del status["targets"]["nas"]["backup_class"]
                     self._paths.status_file.write_text(json.dumps(status), encoding="utf-8")
                     scheduler = self.make({**policy, "full": {"enabled": scheduled}})
-                    self.assertEqual(failed_after(scheduler, "config", reachable=True), failed == "full")
+                    self.assertTrue(failed_after(scheduler, "config", reachable=True))
                     self.assertFalse(failed_after(scheduler, "full", reachable=True))
 
 
