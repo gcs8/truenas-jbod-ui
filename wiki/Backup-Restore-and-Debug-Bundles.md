@@ -891,7 +891,8 @@ UI's `/healthz` as `degraded` with a reason such as
 `Backup target Office NAS degraded: ...`. It never makes `/healthz` return
 503. The next successful run clears it. If the copy of a full backup failed,
 only the next full backup that reaches the target clears it, not a settings
-backup. `The earlier History is gone` is reported the same way, until you
+backup. If full backups aren't scheduled, start one in Admin. `The earlier
+History is gone` is reported the same way, until you
 [[restore it or start over|History-Maintenance-and-Recovery#the-earlier-history-is-gone]].
 
 ### Admin API

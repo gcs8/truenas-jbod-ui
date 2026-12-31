@@ -759,14 +759,18 @@ class FailedFullCopyTests(SchedulerTestBase):
         self.assertTrue(failed_after(scheduler, "config", reachable=True), "a restart forgot the FULL")
         self.assertFalse(failed_after(scheduler, "full", reachable=True))
 
-        # An earlier release didn't write which backup failed.
-        failed_after(scheduler, "full", reachable=False)
-        status = json.loads(self._paths.status_file.read_text(encoding="utf-8"))
-        del status["targets"]["nas"]["backup_class"]
-        self._paths.status_file.write_text(json.dumps(status), encoding="utf-8")
-        scheduler = self.make(policy)
-        self.assertTrue(failed_after(scheduler, "config", reachable=True))
-        self.assertFalse(failed_after(scheduler, "full", reachable=True))
+        # An earlier release didn't write which backup failed. The times of the runs tell, not the schedule.
+        for failed in ("full", "config"):
+            for scheduled in (True, False):
+                with self.subTest(failed=failed, scheduled=scheduled):
+                    failed_after(scheduler, "full", reachable=True)
+                    failed_after(scheduler, failed, reachable=False)
+                    status = json.loads(self._paths.status_file.read_text(encoding="utf-8"))
+                    del status["targets"]["nas"]["backup_class"]
+                    self._paths.status_file.write_text(json.dumps(status), encoding="utf-8")
+                    scheduler = self.make({**policy, "full": {"enabled": scheduled}})
+                    self.assertEqual(failed_after(scheduler, "config", reachable=True), failed == "full")
+                    self.assertFalse(failed_after(scheduler, "full", reachable=True))
 
 
 if __name__ == "__main__":
