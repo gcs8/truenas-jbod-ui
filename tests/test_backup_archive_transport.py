@@ -1609,6 +1609,16 @@ class SftpTargetTests(_TempCase):
                 target.put(self.source(b"payload"), "a.bin")
         self.assertEqual(FakeSSHClient.instances[0].sftp.files, {})
 
+    def test_failed_upload_keeps_its_error_when_the_clean_up_fails_too(self) -> None:
+        self.pin_key()
+        with (
+            mock.patch.object(FakeSFTP, "remove", side_effect=paramiko.SSHException("Server connection dropped: ")),
+            self.assertRaises(ArchiveVerificationError),
+            open_target(self.settings()) as target,
+        ):
+            FakeSSHClient.instances[0].sftp.corrupt = True
+            target.put(self.source(b"payload"), "a.bin")
+
     def test_mkdir_permission_error_surfaces(self) -> None:
         self.pin_key()
         with self.assertRaises(PermissionError):
@@ -2150,6 +2160,48 @@ class SmbTargetTests(_TempCase):
                 result = target.test()
         self.assertFalse(result["ok"])
         self.assertEqual(result["detail"], expected)
+
+    def test_failed_smb_upload_keeps_its_error_and_never_connects_again_to_clean_up(self) -> None:
+        from smbprotocol.exceptions import SMBAuthenticationError, SMBConnectionClosed, SMBException
+
+        refused = SMBException("Received unencrypted response for encrypted request 7")
+        closed = SMBConnectionClosed("SMB socket was closed, cannot send or receive any more data")
+        full = OSError(28, "No space left on device")
+        # name, error of the upload, connection still open, whether the clean-up is tried
+        for name, error, connected, cleaned in (
+            ("reply refused", refused, False, False),
+            ("reply refused, not closed yet", refused, True, False),
+            ("connection lost", closed, False, False),
+            ("disk full", full, True, True),
+        ):
+            for step in ("open_file", "replace"):
+                with self.subTest(name, step=step):
+                    fake = FakeSmbClient()
+                    connection = types.SimpleNamespace(transport=types.SimpleNamespace(connected=True))
+                    register = fake.register_session
+
+                    def signed_in(server: str, **kwargs: object) -> object:
+                        register(server, **kwargs)
+                        return types.SimpleNamespace(connection=connection)
+
+                    def fail(*_args: object, **_kwargs: object) -> None:
+                        connection.transport.connected = connected
+                        raise error
+
+                    with (
+                        mock.patch.dict(sys.modules, {"smbclient": fake}),
+                        mock.patch.object(fake, "register_session", side_effect=signed_in),
+                        mock.patch.object(fake, step, side_effect=fail),
+                        # What a new connection without the sign-in answers.
+                        mock.patch.object(fake, "remove", side_effect=SMBAuthenticationError("no credentials")) as remove,
+                        open_target(self.settings()) as target,
+                        self.assertLogs("history_service.backup_archive.transport", "WARNING") as logs,
+                        self.assertRaises(Exception) as caught,
+                    ):
+                        target.put(self.source(b"payload"), "a.bin")
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(remove.called, cleaned)
+                    self.assertIn("could not remove an incomplete upload", logs.output[0])
 
     def test_smb_disallowed_entry_name_error_gets_safe_plain_sentence(self) -> None:
         import smbclient._io as smb_io

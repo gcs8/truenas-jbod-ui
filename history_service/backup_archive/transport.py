@@ -1120,7 +1120,7 @@ class SftpTarget(_TargetBase):
             except BaseException:
                 try:
                     self._sftp.remove(partial)
-                except OSError:
+                except (OSError, EOFError, paramiko.SSHException):
                     logger.warning("SFTP archive could not remove an incomplete upload.")
                 raise
         return StoredObject(name=name, size=size, sha256=sha, verified=True)
@@ -1323,10 +1323,14 @@ class SmbTarget(_TargetBase):
                     back_size, back_sha = _hash_stream(readback, expected_size=size)
                 _check_readback("SMB", size, sha, back_size, back_sha)
                 self._client.replace(partial, final, **kwargs)
-            except BaseException:
-                try:
-                    self._client.remove(partial, **kwargs)
-                except OSError:
+            except BaseException as exc:
+                removed = False
+                # On a lost connection smbclient would connect again, without the sign-in and the encryption.
+                if not (is_smb_reply_security_error(exc) or self._connection_lost(exc)):
+                    with suppress(Exception):  # cleanup must not mask the error of the upload
+                        self._client.remove(partial, **kwargs)
+                        removed = True
+                if not removed:
                     logger.warning("SMB archive could not remove an incomplete upload.")
                 raise
         return StoredObject(name=name, size=size, sha256=sha, verified=True)
@@ -1381,7 +1385,7 @@ class SmbTarget(_TargetBase):
                 raise
             return False
 
-    def _connection_lost(self, exc: Exception) -> bool:
+    def _connection_lost(self, exc: BaseException) -> bool:
         """True when the session this target signed in with is gone.
 
         smbclient then connects again by itself, but without the sign-in, so its
