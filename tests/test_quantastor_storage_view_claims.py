@@ -149,12 +149,14 @@ class QuantastorStorageViewClaimTests(unittest.TestCase):
                     )
 
     def test_a_drive_in_a_shelf_is_here_only_when_its_owner_is_clear(self) -> None:
-        for name, owner, warnings in (
-            ("this node", {"storageSystemId": "node-a"}, 0),
-            ("the same node twice", {"storageSystemId": "node-a", "systemId": "node-a"}, 0),
-            ("no owner", {}, 1),
-            ("two owners", {"storageSystemId": "node-a", "systemId": "node-b"}, 1),
-            ("the other node", {"storageSystemId": "node-b"}, 1),
+        for name, owner, hardware_owner, warnings in (
+            ("this node", {"storageSystemId": "node-a"}, None, 0),
+            ("the same node twice", {"storageSystemId": "node-a", "systemId": "node-a"}, None, 0),
+            ("no owner", {}, None, 1),
+            ("two owners", {"storageSystemId": "node-a", "systemId": "node-b"}, None, 1),
+            ("the other node", {"storageSystemId": "node-b"}, None, 1),
+            ("this node, by the hardware row", {}, "node-a", 0),
+            ("the other node, by the hardware row", {}, "node-b", 1),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as temp_dir:
                 service = _service(temp_dir)
@@ -167,6 +169,10 @@ class QuantastorStorageViewClaimTests(unittest.TestCase):
                         {"id": "disk-b", "devicePath": "/dev/sdb", "serialNumber": "SANITIZED-QS-B",
                          "enclosureId": "shelf-1", "slot": 3, **owner},
                     ],
+                    hw_disks=[
+                        {"id": "hw-b", "serialNum": "SANITIZED-QS-B", "enclosureId": "shelf-1", "slot": 3,
+                         "storageSystemId": hardware_owner},
+                    ] if hardware_owner else [],
                 )
                 service.system.storage_views = [
                     _view("card", node_id="node-a", mode="serial", serials=["SANITIZED-QS-A", "SANITIZED-QS-B"]),

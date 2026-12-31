@@ -3863,7 +3863,9 @@ class InventoryService(
                     continue
             if target_system_id not in candidate_payloads_by_target:
                 disk_records = self._storage_view_disk_records(source_bundle, target_snapshots[target_system_id])
-                disk_serials_by_target[target_system_id] = self._disk_serials_of_the_node(disk_records)
+                disk_serials_by_target[target_system_id] = self._disk_serials_of_the_node(
+                    disk_records, source_bundle, target_snapshots[target_system_id],
+                )
                 candidate_payloads_by_target[target_system_id] = self._build_storage_view_candidate_payloads(
                     source_bundle,
                     target_snapshots[target_system_id],
@@ -9184,13 +9186,20 @@ class InventoryService(
             source_bundle.bmc_inventory,
         )
 
-    def _disk_serials_of_the_node(self, disk_records: list[DiskRecord]) -> list[str]:
-        """Serials that prove a drive is here. A QuantaStor row without one clear owner may be of another node."""
-        shared = self.system.truenas.platform == "quantastor"
-        return [
-            disk.serial for disk in disk_records
-            if disk.serial and (not shared or self._quantastor_path_owner(disk.raw))
-        ]
+    def _disk_serials_of_the_node(
+        self,
+        disk_records: list[DiskRecord],
+        source_bundle: InventorySourceBundle,
+        snapshot: InventorySnapshot,
+    ) -> list[str]:
+        """Serials that prove a drive is here. On QuantaStor its rows have to name the node of the snapshot."""
+        if self.system.truenas.platform != "quantastor":
+            return [disk.serial for disk in disk_records if disk.serial]
+        if not snapshot.selected_enclosure_id:
+            return []
+        node = self._quantastor_option_owner_id(source_bundle.raw_data, snapshot.selected_enclosure_id)
+        # ``raw`` has the fields of the hardware row too, which may name the only owner.
+        return [disk.serial for disk in disk_records if disk.serial and self._quantastor_path_owner(disk.raw) == node]
 
     def _build_storage_view_candidate_payloads(
         self,

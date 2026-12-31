@@ -1325,6 +1325,26 @@ class SavedViewStableSlotTests(unittest.TestCase):
                 ), drawn)
                 self.assertEqual(len(runtime.warnings), warnings)
 
+    def test_a_drive_that_moved_to_a_bay_keeps_its_slot_from_the_drives_behind_it(self) -> None:
+        disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        a, b, c, d = disks
+        n = self.drive("N", 1)
+        full = {"serials": [disk["serial"] for disk in disks], "pcie_addresses": [disk["transport_address"] for disk in disks]}
+        for name, binding, live, drawn, named in (
+            ("the rest is in the pool only", {"serials": full["serials"][:2], "pool_names": ["fast"]}, [a, c, d], "A-CD", ""),
+            ("its socket filled", full, [a, n, c, d], "ANCD", ""),
+            ("its socket filled, then another one dies", full, [a, n, d], "AN?D", "C"),
+        ):
+            for order in (live, live[::-1]):
+                with self.subTest(name, first=order[0]["serial"]):
+                    runtime = self.service._build_candidate_storage_view_runtime(
+                        self.view(**binding), _snapshot(), order, set(), disk_serials=[b["serial"]],
+                    )
+                    self.assertEqual("".join(
+                        slot.candidate_id[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                    ), drawn)
+                    self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings], [[letter] for letter in named])
+
     def test_a_drive_that_moved_to_a_bay_changes_only_its_own_slot_in_history(self) -> None:
         from history_service.scope_enumeration import build_storage_view_scopes
 

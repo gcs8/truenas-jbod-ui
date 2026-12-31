@@ -54,7 +54,8 @@ def place_candidates(
     A slot is a drive, the missing serial it is held for, or None when empty.
     ``ordered`` follows every saved value. ``saved`` is ``used_values``: its first
     kind keeps its slots, in saved order. A pool keeps none. A saved serial that a
-    bay holds leaves its slot empty, so the drives behind it stay where they are.
+    bay holds keeps its slot like a missing one, and leaves it empty when no drive
+    takes it.
     """
     matched: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in ordered:
@@ -67,7 +68,7 @@ def place_candidates(
             rows.extend(found)
         elif not is_reported(field, value):
             # An address or name without a drive is an empty socket, not a missing drive.
-            rows.append(value if field == "serial" and not is_in_a_bay(value) else None)
+            rows.append(value if field == "serial" else None)
     waiting = [row for row in rows[slot_count:] if isinstance(row, dict)]
     waiting += [candidate for group in matched.values() for candidate in group]
     slots = (rows + [None] * slot_count)[:slot_count]
@@ -81,7 +82,9 @@ def place_candidates(
         index = open_slots[0] if fills_view else min(open_slots, key=lambda i: (slots[i] is None) != pool_only)
         open_slots.remove(index)
         slots[index] = candidate
-    return slots, [row for row in rows if isinstance(row, str)], waiting
+    in_bays = {row for row in rows if isinstance(row, str) and is_in_a_bay(row)}
+    missing = [row for row in rows if isinstance(row, str) and row not in in_bays]
+    return [None if isinstance(row, str) and row in in_bays else row for row in slots], missing, waiting
 
 
 def missing_drive_text(serial: str) -> str:
