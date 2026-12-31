@@ -49,7 +49,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
              serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None, path="sdz",
-             rows="", twin=False, names=None, ids=()):
+             rows="", twin=False, names=None, ids=(), two_shelves=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -70,6 +70,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         for bay, letter in enumerate(first_shelf):  # sesutil's first shelf fills the bare slot list of every shelf.
             raw.disks.append(dict(name=f"sd{letter.lower()}", serial=f"SER-{letter}"))
             data.ses_slot_to_device[bay] = f"sd{letter.lower()}"
+        if first_shelf and two_shelves:
+            data.ses_enclosures.append(SESMapEnclosure(ses_device="/dev/ses9", enclosure_id="FIRST", slots={
+                bay: SESMapSlot(slot_number=bay, element_id=bay + 10, ses_device="/dev/ses9", present=True, device_names=[f"sd{letter.lower()}"])
+                for bay, letter in enumerate(first_shelf)}))
         for bay, letter in enumerate(letters):
             name, serial = f"sd{letter.lower()}", f"SER-{letter}"
             if platform in {"core", "scale"}:
@@ -452,7 +456,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     view = SimpleNamespace(slot=0, led_supported=True, slot_label="00", led_notices={})
                     lights = SimpleNamespace(
                         readings={0: [BayReading(disk, source) for disk, source in zip(disks, ("api-slot", "device-name", "api-enclosure-row"))]},
-                        _serial_hints={}, _api_empty=set(), placed={}, _shelf_names={0: True})
+                        _shares_slots=False, _serial_hints={}, _api_empty=set(), placed={}, _shelf_names={0: True})
                     BayLights._note(lights, view, next(disk for disk in disks if disk.device_name == "nvme0n1"))
                     self.assertIn(f"disk {said}", view.led_notices["bmc"])
 
@@ -474,35 +478,40 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 for notice in view.led_notices.values():
                     self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
 
-    def test_a_bare_slot_number_of_another_shelf_names_no_disk_in_a_notice(self) -> None:
+    def test_a_bare_slot_number_can_be_that_of_another_shelf(self) -> None:
+        """Only on a system with more than one shelf, and only where the bay has another reading."""
         def disk(name, serial=None):
             return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
 
         shown, namespace, elsewhere, other = disk("nvme0n2", "SER-C"), disk("nvme0n1"), disk("sda", "SER-A"), disk("sdb", "SER-B")
         foreign = BayReading(elsewhere, "ses-slot-map", unscoped=True)
         for readings, said in (
-            ([BayReading(namespace, "api-slot"), foreign], {}),
-            ([BayReading(shown, "api-slot"), foreign], {}),
-            ([BayReading(other, "api-slot"), foreign], {"api": "SER-B", "ses": "SER-B"}),
-            # Nothing else is known about this bay.
-            ([foreign], {"api": "SER-A", "ses": "SER-A"}),
+            ([BayReading(namespace, "api-slot"), foreign], ({"api": "SER-A", "ses": "SER-A"}, {})),
+            ([BayReading(shown, "api-slot"), foreign], ({"ses": "SER-A"}, {})),
+            ([BayReading(other, "api-slot"), foreign], ({"api": "SER-B", "ses": "SER-A"}, {"api": "SER-B", "ses": "SER-B"})),
+            ([foreign], ({"api": "SER-A", "ses": "SER-A"},) * 2),
         ):
-            with self.subTest(readings=[reading.disk.device_name for reading in readings]):
-                view = SimpleNamespace(led_supported=True, slot_label="1", led_notices={})
-                note_bay_readings(view, readings, shown)
-                self.assertEqual(set(view.led_notices), set(said))
-                for light, serial in said.items():
-                    self.assertIn(f"reports disk {serial} at this light, but the page shows SER-C.", view.led_notices[light])
+            for shares_slots in (False, True):
+                with self.subTest(readings=[reading.disk.device_name for reading in readings], shares_slots=shares_slots):
+                    view = SimpleNamespace(slot=0, led_supported=True, slot_label="1", led_notices={})
+                    lights = SimpleNamespace(readings={0: readings}, _shares_slots=shares_slots, _serial_hints={}, _api_empty=set(), placed={}, _shelf_names={})
+                    BayLights._note(lights, view, shown)
+                    self.assertEqual(set(view.led_notices), set(said[shares_slots]))
+                    for light, serial in said[shares_slots].items():
+                        self.assertIn(f"reports disk {serial} at this light, but the page shows SER-C.", view.led_notices[light])
 
     async def test_a_disk_in_the_same_slot_of_another_shelf_is_not_named(self) -> None:
         # The enclosure read nothing in bay 0. TrueNAS knows its disk, and the bare slot list has one of the first shelf.
         for platform in ("core", "scale"):
             for bmc in (True, False):
                 with self.subTest(platform=platform, bmc=bmc):
-                    slot = self.bays(platform, first_shelf="Y", ses=" B", api="A", bmc=bmc)[0]
+                    slot = self.bays(platform, first_shelf="Y", two_shelves=True, ses=" B", api="A", bmc=bmc)[0]
                     self.assertEqual(slot.serial, "SER-A")
                     self.assertEqual(slot.led_notices, {})
-                    slot = self.bays(platform, {0: "SER-B"}, first_shelf="Y", ses=" B", api="A", bmc=bmc)[0]
+                    sent = await self.commands(0)
+                    self.bays(platform, ses=" B", api="A", bmc=bmc)
+                    self.assertEqual(sent, await self.commands(0))  # The other shelf changes nothing about the light.
+                    slot = self.bays(platform, {0: "SER-B"}, first_shelf="Y", two_shelves=True, ses=" B", api="A", bmc=bmc)[0]
                     for notice in slot.led_notices.values():
                         self.assertIn("reports disk SER-A at this light, but the page shows SER-B.", notice)
 

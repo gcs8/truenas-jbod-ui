@@ -299,17 +299,16 @@ def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | 
     )
 
 
-def _of_this_shelf(readings: Iterable[BayReading]) -> list[BayReading]:
-    """A bare slot number can be another shelf's, so it counts only where nothing else is known."""
-    known = list(readings)
-    return [reading for reading in known if not reading.unscoped] or known
+def _of_this_shelf(readings: list[BayReading]) -> list[BayReading]:
+    """With several shelves, a bare slot number can be another one's. It counts only where nothing else is known."""
+    return [reading for reading in readings if not reading.unscoped] or readings
 
 
 def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: DiskRecord | None) -> None:
     """Judge the API's and the enclosure's light each by its own reading: their bay numbers can differ."""
     api: list[DiskRecord] = []
     ses: list[DiskRecord] = []
-    for reading in _of_this_shelf(readings):
+    for reading in readings:
         (api if reading.mapping_source.startswith("api-") else ses).append(reading.disk)
     note_other_disk(view, "api", api or ses, shown, ses)
     note_other_disk(view, "ses", ses or api, shown, api)
@@ -348,6 +347,7 @@ class BayLights:
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
         self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
+        self._shares_slots = max(len(list(self._ses_shelves)), len(list(api_shelves))) > 1
         self._enclosure_id = enclosure_id
         self._bmc_drive_of = bmc_drive_of
         self._serial_hints: dict[int, str | None] = {}
@@ -458,11 +458,12 @@ class BayLights:
 
     def _note(self, view: SlotView, shown: DiskRecord | None) -> None:
         readings, hint = self.readings.get(view.slot, []), self._serial_hints.get(view.slot)
-        note_bay_readings(view, readings, shown)
+        known = _of_this_shelf(readings) if self._shares_slots else readings
+        note_bay_readings(view, known, shown)
         if view.slot in self._api_empty and not any(reading.mapping_source.startswith("api-") for reading in readings):
             note_empty_bay(view, "api", shown)
         if view.slot in self.placed:
-            note_other_disk(view, "bmc", [self.placed[view.slot]], shown, [reading.disk for reading in _of_this_shelf(readings)])
+            note_other_disk(view, "bmc", [self.placed[view.slot]], shown, [reading.disk for reading in known])
         if hint and not readings and view.slot not in self._api_empty and shown is not None and _other_serial(hint, shown.serial):
             # The bay reported a serial that belongs to no known disk.
             for source in ("api", "ses"):
