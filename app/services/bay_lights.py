@@ -207,16 +207,18 @@ def _drive_id(text: str | None) -> str | None:
     return found[1] if found and found[1].strip("0") else None
 
 
-def _real_serial(disk: DiskRecord, *, beside_id: bool = False) -> str | None:
+def _real_serial(disk: DiskRecord, *, siblings: bool = False) -> str | None:
     """Without a serial number, sources fill in the LUN ID, a word or zeros, or give both as SERIAL_LUNID.
 
-    Some real serial numbers look like a drive ID. With `beside_id` one counts, if the disk has another ID as well.
+    Some real serial numbers look like a drive ID, or end like one. Beside another ID that is no LUN ID.
+    `siblings` says that this disk is compared with another namespace of its NVMe drive.
     """
     number, looks_like = _drive_id(disk.lunid), _drive_id(disk.serial)
     if looks_like:
-        return looks_like if beside_id and number and number != looks_like and not _says_nothing(looks_like) else None
+        return looks_like if siblings and number and number != looks_like and not _says_nothing(looks_like) else None
     serial, _, lunid = (disk.serial or "").rpartition("_")
-    text = _plain(serial if serial and _drive_id(lunid) else disk.serial)
+    end = _drive_id(lunid) if serial else None
+    text = _plain(serial if end and (end == number or (siblings and not number)) else disk.serial)
     filled_in = text == _plain(disk.lunid) or (number and number in text)
     return None if filled_in or _says_nothing(text) else text
 
@@ -247,7 +249,7 @@ def certainly_different(one: DiskRecord, other: DiskRecord, *, namespaces: bool 
         return False  # No drive has such a name, and every bay would compare it.
     # The names of two namespaces can be out of date. Only then does it take a serial number to tell two drives apart.
     ids, siblings = [_drive_id(disk.lunid) for disk in (one, other)], _nvme_siblings(one, other)
-    serials = [_real_serial(disk, beside_id=siblings) for disk in (one, other)]
+    serials = [_real_serial(disk, siblings=siblings) for disk in (one, other)]
     # The same serial or LUN ID is the same disk, unless both only say that there is none.
     alike = [{_plain(disk.serial) for disk in (one, other)}, {_plain(normalize_hex_identifier(disk.lunid)) for disk in (one, other)}]
     if (ids[0] and ids[0] == ids[1]) or any(len(texts) == 1 and not _says_nothing(*texts) for texts in alike):
@@ -300,8 +302,12 @@ def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | 
 
 
 def _of_this_shelf(readings: list[BayReading]) -> list[BayReading]:
-    """With several shelves, a bare slot number can be another one's. It counts only where nothing else is known."""
-    return [reading for reading in readings if not reading.unscoped] or readings
+    """With several shelves, SES's bare slot number can be another one's. It counts only where no reading knows its shelf.
+
+    TrueNAS's always counts: `bay_readings` leaves out the disks that it files under another shelf.
+    """
+    scoped = any(not reading.unscoped for reading in readings)
+    return [reading for reading in readings if not (scoped and reading.mapping_source == "ses-slot-map")]
 
 
 def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: DiskRecord | None) -> None:
