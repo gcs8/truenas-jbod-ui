@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
-from app.services.bay_lights import certainly_different, note_disk_name
+from app.services.bay_lights import BayReading, certainly_different, note_bay_readings, note_disk_name
 from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, UNIFI_UNVR_FRONT_4_PROFILE_ID
 from app.services.ssh_probe import SSHCommandResult
@@ -49,7 +49,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
              serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None, path="sdz",
-             rows="", twin=False, names=None):
+             rows="", twin=False, names=None, ids=()):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -114,11 +114,13 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[
                 dict(slot=bay + 1, status="OK", **({} if letter == " " else dict(dev=f"sd{letter.lower()}")))
                 for bay, letter in enumerate(rows)])]
-        if names:  # Two rows of `disk.query`: TrueNAS's own bay list names the disk of bay 0, and the first row has that slot.
-            first, second = raw.disks[0], raw.disks[-1]
-            first.update(name=names[0], enclosure=dict(id=SHELF, slot=1))
-            second.update(name=names[1])
-            raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[dict(slot=1, status="OK", dev=names[0])])]
+        if names:  # Rows of `disk.query`. The first one has the slot of bay 0, where TrueNAS's own bay list names the last but one.
+            for disk, name in zip(raw.disks if len(names) == 3 else (raw.disks[0], raw.disks[-1]), names):
+                disk["name"] = name
+            for disk, lunid in zip(raw.disks, ids):
+                disk["lunid"] = lunid
+            raw.disks[0]["enclosure"] = dict(id=SHELF, slot=1)
+            raw.enclosures = [dict(id=SHELF, label="Shelf", elements=[dict(slot=1, status="OK", dev=names[-2])])]
         if platform == "quantastor":
             raw.systems = [dict(id="node", name="Node")]
             raw.hw_enclosures = [dict(id=name, name=name, logicalId=name, storageSystemId="node") for name in (SHELF, "shelf-b")]
@@ -421,6 +423,42 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     self.bays("scale", saved, names=("nvme0n1", "nvme0n2"), **setup)
                     await self.commands(0)
                     self.assertNotIn("warning", self.replies[0])
+
+    async def test_a_third_reading_that_names_another_drive_keeps_the_notice(self) -> None:
+        setup = dict(saved_as="device_name", bmc=False, ses=" ", letters="ABC")
+        for listed, serial, said in (("nvme1n1", "SER-A", "SER-A"), ("nvme1n1", "unknown", "nvme1n1"), ("nvme0n3", None, None)):
+            with self.subTest(listed=listed, serial=serial):
+                # The disk list has one disk in this bay, the bay list another one, and the page shows the saved one.
+                self.bays("scale", {0: "nvme0n2"}, names=(listed, "nvme0n1", "nvme0n2"), serials=dict(A=serial, B=None), **setup)
+                await self.commands(0)
+                warning = self.replies[0].get("warning") or ""
+                if said:
+                    self.assertIn(f"reports disk {said} at this light, but the page shows SER-C.", warning)
+                else:
+                    self.assertEqual(warning, "")
+        # The bay list agrees with the page, and the disk list has another drive under the name that the page shows.
+        self.bays("scale", {0: "SER-C"}, names=("nvme0n1", "nvme0n2", "nvme0n1"), ids=(naa("A"), naa("B"), naa("B")),
+                  serials=dict(A=None, B=None), **setup | dict(saved_as="serial"))
+        await self.commands(0)
+        self.assertIn(f"TrueNAS gives two answers for this bay: disk {naa('B')} and disk {naa('A')}.", self.replies[0].get("warning") or "")
+
+    def test_the_other_drive_counts_for_each_light_of_the_bay(self) -> None:
+        def disk(name, serial=None):
+            return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
+
+        shown, namespace, other = disk("nvme0n2", "SER-C"), disk("nvme0n1"), disk("nvme1n1", "SER-A")
+        for readings, lights in (
+            ((("api-slot", other), ("device-name", namespace)), {"api", "ses"}),
+            ((("api-slot", namespace), ("device-name", other)), {"api", "ses"}),
+            ((("api-slot", namespace), ("device-name", namespace)), set()),
+            ((("api-slot", shown), ("device-name", other)), {"ses"}),  # The API's light has the page's own disk.
+        ):
+            with self.subTest(readings=[(source, read.device_name) for source, read in readings]):
+                view = SimpleNamespace(led_supported=True, slot_label="1", led_notices={})
+                note_bay_readings(view, [BayReading(read, source) for source, read in readings], shown)
+                self.assertEqual(set(view.led_notices), lights)
+                for notice in view.led_notices.values():
+                    self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
 
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
