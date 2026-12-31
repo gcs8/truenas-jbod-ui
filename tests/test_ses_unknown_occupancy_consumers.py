@@ -1345,6 +1345,41 @@ class SavedViewStableSlotTests(unittest.TestCase):
                     ), drawn)
                     self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings], [[letter] for letter in named])
 
+    def test_a_new_drive_takes_one_of_several_held_slots_only_when_its_address_names_it(self) -> None:
+        a, b, c, d = disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        n = self.drive("N", 1)
+        serials = [disk["serial"] for disk in disks]
+        full = {"serials": serials, "pcie_addresses": [disk["transport_address"] for disk in disks]}
+        pool = {"serials": serials, "pool_names": ["fast"]}
+        # name, binding, in a bay, live, drawn, missing, not placed
+        cases: list[tuple[str, dict[str, Any], str, list[Any], str, str, str]] = [
+            ("the first one died, the second one's socket filled", full, "B", [n, c, d], "?NCD", "A", ""),
+            ("the first one moved, the second one's socket filled", full, "A", [n, c, d], "-NCD", "B", ""),
+            ("two died, the second one's socket filled", full, "", [n, c, d], "?NCD", "AB", ""),
+            ("all four slots of drives known by address", full, "B", [n, dict(a, serial="SANITIZED-M"), c, d], "MNCD", "A", ""),
+            ("no address saved", pool, "B", [n, c, d], "??CD", "A", "N"),
+            ("no address saved, two moved", pool, "AB", [n, c, d], "??CD", "", "N"),
+            ("no address saved, all slots filled", pool, "B", [n, self.drive("M", 0), c, d], "MNCD", "A", ""),
+            ("no address read", full | {"pool_names": ["fast"]}, "B", [dict(n, transport_address=None), c, d], "??CD", "A", "N"),
+            ("the lists differ in length", full | {"serials": serials[:3], "pool_names": ["fast"]}, "B", [n, c], "??C-", "A", "N"),
+            ("the lists differ in order", full | {"pcie_addresses": full["pcie_addresses"][::-1]}, "B", [n, c, d], "??CD", "A", "N"),
+        ]
+        for name, binding, in_bays, live, drawn, missing, unplaced in cases:
+            for order in (live, live[::-1]):
+                with self.subTest(name, first=order[0]["serial"]):
+                    runtime = self.service._build_candidate_storage_view_runtime(
+                        self.view(**binding), _snapshot(), order, set(), disk_serials=[f"SANITIZED-{letter}" for letter in in_bays],
+                    )
+                    self.assertEqual("".join(
+                        slot.serial[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                    ), drawn)
+                    warned = [f"No drive with the saved serial SANITIZED-{letter} " for letter in missing]
+                    warned += [f"SANITIZED-{letter} can be in more than one slot" for letter in unplaced]
+                    self.assertEqual(len(runtime.warnings), len(warned), runtime.warnings)
+                    for warning, text in zip(runtime.warnings, warned):
+                        self.assertIn(text, warning)
+                    self.assertEqual([item["serial"] for item in runtime.unplaced_drives], [f"SANITIZED-{letter}" for letter in unplaced])
+
     def test_a_drive_that_moved_to_a_bay_changes_only_its_own_slot_in_history(self) -> None:
         from history_service.scope_enumeration import build_storage_view_scopes
 
@@ -1374,6 +1409,38 @@ class SavedViewStableSlotTests(unittest.TestCase):
                 events = [store.list_slot_events("s", "storage-view:card", slot) for slot in range(4)]
                 self.assertEqual([events[slot] for slot in (0, 2, 3)], [[]] * 3)
                 self.assertEqual({event["event_type"] for event in events[1]}, kinds)
+
+    def test_a_new_drive_is_no_change_in_history_of_a_slot_it_may_not_be_in(self) -> None:
+        from history_service.scope_enumeration import build_storage_view_scopes
+
+        a, b, c, d = disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        n = self.drive("N", 1)
+        serials = [disk["serial"] for disk in disks]
+        start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        for name, binding, identities in (
+            ("its address names the slot", {"pcie_addresses": [disk["transport_address"] for disk in disks]}, [1]),
+            ("its slot is not known", {"pool_names": ["fast"]}, []),
+        ):
+            for order in (1, -1):
+                with self.subTest(name, order=order):
+                    view = self.view(serials=serials, **binding)
+                    # A dies, then B moves to a bay, then N comes.
+                    steps = [(disks, []), ([b, c, d], []), ([c, d], [b["serial"]]), *[([n, c, d], [b["serial"]])] * 3]
+                    collector, store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
+                    for index, (live, in_bays) in enumerate(steps):
+                        runtime = self.service._build_candidate_storage_view_runtime(
+                            view, _snapshot(), live[::order], set(), disk_serials=in_bays)
+                        collector._enumerate_scopes = AsyncMock(return_value=build_storage_view_scopes(  # type: ignore[method-assign]
+                            "s", {"selected_system_platform": "core", "sources": {}}, {"views": [runtime.model_dump(mode="json")]},
+                            slot_occupancy_fn=domain_models.slot_occupancy,
+                        ))
+                        collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+                        with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
+                            asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                    events = [store.list_slot_events("s", "storage-view:card", slot) for slot in range(4)]
+                    self.assertEqual([slot for slot, found in enumerate(events)
+                                      if any(n["serial"] in json.dumps(event) for event in found)], identities)
+                    self.assertEqual(events[2:], [[], []])
 
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
         from app import main as app_main

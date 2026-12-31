@@ -4639,7 +4639,9 @@ class InventoryService(
             lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in candidate_payloads),
             lambda value: any(self._candidate_matches_binding_token(item, "serial", value) for item in elsewhere),
         )
-        warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced)
+        warnings, unplaced_drives = placement_warnings(
+            storage_view.label, missing, unplaced, view_full=all(isinstance(row, dict) for row in placed),
+        )
         runtime_slots: list[StorageViewRuntimeSlot] = []
         for assignment_rank, (slot_value, candidate) in enumerate(zip(visible_slots, placed), start=1):
             if isinstance(candidate, dict):
