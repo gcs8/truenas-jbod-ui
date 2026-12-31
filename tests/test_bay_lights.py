@@ -511,9 +511,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     sent = await self.commands(0)
                     self.bays(platform, ses=" B", api="A", bmc=bmc)
                     self.assertEqual(sent, await self.commands(0))  # The other shelf changes nothing about the light.
-                    slot = self.bays(platform, {0: "SER-B"}, first_shelf="Y", two_shelves=True, ses=" B", api="A", bmc=bmc)[0]
+                    slot = self.bays(platform, {0: "SER-C"}, first_shelf="Y", two_shelves=True, ses=" B", api="A", letters="ABC", bmc=bmc)[0]
+                    self.assertEqual(set(slot.led_notices), {"api", "ses", "bmc"})
                     for notice in slot.led_notices.values():
-                        self.assertIn("reports disk SER-A at this light, but the page shows SER-B.", notice)
+                        self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
 
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
@@ -581,6 +582,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             (disk(naa("C"), a, "nvme0n1"), disk(naa("C"), b, "nvme0n2"), False),
             (disk(a, a, "nvme0n1"), disk(f"naa.{b}", b, "nvme0n2"), False),
             (disk(naa("C"), None, "nvme0n1"), disk(naa("D"), None, "nvme0n2"), False),
+            (disk("2" * 16, a, "nvme0n1"), disk("5" * 16, b, "nvme0n2"), False),
+            (disk("2" * 16, a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), False),
             # Without a serial number of its own, a row has SERIAL_LUNID there.
             (disk(f"SER-A1_{a}", a, "nvme0n1"), disk(f"SER-B2_{b}", b, "nvme0n2"), True),
             (disk(f"SER-A1_{a}", None), disk(f"SER-B2_{b}", None), True),

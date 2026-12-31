@@ -214,7 +214,7 @@ def _real_serial(disk: DiskRecord, *, beside_id: bool = False) -> str | None:
     """
     number, looks_like = _drive_id(disk.lunid), _drive_id(disk.serial)
     if looks_like:
-        return looks_like if beside_id and number and number != looks_like else None
+        return looks_like if beside_id and number and number != looks_like and not _says_nothing(looks_like) else None
     serial, _, lunid = (disk.serial or "").rpartition("_")
     text = _plain(serial if serial and _drive_id(lunid) else disk.serial)
     filled_in = text == _plain(disk.lunid) or (number and number in text)
