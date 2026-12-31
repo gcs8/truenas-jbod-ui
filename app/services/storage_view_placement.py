@@ -47,12 +47,14 @@ def used_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
 
 def place_candidates(
     ordered: list[Candidate], saved: list[tuple[str, str]], slot_count: int, is_reported: Callable[[str, str], bool],
+    is_in_a_bay: Callable[[str], bool],
 ) -> tuple[list[Candidate | str | None], list[str], list[Candidate]]:
     """Slots, the saved serials that are missing, and the drives that did not fit.
 
     A slot is a drive, the missing serial it is held for, or None when empty.
     ``ordered`` follows every saved value. ``saved`` is ``used_values``: its first
-    kind keeps its slots, in saved order. A pool keeps none.
+    kind keeps its slots, in saved order. A pool keeps none. A saved serial that a
+    bay holds leaves its slot empty, so the drives behind it stay where they are.
     """
     matched: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in ordered:
@@ -65,7 +67,7 @@ def place_candidates(
             rows.extend(found)
         elif not is_reported(field, value):
             # An address or name without a drive is an empty socket, not a missing drive.
-            rows.append(value if field == "serial" else None)
+            rows.append(value if field == "serial" and not is_in_a_bay(value) else None)
     waiting = [row for row in rows[slot_count:] if isinstance(row, dict)]
     waiting += [candidate for group in matched.values() for candidate in group]
     slots = (rows + [None] * slot_count)[:slot_count]

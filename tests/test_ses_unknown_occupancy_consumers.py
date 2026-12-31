@@ -1304,12 +1304,18 @@ class SavedViewStableSlotTests(unittest.TestCase):
             return replace(presence_cases._disk(), serial=serial, lookup_keys={serial.lower()},
                            device_name=f"da{letter}", path_device_name=f"da{letter}", smart_devices=[], **changes)
 
+        a, b, c, d = (record(letter) for letter in "ABCD")
+        moved = replace(b, enclosure_id="enc-b", slot=3)
+        replacement = record("N", pool_name="fast")
         for name, records, drawn, warnings in (
-            ("in a bay of the other shelf", [record("A"), record("B", enclosure_id="enc-b", slot=3)], "A---", 0),
-            ("nowhere", [record("A")], "A?--", 1),
+            ("last one in a bay of the other shelf", [a, moved], "A---", 0),
+            ("nowhere", [a], "A?--", 1),
+            ("middle one in a bay of the other shelf", [a, moved, c, d], "A-CD", 0),
+            ("middle one in that bay, its slot filled", [a, moved, c, d, replacement], "ANCD", 0),
         ):
             with self.subTest(name):
-                self.service.system.storage_views = [self.view(serials=["SANITIZED-A", "SANITIZED-B"])]
+                self.service.system.storage_views = [self.view(
+                    serials=[f"SANITIZED-{letter}" for letter in "ABCD"[:max(2, len(records))]], pool_names=["fast"])]
                 self.service.get_snapshot = AsyncMock(return_value=_snapshot())  # type: ignore[method-assign]
                 self.service._get_inventory_source_bundle = AsyncMock(return_value=MagicMock(ssh_outputs={}))  # type: ignore[method-assign]
                 self.service._build_storage_view_candidate_records = MagicMock(return_value=records)  # type: ignore[method-assign]
@@ -1318,6 +1324,36 @@ class SavedViewStableSlotTests(unittest.TestCase):
                     slot.serial[-1] if slot.serial else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
                 ), drawn)
                 self.assertEqual(len(runtime.warnings), warnings)
+
+    def test_a_drive_that_moved_to_a_bay_changes_only_its_own_slot_in_history(self) -> None:
+        from history_service.scope_enumeration import build_storage_view_scopes
+
+        disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        view = self.view(serials=[disk["serial"] for disk in disks], pool_names=["fast"])
+        start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        for name, extra, serial, kinds in (
+            ("slot left empty", [], None, {"slot_state_changed"}),
+            ("replaced", [self.drive("N", 1)], "SANITIZED-N", {"slot_identity_changed", "slot_topology_changed"}),
+        ):
+            with self.subTest(name):
+                after = self.service._build_candidate_storage_view_runtime(
+                    view, _snapshot(), [disks[0], *disks[2:], *extra], set(), disk_serials=[disks[1]["serial"]],
+                )
+                self.assertEqual([slot.serial for slot in after.slots],
+                                 [disks[0]["serial"], serial, disks[2]["serial"], disks[3]["serial"]])
+                self.assertEqual(after.warnings, [])
+                collector, store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
+                for index, runtime in enumerate((self.draw(view, disks), after, after, after)):
+                    collector._enumerate_scopes = AsyncMock(return_value=build_storage_view_scopes(  # type: ignore[method-assign]
+                        "s", {"selected_system_platform": "core", "sources": {}}, {"views": [runtime.model_dump(mode="json")]},
+                        slot_occupancy_fn=domain_models.slot_occupancy,
+                    ))
+                    collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+                    with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
+                        asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                events = [store.list_slot_events("s", "storage-view:card", slot) for slot in range(4)]
+                self.assertEqual([events[slot] for slot in (0, 2, 3)], [[]] * 3)
+                self.assertEqual({event["event_type"] for event in events[1]}, kinds)
 
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
         from app import main as app_main

@@ -3863,7 +3863,7 @@ class InventoryService(
                     continue
             if target_system_id not in candidate_payloads_by_target:
                 disk_records = self._storage_view_disk_records(source_bundle, target_snapshots[target_system_id])
-                disk_serials_by_target[target_system_id] = [disk.serial for disk in disk_records if disk.serial]
+                disk_serials_by_target[target_system_id] = self._disk_serials_of_the_node(disk_records)
                 candidate_payloads_by_target[target_system_id] = self._build_storage_view_candidate_payloads(
                     source_bundle,
                     target_snapshots[target_system_id],
@@ -4631,10 +4631,11 @@ class InventoryService(
         # system lists, as one in a bay of another shelf, is not missing. A bay that was
         # not read proves nothing: its serial can be one assigned by hand.
         in_bays = (bay.serial for bay in snapshot.slots if slot_occupancy(bay) == "present")
-        reported = [*candidate_payloads, *({"serial": serial} for serial in (*in_bays, *disk_serials))]
+        elsewhere = [{"serial": serial} for serial in (*in_bays, *disk_serials)]
         placed, missing, unplaced = place_candidates(
             ordered_candidates, used_values(storage_view.binding), len(visible_slots),
-            lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in reported),
+            lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in candidate_payloads),
+            lambda value: any(self._candidate_matches_binding_token(item, "serial", value) for item in elsewhere),
         )
         warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced)
         runtime_slots: list[StorageViewRuntimeSlot] = []
@@ -9182,6 +9183,14 @@ class InventoryService(
             snapshot.selected_enclosure_id,
             source_bundle.bmc_inventory,
         )
+
+    def _disk_serials_of_the_node(self, disk_records: list[DiskRecord]) -> list[str]:
+        """Serials that prove a drive is here. A QuantaStor row without one clear owner may be of another node."""
+        shared = self.system.truenas.platform == "quantastor"
+        return [
+            disk.serial for disk in disk_records
+            if disk.serial and (not shared or self._quantastor_path_owner(disk.raw))
+        ]
 
     def _build_storage_view_candidate_payloads(
         self,

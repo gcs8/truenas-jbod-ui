@@ -8,6 +8,7 @@ runtime sees.
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +23,7 @@ from app.config import (
     TrueNASConfig,
 )
 from app.models.domain import EnclosureOption, InventorySnapshot, SourceStatus
-from app.services.inventory import InventoryService
+from app.services.inventory import InventoryService, InventorySourceBundle
 from app.services.mapping_store import MappingStore
 from app.services.profile_registry import ProfileRegistry
 from app.services.truenas_ws import TrueNASRawData
@@ -146,6 +147,40 @@ class QuantastorStorageViewClaimTests(unittest.TestCase):
                     self.assertEqual(
                         ["".join((serial or "?")[-1] for serial, _name in _occupied(view)) for view in result], drawn,
                     )
+
+    def test_a_drive_in_a_shelf_is_here_only_when_its_owner_is_clear(self) -> None:
+        for name, owner, warnings in (
+            ("this node", {"storageSystemId": "node-a"}, 0),
+            ("the same node twice", {"storageSystemId": "node-a", "systemId": "node-a"}, 0),
+            ("no owner", {}, 1),
+            ("two owners", {"storageSystemId": "node-a", "systemId": "node-b"}, 1),
+            ("the other node", {"storageSystemId": "node-b"}, 1),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as temp_dir:
+                service = _service(temp_dir)
+                snapshot = _snapshot(service, "node-a")
+                raw = TrueNASRawData(
+                    enclosures=[], pools=[], disk_temperatures={}, smart_test_results=[],
+                    systems=[{"id": "node-a"}, {"id": "node-b"}],
+                    disks=[
+                        {"id": "disk-a", "storageSystemId": "node-a", "devicePath": "/dev/sda", "serialNumber": "SANITIZED-QS-A"},
+                        {"id": "disk-b", "devicePath": "/dev/sdb", "serialNumber": "SANITIZED-QS-B",
+                         "enclosureId": "shelf-1", "slot": 3, **owner},
+                    ],
+                )
+                service.system.storage_views = [
+                    _view("card", node_id="node-a", mode="serial", serials=["SANITIZED-QS-A", "SANITIZED-QS-B"]),
+                ]
+                service.get_snapshot = AsyncMock(return_value=snapshot)
+                service._get_inventory_source_bundle = AsyncMock(
+                    return_value=InventorySourceBundle(
+                        raw_data=raw, ssh_outputs={}, sources={}, warnings=[],
+                        ssh_collected=False, scale_ses_data=None, quantastor_ses_data=None,
+                    ),
+                )
+                (view,) = asyncio.run(service.get_storage_view_runtime(include_view_order=False)).views
+                self.assertEqual([serial for serial, _name in _occupied(view)][:1], ["SANITIZED-QS-A"])
+                self.assertEqual(len(view.warnings), warnings)
 
     def test_serial_less_disk_is_claimed_by_its_persistent_candidate_id(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
