@@ -2172,6 +2172,7 @@ class SmbTargetTests(_TempCase):
             ("reply refused", refused, False, False),
             ("reply refused, not closed yet", refused, True, False),
             ("connection lost", closed, False, False),
+            ("socket reset, not closed yet", ConnectionResetError(104, "Connection reset by peer"), True, False),
             ("disk full", full, True, True),
         ):
             for step in ("open_file", "replace"):

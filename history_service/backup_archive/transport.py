@@ -1391,7 +1391,8 @@ class SmbTarget(_TargetBase):
         smbclient then connects again by itself, but without the sign-in, so its
         error can be anything and says nothing about the file.
         """
-        if getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
+        # smbprotocol passes on an error of the socket while it sends, and may not have closed the connection yet.
+        if isinstance(exc, ConnectionError) or getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
             return True
         transport = getattr(getattr(self._session, "connection", None), "transport", None)
         return transport is not None and not transport.connected
