@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from history_service.segment_catalog import path_entry_exists
+from history_service.segment_catalog import activation_pending_path, path_entry_exists
 
 if TYPE_CHECKING:
     from history_service.store import HistoryStore
@@ -20,6 +20,23 @@ HISTORY_UNUSABLE = (
     "History is missing, empty or damaged. Restore a backup in Admin. "
     "If there is none, restart History to start a new one."
 )
+SEGMENTED_HISTORY_UNUSABLE = (
+    "Segmented History is missing, empty or damaged. Restore a backup in Admin. A restart can't start a new one."
+)
+HISTORY_TOO_NEW = (
+    "This version is too old for this History, which a newer release wrote. "
+    "Run the newer release again, then make the backup."
+)
+# Short enough for the detail of a scheduled backup.
+ACTIVATION_PENDING = (
+    "A segmented History rotation or restore was interrupted, so History stays closed. "
+    "Restart History, then look in its log for the recovery command."
+)
+MIGRATION_PENDING = (
+    "A segmented History migration was interrupted, so History stays closed. "
+    "Restart History to finish or undo the migration, then check its log."
+)
+RESTORE_PENDING = "A restore was interrupted, so History stays closed. Admin says how to repair it."
 
 
 class HistoryBackupError(ValueError):
@@ -28,6 +45,41 @@ class HistoryBackupError(ValueError):
 
 class HistoryCheckError(ValueError):
     """The check of a History copy failed, which says nothing about the data (#2102)."""
+
+
+def unusable(store: HistoryStore) -> HistoryBackupError:
+    return HistoryBackupError(HISTORY_UNUSABLE if store.segment_catalog_path is None else SEGMENTED_HISTORY_UNUSABLE)
+
+
+def require_no_pending_recovery(store: HistoryStore) -> None:
+    from history_service.restore_marker import SUMMARY
+    from history_service.startup import HistoryStartupError
+
+    try:
+        store._require_no_pending_lifecycle_markers()
+    except sqlite3.OperationalError as exc:
+        activation = path_entry_exists(activation_pending_path(store.file_path))
+        raise HistoryBackupError(ACTIVATION_PENDING if activation else MIGRATION_PENDING) from exc
+    try:
+        store._require_no_pending_quarantine_intent()
+    except HistoryStartupError as exc:
+        # The notice of an interrupted restore lists files and is too long here. Admin shows it whole.
+        raise HistoryBackupError(RESTORE_PENDING if exc.reason.startswith(SUMMARY) else exc.reason) from exc
+
+
+def is_damage(exc: BaseException | None) -> bool:
+    """Whether reading segmented History failed because of its files, not because of a limit, a file beside them, the disk or a lock."""
+    from history_service.segment_reader import SegmentFileStateError, SegmentLimitError
+
+    damage = False
+    while exc is not None:  # The readers wrap an error more than once.
+        if type(exc) is sqlite3.DatabaseError or isinstance(exc, FileNotFoundError):
+            return True
+        if isinstance(exc, (SegmentFileStateError, SegmentLimitError, OSError, sqlite3.Error)):
+            return False
+        damage = damage or isinstance(exc, ValueError)
+        exc = exc.__cause__
+    return damage
 
 
 def member_error(exc: Exception) -> ValueError:
@@ -56,14 +108,13 @@ def has_history(store: HistoryStore) -> bool:
     if complete():
         return True  # The copy takes the lock itself, with its own wait.
     with history_write_lock(db, blocking=True):
-        store._require_no_pending_quarantine_intent()
-        store._require_no_pending_lifecycle_markers()
+        require_no_pending_recovery(store)
         if complete():
             return True  # Another process was replacing it.
         # Only used History is ever segmented, and a log, a set-aside copy or a
         # pause marker outlives a lost database.
         if catalog is not None or any(name.startswith(db.name) for name in os.listdir(db.parent)):
-            raise HistoryBackupError(HISTORY_UNUSABLE)
+            raise unusable(store)
     return False
 
 
@@ -90,8 +141,7 @@ def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = 
     from history_service.migration_lock import history_write_lock
 
     with nullcontext() if lock_held else history_write_lock(store.file_path, blocking=True):
-        store._require_no_pending_quarantine_intent()
-        store._require_no_pending_lifecycle_markers()
+        require_no_pending_recovery(store)
         identity = store._database_file_identity()
         # Unlike the ordinary open, mode=rw never creates a missing database.
         source = sqlite3.connect(f"{store.file_path.absolute().as_uri()}?mode=rw", uri=True)
@@ -111,6 +161,6 @@ def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = 
                 source.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             # sqlite3 raises exactly DatabaseError for a damaged file; its subclasses mean locked, full and so on.
             if type(exc) is sqlite3.DatabaseError:
-                raise HistoryBackupError(HISTORY_UNUSABLE) from exc
+                raise unusable(store) from exc
             raise
     return identity
