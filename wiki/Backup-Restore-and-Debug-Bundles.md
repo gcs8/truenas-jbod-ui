@@ -379,7 +379,9 @@ upgrades, sets aside or replaces it.
   healthy.
 - If a rotation or migration of segmented History, or any restore, was interrupted,
   the backup or export fails and says what to do. After a restore, follow the steps
-  that Admin shows. Otherwise restart History first.
+  that Admin shows. Otherwise restart History first. A restore that was interrupted
+  before it reached the History folder changed nothing there: a backup still works,
+  and it is good if nothing else is missing from it.
 - If a newer release wrote the database, this version is too old to back it up.
   Run the newer release again. A restore is not needed.
 - If the History folder is empty, the app takes it as never used: the backup

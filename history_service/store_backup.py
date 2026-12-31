@@ -37,6 +37,7 @@ MIGRATION_PENDING = (
     "Restart History to finish or undo the migration, then check its log."
 )
 RESTORE_PENDING = "A restore was interrupted, so History stays closed. Admin says how to repair it."
+RESTORE_AGAIN = "A restore was interrupted, so History stays closed. Restore the backup again in Admin."
 
 
 class HistoryBackupError(ValueError):
@@ -52,7 +53,8 @@ def unusable(store: HistoryStore) -> HistoryBackupError:
 
 
 def require_no_pending_recovery(store: HistoryStore) -> None:
-    from history_service.restore_marker import SUMMARY
+    from history_service.restore_damaged_history import UNFINISHED
+    from history_service.restore_marker import SUMMARY, has_marker
     from history_service.startup import HistoryStartupError
 
     try:
@@ -63,8 +65,11 @@ def require_no_pending_recovery(store: HistoryStore) -> None:
     try:
         store._require_no_pending_quarantine_intent()
     except HistoryStartupError as exc:
-        # The notice of an interrupted restore lists files and is too long here. Admin shows it whole.
-        raise HistoryBackupError(RESTORE_PENDING if exc.reason.startswith(SUMMARY) else exc.reason) from exc
+        if not exc.reason.startswith((SUMMARY, UNFINISHED)):
+            raise HistoryBackupError(exc.reason) from exc
+        # A restore can leave two notes, read in any order, and both can name files and be too long here.
+        # Admin shows the one it knows whole.
+        raise HistoryBackupError(RESTORE_PENDING if has_marker(store.file_path.parent) else RESTORE_AGAIN) from exc
 
 
 def is_damage(exc: BaseException | None) -> bool:
