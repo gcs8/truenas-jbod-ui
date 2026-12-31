@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from history_service.store import HistoryStore
 
 
+UNFINISHED = "History recovery required: a FULL restore was interrupted."
 _PREFIX = ".damaged-before-restore-"
 _SUFFIXES = ("", "-journal", "-wal", "-shm")
 # These say that the check could not run, not that the database is damaged.
@@ -53,10 +54,10 @@ def check_restore_intent(main: Path, name: str) -> None:
     if name == restore_marker.NAME and (interrupted := restore_marker.notice("history", main.parent)):
         raise HistoryStartupError(interrupted)
     if _is_record(main, name):
-        raise HistoryStartupError(
-            "History recovery required: a FULL restore was interrupted. Restore the backup again in Admin. "
-            f"The earlier files are kept as {name.removesuffix('.pending')}*."
-        )
+        # The record is there before the first file moves.
+        stem = main.with_name(name.removesuffix(".pending"))
+        kept = f" The earlier files are kept as {stem.name}*." if _present(stem) else ""
+        raise HistoryStartupError(f"{UNFINISHED} Restore the backup again in Admin.{kept}")
 
 
 def _present(main: Path) -> list[Path]:

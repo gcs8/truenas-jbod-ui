@@ -24,7 +24,7 @@ import time
 import traceback
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,7 +32,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from app.config import Settings
-from history_service import restore_marker, work_folders
+from history_service import restore_marker, store_backup, work_folders
 from history_service import store as store_module
 from history_service.config import HistorySettings, get_history_settings
 from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
@@ -319,6 +319,8 @@ class KilledRestoreTests(unittest.TestCase):
         if notices["history"] is not None:
             self.check_exports_name_the_interruption(target, step)
             self.assertEqual(set(target.temp.iterdir()), kept, step)
+        else:
+            store_backup.require_no_pending_recovery(target.store())  # History was not touched, or is whole.
         if notices["admin"] is None:
             self.assertEqual(set(notices.values()), {None}, step)
             self.assertIn(before, ("old settings, old history", "new settings, new history"), step)
@@ -416,6 +418,35 @@ os._exit(0)
                 b = (b + y + a) & 0xffffffff
             struct.pack_into(">II", data, pos + 16, a, b)
         wal.write_bytes(data)
+
+    def test_a_copy_is_named_only_once_the_damaged_database_has_moved(self) -> None:
+        name = f"{'h' * 190}.db"  # Near the longest one that leaves room for the record's suffix.
+        scandir = os.scandir
+        for renames, moved in ((1, False), (2, True)):
+            target = self.install("ordinary")
+            target.database = target.database.rename(target.history / name)
+            with patch.dict(os.environ, target.environment()):
+                target.database.write_bytes(b"damaged history" * 20)
+                self.assertIsNotNone(self.killed(target, "ordinary", renames, calls=()))
+                self.assertEqual(target.database.exists(), not moved)
+                record, = target.history.glob("*.damaged-before-restore-*.pending")
+                notes = sorted((record.name, restore_marker.NAME))
+                for first in notes:
+                    def ordered(path: Any, first: str = first) -> Any:
+                        with scandir(path) as entries:
+                            return nullcontext(sorted(entries, key=lambda entry: entry.name != first))
+
+                    with self.subTest(moved=moved, first=first), patch("history_service.store.os.scandir", ordered):
+                        said = self.notices(target)["history"] or ""
+                        self.assertEqual(".damaged-before-restore-" in said, moved, said)
+                        for export in (target.service().export_bundle, target.service().export_debug_bundle):
+                            with self.assertRaises(HistoryBackupError) as raised:
+                                export(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
+                            self.assertEqual(str(raised.exception), store_backup.RESTORE_PENDING)
+                (target.history / restore_marker.NAME).unlink()
+                with self.assertRaises(HistoryBackupError) as raised:
+                    target.service().export_bundle(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
+                self.assertEqual(str(raised.exception), store_backup.RESTORE_AGAIN)
 
     def test_segmented_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
         for suffix in ("-wal", "-journal"):
