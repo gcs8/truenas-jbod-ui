@@ -3842,6 +3842,7 @@ class InventoryService(
             ses_snapshots_by_view_id[primary_view.id] = target_snapshots[ha_owner_enclosure_id]
 
         candidate_payloads_by_target: dict[str | None, list[dict[str, Any]]] = {}
+        disk_serials_by_target: dict[str | None, list[str]] = {}
         for storage_view in storage_views:
             if storage_view.kind == "ses_enclosure":
                 continue
@@ -3861,9 +3862,14 @@ class InventoryService(
                         raise
                     continue
             if target_system_id not in candidate_payloads_by_target:
+                disk_records = self._storage_view_disk_records(source_bundle, target_snapshots[target_system_id])
+                disk_serials_by_target[target_system_id] = self._disk_serials_of_the_node(
+                    disk_records, source_bundle, target_snapshots[target_system_id],
+                )
                 candidate_payloads_by_target[target_system_id] = self._build_storage_view_candidate_payloads(
                     source_bundle,
                     target_snapshots[target_system_id],
+                    disk_records,
                 )
 
         runtime_views = self._serialize_storage_views_runtime(
@@ -3872,6 +3878,7 @@ class InventoryService(
             target_snapshots,
             candidate_payloads_by_target,
             ses_snapshots_by_view_id=ses_snapshots_by_view_id,
+            disk_serials_by_target=disk_serials_by_target,
         )
         if self.system.truenas.platform in {"esxi", "ipmi"}:
             ssh_data = self._parsed_ssh_data_for_enclosure(source_bundle, active_snapshot.selected_enclosure_id)
@@ -4399,6 +4406,7 @@ class InventoryService(
         candidate_payloads_by_target: dict[str | None, list[dict[str, Any]]],
         *,
         ses_snapshots_by_view_id: dict[str, InventorySnapshot] | None = None,
+        disk_serials_by_target: dict[str | None, list[str]] | None = None,
     ) -> list[StorageViewRuntimeView]:
         claimed_candidate_ids: set[str] = set()
         # A view that is not shown takes no drive from one that is (#1983). Its
@@ -4426,6 +4434,7 @@ class InventoryService(
                 candidate_payloads_by_target.get(target_system_id, []),
                 claims,
                 target_system_id=target_system_id,
+                disk_serials=(disk_serials_by_target or {}).get(target_system_id, []),
             )
             if not shown:
                 hidden_claims |= claims
@@ -4610,6 +4619,7 @@ class InventoryService(
         claimed_candidate_ids: set[str],
         *,
         target_system_id: str | None = None,
+        disk_serials: Iterable[str] = (),
     ) -> StorageViewRuntimeView:
         storage_view_profile = resolve_storage_view_profile(
             storage_view,
@@ -4619,11 +4629,15 @@ class InventoryService(
         layout_rows = build_storage_view_rows(storage_view, selected_profile=storage_view_profile)
         ordered_candidates = self._ordered_storage_view_candidates(storage_view, candidate_payloads, claimed_candidate_ids)
         visible_slots = ordered_storage_view_slot_indices(storage_view, selected_profile=storage_view_profile)
-        # A saved drive that another view or a chassis bay shows is not missing.
-        reported = [*candidate_payloads, *({"serial": bay.serial} for bay in snapshot.slots)]
+        # A saved drive that another view shows, that a bay is known to hold or that the
+        # system lists, as one in a bay of another shelf, is not missing. A bay that was
+        # not read proves nothing: its serial can be one assigned by hand.
+        in_bays = (bay.serial for bay in snapshot.slots if slot_occupancy(bay) == "present")
+        elsewhere = [{"serial": serial} for serial in (*in_bays, *disk_serials)]
         placed, missing, unplaced = place_candidates(
             ordered_candidates, used_values(storage_view.binding), len(visible_slots),
-            lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in reported),
+            lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in candidate_payloads),
+            lambda value: any(self._candidate_matches_binding_token(item, "serial", value) for item in elsewhere),
         )
         warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced)
         runtime_slots: list[StorageViewRuntimeSlot] = []
@@ -9159,21 +9173,46 @@ class InventoryService(
         source_bundle.parsed_ssh_data_by_enclosure[cache_key] = parsed
         return parsed
 
+    def _storage_view_disk_records(
+        self,
+        source_bundle: InventorySourceBundle,
+        snapshot: InventorySnapshot,
+    ) -> list[DiskRecord]:
+        """Every disk the system lists, also those in a bay of any shelf, which are no candidates."""
+        return self._build_storage_view_candidate_records(
+            source_bundle.raw_data,
+            self._parsed_ssh_data_for_enclosure(source_bundle, snapshot.selected_enclosure_id),
+            snapshot.selected_enclosure_id,
+            source_bundle.bmc_inventory,
+        )
+
+    def _disk_serials_of_the_node(
+        self,
+        disk_records: list[DiskRecord],
+        source_bundle: InventorySourceBundle,
+        snapshot: InventorySnapshot,
+    ) -> list[str]:
+        """Serials that prove a drive is here. On QuantaStor its rows have to name the node of the snapshot."""
+        if self.system.truenas.platform != "quantastor":
+            return [disk.serial for disk in disk_records if disk.serial]
+        if not snapshot.selected_enclosure_id:
+            return []
+        node = self._quantastor_option_owner_id(source_bundle.raw_data, snapshot.selected_enclosure_id)
+        # ``raw`` has the fields of the hardware row too, which may name the only owner.
+        return [disk.serial for disk in disk_records if disk.serial and self._quantastor_path_owner(disk.raw) == node]
+
     def _build_storage_view_candidate_payloads(
         self,
         source_bundle: InventorySourceBundle,
         snapshot: InventorySnapshot,
+        disk_records: list[DiskRecord] | None = None,
     ) -> list[dict[str, Any]]:
         ssh_data = self._parsed_ssh_data_for_enclosure(
             source_bundle,
             snapshot.selected_enclosure_id,
         )
-        disk_records = self._build_storage_view_candidate_records(
-            source_bundle.raw_data,
-            ssh_data,
-            snapshot.selected_enclosure_id,
-            source_bundle.bmc_inventory,
-        )
+        if disk_records is None:
+            disk_records = self._storage_view_disk_records(source_bundle, snapshot)
         assigned_lookup_keys = self._collect_assigned_lookup_keys(snapshot.slots)
         allow_virtual_reuse = self.system.truenas.platform == "esxi"
         # TrueNAS disk rows rarely carry health; the pool member does, as it
