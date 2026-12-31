@@ -9198,8 +9198,29 @@ class InventoryService(
         if not snapshot.selected_enclosure_id:
             return []
         node = self._quantastor_option_owner_id(source_bundle.raw_data, snapshot.selected_enclosure_id)
-        # ``raw`` has the fields of the hardware row too, which may name the only owner.
-        return [disk.serial for disk in disk_records if disk.serial and self._quantastor_path_owner(disk.raw) == node]
+        systems = {normalize_value_text(row.get("id")) for row in source_bundle.raw_data.systems}
+
+        def owners(row: dict[str, Any]) -> list[str]:
+            # A controller ID that is no node names no owner.
+            if systems and normalize_value_text(row.get("controllerId")) not in systems:
+                row = {**row, "controllerId": None}
+            return self._quantastor_presenting_node_ids(row)
+
+        hardware_owners: dict[str, list[list[str]]] = {}
+        for row in self._quantastor_hw_disk_rows(source_bundle.raw_data):
+            serial = normalize_text(row.get("serialNum") or row.get("serialNumber"))
+            if serial and (names := owners(row)):
+                hardware_owners.setdefault(serial.casefold(), []).append(names)
+
+        def is_here(disk: DiskRecord) -> bool:
+            # ``raw`` has the fields of the hardware row too, which may name the only owner. Where both rows
+            # name one, ``raw`` keeps that of the disk row, so the hardware rows are asked as well.
+            named = list(hardware_owners.get(disk.serial.casefold(), []))
+            if names := owners(disk.raw.get("quantastor_hw_disk") or {}):
+                named.append(names)
+            return owners(disk.raw) == [node] and (not named or [node] in named)
+
+        return [disk.serial for disk in disk_records if disk.serial and is_here(disk)]
 
     def _build_storage_view_candidate_payloads(
         self,
