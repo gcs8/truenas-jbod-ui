@@ -377,8 +377,9 @@ upgrades, sets aside or replaces it.
 - If a file such as `-wal` or `-shm` is next to a segment, or a segment is a link,
   the backup names that and does not ask for a restore: the segment itself can be
   healthy.
-- If a rotation, restore or migration of segmented History was interrupted, the
-  backup fails and says what to do. Restart History first.
+- If a rotation or migration of segmented History, or any restore, was interrupted,
+  the backup or export fails and says what to do. After a restore, follow the steps
+  that Admin shows. Otherwise restart History first.
 - If a newer release wrote the database, this version is too old to back it up.
   Run the newer release again. A restore is not needed.
 - If the History folder is empty, the app takes it as never used: the backup

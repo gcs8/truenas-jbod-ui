@@ -1610,18 +1610,21 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             self._manual_export()
 
     def test_pending_segmented_recovery_is_named_and_says_what_to_do(self) -> None:
+        from history_service import restore_marker
         from history_service.backup_scheduler.service import MAX_DETAIL_CHARS, read_archive_status
         from history_service.segment_catalog import MIGRATION_PENDING_MARKER, activation_pending_path
 
         _segment, catalog = self._segmented_history()
         for marker, reason in (
-            (activation_pending_path(self.db), "rotation or restore was interrupted"),
-            (catalog.parent / MIGRATION_PENDING_MARKER, "migration was interrupted"),
+            (activation_pending_path(self.db), "rotation or restore was interrupted.*Restart History.*log"),
+            (catalog.parent / MIGRATION_PENDING_MARKER, "migration was interrupted.*finish or undo.*log"),
+            (self.db.parent / restore_marker.NAME, "A restore was interrupted.*Admin"),
+            (Path(f"{self.db}.damaged-before-restore-20260101T000000.000000Z.pending"), "restore was interrupted.*in Admin"),
         ):
             with self.subTest(reason):
                 marker.write_text("{}", encoding="utf-8")
                 for debug in (False, True):
-                    with self.assertRaisesRegex(ValueError, f"{reason}.*Restart History.*log") as raised:
+                    with self.assertRaisesRegex(ValueError, reason) as raised:
                         self._manual_export(debug=debug)
                 self._both_jobs(success=False, advice=False)
                 status = read_archive_status(self.archive)
