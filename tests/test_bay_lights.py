@@ -416,6 +416,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         for serials, names in (
             (dict(A="SER-A", Z=None), {"SER-A", b}), (dict(A=None, Z="SER-Z"), {a, "SER-Z"}),
             (dict(A="unknown", Z="SER-Z"), {"nvme0n1", "SER-Z"}), (dict(A="unknown", Z="unknown"), {a, b}),
+            (dict(A=f"SN1234_{a}", Z="SN12345"), {f"SN1234_{a}", "SN12345"}),
         ):
             for saved in ({}, {0: "nvme0n1"}, {0: "nvme0n2"}):
                 setup = dict(saved_as="device_name", bmc=False, ses=" B", twin=(a, b), serials=serials)
@@ -569,7 +570,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         def disk(serial, lunid, name=None):
             return SimpleNamespace(serial=serial, lunid=lunid, device_name=name, identifier=f"synthetic-{serial}-{lunid}")
 
-        zeros, a, b = "0" * 16, naa("A"), naa("B")
+        zeros, bare, a, b = "0" * 16, "00112233" + "0" * 7, naa("A"), naa("B")
         for one, other, different in (
             (disk("SER-A1", zeros), disk("SER-B2", zeros), True),
             (disk("SER-A1", zeros), disk("SER-B2", None), True),
@@ -611,6 +612,19 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             (disk(f"MAKER_{naa('C')}", a), disk(f"MAKER_{naa('C')}", b), False),
             (disk(f"MAKER_{naa('C')}", None, "sda"), disk(f"MAKER_{naa('D')}", None, "sdb"), True),
             (disk(f"MAKER_{naa('C')}", a), disk(f"MAKER_{naa('D')}", None), True),
+            # Without its ID, a serial number can begin like another one. Then the IDs decide, unless one drive is there in both forms.
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN12345", b, "nvme0n1"), True),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk(f"SN12345_{b}", b, "nvme0n1"), True),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN12345", None, "nvme0n1"), False),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN1234", a, "nvme0n1"), False),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN1234", b, "nvme0n1"), False),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN1234", b, "nvme0n2"), False),
+            (disk(f"MAKER_{a}", a), disk(f"MAKER_{b}", b), True),
+            # An ID that isn't recognized is an ID, too. Only two disks without any have nothing but their serial numbers.
+            *((disk(f"AB_{naa('C')}", lun, "nvme0n1"), disk(f"AB_{naa('D')}", other_lun, "nvme0n2"), different) for lun, other_lun, different in (
+                (bare + "1", bare + "2", True), (f"eui.{bare}1", f"eui.{bare}2", True), (bare + "1", None, True), (a, None, True), (None, None, False), ("", "unknown", False), (zeros, f"0x{zeros}", False),
+            )),
+            (disk(f"SN1234_{naa('C')}", None, "nvme0n1"), disk(f"SN12345_{naa('D')}", None, "nvme0n2"), True),
             # No drive has such a name. Every bay would compare it and keep it in its notices.
             (disk("SER-A1" * 99, a), disk("SER-B2" * 99, b), False),
         ):

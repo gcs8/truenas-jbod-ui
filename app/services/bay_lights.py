@@ -207,6 +207,13 @@ def _drive_id(text: str | None) -> str | None:
     return found[1] if found and found[1].strip("0") else None
 
 
+def _serial_and_id(text: str | None) -> tuple[str | None, str | None]:
+    """The two parts of SERIAL_LUNID, which TrueNAS gives for a disk without a serial number of its own."""
+    serial, _, lunid = (text or "").rpartition("_")
+    number = _drive_id(lunid) if serial else None
+    return (serial, number) if number else (text, None)
+
+
 def _real_serial(disk: DiskRecord, *, siblings: bool = False) -> str | None:
     """Without a serial number, sources fill in the LUN ID, a word or zeros, or give both as SERIAL_LUNID.
 
@@ -216,9 +223,8 @@ def _real_serial(disk: DiskRecord, *, siblings: bool = False) -> str | None:
     number, looks_like = _drive_id(disk.lunid), _drive_id(disk.serial)
     if looks_like:
         return looks_like if siblings and number and number != looks_like and not _says_nothing(looks_like) else None
-    serial, _, lunid = (disk.serial or "").rpartition("_")
-    end = _drive_id(lunid) if serial else None
-    text = _plain(serial if end and (end == number or (siblings and not number)) else disk.serial)
+    serial, end = _serial_and_id(disk.serial)
+    text = _plain(serial if end == number else disk.serial)
     filled_in = text == _plain(disk.lunid) or (number and number in text)
     return None if filled_in or _says_nothing(text) else text
 
@@ -254,8 +260,17 @@ def certainly_different(one: DiskRecord, other: DiskRecord, *, namespaces: bool 
     alike = [{_plain(disk.serial) for disk in (one, other)}, {_plain(normalize_hex_identifier(disk.lunid)) for disk in (one, other)}]
     if (ids[0] and ids[0] == ids[1]) or any(len(texts) == 1 and not _says_nothing(*texts) for texts in alike):
         return False
+    if all(serials) and _other_serial(*serials):
+        # Between two namespaces without any LUN ID, the ends of SERIAL_LUNID prove nothing.
+        parts = [_serial_and_id(disk.serial) for disk in (one, other)]
+        no_ids = all(_says_nothing(_plain(disk.lunid).removeprefix("0x")) for disk in (one, other))
+        return not (siblings and no_ids and all(end for _, end in parts) and _plain(parts[0][0]) == _plain(parts[1][0]))
     if all(serials):
-        return _other_serial(*serials)
+        # Two serial numbers can be alike and still differ. Then the IDs decide where one was taken out of SERIAL_LUNID
+        # or looks like an ID, unless it is the serial number that the other source gives.
+        plain = [serial == _plain(disk.serial) and not _drive_id(disk.serial) for serial, disk in zip(serials, (one, other))]
+        if all(plain) or (any(plain) and serials[0] == serials[1]):
+            return False
     return all(ids) and not (namespaces and siblings)
 
 
