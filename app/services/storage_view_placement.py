@@ -49,8 +49,9 @@ def _slot_values_by_address(ordered: list[Candidate], saved: list[tuple[str, str
     """The saved serial that belongs to each saved address, or nothing when that is not clear.
 
     Admin saves both of a drive at once, so the two lists name the same drives
-    when they are as long and no drive reported now contradicts them. Device
-    names are left out: they can change with a restart.
+    when they are as long and no drive reported now contradicts them. Lists put
+    in different orders by hand go unnoticed once only the drives that agree are
+    left. Device names are left out: they can change with a restart.
     """
     serials = [value for field, value in saved if field == "serial"]
     addresses = list(dict.fromkeys(value for field, value in saved if field == "pcie"))
