@@ -371,7 +371,17 @@ upgrades, sets aside or replaces it.
   the reason appears under `Backups` in Admin and in the backup's log. Restore a
   backup in Admin. If you have none, restart History in Admin: it keeps a damaged
   file under another name and starts a new database. Segmented History can only
-  be restored.
+  be restored, also when a single segment is missing or damaged.
+- An export from Admin checks the pages of the database, as the scheduled
+  backups do, and fails if it is damaged.
+- If a file such as `-wal` or `-shm` is next to a segment, or a segment is a link,
+  the backup names that and does not ask for a restore: the segment itself can be
+  healthy.
+- If a rotation or migration of segmented History, or any restore, was interrupted,
+  the backup or export fails and says what to do. After a restore, follow the steps
+  that Admin shows. Otherwise restart History first.
+- If a newer release wrote the database, this version is too old to back it up.
+  Run the newer release again. A restore is not needed.
 - If the History folder is empty, the app takes it as never used: the backup
   contains the other selected groups and lists `history_db` as absent. With
   segmented History an empty folder is a failure too, because only used History

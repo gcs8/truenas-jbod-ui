@@ -1514,6 +1514,155 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 self._both_jobs(success=False)
                 self.assertEqual(self.db.read_bytes(), payload)
 
+    def _manual_export(self, *, debug: bool = False):
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        settings = get_history_settings()
+        store = HistoryStore(
+            str(self.db), recover_unreadable_database=False, initialize=False,
+            segment_catalog_path=settings.segment_catalog_path,
+        )
+        service = SystemBackupService(settings, store)
+        return (service.export_debug_bundle if debug else service.export_bundle)(packaging="tar.zst")
+
+    def test_a_manual_export_refuses_the_damage_that_the_jobs_refuse(self) -> None:
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        self.assertTrue(self._manual_export())
+        with closing(sqlite3.connect(self.db)) as history:
+            root = history.execute("SELECT rootpage FROM sqlite_master WHERE name = 'slot_events'").fetchone()[0]
+        content = bytearray(self.db.read_bytes())
+        content[(root - 1) * 4096:(root - 1) * 4096 + 100] = b"\xff" * 100
+        self.db.write_bytes(content)
+        with self.assertRaisesRegex(ValueError, "Restore a backup in Admin"):
+            self._manual_export()
+        self.assertEqual(self.db.read_bytes(), content)
+
+    def test_a_manual_export_refuses_row_counts_that_a_restore_refuses(self) -> None:
+        from history_service.store import HistoryStore, ImportCountError
+
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history, history:
+            history.execute("UPDATE history_table_counts SET row_count = 1 WHERE table_name = 'slot_events'")
+        with self.assertRaisesRegex(ImportCountError, "row counts do not match"):
+            self._manual_export()
+        self._both_jobs(success=False, advice=False)
+
+    def test_history_of_a_newer_release_asks_for_that_release_and_for_no_restore(self) -> None:
+        from history_service.store import CURRENT_SCHEMA_VERSION, HistoryStore
+
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history:
+            history.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION + 1}")
+        with self.assertRaisesRegex(ValueError, "too old for this History"):
+            self._manual_export()
+        self._both_jobs(success=False, advice=False)
+
+    def _segmented_history(self) -> tuple[Path, Path]:
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from tests.test_segmented_history_reader import _populate_history_source, _write_covering_catalog
+
+        HistoryStore(str(self.db))
+        folder = self.db.parent / "segments"
+        folder.mkdir(mode=0o700)
+        segment, catalog = folder / "segment-1.sqlite3", folder / "catalog.json"
+        _populate_history_source(segment, first_id=1, samples=(("2025-01-01T00:00:00+00:00", "temperature_c"),))
+        _write_covering_catalog(catalog, [segment])
+        content = json.loads(catalog.read_text(encoding="utf-8"))
+        content["segments"][0]["sealed_at"] = "2025-02-01T00:00:00+00:00"
+        catalog.write_text(json.dumps(content), encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=str(catalog)))
+        get_history_settings.cache_clear()
+        return segment, catalog
+
+    def test_a_missing_or_damaged_segment_gets_the_advice_for_segmented_history(self) -> None:
+        from history_service.segment_reader import HistoryStorageUnavailableError, SegmentLimitError
+        from history_service.store_backup import is_damage
+
+        segment, catalog = self._segmented_history()
+        healthy = segment.read_bytes()
+        self._both_jobs(success=True)
+        self.assertTrue(self._manual_export())
+        for damage, left in (("missing", None), ("cut", healthy[:-1]), ("changed", healthy[:-1] + b"\xff")):
+            with self.subTest(damage):
+                segment.unlink(missing_ok=True)
+                if left is not None:
+                    segment.write_bytes(left)
+                self._both_jobs(success=False)
+                with self.assertRaisesRegex(ValueError, "A restart can't start a new one"):
+                    self._manual_export()
+        segment.write_bytes(healthy)
+        limit = HistoryStorageUnavailableError("synthetic")
+        limit.__cause__ = SegmentLimitError("synthetic")
+        for no_damage in (limit, OSError(28, "No space left on device")):
+            self.assertFalse(is_damage(no_damage))
+        # A failed read of the catalog says nothing about its content; a cut one is damage.
+        failed_read = OSError(5, "Input/output error")
+        with patch("history_service.segment_reader.read_descriptor", side_effect=failed_read):
+            with self.assertRaises(HistoryStorageUnavailableError):
+                self._manual_export()
+        catalog.write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "A restart can't start a new one"):
+            self._manual_export()
+
+    def test_pending_segmented_recovery_is_named_and_says_what_to_do(self) -> None:
+        from history_service import restore_marker
+        from history_service.backup_scheduler.service import MAX_DETAIL_CHARS, read_archive_status
+        from history_service.segment_catalog import MIGRATION_PENDING_MARKER, activation_pending_path
+
+        _segment, catalog = self._segmented_history()
+        for marker, reason in (
+            (activation_pending_path(self.db), "rotation or restore was interrupted.*Restart History.*log"),
+            (catalog.parent / MIGRATION_PENDING_MARKER, "migration was interrupted.*finish or undo.*log"),
+            (self.db.parent / restore_marker.NAME, "A restore was interrupted.*Admin"),
+            (Path(f"{self.db}.damaged-before-restore-20260101T000000.000000Z.pending"), "restore was interrupted.*in Admin"),
+        ):
+            with self.subTest(reason):
+                marker.write_text("{}", encoding="utf-8")
+                for debug in (False, True):
+                    with self.assertRaisesRegex(ValueError, reason) as raised:
+                        self._manual_export(debug=debug)
+                self._both_jobs(success=False, advice=False)
+                status = read_archive_status(self.archive)
+                assert status is not None
+                detail = status["classes"]["full"]["detail"]
+                self.assertTrue(detail.endswith(str(raised.exception)), detail)
+                self.assertLess(len(detail), MAX_DETAIL_CHARS)
+                marker.unlink()
+
+    def test_files_beside_or_instead_of_a_healthy_segment_get_no_advice_to_restore(self) -> None:
+        segment, _catalog = self._segmented_history()
+        kept = self.db.parent.parent / "kept.sqlite3"
+
+        def refused(message: str) -> None:
+            for debug in (False, True):
+                with self.assertRaisesRegex(ValueError, message) as raised:
+                    self._manual_export(debug=debug)
+                self.assertNotIn("Restore a backup", str(raised.exception))
+            self._both_jobs(success=False, advice=False)
+
+        for suffix in ("-shm", "-wal", "-journal"):
+            with self.subTest(suffix):
+                sidecar = Path(f"{segment}{suffix}")
+                sidecar.touch()
+                refused("has SQLite sidecar state")
+                sidecar.unlink()
+        with self.subTest("hard link"):
+            os.link(segment, kept)
+            refused("has a second name")
+        with self.subTest("symbolic link"):
+            segment.unlink()
+            segment.symlink_to(kept)
+            refused("must be a regular file")
+        with self.subTest("folder"):
+            segment.unlink()
+            segment.mkdir()
+            refused("must be a regular file")
+
     def test_locked_database_is_a_recorded_failure_not_an_endless_wait(self) -> None:
         from history_service.store import HistoryStore
 

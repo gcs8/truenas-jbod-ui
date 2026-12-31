@@ -40,6 +40,7 @@ from history_service.segment_catalog import activation_pending_path
 from history_service.segment_migration import migrate_segmented_history
 from history_service.startup import HistoryStartupError
 from history_service.store import HistoryStore
+from history_service.store_backup import HistoryBackupError
 from history_service.system_backup import (
     HISTORY_DB_KEY,
     SSH_KEYS_KEY,
@@ -304,12 +305,20 @@ class KilledRestoreTests(unittest.TestCase):
         self.assertIn(done.returncode, (0, 3), done.stdout + done.stderr)
         return "command"
 
+    def check_exports_name_the_interruption(self, target: Deployment, step: str) -> None:
+        for export in (target.service().export_bundle, target.service().export_debug_bundle):
+            with self.assertRaisesRegex(HistoryBackupError, r"restore was interrupted.*(Admin|Restart History)", msg=step):
+                export(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
+
     def check_next_start(self, target: Deployment, kind: str, step: str) -> tuple[str, str, str]:
         """The state after the kill, what was said, and the state after following it."""
         restore_marker.remove_abandoned_work_folders(target.config, target.history)
         before = f"{target.settings_label()} settings, {target.history_label()} history"
         notices = self.notices(target)
         kept = set(target.temp.iterdir())
+        if notices["history"] is not None:
+            self.check_exports_name_the_interruption(target, step)
+            self.assertEqual(set(target.temp.iterdir()), kept, step)
         if notices["admin"] is None:
             self.assertEqual(set(notices.values()), {None}, step)
             self.assertIn(before, ("old settings, old history", "new settings, new history"), step)

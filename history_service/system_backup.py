@@ -101,7 +101,7 @@ from history_service.segment_catalog import (
 )
 from history_service.migration_lock import HistoryWriteLockBusy, RestoreUndone, history_snapshot_lock
 from history_service.recovery import end_pause_after_restore
-from history_service.segment_reader import SegmentedHistoryReader
+from history_service.segment_reader import SegmentFileStateError, SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
     IMPORT_SEAL_PURPOSE,
@@ -126,6 +126,7 @@ from history_service.restore_damaged_history import DamagedHistory, finish_pendi
 from history_service.restore_marker import RestoreMarker, require_replaceable_targets, sibling as restore_sibling
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
+    CURRENT_SCHEMA_VERSION,
     SQLITE_CONNECT_TIMEOUT_SECONDS,
     VALIDATED_MEMBER_CHANGED_MESSAGE,
     HistoryStore,
@@ -2481,6 +2482,9 @@ class SystemBackupService:
                     history_snapshot_path = self._build_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
+            if history_snapshot_path is not None:
+                # A scheduled archive is checked as a whole before it is published.
+                self._check_exported_history(history_snapshot_path, contents=not scheduled)
             bundle_groups, bundle_members = self._collect_backup_bundle(
                 app_settings,
                 history_snapshot_path,
@@ -3073,7 +3077,7 @@ class SystemBackupService:
             try:
                 self._preflight_import_members(manifest, group_entries, extracted)
             except store_backup.HistoryBackupError as exc:
-                raise store_backup.HistoryBackupError(store_backup.HISTORY_UNUSABLE) from exc
+                raise store_backup.unusable(self.store) from exc
             absent_groups = [key for key in expected_groups if not self._manifest_group_present(group_entries.get(key))]
             history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
             present = set(selected_groups) - set(absent_groups)
@@ -4578,6 +4582,23 @@ class SystemBackupService:
             raise ValueError("History database integrity check failed.")
         require_valid_metric_observations(connection)
 
+    def _check_exported_history(self, copy_path: Path, *, contents: bool) -> None:
+        """Refuse a copy of History that this version could not restore, and with ``contents`` a damaged one."""
+        try:
+            with closing(sqlite3.connect(f"{copy_path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)) as copy:
+                if copy.execute("PRAGMA user_version").fetchone()[0] > CURRENT_SCHEMA_VERSION:
+                    raise store_backup.HistoryBackupError(store_backup.HISTORY_TOO_NEW)
+                if contents:
+                    if self.store.segment_catalog_path is None:  # A restore counts only the rows of unsegmented History.
+                        validated_import_counts(copy)
+                    self._check_history_connection(copy)
+        except (store_backup.HistoryBackupError, ImportCountError, MetricObservationValidationError):
+            raise
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            error = store_backup.member_error(exc)
+            raise (store_backup.unusable(self.store) if isinstance(error, store_backup.HistoryBackupError)
+                   else error) from exc
+
     def _build_history_snapshot_to_directory(self, target_dir: Path) -> Path | None:
         backup_path = self.store.create_backup(
             target_dir,
@@ -4634,12 +4655,18 @@ class SystemBackupService:
         catalog_record: dict[str, Any]
         with history_snapshot_lock(self.store.file_path):
             with self.store._lock:
+                store_backup.require_no_pending_recovery(self.store)
                 catalog_record = record_restore_file(catalog_path)
-                raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
-                    hot_path=self.store.file_path,
-                    catalog_path=catalog_path,
-                    enforce_segment_limit=True,
-                )
+                try:
+                    raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
+                        hot_path=self.store.file_path,
+                        catalog_path=catalog_path,
+                        enforce_segment_limit=True,
+                    )
+                except ValueError as exc:
+                    if store_backup.is_damage(exc):
+                        raise store_backup.unusable(self.store) from exc
+                    raise
                 store_backup.copy_snapshot(self.store, hot_path, lock_held=True)
                 os.chmod(hot_path, 0o600)
                 with hot_path.open("rb", buffering=0) as stream:
@@ -4660,20 +4687,28 @@ class SystemBackupService:
                 if unreferenced_segments:
                     raise ValueError("Segmented history export contains an unreferenced segment file.")
         for segment in catalog_segments:
-            SegmentedHistoryReader._require_no_sqlite_sidecars(segment.path)
             target_segment = segment_root / segment.path.name
-            copied_size, actual_sha256 = self._copy_and_hash_segment(
-                segment.path,
-                target_segment,
-            )
-            if copied_size != segment.size_bytes or actual_sha256 != segment.sha256:
-                target_segment.unlink(missing_ok=True)
-                raise ValueError("Segmented history export segment integrity check failed.")
-            SegmentedHistoryReader.verify_segment_coverage(
-                target_segment,
-                coverage_start=segment.coverage_start,
-                coverage_end=segment.coverage_end,
-            )
+            try:
+                SegmentedHistoryReader._require_no_sqlite_sidecars(segment.path)
+                if segment.path.lstat().st_nlink != 1:
+                    raise SegmentFileStateError("Segmented history segment has a second name (a hard link).")
+                copied_size, actual_sha256 = self._copy_and_hash_segment(
+                    segment.path,
+                    target_segment,
+                )
+                if copied_size != segment.size_bytes or actual_sha256 != segment.sha256:
+                    target_segment.unlink(missing_ok=True)
+                    raise ValueError("Segmented history export segment integrity check failed.")
+                SegmentedHistoryReader.verify_segment_coverage(
+                    target_segment,
+                    coverage_start=segment.coverage_start,
+                    coverage_end=segment.coverage_end,
+                )
+            except (ValueError, OSError) as exc:
+                # A rotation or a restore meanwhile replaces the catalog too, which is no damage.
+                if store_backup.is_damage(exc) and restore_file_matches(catalog_path, catalog_record):
+                    raise store_backup.unusable(self.store) from exc
+                raise
             staged_segments.append(target_segment)
             segment_digests[target_segment] = (copied_size, actual_sha256)
         if not restore_file_matches(catalog_path, catalog_record):
