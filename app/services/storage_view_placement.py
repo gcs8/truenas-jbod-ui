@@ -18,7 +18,11 @@ Candidate = dict[str, Any]
 
 def saved_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
     """Every saved value in matching order: serials, addresses, device names, then pools."""
-    values = [("serial", normalize_text(value)) for value in binding.serials]
+    # Serials match in any case, so one saved twice in two cases is one drive.
+    serials: dict[str, str] = {}
+    for value in filter(None, map(normalize_text, binding.serials)):
+        serials.setdefault(value.casefold(), value)
+    values: list[tuple[str, str | None]] = [("serial", value) for value in serials.values()]
     values += [("pcie", normalize_text(value)) for value in binding.pcie_addresses]
     values += [("device", normalize_device_name(value) or normalize_text(value)) for value in binding.device_names]
     values += [("pool", normalize_text(value)) for value in binding.pool_names]
@@ -43,12 +47,15 @@ def used_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
 
 def place_candidates(
     ordered: list[Candidate], saved: list[tuple[str, str]], slot_count: int, is_reported: Callable[[str, str], bool],
+    is_in_a_bay: Callable[[str], bool],
 ) -> tuple[list[Candidate | str | None], list[str], list[Candidate]]:
     """Slots, the saved serials that are missing, and the drives that did not fit.
 
     A slot is a drive, the missing serial it is held for, or None when empty.
     ``ordered`` follows every saved value. ``saved`` is ``used_values``: its first
-    kind keeps its slots, in saved order. A pool keeps none.
+    kind keeps its slots, in saved order. A pool keeps none. A saved serial that a
+    bay holds keeps its slot like a missing one, and leaves it empty when no drive
+    takes it.
     """
     matched: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in ordered:
@@ -75,7 +82,9 @@ def place_candidates(
         index = open_slots[0] if fills_view else min(open_slots, key=lambda i: (slots[i] is None) != pool_only)
         open_slots.remove(index)
         slots[index] = candidate
-    return slots, [row for row in rows if isinstance(row, str)], waiting
+    in_bays = {row for row in rows if isinstance(row, str) and is_in_a_bay(row)}
+    missing = [row for row in rows if isinstance(row, str) and row not in in_bays]
+    return [None if isinstance(row, str) and row in in_bays else row for row in slots], missing, waiting
 
 
 def missing_drive_text(serial: str) -> str:
