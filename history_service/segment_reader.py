@@ -106,6 +106,10 @@ class SegmentLimitError(ValueError):
     """The catalog names more segments than one query may read."""
 
 
+class SegmentFileStateError(ValueError):
+    """A file is of an unsupported kind or has SQLite files beside it, which says nothing about its content."""
+
+
 class HistoryStorageUnavailableError(ValueError):
     """Stored history cannot be safely read, independently of request shape."""
 
@@ -393,7 +397,7 @@ class SegmentedHistoryReader:
     def _require_regular_file(path: Path, *, label: str) -> Path:
         metadata = path.stat(follow_symlinks=False)
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-            raise ValueError(f"Segmented history {label} must be a regular file.")
+            raise SegmentFileStateError(f"Segmented history {label} must be a regular file.")
         return path.absolute()
 
     @contextmanager
@@ -610,7 +614,7 @@ class SegmentedHistoryReader:
     def _require_no_sqlite_sidecars(path: Path) -> None:
         for suffix in ("-wal", "-shm", "-journal"):
             if path_entry_exists(Path(f"{path}{suffix}")):
-                raise ValueError("Segmented history immutable segment has SQLite sidecar state.")
+                raise SegmentFileStateError("Segmented history immutable segment has SQLite sidecar state.")
 
     def _require_activation_ready(self) -> None:
         if self.activation_marker_path is not None and path_entry_exists(self.activation_marker_path):

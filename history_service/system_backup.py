@@ -101,7 +101,7 @@ from history_service.segment_catalog import (
 )
 from history_service.migration_lock import HistoryWriteLockBusy, RestoreUndone, history_snapshot_lock
 from history_service.recovery import end_pause_after_restore
-from history_service.segment_reader import SegmentedHistoryReader
+from history_service.segment_reader import SegmentFileStateError, SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
     IMPORT_SEAL_PURPOSE,
@@ -4655,7 +4655,7 @@ class SystemBackupService:
         catalog_record: dict[str, Any]
         with history_snapshot_lock(self.store.file_path):
             with self.store._lock:
-                self.store._require_no_pending_lifecycle_markers()
+                store_backup.require_no_pending_recovery(self.store)
                 catalog_record = record_restore_file(catalog_path)
                 try:
                     raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
@@ -4690,6 +4690,8 @@ class SystemBackupService:
             target_segment = segment_root / segment.path.name
             try:
                 SegmentedHistoryReader._require_no_sqlite_sidecars(segment.path)
+                if segment.path.lstat().st_nlink != 1:
+                    raise SegmentFileStateError("Segmented history segment has a second name (a hard link).")
                 copied_size, actual_sha256 = self._copy_and_hash_segment(
                     segment.path,
                     target_segment,

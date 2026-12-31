@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from history_service.segment_catalog import path_entry_exists
+from history_service.segment_catalog import activation_pending_path, path_entry_exists
 
 if TYPE_CHECKING:
     from history_service.store import HistoryStore
@@ -27,6 +27,15 @@ HISTORY_TOO_NEW = (
     "This version is too old for this History, which a newer release wrote. "
     "Run the newer release again, then make the backup."
 )
+# Short enough for the detail of a scheduled backup.
+ACTIVATION_PENDING = (
+    "A segmented History rotation or restore was interrupted, so History stays closed. "
+    "Restart History, then look in its log for the recovery command."
+)
+MIGRATION_PENDING = (
+    "A segmented History migration was interrupted, so History stays closed. "
+    "Restart History to finish it. If that fails, its log says why."
+)
 
 
 class HistoryBackupError(ValueError):
@@ -41,15 +50,23 @@ def unusable(store: HistoryStore) -> HistoryBackupError:
     return HistoryBackupError(HISTORY_UNUSABLE if store.segment_catalog_path is None else SEGMENTED_HISTORY_UNUSABLE)
 
 
+def require_no_pending_recovery(store: HistoryStore) -> None:
+    try:
+        store._require_no_pending_lifecycle_markers()
+    except sqlite3.OperationalError as exc:
+        activation = path_entry_exists(activation_pending_path(store.file_path))
+        raise HistoryBackupError(ACTIVATION_PENDING if activation else MIGRATION_PENDING) from exc
+
+
 def is_damage(exc: BaseException | None) -> bool:
-    """Whether reading segmented History failed because of its files, not because of a limit, the disk or a lock."""
-    from history_service.segment_reader import SegmentLimitError
+    """Whether reading segmented History failed because of its files, not because of a limit, a file beside them, the disk or a lock."""
+    from history_service.segment_reader import SegmentFileStateError, SegmentLimitError
 
     damage = False
     while exc is not None:  # The readers wrap an error more than once.
         if type(exc) is sqlite3.DatabaseError or isinstance(exc, FileNotFoundError):
             return True
-        if isinstance(exc, (SegmentLimitError, OSError, sqlite3.Error)):
+        if isinstance(exc, (SegmentFileStateError, SegmentLimitError, OSError, sqlite3.Error)):
             return False
         damage = damage or isinstance(exc, ValueError)
         exc = exc.__cause__
@@ -83,7 +100,7 @@ def has_history(store: HistoryStore) -> bool:
         return True  # The copy takes the lock itself, with its own wait.
     with history_write_lock(db, blocking=True):
         store._require_no_pending_quarantine_intent()
-        store._require_no_pending_lifecycle_markers()
+        require_no_pending_recovery(store)
         if complete():
             return True  # Another process was replacing it.
         # Only used History is ever segmented, and a log, a set-aside copy or a
@@ -117,7 +134,7 @@ def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = 
 
     with nullcontext() if lock_held else history_write_lock(store.file_path, blocking=True):
         store._require_no_pending_quarantine_intent()
-        store._require_no_pending_lifecycle_markers()
+        require_no_pending_recovery(store)
         identity = store._database_file_identity()
         # Unlike the ordinary open, mode=rw never creates a missing database.
         source = sqlite3.connect(f"{store.file_path.absolute().as_uri()}?mode=rw", uri=True)
