@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
-from app.services.bay_lights import BayReading, certainly_different, note_bay_readings, note_disk_name
+from app.services.bay_lights import BayLights, BayReading, certainly_different, note_bay_readings, note_disk_name
 from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, UNIFI_UNVR_FRONT_4_PROFILE_ID
 from app.services.ssh_probe import SSHCommandResult
@@ -442,6 +442,20 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         await self.commands(0)
         self.assertIn(f"TrueNAS gives two answers for this bay: disk {naa('B')} and disk {naa('A')}.", self.replies[0].get("warning") or "")
 
+    async def test_two_drives_are_named_before_two_namespaces_of_one_drive(self) -> None:
+        a, b, c = naa("A"), naa("B"), naa("C")
+        for serials, said in ((dict(A=None, B=None, C="SER-C"), "SER-C"), (dict(A="unknown", B="unknown", C="unknown"), "nvme1n1")):
+            for order in itertools.permutations(range(3)):
+                rows = [(("nvme0n1", "nvme0n2", "nvme1n1")[i], (a, b, c)[i], tuple(serials.values())[i]) for i in order]
+                with self.subTest(said=said, names=[name for name, *_ in rows]):
+                    disks = [SimpleNamespace(device_name=name, lunid=lunid, serial=serial, identifier=name) for name, lunid, serial in rows]
+                    view = SimpleNamespace(slot=0, led_supported=True, slot_label="00", led_notices={})
+                    lights = SimpleNamespace(
+                        readings={0: [BayReading(disk, source) for disk, source in zip(disks, ("api-slot", "device-name", "api-enclosure-row"))]},
+                        _serial_hints={}, _api_empty=set(), placed={}, _shelf_names={0: True})
+                    BayLights._note(lights, view, next(disk for disk in disks if disk.device_name == "nvme0n1"))
+                    self.assertIn(f"disk {said}", view.led_notices["bmc"])
+
     def test_the_other_drive_counts_for_each_light_of_the_bay(self) -> None:
         def disk(name, serial=None):
             return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
@@ -459,6 +473,38 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(view.led_notices), lights)
                 for notice in view.led_notices.values():
                     self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
+
+    def test_a_bare_slot_number_of_another_shelf_names_no_disk_in_a_notice(self) -> None:
+        def disk(name, serial=None):
+            return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
+
+        shown, namespace, elsewhere, other = disk("nvme0n2", "SER-C"), disk("nvme0n1"), disk("sda", "SER-A"), disk("sdb", "SER-B")
+        foreign = BayReading(elsewhere, "ses-slot-map", unscoped=True)
+        for readings, said in (
+            ([BayReading(namespace, "api-slot"), foreign], {}),
+            ([BayReading(shown, "api-slot"), foreign], {}),
+            ([BayReading(other, "api-slot"), foreign], {"api": "SER-B", "ses": "SER-B"}),
+            # Nothing else is known about this bay.
+            ([foreign], {"api": "SER-A", "ses": "SER-A"}),
+        ):
+            with self.subTest(readings=[reading.disk.device_name for reading in readings]):
+                view = SimpleNamespace(led_supported=True, slot_label="1", led_notices={})
+                note_bay_readings(view, readings, shown)
+                self.assertEqual(set(view.led_notices), set(said))
+                for light, serial in said.items():
+                    self.assertIn(f"reports disk {serial} at this light, but the page shows SER-C.", view.led_notices[light])
+
+    async def test_a_disk_in_the_same_slot_of_another_shelf_is_not_named(self) -> None:
+        # The enclosure read nothing in bay 0. TrueNAS knows its disk, and the bare slot list has one of the first shelf.
+        for platform in ("core", "scale"):
+            for bmc in (True, False):
+                with self.subTest(platform=platform, bmc=bmc):
+                    slot = self.bays(platform, first_shelf="Y", ses=" B", api="A", bmc=bmc)[0]
+                    self.assertEqual(slot.serial, "SER-A")
+                    self.assertEqual(slot.led_notices, {})
+                    slot = self.bays(platform, {0: "SER-B"}, first_shelf="Y", ses=" B", api="A", bmc=bmc)[0]
+                    for notice in slot.led_notices.values():
+                        self.assertIn("reports disk SER-A at this light, but the page shows SER-B.", notice)
 
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
@@ -520,6 +566,20 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             (disk("SER-A1", a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), True),
             (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme1n1"), True),
             (disk("N/A", a, "nvme1n1"), disk("N/A", b, "nvme11n1"), True),
+            # So can one whose serial number looks like a drive ID. It counts beside another ID.
+            (disk(naa("C"), a, "nvme0n1"), disk(naa("D"), b, "nvme0n2"), True),
+            (disk(naa("C"), a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), True),
+            (disk(naa("C"), a, "nvme0n1"), disk(naa("C"), b, "nvme0n2"), False),
+            (disk(a, a, "nvme0n1"), disk(f"naa.{b}", b, "nvme0n2"), False),
+            (disk(naa("C"), None, "nvme0n1"), disk(naa("D"), None, "nvme0n2"), False),
+            # Without a serial number of its own, a row has SERIAL_LUNID there.
+            (disk(f"SER-A1_{a}", a, "nvme0n1"), disk(f"SER-B2_{b}", b, "nvme0n2"), True),
+            (disk(f"SER-A1_{a}", None), disk(f"SER-B2_{b}", None), True),
+            (disk(f"SER-A1_{a}", None), disk("SER-B2", None), True),
+            (disk(f"SER-A1_{a}", a, "nvme0n1"), disk(f"SER-A1_{b}", b, "nvme0n2"), False),
+            (disk(f"SER-A1_{a}", None, "nvme0n1"), disk(f"SER-A1_{b}", None, "nvme0n2"), False),
+            (disk(f"SER_A1_naa.{a}", a), disk("SER_A1", None), False),
+            (disk(f"unknown_{a}", a, "nvme0n1"), disk(f"unknown_{b}", b, "nvme0n2"), False),
             # No drive has such a name. Every bay would compare it and keep it in its notices.
             (disk("SER-A1" * 99, a), disk("SER-B2" * 99, b), False),
         ):
