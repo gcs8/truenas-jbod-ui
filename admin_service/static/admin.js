@@ -1255,7 +1255,7 @@
       apiEndpointIdentity(elements.setupTruenasHost?.value) !== apiEndpointIdentity(system.truenas_host)
       || elements.setupProxmoxToken?.value.trim() !== system.token_id
       || elements.setupProxmoxPin?.value.trim().replace(/:/g, "").toLowerCase() !== system.tls_leaf_sha256);
-    const tokenMissing = !copying && !tokenChanged && Boolean(system?.token_secret_missing);
+    const tokenUnusable = !copying && !tokenChanged && Boolean(system?.token_secret_unusable) && currentSetupPlatform() === "proxmox";
     const pending = [];
     secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
@@ -1263,7 +1263,7 @@
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
-      const unusable = copying ? used : configuredKey === "token_secret_configured" ? tokenChanged || tokenMissing
+      const unusable = copying ? used : configuredKey === "token_secret_configured" ? tokenChanged || tokenUnusable
         : changed && configuredKey.startsWith("api_");
       const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
@@ -1279,7 +1279,7 @@
     const names = pending.join(", ").replace(/, ([^,]*)$/, " and $1");
     const note = elements.setupApiSecretReentryNote;
     if (note) {
-      const reason = tokenMissing ? "Admin can't find the saved token secret."
+      const reason = tokenUnusable ? "The saved token secret is missing or can't be read."
         : `${copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings"}, so the saved ${names} can't be reused.`;
       note.textContent = pending.length
         ? `${reason} Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
@@ -6091,7 +6091,7 @@
       throw new Error("Provide either the ESXi SSH password or key path before running host prep.");
     }
     const saved = getSystemById(state.loadedSystemId);
-    if (saved?.platform !== "esxi" || !sameConnectionHost(saved.ssh_host || saved.truenas_host, setupPayload.ssh_host)
+    if (saved?.platform !== "esxi" || !sameConnectionHost(saved.ssh_host?.trim() || saved.truenas_host, setupPayload.ssh_host)
       || Number(saved.ssh_port) !== setupPayload.ssh_port) {
       throw new Error("Save this system first. Then StorCLI can be installed on the host.");
     }

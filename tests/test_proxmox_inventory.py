@@ -8,6 +8,7 @@ import json
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -136,9 +137,30 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
                     save(token_secret="synthetic-two", **changed)
                 self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
 
-            # After a restore without the token, a save asks for it.
-            (Path(root) / "ssh" / Path(first).name).unlink()
-            with self.assertRaisesRegex(ValueError, "Enter it again"):
+            # A save asks for a token that the main UI can't use. A new one replaces it, unless the config write fails.
+            token = Path(root) / "ssh" / Path(first).name
+            for broken in ("empty", "unreadable", "missing"):
+                with self.subTest(broken=broken):
+                    token.write_text("" if broken == "empty" else "synthetic-one")
+                    token.chmod(0 if broken == "unreadable" else 0o640)
+                    if broken == "missing":
+                        token.unlink()
+                    with patch("app.services.system_setup.read_token_secret", side_effect=pve.ReadFailure) \
+                            if broken == "unreadable" else nullcontext():
+                        with self.assertRaisesRegex(ValueError, "Enter it again"):
+                            save(token_secret=PRESERVE_SECRET_SENTINEL)
+                        was = token.stat() if token.exists() else None
+                        with patch.object(service, "_write_config", side_effect=OSError), self.assertRaises(OSError):
+                            save(token_secret="synthetic-two")
+                        now = token.stat() if token.exists() else None
+                        self.assertEqual(now and (now.st_ino, now.st_mode), was and (was.st_ino, was.st_mode))
+                        save(token_secret="synthetic-one")
+                    self.assertEqual(files(), {first: "synthetic-one"})
+            # In the non-root setup Admin is root and can read a file that the main UI can't.
+            token.chmod(0o600)
+            with patch("os.geteuid", return_value=0), patch("os.getegid", return_value=10001), \
+                    patch.dict("os.environ", {"APP_UID": "10001", "APP_GID": "10001"}), \
+                    self.assertRaisesRegex(ValueError, "Enter it again"):
                 save(token_secret=PRESERVE_SECRET_SENTINEL)
 
             second = save(token_secret="synthetic-two", tls_leaf_sha256="b" * 64)

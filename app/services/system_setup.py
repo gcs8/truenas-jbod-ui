@@ -5,6 +5,7 @@ import copy
 import logging
 import os
 import re
+import stat
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from app.services.credential_authority import (
     same_credential_authority,
     ssh_credential_authorities,
 )
+from app.services.proxmox_api import ReadFailure, read_token_secret
 from app.services.external_ssh_keys import platform_key_binding
 from app.services.parsers import CORE_ZPOOL_STATUS_BY_DEVICE_COMMAND
 from app.services.sas_fabric import (
@@ -303,10 +305,35 @@ def saved_token_path(config_path: str | Path, runtime_path: str) -> Path:
     return Path(config_path).parent / "ssh" / os.path.basename(runtime_path)
 
 
-def saved_token_missing(config_path: str | Path, runtime_path: str | None) -> bool:
-    """True when the config names a token saved by Admin but the file is gone, as after a restore without it."""
-    return bool(runtime_path and runtime_path.startswith(PROXMOX_SAVED_TOKEN_PREFIX)
-                and not os.path.isfile(saved_token_path(config_path, runtime_path)))
+def saved_token_unusable(config_path: str | Path, runtime_path: str | None) -> bool:
+    """True when the config names a token saved by Admin that the main UI can't use, as after a restore without it."""
+    if not (runtime_path or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+        return False
+    path = saved_token_path(config_path, runtime_path or "")
+    try:
+        folder, info = path.parent.stat(), path.lstat()
+    except OSError:
+        return True
+    if _main_ui_has_own_account():
+        if not (_main_ui_may(folder, 0o1) and _main_ui_may(info, 0o4)):
+            return True
+        if stat.S_ISREG(info.st_mode) and info.st_size and not os.access(path, os.R_OK):
+            return False  # Only the main UI can read it, so its content can't be checked here.
+    try:
+        read_token_secret(str(path))
+    except ReadFailure:
+        return True
+    return False
+
+
+def _main_ui_has_own_account() -> bool:
+    """docker-compose.nonroot.yml runs Admin as 0:APP_GID and the main UI as APP_UID:APP_GID."""
+    return os.name == "posix" and os.geteuid() == 0 and 0 < os.getegid() == int(os.getenv("APP_GID") or "10001")
+
+
+def _main_ui_may(info: os.stat_result, bit: int) -> bool:
+    uid, gid = int(os.getenv("APP_UID") or "10001"), int(os.getenv("APP_GID") or "10001")
+    return bool(info.st_mode & (bit << 6 if info.st_uid == uid else bit << 3 if info.st_gid == gid else bit))
 
 
 SECRET_REUSE_MISMATCH_DETAIL = (
@@ -1176,8 +1203,8 @@ class SystemSetupService:
                     token_write = self._saved_token(token_file, payload.token_secret)
                 elif existing_system is None or existing_system.truenas.token_secret_file != token_file:
                     raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
-                elif saved_token_missing(self.config_path, token_file):
-                    raise ValueError("Admin can't find the saved token secret. Enter it again and save.")
+                elif saved_token_unusable(self.config_path, token_file):
+                    raise ValueError("The saved token secret is missing or can't be read. Enter it again and save.")
             with token_write:
                 published_mode = self._write_config(config)
             if existing_system is not None and existing_system.truenas.token_secret_file != system.truenas.token_secret_file:
@@ -1194,30 +1221,33 @@ class SystemSetupService:
     def _saved_token(self, runtime_path: str, secret: str) -> Iterator[None]:
         """Write the token, and bring the old one back if the config can't be written after it."""
         # Same folder, mode and backup group as the SSH keys that Admin creates.
-        if not re.fullmatch(r"[!-~]+", secret):
-            raise ValueError("The token secret has a space or an unusual character in it. Copy it again from Proxmox.")
+        if not re.fullmatch(r"[!-~]{1,1022}", secret):
+            raise ValueError("The token secret is too long, or has a space or an unusual character in it. Copy it again from Proxmox.")
         path = saved_token_path(self.config_path, runtime_path)
         previous = temporary_path_for(path)
+        existed = os.path.lexists(path)
         try:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if path.exists():
+                if existed and not path.is_dir() and (
+                        saved_token_unusable(self.config_path, runtime_path) or not os.access(path, os.R_OK)):
+                    path.rename(previous)  # It may be unreadable, so it can't be copied.
+                elif existed:
                     old = path.read_bytes()
                     write_atomically(previous, lambda handle: handle.write(old), binary=True, mode=0o640)
                 write_atomically(path, lambda handle: handle.write(secret.encode("ascii")), binary=True, mode=0o640)
             except OSError as exc:
                 raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
                                  "Check that Admin can write to that folder.") from exc
-            try:
-                yield
-            except ReplacedDurabilityUncertainError:
-                raise  # The new config is in place and needs the new token.
-            except BaseException:
-                if previous.exists():
-                    previous.replace(path)
-                else:
-                    path.unlink()
-                raise
+            yield
+        except ReplacedDurabilityUncertainError:
+            raise  # The new config is in place and needs the new token.
+        except BaseException:
+            if os.path.lexists(previous):
+                previous.replace(path)
+            elif not existed:
+                path.unlink(missing_ok=True)
+            raise
         finally:
             with contextlib.suppress(OSError):
                 previous.unlink(missing_ok=True)
