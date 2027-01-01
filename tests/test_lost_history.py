@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from admin_service import main as admin_main
 from admin_service import route_support, routes as admin_routes
@@ -366,6 +366,54 @@ class LostHistoryTests(unittest.TestCase):
         lost_history.settle(store)
         store.create_backup(self.own, snapshot_label=(self.start + timedelta(days=20)).isoformat(), retention_count=2)
         self.assertEqual(len(list(self.own.glob("*.sqlite3"))), 2)
+
+    def test_old_copies_that_come_back_after_a_new_start_are_kept(self) -> None:
+        """The database and the folder with History's copies were both gone at the start, and only the copies return."""
+        def collect(day: float) -> None:
+            collector = HistoryCollector(self.settings, self.store)
+            collector.last_fast_metrics_at = collector.started_at
+            collector._enumerate_scopes = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            now = self.start + timedelta(days=day)
+            with patch("history_service.collector.utcnow", return_value=now):
+                asyncio.run(collector.run_once(force_slow=True))
+            self.assertIsNone(collector.last_backup_error)
+            for path in self.own.rglob("*.sqlite3"):
+                if abs(path.stat().st_mtime - time.time()) < 3600:  # just made
+                    os.utime(path, (now.timestamp(), now.timestamp()))
+
+        for remover in ("History", "scheduler"):
+            with self.subTest(remover):
+                if remover == "scheduler":
+                    self.setUp()
+                limits = {
+                    "HISTORY_LONG_TERM_BACKUP_DIR": str(self.own / "long-term"), "HISTORY_BACKUP_RETENTION_COUNT": "15",
+                    "HISTORY_WEEKLY_BACKUP_RETENTION_COUNT": "1", "HISTORY_MONTHLY_BACKUP_RETENTION_COUNT": "1",
+                }
+                self.history(**limits)
+                for day in range(-15, 0):
+                    collect(day)
+                broken = self.own / "history-20200101T000000Z.sqlite3"
+                broken.write_bytes(b"cut short")
+                os.utime(broken, (1577836800, 1577836800))
+                # As after the clock was set back: these copies are older than the start of their own History.
+                self.assert_said(False)
+                aside = self.config.parent / f"aside-{remover}"
+                self.own.rename(aside)
+                self.lose()
+                self.history(**limits)
+                self.assert_said(False)
+                shutil.rmtree(self.own, ignore_errors=True)
+                aside.rename(self.own)
+                old = {path: path.read_bytes() for path in self.own.rglob("*.sqlite3")}
+                self.assertGreater(len(old), 15)
+                if remover == "History":
+                    for day in (1, 2, 9, 40):
+                        collect(day)
+                else:
+                    self.nights(1, 2, 3, 4)
+                self.assertEqual([path.name for path, content in old.items() if not path.exists() or path.read_bytes() != content], [])
+                self.said = GONE
+                self.assert_said(True, but=("main health",) if remover == "History" else ())  # It reads the scheduler's file.
 
     def test_restoring_or_starting_over_settles_it(self) -> None:
         for way in ("restore", "Admin", "command"):
