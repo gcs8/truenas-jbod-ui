@@ -169,6 +169,19 @@ class QuantastorPoolDeviceScopeTests(unittest.TestCase):
                     _raw(disks=[disk], pool_devices=rows[::step]), ParsedSSHData(), [], selected_enclosure_id="node-a")
                 self.assertEqual([(slot.serial, slot.presence_known) for slot in slots], [(None, False)] * 2)
 
+    def test_a_shared_quantastor_id_does_not_take_a_disk_out_of_the_bay_that_names_its_serial(self) -> None:
+        service = _service()
+        disks = [{**DISK_A, "slot": None, "id": "shared", "serialNumber": f"SANITIZED-QS-{name}", "devicePath": f"/dev/sd{name.lower()}"}
+                 for name in "AB"]
+        rows = [{"id": f"hw-{name}", "storageSystemId": "node-a", "physicalDiskId": "shared" if name == "A" else "other",
+                 "serialNum": f"SANITIZED-QS-{name}", "slot": slot} for slot, name in enumerate("AB")]
+        for step in (1, -1):
+            with self.subTest(step=step):
+                raw = _raw(disks=disks[::step])
+                raw.hw_disks = rows[::step]
+                slots, *_ = service._correlate(raw, ParsedSSHData(), [], selected_enclosure_id="node-a")
+                self.assertEqual([slot.serial for slot in slots], ["SANITIZED-QS-A", "SANITIZED-QS-B"])
+
     # An HA peer reports the same physical disk by serial under its own disk id
     # and its own local path.
     PEER_ROW = {

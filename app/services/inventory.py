@@ -10690,7 +10690,9 @@ class InventoryService(
                 disk.get("storagePoolDeviceId"),
             ):
                 lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
-            hint = agreed_hint(hw_slot_hints[key] for key in lookup_keys if key in hw_slot_hints)
+            # The serial number and LUN ID prove which disk a row means. Its other names count only without them.
+            tiers = set().union(*map(normalize_lookup_keys, (serial, lunid, normalize_text(disk.get("scsiId"))))), lookup_keys
+            hint = next(filter(None, (agreed_hint(hw_slot_hints[key] for key in keys if key in hw_slot_hints) for keys in tiers)), None)
             disk_enclosure_value = (
                 hint.get("enclosure_id")
                 if hint and hint.get("enclosure_id") is not None
@@ -10703,7 +10705,7 @@ class InventoryService(
                 continue
             # A disk looks a pool-device path up under its own node (#1211).
             disk_node = owner_id or selected_system_id
-            pool_hint = self._quantastor_pool_slot_hint(pool_slot_hints, lookup_keys, disk_node)
+            pool_hint = next(filter(None, (self._quantastor_pool_slot_hint(pool_slot_hints, keys, disk_node) for keys in tiers)), None)
             merged_raw = dict(disk)
             if hint and isinstance(hint.get("hw_raw"), dict):
                 merged_raw = self._merge_quantastor_payloads(hint["hw_raw"], merged_raw)
