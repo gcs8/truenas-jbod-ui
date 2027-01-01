@@ -18,6 +18,7 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from itertools import combinations
 from typing import Any
 
@@ -293,28 +294,35 @@ def _count_key(disk: FailedDisk) -> FailedDisk | str:
     return disk if key.startswith("slot\x1f") else key
 
 
-LIST_LIMIT = 500
+LIST_LIMIT, PLACES_LIMIT, TEXT_LIMIT = 500, 8, 80
 
 
 def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], int]:
     """For Admin: the saved failed disks, newest reading first, and how many more there are.
 
-    The database can come from a restored backup, so the size of what is read and the length of the list have a limit.
+    The database can come from a restored backup, so what is read, looked up and sent for each disk has a limit.
     """
     query = ("SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ? "
              "AND length(name) <= 4096 AND length(backup_at) <= 64 ")
-    listed: dict[FailedDisk | str, dict[str, Any]] = {}
+    listed: dict[FailedDisk | str, tuple[FailedDisk, dict[Bay, None]]] = {}
     with _look(store.file_path) as connection:
         connection.text_factory = lambda raw: raw.decode(errors="replace")
         connection.execute("BEGIN")
         rows = connection.execute(query + "ORDER BY backup_at DESC LIMIT ?", (*_STATE_RANGE, LIST_LIMIT)).fetchall()
         for key, disk in filter(None, (_to_list(*row) for row in rows)):
-            places = listed.setdefault(key, {
-                "serial": disk.serial, "model": disk.model, "read_at": disk.read_at, "places": []})["places"]
-            places += [place for bay in disk.places if (place := _place_names(connection, bay)) not in places]
+            listed.setdefault(key, (disk, {}))[1].update(dict.fromkeys(disk.places))
         saved = len(listed) if len(rows) < LIST_LIMIT else len(
             {found[0] for row in connection.execute(query, _STATE_RANGE) if (found := _to_list(*row))})
-    return list(listed.values()), saved - len(listed)
+        place_names = lru_cache(None)(lambda bay: _place_names(connection, bay))
+        return [{
+            "serial": _short(disk.serial), "model": _short(disk.model), "read_at": disk.read_at,
+            "places": [place_names(bay) for bay in list(bays)[:PLACES_LIMIT]],
+            "more_places": max(0, len(bays) - PLACES_LIMIT),
+        } for disk, bays in listed.values()], saved - len(listed)
+
+
+def _short(text: str | None) -> str | None:
+    return text if text is None or len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + "…"
 
 
 def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | None:
@@ -333,12 +341,13 @@ def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | N
         return None
 
 
-def _place_names(connection: sqlite3.Connection, place: Bay) -> dict[str, str]:
+def _place_names(connection: sqlite3.Connection, place: Bay) -> dict[str, str | None]:
     system, enclosure, bay = connection.execute(
-        "SELECT substr(system_label, 1, 200), substr(enclosure_label, 1, 200), substr(slot_label, 1, 200) "
+        "SELECT substr(system_label, 1, 81), substr(enclosure_label, 1, 81), substr(slot_label, 1, 81) "  # See ``_short``.
         "FROM slot_state_current WHERE system_id = ? AND enclosure_key = ? AND slot = ?", place,
     ).fetchone() or (None, None, None)
-    return {"system": system or place[0], "enclosure": enclosure or place[1], "bay": bay or f"{place[2]:02d}"}
+    return {"system": _short(system or place[0]), "enclosure": _short(enclosure or place[1]),
+            "bay": _short(bay or f"{place[2]:02d}")}
 
 
 class FailedDiskMemory:

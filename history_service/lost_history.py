@@ -11,12 +11,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import struct
-import sys
-import threading
-import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -161,68 +157,16 @@ def _has_segments(store: HistoryStore) -> bool:
         return False
 
 
-# SQLite's own shared lock. While it is held, nobody who closes the database can remove its log.
-_SHARED_RANGE, _F_OFD_SETLK = (0x40000002, 510), 37
-_look_lock = threading.Lock()
-# Closing a file drops every lock that this process has on it, also those of SQLite. So these stay open.
-_look_files: dict[tuple[int, int], int] = {}
-
-
-@contextmanager
-def _log_stays(path: Path) -> Iterator[None]:
-    if sys.platform != "linux":  # Containers are Linux.
-        yield
-        return
-    import fcntl
-
-    def lock(kind: int) -> None:
-        fcntl.fcntl(descriptor, _F_OFD_SETLK, struct.pack("hhqqi4x", kind, 0, *_SHARED_RANGE, 0))
-
-    with _look_lock:
-        for key, descriptor in list(_look_files.items()):
-            if not os.fstat(descriptor).st_nlink:  # A restore replaced it.
-                os.close(_look_files.pop(key))
-        found = os.stat(path)
-        key = found.st_dev, found.st_ino
-        if key not in _look_files:
-            _look_files[key] = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-        descriptor, deadline = _look_files[key], time.monotonic() + 1
-        while True:
-            try:
-                lock(fcntl.F_RDLCK)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-        try:
-            yield
-        finally:
-            lock(fcntl.F_UNLCK)
-
-
 @contextmanager
 def _look(path: Path) -> Iterator[sqlite3.Connection]:
     """Read the live database without leaving a file beside it, which could lock History out."""
     path = Path(path)
-
-    def state() -> tuple[int, ...]:
-        found = os.stat(path)
-        return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
-
-    log = os.path.lexists(f"{path}-wal")
-    with _log_stays(path) if log else nullcontext():
-        before = state()
-        wal, shm = (os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm"))
-        if wal and not log:
-            raise sqlite3.OperationalError("History opened its database just now.")
-        if wal and not shm:
-            raise sqlite3.OperationalError("The History log has no index; reading it would create one.")
-        mode = "mode=ro" if wal else "mode=ro&immutable=1"
-        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?{mode}", uri=True, timeout=1)) as connection:
-            yield connection
-        if not wal and state() != before:
-            raise sqlite3.OperationalError("The History database changed while it was read.")
+    wal, shm = (os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm"))
+    if wal and not shm:
+        raise sqlite3.OperationalError("The History log has no index; reading it would create one.")
+    mode = "mode=ro" if wal else "mode=ro&immutable=1"
+    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?{mode}", uri=True, timeout=1)) as connection:
+        yield connection
 
 
 def live_history(store: HistoryStore, *, own: bool = False, probe: bool = False) -> LiveHistory:

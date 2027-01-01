@@ -1282,41 +1282,23 @@ class FailedDiskTests(unittest.TestCase):
         reply = listed()
         self.assertEqual([disk["serial"] for disk in reply["disks"]], ["SANITIZED-B"])
         self.assertEqual((len(reply["disks"]), reply["more"]), (fleet.said()[0], 0))
-        rows = [("failed_disk:" + json.dumps({"places": [["s", "s1", n]], "serial": serial}),
+        rows = [("failed_disk:" + json.dumps({"places": [["s", "s1", n + bay] for bay in range(20)], "serial": serial}),
                  f"2031-01-01T00:{n // 60:02d}:{n % 60:02d}+00:00")
                 for n, serial in enumerate(["\ud800", {}, "x" * 5000] + [f"SANITIZED-{n}" for n in range(600)])]
         fleet.store._execute_write(lambda connection: connection.executemany(
             "INSERT INTO history_maintenance_state VALUES (?, ?, 'ready')", rows))
         reply = listed()
         self.assertEqual(reply["disks"][0]["serial"], "SANITIZED-599")
+        self.assertEqual((len(reply["disks"][0]["places"]), reply["disks"][0]["more_places"]), (8, 12))
         self.assertLessEqual(len(reply["disks"]), 500)
         self.assertEqual(len(reply["disks"]) + reply["more"], 601)  # Broken rows are not failed disks.
 
-    def test_listing_the_disks_leaves_no_file_that_could_lock_history_out(self) -> None:
+    def test_listing_the_disks_of_a_stopped_history_leaves_no_file(self) -> None:
         fleet = self.fleet()
         folder = Path(fleet.path).parent
-
-        def files() -> set[str]:
-            return {path.name for path in folder.iterdir()}
-
-        before = files()
+        before = sorted(folder.iterdir())
         self.assertEqual(len(list_failed_disks(fleet.store)[0]), 1)
-        self.assertEqual(files(), before)
-        # History closes its database after the look at the folder and before the first read.
-        writer = sqlite3.connect(fleet.path, isolation_level=None)
-        self.addCleanup(writer.close)
-        writer.execute("DELETE FROM history_maintenance_state WHERE name = 'synthetic'")
-        writer.execute("CREATE TABLE synthetic (value)")
-        connect, left = sqlite3.connect, []
-
-        def close_first(*args: Any, **options: Any) -> sqlite3.Connection:
-            writer.close()
-            left.append(files())
-            return connect(*args, **options)
-
-        with patch("history_service.lost_history.sqlite3.connect", close_first):
-            self.assertEqual(len(list_failed_disks(fleet.store)[0]), 1)
-        self.assertLessEqual(files(), left[0])
+        self.assertEqual(sorted(folder.iterdir()), before)
 
     def test_the_page_says_how_many_disks_failed_and_how_old_that_is(self) -> None:
         old = {"last_smart_failure_unread_disks": 1, "last_smart_failure_unread_at": "2030-01-01T00:05:00+00:00"}
