@@ -747,6 +747,11 @@ that each hold half of the old one do not replace it.
   `docker compose exec enclosure-history python -m history_service.recovery acknowledge`,
   or choose **Start over** if the Backups page offers it. The next full backups
   then replace the others.
+- **A restored backup that doesn't say which History it holds is the exception.** That is
+  so if the History in it was begun by an older version, or if someone had started over.
+  If you restore one by mistake, the new full backups can push out those of the right
+  History. Choose **Keep** on the right History's backups before you restore, or at
+  least before the next full backup.
 - **Full backups that don't say which History they hold,** because an older version made
   them or you started over, go only if the newer ones aren't dated earlier. After
   a clock error up to N of them can stay longer, until the date has passed them.
