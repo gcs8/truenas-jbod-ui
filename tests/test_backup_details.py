@@ -129,5 +129,82 @@ class BackupDetailsTests(fixtures.SchedulerTestBase):
         self.assertEqual(seen, [(False, False)] * 2 + [(True, True)] * 2)
 
 
+class UnfinishedRunTests(fixtures.SchedulerTestBase):
+    """A run that fails or meets another one leaves nothing for a restart to settle (#2007)."""
+
+    def test_failed_run_settles_its_own_publication_without_a_restart(self):
+        scheduler = fixtures.SchedulerPreservationTests.real_scheduler(self).service
+        full = self._paths.local_dir / "full"
+
+        # The disk fills up just before the file gets its final name: nothing was saved.
+        with mock.patch("history_service.scheduled_backup.os.link", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaisesRegex(OSError, "No space left"):
+                scheduler.run_now("full")
+        library = scheduler.library()
+        self.assertEqual((library["artifacts"], library["detail"]), ([], None))
+        self.assertEqual(list(full.glob("*.tar.zst.enc*")), [])
+
+        # Saved, but not catalogued: the copy is real, so it is listed, kept and can be verified.
+        self.now += timedelta(hours=1)
+        add, failures = scheduler.catalog.add, [OSError("synthetic catalog failure")]
+
+        def fail_once(record, **kwargs):
+            if failures:
+                raise failures.pop()
+            return add(record, **kwargs)
+
+        with mock.patch.object(scheduler.catalog, "add", side_effect=fail_once):
+            with self.assertRaisesRegex(OSError, "catalog failure"):
+                scheduler.run_now("full")
+        library = scheduler.library()
+        self.assertEqual((len(library["artifacts"]), library["detail"]), (1, None))
+        record = scheduler.catalog.list()[0]
+        self.assertTrue(record.preserved and not record.verified)
+        self.assertTrue(scheduler.verify(record.artifact_id)["ok"])
+        self.assertIs(scheduler._status["classes"]["full"]["ok"], False)
+
+    def test_next_run_settles_a_publication_the_full_disk_left_behind(self):
+        scheduler = fixtures.SchedulerPreservationTests.real_scheduler(self).service
+        save, disk_full = scheduler._save_meta, []
+
+        def link(*_args, **_kwargs):
+            disk_full.append(True)
+            raise OSError(28, "No space left on device")
+
+        def save_meta(metadata):
+            if disk_full:
+                raise OSError(28, "No space left on device")
+            save(metadata)
+
+        with mock.patch.object(scheduler, "_save_meta", side_effect=save_meta):
+            with mock.patch("history_service.scheduled_backup.os.link", side_effect=link), self.assertRaises(OSError):
+                scheduler.run_now("full")
+            self.assertEqual(len(scheduler._pending_publications()), 1)
+        self.now += timedelta(hours=1)
+        record = scheduler.run_now("full")
+        library = scheduler.library()
+        self.assertEqual(([a["id"] for a in library["artifacts"]], library["detail"]), ([record.artifact_id], None))
+
+    def test_manual_config_run_during_an_automatic_one_still_makes_a_backup(self) -> None:
+        scheduler = self.make({"config": {"enabled": True, "debounce_seconds": 1, "max_delay_seconds": 10}})
+        scheduler.journal.append("system.save", "s1")
+        scheduler.coalescer.poll()
+        self.mono[0] += 20
+        recorded = []
+
+        def snapshot():
+            # The automatic run has started, but does not hold the job yet.
+            if not recorded:
+                recorded.append(None)
+                scheduler.start_run("config").join(10)
+                recorded[0] = scheduler._status["classes"].get("config")
+            return self.snapshot
+
+        with mock.patch.object(scheduler.coalescer, "_snapshot_config", side_effect=snapshot):
+            scheduler.tick()
+        self.assertTrue(recorded[0] and recorded[0]["ok"], recorded)
+        self.assertEqual(scheduler.journal.pending(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

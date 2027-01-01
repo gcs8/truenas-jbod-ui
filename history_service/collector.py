@@ -587,10 +587,8 @@ class HistoryCollector(EventIndexMixin):
             occupancy_by_slot = {record.slot: slot_occupancy(record) for record in slot_records}
             bay_debts = self._pending_smart_metric_bays.get(scope_key, {})
             if bay_debts:
-                # Only a bay read as empty settles its own debt. A bay whose
-                # occupancy was not read hides a disk that still owes the
-                # failed read, so its debt and degradation stay (#1295, #1401).
-                # A bay that the layout no longer has is gone, not unread (#2007).
+                # Only a bay read as empty, or gone from the layout (#2007), settles its own debt. A bay whose occupancy
+                # was not read hides a disk that still owes the failed read, so its debt and degradation stay (#1295, #1401).
                 layout = {slot for row in scope.snapshot.get("layout_rows") or [] for slot in row}
                 bay_debts = {
                     slot: kinds for slot, kinds in bay_debts.items()
