@@ -47,7 +47,9 @@
     }
     return {
       tone: failed.length ? "error" : "warning",
-      text: `${reason} These bays were read at ${new Date(snapshot.last_updated).toLocaleString()}.`,
+      text: snapshot.last_updated
+        ? `${reason} These bays were read at ${new Date(snapshot.last_updated).toLocaleString()}.`
+        : `${reason} No bays have been read yet.`,
     };
   }
 

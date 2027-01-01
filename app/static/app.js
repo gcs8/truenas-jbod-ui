@@ -3104,7 +3104,8 @@
   }
 
   function snapshotUpdatedMs(snapshot) {
-    const parsed = Date.parse(snapshot?.last_updated || "");
+    // Two pictures of one host read have the same read time.
+    const parsed = Date.parse(snapshot?.generated_at || snapshot?.last_updated || "");
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
@@ -4072,8 +4073,10 @@
     snapshotGeneratedValue.textContent = generatedLabel;
     snapshotGeneratedValue.title = generatedAt || "";
     if (snapshotBannerCaptured) {
-      snapshotBannerCaptured.textContent = generatedLabel;
-      snapshotBannerCaptured.title = generatedAt || "";
+      const readAt = state.snapshot?.last_updated;
+      snapshotBannerCaptured.textContent = readAt
+        ? `bays read ${formatTimestamp(readAt)}` : `bays not read, captured ${generatedLabel}`;
+      snapshotBannerCaptured.title = readAt || generatedAt || "";
     }
     if (snapshotGeneratedNote) {
       const browserTimeZone = getBrowserTimeZone();
@@ -10145,7 +10148,7 @@
       }
     }
 
-    lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated);
+    lastUpdated.textContent = state.snapshot.last_updated ? formatTimestamp(state.snapshot.last_updated) : "Not read";
     lastUpdated.title = "Shown in your local time zone.";
     renderTimezoneLabel();
     renderSnapshotBanner();
@@ -10682,7 +10685,7 @@
         key: "snapshot",
         label: "Snapshot",
         ttlSeconds: SNAPSHOT_CACHE_TTL_SECONDS,
-        startMs: snapshotStartMs,
+        startMs: parseTimestampMs(state.snapshot?.generated_at),
         title: "Time left before the inventory shown here is considered stale.",
       },
       {
