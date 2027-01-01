@@ -72,12 +72,13 @@ FIELDS_WITHOUT_AN_IDENTIFIER = {
         "slot_label enclosure_id enclosure_label enclosure_name smart_device_type model size_human "
         "persistent_id_label pool_name vdev_name vdev_class topology_label health last_smart_test_type "
         "last_smart_test_status smart_test_overview transport_protocol scsi_hctl phy_identifier target_port_protocol "
+        "maximum_link_rate "
         "enclosure_identifier led_backend led_reason led_notices ssh_ses_device ssh_ses_targets mapping_source "
         "mapping_reason mapping_revision mapping_clear_revision notes search_text operator_context raw_status"
     ),
     "SmartSummaryView": (
         "unavailable_since smart_health_status smart_health_words last_test_type last_test_status form_factor "
-        "firmware_version protocol_version transport_protocol negotiated_link_rate smartctl_status_flags "
+        "firmware_version protocol_version transport_protocol negotiated_link_rate maximum_link_rate smartctl_status_flags "
         "unread_fields message"
     ),
     "StorageViewBindingConfig": "target_system_id enclosure_ids pool_names pcie_addresses",

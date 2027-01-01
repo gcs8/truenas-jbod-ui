@@ -1027,12 +1027,12 @@ function portRows(model, port) {
     ];
     if (port.protocol) rows.push({ label: "Disk", value: port.protocol === "SATA" ? "SATA: one port" : "SAS" });
     rows.push(
-      // A disk port's rate is the drive's own: the expander PHY's maximum is
-      // not the drive's, so the rate is shown and never judged.
+      // A disk port's rate is shown beside the drive's own maximum: the
+      // expander PHY's maximum is not the drive's.
       // A PHY whose owner, or whose port of its bay, is not read gives the
       // port no rate.
       { label: "Rate", value: phy && port.expanderId && !context.portPhyOwner(model, port).ok ? `${context.NOT_READ} (${context.portPhyOwner(model, port).why})`
-        : phy ? `${context.rateText(phy.rate)} (drive maximum not read)` : port.rate !== null ? `${port.rate} Gb/s (drive maximum not read)` : context.NOT_READ },
+        : phy ? `${context.rateText(phy.rate)} (${context.driveMaxText(model.bayById.get(port.bayId))})` : port.rate !== null ? `${port.rate} Gb/s (${context.driveMaxText(model.bayById.get(port.bayId))})` : context.NOT_READ },
       phyErrorsRow(model, port),
       { label: "Port SAS address", value: port.sasAddress || context.NOT_READ },
     );

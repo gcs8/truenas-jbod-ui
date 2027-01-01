@@ -77,7 +77,10 @@ def notice(settings: Any, kept: list[str], data: Path) -> str:
         key = Path(ssh.key_path) if ssh.enabled and ssh.key_path else None
         if key and key.parent == Path("/run/ssh"):
             key = config / "ssh" / key.name
-        for label, path in (("SSH key", key), ("TLS trust", system.truenas.tls_ca_bundle_path),
+        token = Path(system.truenas.token_secret_file) if system.truenas.token_secret_file else None
+        if token and token.parent == Path("/run/ssh"):
+            token = config / "ssh" / token.name
+        for label, path in (("SSH key", key), ("Proxmox token secret", token), ("TLS trust", system.truenas.tls_ca_bundle_path),
                             ("known hosts", ssh.enabled and ssh.strict_host_key_checking and ssh.known_hosts_path)):
             if not path:
                 continue

@@ -196,7 +196,7 @@ for (const method of ["bootstrapServiceAccount", "deleteSelectedSystem", "genera
       assert.deepEqual([p.elements.setupSshPassword.value, p.elements.setupProfile.value], fields);
       assert.equal(p.state.systems, systems); assert.equal(p.counts().resets, 0);
       assert.equal(p.requests.length, 1); assert.equal(p.refreshes.length, 0, "no automatic retry/readback mutation");
-      assert.equal(p.banners.at(-1).tone, "error"); assert.match(p.banners.at(-1).message, /outcome is unknown/);
+      assert.equal(p.banners.at(-1).tone, "warning"); assert.match(p.banners.at(-1).message, /outcome is unknown/);
       assert.match(p.banners.at(-1).message, /re-check.*before retrying/);
     });
   }
@@ -766,7 +766,7 @@ for (const failure of ["refusal", "ok only", "wrong target", "includes deleted p
     assert.equal(p.state.loadedBuilderProfileId, "custom-a");
     assert.equal(p.elements.profileBuilderDeleteButton.disabled, false);
     assert.equal(p.state.setupDirty, true);
-    assert.equal(p.banners.at(-1).tone, "error");
+    assert.equal(p.banners.at(-1).tone, "warning");
   });
 }
 

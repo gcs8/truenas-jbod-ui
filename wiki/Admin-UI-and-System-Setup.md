@@ -433,8 +433,8 @@ The current workflow is intentionally conservative:
   other shipped service mounts this volume. Complete packages have their own
   folder there, `esxi-packages`, so a backup or an unfinished upload beside it
   doesn't count as a package
-- reuse the current saved ESXi SSH host, user, and password-or-key settings
-  from the form
+- save the system first; before that, Admin installs nothing on the host
+- use the SSH host, user, and password-or-key settings from the form
 - upload it to the host and run the matching `esxcli software component apply`
   or `esxcli software vib install` command
 - get back a short verification summary instead of only a blind success/fail
@@ -629,11 +629,11 @@ For a first-time setup on a new host:
 2. start the Admin service on `:8082`
 3. load or create the target system entry
 4. configure SSH if you want richer mapping, SMART, or LED support
-5. for ESXi, use `Host Prep / Vendor Tool Upload` only if the validated read
+5. inspect TLS trust if the host uses private certs
+6. add only the storage views you actually need
+7. save
+8. for ESXi, use `Host Prep / Vendor Tool Upload` only if the validated read
    path still needs a vendor package such as StorCLI
-6. inspect TLS trust if the host uses private certs
-7. add only the storage views you actually need
-8. save
 9. go back to the main UI and verify the new live or saved runtime targets
 
 If you also need a custom chassis profile, do that in the builder workspace

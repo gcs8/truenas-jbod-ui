@@ -740,6 +740,7 @@ SMARTCTL_UNREAD_CASES = {
     "attached_sas_address": ({"scsi_sas_port_0": {"phy_0": {"sas_address": "0x5000c500aa", "attached_sas_address": 5}}},),
     "negotiated_link_rate": ({"interface_speed": {"current": {"string": 5}}},
                              {"scsi_sas_port_0": {"phy_0": {"negotiated_logical_link_rate": []}}}),
+    "maximum_link_rate": ({"interface_speed": {"max": {"string": 6}}}, {"interface_speed": "6.0 Gb/s"}),
 }
 # Published by parse_smartctl_summary but not a scalar reading from one key.
 SMARTCTL_FIELDS_WITHOUT_UNREAD_CASE = {

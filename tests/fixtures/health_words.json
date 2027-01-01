@@ -1,0 +1,24 @@
+{
+  "denied": "\\b(?:no|zero|0)\\s+(?:faults?|failures?)\\b|\\bnon[-\\s]?critical\\b",
+  "coded": "\\[asc=",
+  "failed": "(?:^|[^a-z0-9])fault|fail|unavail|offline|removed|critical|unrecoverable|\\b(?:offln|ubad|ubunsp|msng)\\b|^(?:bad|critical|fail|failed|failing|fault|offline)!?$",
+  "warning": "degrad|\\bdgrd\\b|^\\s*warning\\s*$",
+  "good": [
+    "avail",
+    "dhs",
+    "ghs",
+    "good",
+    "healthy",
+    "inuse",
+    "jbod",
+    "normal",
+    "ok",
+    "online",
+    "onln",
+    "optimal",
+    "optl",
+    "pass",
+    "passed",
+    "ugood"
+  ]
+}
