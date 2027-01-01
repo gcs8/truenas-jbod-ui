@@ -128,10 +128,10 @@ def _has_open_log(main: Path) -> bool:
             with open_regular_file(f"{main}{suffix}", invalid="Not a regular file", single_link=False) as (descriptor, _):
                 if os.read(descriptor, 1) not in (b"", b"\0"):
                     return True
-        except ValueError:
-            return True
-        except OSError:
+        except FileNotFoundError:
             continue
+        except (OSError, ValueError):
+            return True  # Nobody knows what it holds.
     return False
 
 

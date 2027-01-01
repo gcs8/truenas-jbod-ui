@@ -1019,7 +1019,7 @@ os._exit(0)
             restore_recovery.settle(target.store(), "undo")
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
         # Nor does a damaged earlier database take its place.
-        for damage in ("empty", "broken", "log beside it", "FIFO beside it"):
+        for damage in ("empty", "broken", "log beside it", "FIFO beside it", "-wal", "-journal"):
             target = self.install("segmented")
             data = bytearray(target.database.read_bytes())
             data[4096:] = b"\xff" * (len(data) - 4096)
@@ -1036,10 +1036,24 @@ os._exit(0)
                 if damage == "FIFO beside it":
                     earlier, = target.history.glob(".history.db.previous-*")
                     os.mkfifo(f"{earlier}-wal")
+                unreadable = nullcontext()
+                if damage.startswith("-"):
+                    earlier, = target.history.glob(".history.db.previous-*")
+                    Path(f"{earlier}{damage}").write_bytes(b"log")
+                    real_open = os.open
+
+                    def refuse(path: Any, *args: Any, **kwargs: Any) -> int:
+                        # Root can read a file without permissions, so this stands for it.
+                        if str(path) == f"{earlier}{damage}":
+                            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                        return real_open(path, *args, **kwargs)
+
+                    unreadable = patch.object(os, "open", refuse)
                 before = contents(target.root)
-                self.assertEqual([item["choice"] for item in restore_recovery.examine(target.store())["choices"]], ["finish"])
-                with self.assertRaises(ValueError):
-                    restore_recovery.settle(target.store(), "undo")
+                with unreadable:
+                    self.assertEqual([item["choice"] for item in restore_recovery.examine(target.store())["choices"]], ["finish"])
+                    with self.assertRaises(ValueError):
+                        restore_recovery.settle(target.store(), "undo")
                 self.assertEqual(contents(target.root), before)
 
     def test_settings_retry_after_marker_damage_does_not_block_recovery(self) -> None:
