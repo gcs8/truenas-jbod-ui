@@ -13,7 +13,6 @@ from app.models.domain import (
     SourceStatus,
     StorageViewRuntimePayload,
     SystemOption,
-    utcnow,
 )
 from app.models.smart_health import smart_health_result
 from app.services.disk_health import assess_disk
@@ -166,7 +165,7 @@ def build_snapshot(
         "sections": sections,
     }
     return InventorySnapshot(
-        last_updated=cluster.read_at if cluster is not None else utcnow(),
+        last_updated=cluster.read_at if cluster and disk_census in {"observed", "partial"} else None,
         slots=slots,
         enclosures=options,
         layout_slot_count=len(slots),

@@ -93,7 +93,7 @@ class InventoryReadOutcome:
 
     sequence: int
     attempted_at: datetime
-    read_at: datetime
+    read_at: datetime | None  # None: no read has succeeded yet
     sources: dict[str, SourceStatus]
     warnings: tuple[str, ...]
     failure: str | None
@@ -102,6 +102,8 @@ class InventoryReadOutcome:
         if not self.failure:
             return None
         read_at = snapshot.last_updated
+        if read_at is None:
+            return self.failure
         if read_at.tzinfo is None:
             read_at = read_at.replace(tzinfo=timezone.utc)
         stamp = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -142,8 +144,11 @@ class InventorySnapshotReadMixin:
         # source publication. For the same bundle, completion order wins.
         if failure is None and not self._snapshot_has_trusted_topology(snapshot):
             failure = "The latest inventory refresh was incomplete."
+        read_at = (retained or snapshot).last_updated
+        if read_at is None and self._host_read:
+            read_at = self._host_read.read_at
         read = InventoryReadOutcome(
-            sequence, utcnow(), (retained or snapshot).last_updated,
+            sequence, utcnow(), read_at,
             {**(retained.sources if retained else {}), **snapshot.sources}, tuple(snapshot.warnings), failure,
         )
         if self._host_read is None or sequence >= self._host_read.sequence:
