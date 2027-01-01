@@ -159,12 +159,11 @@ def _started(pid: int) -> int:
 def _this_process() -> dict[str, Any]:
     """Enough to tell later, without a file lock, that this process has ended.
 
-    ``container`` stays the same when Docker restarts a container. Containers that
-    share a network share the host name file, and two hosts can use the same
-    ``upperdir``, so it takes both.
+    ``container`` stays the same when Docker restarts a container. Containers that share a
+    network share the host name file, and two LXCs with Docker can use the same ``upperdir``.
     """
     mounts = Path("/proc/self/mountinfo").read_text(errors="replace")
-    name = re.search(r"/containers/([0-9a-f]{64})/hostname /etc/hostname ", mounts)
+    name = re.search(r"(\S+ \S*/containers/[0-9a-f]{64}/hostname) /etc/hostname ", mounts)
     layer = re.search(r"(?m)^\S+ \S+ \S+ / / .*[ ,]upperdir=([^,\s]+)", mounts)
     return {
         "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -175,15 +174,21 @@ def _this_process() -> dict[str, Any]:
 
 def note_writer(note: Path, name: str) -> None:
     """Note that this process starts to write the backup file ``name``. Without a note the file is only kept longer."""
-    with suppress(OSError):
-        note.write_text(json.dumps({"name": name, **_this_process()}))
+    with suppress(Exception):  # A backup must not fail because of its note.
+        new = note.with_suffix(".new")
+        new.unlink(missing_ok=True)
+        with new.open("x") as handle:
+            json.dump({"name": name, **_this_process()}, handle)
+        os.replace(new, note)
 
 
 def file_of_ended_writer(note: Path) -> str | None:
     """The file named in ``note`` if the process that wrote it has surely ended, otherwise None."""
     try:
         writer, now = json.loads(note.read_text()), _this_process()
-        if all(writer[key] == now[key] for key in ("boot", "pids")):
+        if writer["boot"] != now["boot"]:
+            return None  # In a copy of a virtual machine, the original may still be writing.
+        if writer["pids"] == now["pids"]:
             # The system gives this number out again only when no process of the old container is left.
             try:
                 os.kill(writer["pid"], 0)
@@ -191,10 +196,10 @@ def file_of_ended_writer(note: Path) -> str | None:
             except ProcessLookupError:
                 ended = True
         else:
-            # An earlier start of this same container. Any other container or host may still be writing.
+            # An earlier start of this same container. Any other container may still be writing.
             ended = now["container"] is not None and writer["container"] == now["container"]
         return writer["name"] if ended else None
-    except (OSError, ValueError, KeyError, TypeError):
+    except Exception:  # noqa: BLE001 - not known, so the file waits for a day
         return None
 
 

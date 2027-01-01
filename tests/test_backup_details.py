@@ -167,16 +167,18 @@ class BackupDetailsTests(fixtures.SchedulerTestBase):
         self.assertEqual(restart(), others)
 
     def test_only_the_same_container_counts_as_restarted(self) -> None:
-        note = self.root / "note.json"
+        note, archive = self.root / "note.json", self.root / "finished.7z"
+        archive.write_bytes(b"finished")
+        note.symlink_to(archive)
         writer = {"boot": "b", "pids": "pid:[1]", "pid": 1, "started": 50, "container": ["c" * 64, "/layers/1"]}
         with mock.patch.object(work_folders, "_this_process", lambda: writer):
             work_folders.note_writer(note, "file")
+        self.assertEqual(archive.read_bytes(), b"finished")
         for change, ended in (
             ({"pids": "pid:[2]"}, True),
-            ({"boot": "after a restart of the host"}, True),
-            ({"pids": "pid:[2]", "container": ["d" * 64, "/layers/1"]}, False),  # another host
+            ({"boot": "a restored copy of this machine", "pids": "pid:[2]"}, False),
+            ({"pids": "pid:[2]", "container": ["d" * 64, "/layers/1"]}, False),  # another Docker on this system
             ({"pids": "pid:[2]", "container": ["c" * 64, "/layers/2"]}, False),  # shares the network
-            ({"boot": "another host", "container": None}, False),
         ):
             with self.subTest(change), mock.patch.object(work_folders, "_this_process", lambda now=writer | change: now):
                 self.assertEqual(work_folders.file_of_ended_writer(note), "file" if ended else None)
