@@ -4143,6 +4143,9 @@
     const defaultPathId = defaultTraceId(fabric);
     const defaultPath = traceById(defaultPathId, fabric);
     const defaultPathRecord = list(fabric.paths).find((path) => path.id === defaultPathId);
+    const defaultPathSlots = sortedSlots(defaultPath?.slots);
+    const defaultPathNoun = defaultPath ? inventoryRowNoun(defaultPathSlots) : "bays";
+    const defaultPathUnit = defaultPathSlots.length !== 1 ? defaultPathNoun : defaultPathNoun === "entries" ? "entry" : defaultPathNoun.slice(0, -1);
     // An open bay is the one the shortcut names; else the default bay.
     const bayOpen = state.mode === "disk" || [selectedTrace()?.kind, selectedNode()?.kind].includes("bay");
     const diskTrace = bayOpen ? selectedDiskTrace(fabric) : traceById(defaultDiskTraceId(fabric), fabric);
@@ -4162,7 +4165,7 @@
         title: displayLabel(defaultPath) || defaultPath.label || defaultPath.id,
         meta: [
           defaultPathRecord?.state || defaultPath.metrics?.state,
-          `${sortedSlots(defaultPath.slots).length} bay${sortedSlots(defaultPath.slots).length === 1 ? "" : "s"}`,
+          `${defaultPathSlots.length} ${defaultPathUnit}`,
         ].filter(Boolean).join(" / "),
         ref: { kind: "trace", id: defaultPath.id },
         mode: "impact",
