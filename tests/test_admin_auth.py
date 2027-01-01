@@ -472,6 +472,7 @@ class AdminAuthenticationTests(unittest.TestCase):
     @patch("admin_service.services.runtime_health._probe", return_value={"status_text": "Not reachable."})
     def test_page_loads_scripts_and_styles_of_its_own_version(self, _: Any) -> None:
         # Otherwise a browser can combine the page with script files from before an update (#2192).
+        # A full http:// address is blocked on a page that a proxy serves over HTTPS (#1972).
         from app import __version__
         from scripts.build_ui_crawl_fixture import render_admin
 
@@ -484,7 +485,7 @@ class AdminAuthenticationTests(unittest.TestCase):
             self.assertEqual(len(assets), 7, name)
             for address in assets:
                 with self.subTest(name, address=address):
-                    self.assertRegex(address, rf"/static/[\w.]+\?v={re.escape(__version__)}$")
+                    self.assertRegex(address, rf"^/static/[\w.]+\?v={re.escape(__version__)}$")
 
     def test_clean_backup_targets_rejects_empty_list(self) -> None:
         with self.assertRaisesRegex(ValidationError, "clean_backup_targets"):

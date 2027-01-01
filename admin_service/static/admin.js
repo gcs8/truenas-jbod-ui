@@ -621,13 +621,15 @@
         elements.releaseNote.textContent = summary;
       }
     }
-    const configured = String(state.admin?.public_origin || "").trim();
-    let configuredOrigin = "";
-    try {
-      configuredOrigin = configured ? new URL(configured).origin : "";
-    } catch (error) {
-      configuredOrigin = "";
-    }
+    const originOf = (value) => {
+      try {
+        return new URL(value).origin;
+      } catch (error) {
+        return "";
+      }
+    };
+    const configuredOrigin = originOf(state.admin?.public_origin);
+    const acceptedOrigin = configuredOrigin || originOf(state.admin?.accepted_origin);
     const pageOrigin = typeof window !== "undefined" ? String(window.location?.origin || "") : "";
     const showLink = Boolean(configuredOrigin) && configuredOrigin !== pageOrigin;
     if (elements.adminOriginLink) {
@@ -642,10 +644,11 @@
       elements.adminOriginLink.classList.toggle("hidden", !showLink);
     }
     if (elements.originNotice) {
-      const originWarning = String(state.admin?.write_origin_notice || "").trim()
-        || (showLink && pageOrigin && pageOrigin !== "null"
-          ? `Saving is blocked at ${pageOrigin}. Open Admin at ${configuredOrigin}, or set ADMIN_PUBLIC_ORIGIN=${pageOrigin} and recreate Admin. You can still read this page.`
-          : "");
+      // Behind an HTTPS proxy only the browser knows the address it shows, so the server can't warn (#1972).
+      const blocked = acceptedOrigin && pageOrigin && pageOrigin !== "null" && acceptedOrigin !== pageOrigin;
+      const originWarning = blocked
+        ? `Saving is blocked at ${pageOrigin}. ${configuredOrigin ? `Open Admin at ${configuredOrigin}, or set` : "To save through this proxy, set"} ADMIN_PUBLIC_ORIGIN=${pageOrigin} and recreate Admin. You can still read this page.`
+        : String(state.admin?.write_origin_notice || "").trim();
       elements.originNotice.textContent = originWarning;
       elements.originNotice.classList.toggle("hidden", !originWarning);
     }
