@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
-from app.config import TrueNASConfig, normalized_proxmox_endpoint, proxmox_token_secret_path
+from app.config import TrueNASConfig, normalized_proxmox_endpoint, proxmox_token_bound
 from app.services.quantastor_smart import reported_lun
 from app.services.tls_context import (
     HostnameOverrideHTTPSConnection as HTTPSConnection,
@@ -77,10 +77,9 @@ def read_token_secret(path: str) -> str:
 
 
 def read_bound_token(config: TrueNASConfig) -> str:
-    expected = proxmox_token_secret_path(config.host, config.token_id, config.tls_leaf_sha256)
-    if config.token_secret_file != expected:
+    if not proxmox_token_bound(config):
         raise ReadFailure("invalid token binding")
-    return read_token_secret(expected)
+    return read_token_secret(config.token_secret_file or "")
 
 
 @dataclass

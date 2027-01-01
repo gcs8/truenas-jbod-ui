@@ -395,10 +395,14 @@
                 <span>Read-only token ID</span>
                 <input id="setup-proxmox-token-id" type="text" placeholder="user@realm!token" autocomplete="off">
               </label>
+              <label class="field proxmox-only">
+                <span>Token secret</span>
+                <input id="setup-proxmox-token-secret" type="password" autocomplete="off">
+              </label>
               <label class="field field-span proxmox-only">
                 <span>Certificate SHA-256 fingerprint</span>
                 <input id="setup-proxmox-pin" type="text" maxlength="128" spellcheck="false">
-                <span class="subtle">"Pin this certificate" below fills this in. Compare it with the fingerprint on the server itself before you save. Do not enter the token secret here: after you save, Admin shows which file it belongs in.</span>
+                <span class="subtle">"Pin this certificate" below fills this in. Compare it with the fingerprint on the server itself before you save.</span>
               </label>
               <label class="field proxmox-hide">
                 <span>API Key</span>
@@ -764,7 +768,7 @@
                 <div>
                   <h3>Install StorCLI on this ESXi host</h3>
                   <p id="setup-esxi-host-prep-copy" class="subtle">
-                    Upload the StorCLI .zip or .vib from Broadcom, then install it on the host over SSH.
+                    Upload the StorCLI .zip or .vib from Broadcom. After you save this system, install it on the host over SSH.
                   </p>
                 </div>
               </div>

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,8 @@ from app.config import (
     FILE_SECRET_ENV_OVERRIDES,
     HANodeConfig,
     PIN_NEEDS_HTTPS,
+    PROXMOX_SAVED_TOKEN_PREFIX,
+    PROXMOX_TOKEN_SECRET_PREFIX,
     Settings,
     SSHConfig,
     TrueNASConfig,
@@ -37,6 +40,7 @@ from app.config import (
 )
 from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
 from app.secret_files import write_text_atomically
+from app.services.atomic_write import write_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
@@ -175,7 +179,11 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
     },
     "proxmox": {
         "summary": "Reads each cluster member's local disks and SMART health. No bays or drive lights.",
-        "required": ("A verified HTTPS address, leaf certificate fingerprint and a read-only token with its secret mounted as a file.",),
+        "required": (
+            "The address of one cluster member, for example https://pve.example.test:8006.",
+            "An API token (Datacenter > Permissions > API Tokens). Give its user and the token itself the PVEAuditor role on /.",
+            "The certificate fingerprint. Pin this certificate in step 2 fills it in.",
+        ),
         "optional": (),
         "guidance": "Add the cluster once. The disk list offers a separate view for each member.",
     },
@@ -193,7 +201,7 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
         "summary": "VMware ESXi is host-managed and read-only here. The app reads inventory over SSH with ESXCLI and StorCLI; add BMC access for chassis and drive lights.",
         "required": (
             "An SSH login on the ESXi host (usually root).",
-            "StorCLI or PercCLI installed on the host. Step 3 can install it for you.",
+            "StorCLI or PercCLI installed on the host. After you save, step 3 can install it for you.",
         ),
         "optional": (
             "Management controller (BMC) access for chassis and drive lights.",
@@ -617,6 +625,7 @@ class SystemSetupService:
                 next_default_id = None
 
             self._write_config(config)
+            self._remove_saved_token(removed_system)
             record_config_change("system.delete", normalized_system_id)
             return removed_system.label or removed_system.id, next_default_id
 
@@ -1004,7 +1013,10 @@ class SystemSetupService:
                 "platform": payload.platform,
                 "token_id": payload.token_id if payload.platform == "proxmox" else None,
                 "token_secret_file": (
-                    proxmox_token_secret_path(truenas_host or "", payload.token_id, payload.tls_leaf_sha256)
+                    proxmox_token_secret_path(
+                        truenas_host or "", payload.token_id, payload.tls_leaf_sha256,
+                        prefix=PROXMOX_SAVED_TOKEN_PREFIX if payload.token_secret else PROXMOX_TOKEN_SECRET_PREFIX,
+                    )
                     if payload.platform == "proxmox" else None
                 ),
                 "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
@@ -1142,7 +1154,17 @@ class SystemSetupService:
                     if system.first_bmc_bay_number is not None and not payload.make_default else system_id
                 )
 
+            if payload.platform == "proxmox" and payload.token_secret:
+                token_file = system.truenas.token_secret_file
+                if payload.token_secret != PRESERVE_SECRET_SENTINEL:
+                    # Refuse an invalid save before it touches a token.
+                    validate_settings_document(config, source=str(self.config_path))
+                    self._save_token(token_file or "", payload.token_secret)
+                elif existing_system is None or existing_system.truenas.token_secret_file != token_file:
+                    raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
             published_mode = self._write_config(config)
+            if existing_system is not None and existing_system.truenas.token_secret_file != system.truenas.token_secret_file:
+                self._remove_saved_token(existing_system)
             if copies_environment_secret and os.name == "posix" and published_mode & 0o044:
                 # The copy neither refuses nor changes the mode: other services
                 # may read this file under another account. It says so instead.
@@ -1150,6 +1172,29 @@ class SystemSetupService:
                 self.last_save_note = SECRET_FILE_READABLE_NOTE
             record_config_change("system.save", system_id)
             return system, existing_system is not None
+
+    def _saved_token_path(self, runtime_path: str) -> Path:
+        return self.config_path.parent / "ssh" / os.path.basename(runtime_path)
+
+    def _save_token(self, runtime_path: str, secret: str) -> None:
+        # Same folder, mode and backup group as the SSH keys that Admin creates.
+        if not re.fullmatch(r"[!-~]+", secret):
+            raise ValueError("The token secret has a space or an unusual character in it. Copy it again from Proxmox.")
+        path = self._saved_token_path(runtime_path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomically(path, lambda handle: handle.write(secret.encode("ascii")), binary=True, mode=0o640)
+        except OSError as exc:
+            raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
+                             "Check that Admin can write to that folder.") from exc
+
+    def _remove_saved_token(self, system: SystemConfig) -> None:
+        runtime_path = system.truenas.token_secret_file or ""
+        if runtime_path.startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+            try:
+                self._saved_token_path(runtime_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("The token file of %s is no longer used but could not be deleted.", system.id)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():

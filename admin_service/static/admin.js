@@ -1155,6 +1155,7 @@
     return [
       [elements.setupApiKey, "api_key_configured", "api_key", "API key", ["core", "scale"].includes(platform)],
       [elements.setupApiPassword, "api_password_configured", "api_password", "API password", platform === "quantastor"],
+      [elements.setupProxmoxSecret, "token_secret_configured", "token_secret", "token secret", platform === "proxmox"],
       [elements.setupSshPassword, "ssh_password_configured", "ssh_password", "SSH password", ssh],
       [elements.setupSshSudoPassword, "ssh_sudo_password_configured", "ssh_sudo_password", "sudo password", ssh && platformSupportsSavedSudo()],
       [elements.setupBmcPassword, "bmc_password_configured", "bmc_password", "BMC password", bmc],
@@ -1249,6 +1250,11 @@
     const system = getSystemById(state.loadedSystemId);
     const copying = Boolean(system) && !isEditingLoadedSystem();
     const changed = !copying && apiCredentialSettingsChanged(system);
+    // The saved token file belongs to one address, token ID and fingerprint.
+    const tokenChanged = !copying && system?.platform === "proxmox" && (
+      apiEndpointIdentity(elements.setupTruenasHost?.value) !== apiEndpointIdentity(system.truenas_host)
+      || elements.setupProxmoxToken?.value.trim() !== system.token_id
+      || elements.setupProxmoxPin?.value.trim().replace(/:/g, "").toLowerCase() !== system.tls_leaf_sha256);
     const pending = [];
     secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
@@ -1256,7 +1262,8 @@
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
-      const unusable = copying ? used : changed && configuredKey.startsWith("api_");
+      const unusable = copying ? used : configuredKey === "token_secret_configured" ? tokenChanged
+        : changed && configuredKey.startsWith("api_");
       const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
       if (needsReentry) {
@@ -5077,7 +5084,7 @@
     renderEsxiHostPrepPackages(state.selectedEsxiHostPrepToken);
     if (elements.setupEsxiHostPrepCopy) {
       elements.setupEsxiHostPrepCopy.textContent = sshEnabled
-        ? "Upload the StorCLI .zip or .vib from Broadcom, then install it on the host over SSH."
+        ? "Upload the StorCLI .zip or .vib from Broadcom. After you save this system, install it on the host over SSH."
         : "Turn on SSH above first. The install uses the SSH login from this form.";
     }
     if (elements.setupEsxiHostPrepPickButton) {
@@ -5770,6 +5777,10 @@
       view_order: draftViewOrder(),
       ...(platform === "proxmox" ? {
         token_id: elements.setupProxmoxToken?.value.trim(),
+        token_secret: collectSecretField(elements.setupProxmoxSecret, loadedSystem, "token_secret_configured", "token_secret", {
+          preserve: preserveRedactedSecrets,
+          trim: true,
+        }),
         tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
         token_secret_file: null,
         verify_ssl: true, api_key: null, api_user: null, api_password: null, enclosure_filter: null,
@@ -6076,6 +6087,10 @@
     }
     if (!setupPayload.ssh_password && !setupPayload.ssh_key_path) {
       throw new Error("Provide either the ESXi SSH password or key path before running host prep.");
+    }
+    const saved = getSystemById(state.loadedSystemId);
+    if (!sameConnectionHost(saved?.ssh_host, setupPayload.ssh_host) || Number(saved.ssh_port) !== setupPayload.ssh_port) {
+      throw new Error("Save this system first. Then StorCLI can be installed on the host.");
     }
     const selectedPackage = getSelectedEsxiHostPrepPackage();
     if (!selectedPackage?.token) {
@@ -6700,6 +6715,14 @@
 
   function collectTlsTargetHost() {
     return elements.setupTruenasHost?.value?.trim() || "";
+  }
+
+  // The app reads Proxmox over HTTPS on port 8006. Write that in the box, so the same certificate is shown and pinned.
+  function completeProxmoxAddress() {
+    const host = elements.setupTruenasHost?.value.trim();
+    if (!host || currentSetupPlatform() !== "proxmox") return;
+    const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(host) ? host : "https://" + host;
+    elements.setupTruenasHost.value = /^https:\/\/([^/?#:[\]]+|\[[^\]]*\])\/?$/i.test(url) ? `${url.replace(/\/$/, "")}:8006` : url;
   }
 
   function readTextFile(file) {
@@ -8485,6 +8508,13 @@
     }
     if (payload.bmc_enabled && !payload.bmc_host) return [elements.setupBmcHost, "Enter a BMC host."];
     if (!payload.truenas_host) return [elements.setupTruenasHost, "Enter a host address."];
+    if (payload.platform === "proxmox") {
+      if (!/^https:/i.test(payload.truenas_host)) return [elements.setupTruenasHost, "Enter an HTTPS address."];
+      if (!/^[\w.-]+@[\w.-]+![\w.-]+$/.test(payload.token_id)) return [elements.setupProxmoxToken, "Enter the token ID as user@realm!token."];
+      if (!/^[0-9a-f]{64}$/i.test(payload.tls_leaf_sha256.replace(/:/g, ""))) {
+        return [elements.setupProxmoxPin, "Press Pin this certificate, or paste the SHA-256 fingerprint of the certificate."];
+      }
+    }
     if (payload.bmc_enabled && !payload.bmc_username) return [elements.setupBmcUsername, "Enter a BMC username."];
     if (payload.bmc_enabled && !payload.bmc_password) return [elements.setupBmcPassword, "Enter a BMC password."];
     if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
@@ -9135,6 +9165,7 @@
       syncApiSecretReentry();
     });
     [elements.setupSystemId, elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser,
+      elements.setupProxmoxToken, elements.setupProxmoxSecret, elements.setupProxmoxPin,
       elements.setupSshEnabled, elements.setupSshPassword, elements.setupSshSudoPassword,
       elements.setupBmcEnabled, elements.setupBmcPassword].forEach((field) => {
       field?.addEventListener("input", () => {
@@ -9149,6 +9180,7 @@
     });
     // The platform is part of the API credential authority too.
     elements.setupPlatform?.addEventListener("change", () => {
+      completeProxmoxAddress();
       syncVerifySslHelp();
       syncApiSecretReentry();
     });
@@ -9513,6 +9545,7 @@
     elements.setupGenerateKeyName?.addEventListener("input", syncKeyHelp);
     elements.setupSshKeyPath?.addEventListener("input", syncKeyHelp);
     elements.setupTruenasHost?.addEventListener("change", () => {
+      completeProxmoxAddress();
       clearTlsInspection();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();

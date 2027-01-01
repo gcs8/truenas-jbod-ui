@@ -3,15 +3,20 @@
 Add one **Proxmox VE cluster** in System Setup, or copy the commented `proxmox`
 entry from `config/config.example.yaml`. Without that system entry the app does
 not start a Proxmox collector. Choose a cluster API endpoint, not one system
-entry per member. Include the port in the HTTPS URL (normally 8006).
+entry per member. Without a port, Admin uses 8006.
 **Pin this certificate** fills in the fingerprint. You can also paste it, with or
-without colons, in capitals or lowercase. After you save, Admin shows the name of
-the token file to mount.
+without colons, in capitals or lowercase.
 
-Use a privilege-separated read-only API token. The ID is `user@realm!token`;
-the secret belongs in a regular file, not in YAML, a URL or a form field.
-Mount it read-only in each service that collects inventory. Its stable,
-filesystem-safe path is `/run/secrets/proxmox-v1-<binding sha256>`, where the
+Use a privilege-separated read-only API token. The ID is `user@realm!token`.
+Enter its secret in Admin. Admin saves it as a file in `config/ssh`, next to the
+SSH keys, and the other services already read that folder at `/run/ssh`. The
+secret is not written to `config.yaml`, and only encrypted full backups that
+include the SSH keys contain it. Deleting the system deletes the file. After a
+change of address, token ID or certificate, enter the secret again.
+
+You can also leave the secret out and mount it as a file yourself, read-only in
+each service that collects inventory. Admin names the path after you save. It is
+`/run/secrets/proxmox-v1-<binding sha256>`, where the
 suffix is the lowercase SHA-256 hex digest of this compact ASCII JSON array:
 
 ```text
@@ -21,8 +26,7 @@ suffix is the lowercase SHA-256 hex digest of this compact ASCII JSON array:
 The normalized endpoint contains only scheme, host and effective port: the
 scheme and host are lowercase, all trailing DNS dots are removed, IPv6 hosts
 stay bracketed, and an omitted port becomes `8006`. For example,
-`https://PVE.EXAMPLE.TEST/` becomes `https://pve.example.test:8006`. The Admin
-save path derives this value on the server; for a YAML deployment, calculate the
+`https://PVE.EXAMPLE.TEST/` becomes `https://pve.example.test:8006`. Admin derives this value; for a YAML deployment, calculate the
 literal with the same shipping helper:
 
 ```bash
@@ -33,8 +37,8 @@ The app requires the configured file to match that endpoint/token/pin binding,
 rejects duplicate paths across configured systems, and rechecks the binding
 before reading the file. The app checks the certificate chain and server name,
 then the leaf fingerprint on the same connection, before sending the token. Use
-the existing PEM trust and TLS name fields for a private CA. On endpoint, token
-ID, or certificate rotation, calculate and mount the new path before changing
+the existing PEM trust and TLS name fields for a private CA. For a mounted file, on
+endpoint, token ID, or certificate rotation, calculate and mount the new path before changing
 the config. Redirects are not followed, even to the same origin.
 
 Grant only the audit privileges needed for the inventory the token should

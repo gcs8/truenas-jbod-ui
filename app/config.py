@@ -179,6 +179,8 @@ SCALE_DEFAULT_MAX_CONCURRENT_CALLS = 8
 
 PROXMOX_DEFAULT_API_PORT = 8006
 PROXMOX_TOKEN_SECRET_PREFIX = "/run/secrets/proxmox-v1-"
+# Admin writes config/ssh, which every service already mounts read-only here (#1973).
+PROXMOX_SAVED_TOKEN_PREFIX = "/run/ssh/proxmox-v1-"
 
 
 def normalized_proxmox_endpoint(host: str) -> str:
@@ -194,7 +196,8 @@ def plain_fingerprint(value: str | None) -> str | None:
     return value.strip().replace(":", "").lower() if isinstance(value, str) else value
 
 
-def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: str | None) -> str:
+def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: str | None, *,
+                              prefix: str = PROXMOX_TOKEN_SECRET_PREFIX) -> str:
     """Stable, filesystem-safe path for one endpoint/token/pin credential binding."""
     tls_leaf_sha256 = plain_fingerprint(tls_leaf_sha256)
     binding = json.dumps(
@@ -202,7 +205,15 @@ def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: 
         ensure_ascii=True,
         separators=(",", ":"),
     ).encode("ascii")
-    return PROXMOX_TOKEN_SECRET_PREFIX + hashlib.sha256(binding).hexdigest()
+    return prefix + hashlib.sha256(binding).hexdigest()
+
+
+def proxmox_token_bound(config: TrueNASConfig) -> bool:
+    """Whether the token file, mounted or saved by Admin, belongs to this endpoint, token and pin."""
+    return config.token_secret_file in {
+        proxmox_token_secret_path(config.host, config.token_id, config.tls_leaf_sha256, prefix=prefix)
+        for prefix in (PROXMOX_TOKEN_SECRET_PREFIX, PROXMOX_SAVED_TOKEN_PREFIX)
+    }
 
 
 PIN_NEEDS_HTTPS = "A pinned certificate needs an address that starts with https://. Change the address and save again."
@@ -270,10 +281,10 @@ class TrueNASConfig(BaseModel):
         if not re.fullmatch(r"[0-9a-f]{64}", self.tls_leaf_sha256 or ""):
             raise ValueError("Proxmox requires the SHA-256 fingerprint of its certificate.")
         # A form must never turn an arbitrary mounted file into an HTTP credential.
-        expected_secret_file = proxmox_token_secret_path(self.host, self.token_id, self.tls_leaf_sha256)
-        if self.token_secret_file != expected_secret_file:
+        if not proxmox_token_bound(self):
             raise ValueError(
-                "Mount the token secret at the endpoint-bound /run/secrets/proxmox-v1-<binding sha256> path."
+                "Mount the token secret at the endpoint-bound /run/secrets/proxmox-v1-<binding sha256> path, "
+                "or enter it in Admin."
             )
         if self.api_key or self.api_password or self.api_user:
             raise ValueError("Proxmox accepts only a token ID and mounted token secret.")
@@ -815,6 +826,7 @@ class Settings(BaseModel):
             binding = system.truenas.token_secret_file
             if binding is None:
                 raise ValueError("Proxmox token secret binding is missing.")
+            binding = os.path.basename(binding)  # a mounted and a saved file for one binding collide too
             if binding in bindings:
                 raise ValueError(
                     "Proxmox token secret binding collision: each configured system must have a unique secret path."

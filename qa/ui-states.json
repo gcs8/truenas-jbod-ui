@@ -463,7 +463,7 @@
       "id": "admin.system-form.proxmox", "page": "admin", "safety": "read", "ci": true, "fixture_only": true,
       "description": "Select Proxmox in an unsaved synthetic form. Never enter a token secret or contact a cluster.",
       "steps": [{"select": "#setup-platform", "value": "proxmox"}, {"requireVisible": "#setup-proxmox-token-id"}, {"requireVisible": "#setup-proxmox-pin"}],
-      "covers": ["#setup-proxmox-token-id", "#setup-proxmox-pin"]
+      "covers": ["#setup-proxmox-token-id", "#setup-proxmox-token-secret", "#setup-proxmox-pin"]
     },
     {
       "id": "admin.system-form.quantastor-ha", "page": "admin", "safety": "read", "ci": true,

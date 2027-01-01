@@ -1073,8 +1073,9 @@ def build_router(admin_settings: Any) -> APIRouter:
                 for note in (
                     fixed_device_sg_ses_note(len(skipped_sg_ses_reads)) if skipped_sg_ses_reads else None,
                     setup_service.last_save_note,
-                    f"Put the token secret in a file and mount it in the main UI as {saved_system.truenas.token_secret_file}."
-                    if saved_system.truenas.platform == "proxmox" else None,
+                    "Admin has no token secret for this system. Enter it and save again, or mount it in the "
+                    f"main UI as {saved_system.truenas.token_secret_file}."
+                    if saved_system.truenas.platform == "proxmox" and not payload.token_secret else None,
                 )
                 if note
             ) or None,

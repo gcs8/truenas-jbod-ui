@@ -30,6 +30,7 @@ from admin_service.services.runtime_control import DOCKER_FAILURES, DockerRuntim
 from app import __version__
 from app.compose_profiles import kubernetes_runtime
 from app.config import (
+    PROXMOX_SAVED_TOKEN_PREFIX,
     SSHConfig,
     Settings,
     build_unknown_config_key_warnings,
@@ -963,7 +964,8 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "api_key": "",
             "api_key_configured": bool(system.truenas.api_key),
             "api_user": system.truenas.api_user,
-            **({"token_id": system.truenas.token_id, "tls_leaf_sha256": system.truenas.tls_leaf_sha256}
+            **({"token_id": system.truenas.token_id, "tls_leaf_sha256": system.truenas.tls_leaf_sha256,
+                "token_secret_configured": (system.truenas.token_secret_file or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX)}
                if system.truenas.platform == "proxmox" else {}),
             "api_password": "",
             "api_password_configured": bool(system.truenas.api_password),

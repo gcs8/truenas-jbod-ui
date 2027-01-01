@@ -1270,6 +1270,7 @@ class SystemSetupRequest(BaseModel):
     label: str
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"] = "core"
     token_id: str | None = None
+    token_secret: str | None = None
     token_secret_file: str | None = None
     tls_leaf_sha256: str | None = None
     truenas_host: str
@@ -1321,6 +1322,7 @@ class SystemSetupRequest(BaseModel):
     @field_validator(
         "system_id",
         "label",
+        "token_secret",
         "truenas_host",
         "api_key",
         "api_user",

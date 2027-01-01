@@ -97,6 +97,43 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
             self.assertNotIn(ID, str(caught.exception))
             self.assertNotIn(PIN, str(caught.exception))
 
+    def test_admin_saved_token_follows_its_system_and_binding(self):
+        """#1973: enter, keep, refuse for another binding, replace and delete the token that Admin saves."""
+        from app.services.system_setup import PRESERVE_SECRET_SENTINEL
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.yaml"
+            service = SystemSetupService(str(path))
+
+            def save(**changes):
+                return service.save_system(SystemSetupRequest(**{
+                    "system_id": "cluster-a", "label": "Cluster A", "truenas_host": "https://cluster.fixture.invalid",
+                    "platform": "proxmox", "token_id": ID, "tls_leaf_sha256": PIN, "verify_ssl": True,
+                    "replace_existing": path.exists(), **changes,
+                }))[0].truenas.token_secret_file
+
+            def files():
+                return {f"/run/ssh/{p.name}": p.read_text() for p in (Path(root) / "ssh").iterdir()}
+
+            first = save(token_secret=" synthetic-one ")
+            self.assertEqual(files(), {first: "synthetic-one"})
+            self.assertEqual((Path(root) / "ssh" / Path(first).name).stat().st_mode & 0o777, 0o640)
+            self.assertNotIn("synthetic-one", path.read_text())
+            self.assertEqual(save(token_secret=PRESERVE_SECRET_SENTINEL, label="Renamed"), first)
+
+            before = path.read_bytes()
+            for refused in ({"token_secret": PRESERVE_SECRET_SENTINEL, "truenas_host": "https://other.fixture.invalid"},
+                            {"token_secret": "synthetic-two", "system_id": "cluster-b", "replace_existing": False},
+                            {"token_secret": "two words"}):
+                with self.subTest(refused=refused), self.assertRaises(ValueError):
+                    save(**refused)
+                self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
+
+            second = save(token_secret="synthetic-two", tls_leaf_sha256="b" * 64)
+            self.assertEqual(files(), {second: "synthetic-two"})
+            service.delete_system("cluster-a")
+            self.assertEqual(files(), {})
+
     def test_backup_restore_validation_rejects_a_binding_collision_without_values(self):
         from history_service.system_backup import SystemBackupService
 
