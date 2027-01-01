@@ -114,10 +114,11 @@ def quantastor_bay_claims(
     for (identity, _, _), group in groups.items():
         if len(group) > 1 and (representative := _stack_claimant(group, identity)) is not None:
             aliases.update((id(d), representative) for d in group)
-            # The bay shows the top device. A failure that a path or layer below it reports is the disk's too.
+            # A failure that one row reports is the disk's. A saved assignment can pick any of the rows, so all carry it.
             readings = [assess_disk(d.health, {"disk_raw": d.raw}) for d in group]
             if faults := [[grade, words] for state, grade, words in readings if state == SlotState.fault]:
-                representative.raw["stack_faults"] = faults
+                for d in group:
+                    d.raw = {**d.raw, "stack_faults": faults}
 
     split_bays = _split_bays(node_records)
     claims: PlacementIndex[DiskRecord] = PlacementIndex()

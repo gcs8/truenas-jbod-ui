@@ -21,6 +21,7 @@ from app.config import (
     SystemConfig,
     TrueNASConfig,
 )
+from app.models.domain import ManualMapping
 from app.services.inventory import InventoryService
 from app.services.parsers import ParsedSSHData
 from app.services.profile_registry import ProfileRegistry
@@ -418,9 +419,16 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
         for reading, state in (({"smartHealthTest": "FAILED"}, "fault"), ({"errCountPredictive": 1}, "fault"),
                                ({"smartHealthTest": "PASSED"}, "healthy"), ({"healthStatus": None}, "healthy")):
             for order in itertools.permutations([common, dict(other, **reading), mp]):
-                with self.subTest(reading=reading, order=[row["id"] for row in order]):
-                    slots, *_ = _service()._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
-                    self.assertEqual((slots[0].raw_status["disk_raw"]["id"], slots[0].state.value), ("mp", state))
+                # A saved serial can pick any row, so without a reading on one row only the automatic placement is fixed.
+                for serial in (None,) if reading == {"healthStatus": None} else (None, DISK_A["serialNumber"]):
+                    with self.subTest(reading=reading, order=[row["id"] for row in order], saved=serial):
+                        service = _service()
+                        saved = ManualMapping(slot=0, serial=serial, notes="replace") if serial else None
+                        service.mapping_store.get_mapping = lambda _system, _shelf, slot, **_: saved if slot == 0 else None
+                        slots, *_ = service._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
+                        self.assertEqual((slots[0].serial, slots[0].state.value), (DISK_A["serialNumber"], state))
+                        if not saved:
+                            self.assertEqual(slots[0].raw_status["disk_raw"]["id"], "mp")
 
     def test_a_disk_whose_paths_name_different_bays_is_shown_in_none_of_them(self) -> None:
         common = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a", multipathParentDiskId="mp")
