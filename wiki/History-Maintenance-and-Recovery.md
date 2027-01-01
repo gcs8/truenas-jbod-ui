@@ -292,8 +292,9 @@ If the History folder is suddenly empty, for example because a drive or share
 wasn't mounted, History starts a new database. The app then says "The earlier
 History is gone" and names the date of the newest backup that has it. It looks
 for backups made from the same database path, for History's own copies in
-`backups/` and for leftover files in its folder. A real first start shows
-nothing, and neither does a second copy of History in another folder.
+`backups/` and for leftover files in its folder. Copies in `backups/` also count
+when that folder comes back only after the new database was made. A real first
+start shows nothing, and neither does a second copy of History in another folder.
 
 Until you decide, no backup that has the earlier History is deleted because of
 newer ones, and neither are History's own older copies. Settings are still
