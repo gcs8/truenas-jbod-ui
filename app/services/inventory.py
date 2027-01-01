@@ -10160,7 +10160,8 @@ class InventoryService(
             for key in disk.lookup_keys:
                 disks_by_key[key] = disk
         may_look_empty = bays_may_look_empty(raw_data, disk_records, selected_hw_enclosure_id)
-        bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None)
+        node_records = self._build_quantastor_disk_records(raw_data, selected_system_id) if selected_hw_enclosure_id else disk_records
+        bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None, node_records)
         disks_by_slot = bay_claims.unique("bay")
         disks_by_sas = index_disks_by_sas(
             (disk, *self._disk_sas_alias_tiers(disk)) for disk in disk_records

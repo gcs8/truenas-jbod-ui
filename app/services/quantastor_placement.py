@@ -64,12 +64,47 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
     return named[0] if len(named) == 1 else None
 
 
-def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: bool) -> PlacementIndex[DiskRecord]:
+def _row_identity(row: dict[str, Any]) -> tuple[str, str, str] | None:
+    serial = _text(row.get("serialNumber")) or row.get("serial")
+    return _identity(row.get("storageSystemId"), serial, row.get("scsiId"))
+
+
+def _split_bays(records: list[DiskRecord]) -> set[tuple[str | None, int]]:
+    """Bays named by a disk whose paths and layers disagree about the bay. None of them can be trusted."""
+    ids = {_text(disk.raw.get("id")) for disk in records} - {None}
+    joined: dict[Any, Any] = {}
+
+    def stack(key: Any) -> Any:
+        while (parent := joined.setdefault(key, key)) != key:
+            joined[key] = key = joined[parent]
+        return key
+
+    for disk in records:
+        links = {_text(disk.raw.get(name)) for name in ("id", "multipathParentDiskId")} & ids
+        for key in (*links, _row_identity(disk.raw)):
+            if key is not None:
+                joined[stack(id(disk))] = stack(key)
+
+    stacks = defaultdict(list)
+    for disk in records:
+        if disk.slot is not None:
+            stacks[stack(id(disk))].append(disk)
+    split = set()
+    for rows in stacks.values():
+        # A row without a shelf carries its node's ID instead, which contradicts no shelf.
+        shelves = {disk.enclosure_id for disk in rows if disk.enclosure_id != _text(disk.raw.get("storageSystemId"))}
+        if len({disk.slot for disk in rows}) > 1 or len(shelves) > 1:
+            split.update((disk.enclosure_id, disk.slot) for disk in rows)
+    return split
+
+
+def quantastor_bay_claims(
+    records: list[DiskRecord], selected: str, node_view: bool, node_records: list[DiskRecord],
+) -> PlacementIndex[DiskRecord]:
+    """``node_records`` are the disks of all shelves of the node, to find a disk that also names a bay elsewhere."""
     groups = defaultdict(list)
     for disk in records:
-        row = disk.raw
-        serial = _text(row.get("serialNumber")) or row.get("serial")
-        identity = _identity(row.get("storageSystemId"), serial, row.get("scsiId"))
+        identity = _row_identity(disk.raw)
         if disk.slot is not None and identity:
             groups[identity, disk.enclosure_id, disk.slot].append(disk)
 
@@ -78,16 +113,16 @@ def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: b
         if len(group) > 1 and (representative := _stack_claimant(group, identity)) is not None:
             aliases.update((id(d), representative) for d in group)
 
+    split_bays = _split_bays(node_records)
     claims: PlacementIndex[DiskRecord] = PlacementIndex()
     for disk in records:
         if disk.slot is None:
             continue
         claimant = aliases.get(id(disk), disk)
-        if disk.enclosure_id:
-            claims.add("bay", (disk.enclosure_id, disk.slot), id(claimant), claimant)
-        if node_view:
-            for scope in (selected, None):
-                claims.add("bay", (scope, disk.slot), id(claimant), claimant)
+        for scope in {*([disk.enclosure_id] if disk.enclosure_id else []), *((selected, None) if node_view else ())}:
+            claims.add("bay", (scope, disk.slot), id(claimant), claimant)
+            if (disk.enclosure_id, disk.slot) in split_bays:
+                claims.add("bay", (scope, disk.slot), "split", disk)  # A second claim leaves the bay unknown.
     return claims
 
 
