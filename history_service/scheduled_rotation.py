@@ -35,9 +35,14 @@ from history_service.backup_archive.target_disk import TargetDisks
 from history_service.backup_capacity import NoSpaceError
 from history_service.work_folders import remove_abandoned_backups
 from history_service.lost_history import GONE, GOOD, Backup, is_another_history, parse_time
-from history_service.scheduled_backup import _MAX_FILES_BYTES, _read_json_object, files_path
+from history_service.scheduled_backup import (
+    _MAX_FILES_BYTES,
+    FILES_SCHEMA_VERSION,
+    _read_json_object,
+    files_path,
+    files_problem,
+)
 
-SCHEMA_VERSION = 1
 # Older archives read per run, and when a run stops starting another one.
 READS_PER_RUN = 3
 READ_SECONDS = 15 * 60
@@ -164,7 +169,7 @@ def read_history_backups(status_file: str | Path, database: str) -> list[Backup]
     """
     payload = _read_json_object(files_path(status_file), _MAX_FILES_BYTES) or {}
     archives = payload.get("archives")
-    if payload.get("schema_version") != SCHEMA_VERSION or not isinstance(archives, dict):
+    if payload.get("schema_version") != FILES_SCHEMA_VERSION or not isinstance(archives, dict):
         return None
     mine = {k: v for k, v in archives.items() if _valid(k, v) and v.get("history_database", database) == database}
     absent = payload.get("absent")
@@ -176,29 +181,6 @@ def read_history_backups(status_file: str | Path, database: str) -> list[Backup]
         )
         for name, entry in _counted(mine).items() if HISTORY_GROUP in entry.get("contents", ())
     ]
-
-
-def _problem(payload: dict[str, Any]) -> dict[str, str] | None:
-    found = payload.get("problem")
-    if isinstance(found, dict) and all(isinstance(found.get(key), str) for key in ("error", "what_to_do")):
-        return found
-    return None
-
-
-def cleanup_problem(status_file: str | Path, status: dict[str, Any] | None) -> str | None:
-    """Why the one-shot job's last clean-up failed, "" if it did not, or None if that is not known.
-
-    The backup scheduler writes the same status file but not this one. After a switch
-    to it, the newest backup is not listed here and the old answer no longer counts.
-    """
-    payload = _read_json_object(files_path(status_file), _MAX_FILES_BYTES) or {}
-    archives = payload.get("archives")
-    if payload.get("schema_version") != SCHEMA_VERSION or not isinstance(archives, dict):
-        return None
-    if (status or {}).get("last_artifact_name") not in archives:
-        return None
-    found = _problem(payload)
-    return f"{found['error'].rstrip('.')}. {found['what_to_do']}" if found else ""
 
 
 def _since(kept: object) -> str | None:
@@ -258,9 +240,9 @@ class OneShotRotation:
         remove_abandoned_backups(self.folder)
         payload = self.load() or {}
         # Another version may mean something else by the same words. The archives are then read again.
-        if type(payload.get("schema_version")) is not int or payload["schema_version"] != SCHEMA_VERSION:
+        if type(payload.get("schema_version")) is not int or payload["schema_version"] != FILES_SCHEMA_VERSION:
             payload = {}
-        self.last_problem = _problem(payload)
+        self.last_problem = files_problem(payload)
         archives = payload.get("archives")
         self.archives = {k: v for k, v in archives.items() if _valid(k, v)} if isinstance(archives, dict) else {}
         since = _since(payload.get("kept"))
@@ -504,7 +486,7 @@ class OneShotRotation:
         for name in sorted(self.archives.keys() - there)[:-ABSENT_ENTRIES]:
             del self.archives[name]
         self.save({
-            "schema_version": SCHEMA_VERSION, "problem": self.problem or self.last_problem,
+            "schema_version": FILES_SCHEMA_VERSION, "problem": self.problem or self.last_problem,
             "kept": self.kept, "archives": self.archives,
             "absent": sorted(self.archives.keys() - there),
         })

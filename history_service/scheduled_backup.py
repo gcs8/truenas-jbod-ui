@@ -34,6 +34,7 @@ _ARCHIVE_NAME = re.compile(
 _MAX_PASSPHRASE_BYTES = 512
 _MAX_STATUS_BYTES = 64 * 1024
 _MAX_FILES_BYTES = 4 * 1024 * 1024
+FILES_SCHEMA_VERSION = 1
 _COPY_CHUNK_BYTES = 1024 * 1024
 _STATUS_SCHEMA_VERSION = 1
 _SHARED_STATUS_DIRECTORY_MODE = 0o2750
@@ -173,6 +174,29 @@ def files_path(status_file: str | Path) -> Path:
     """A second file, because app versions that are already installed refuse a status file with new fields."""
     path = Path(status_file)
     return path.with_name(f"{path.stem}-files.json")
+
+
+def files_problem(payload: dict[str, Any]) -> dict[str, str] | None:
+    found = payload.get("problem")
+    if isinstance(found, dict) and all(isinstance(found.get(key), str) for key in ("error", "what_to_do")):
+        return found
+    return None
+
+
+def cleanup_problem(status_file: str | Path, status: dict[str, Any] | None) -> str | None:
+    """Why the one-shot job's last clean-up failed, "" if it did not, or None if that is not known.
+
+    The backup scheduler writes the same status file but not this one. After a switch
+    to it, the newest backup is not listed here and the old answer no longer counts.
+    """
+    payload = _read_json_object(files_path(status_file), _MAX_FILES_BYTES) or {}
+    archives = payload.get("archives")
+    if payload.get("schema_version") != FILES_SCHEMA_VERSION or not isinstance(archives, dict):
+        return None
+    if (status or {}).get("last_artifact_name") not in archives:
+        return None
+    found = files_problem(payload)
+    return f"{found['error'].rstrip('.')}. {found['what_to_do']}" if found else ""
 
 
 def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:

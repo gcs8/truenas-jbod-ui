@@ -166,8 +166,7 @@ def status_file_summary(
     scheduler_full: Mapping[str, Any] | None, restore_paused: bool,
 ) -> tuple[list[str], list[str], str | None]:
     from history_service.backup_scheduler.service import read_archive_status
-    from history_service.scheduled_backup import read_scheduled_backup_status
-    from history_service.scheduled_rotation import cleanup_problem
+    from history_service.scheduled_backup import cleanup_problem, read_scheduled_backup_status
 
     archive = read_archive_status(archive_path) if archive_path else None
     if archive is None and scheduler_full:

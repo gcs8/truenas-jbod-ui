@@ -663,7 +663,7 @@ def scheduled_backup_cleanup_problem(status: dict[str, object] | None) -> str | 
     if status is None:
         return None
     try:
-        from history_service.scheduled_rotation import cleanup_problem
+        from history_service.scheduled_backup import cleanup_problem
 
         return cleanup_problem(os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "").strip(), status)
     except Exception:  # noqa: BLE001 - advisory data must not break health or metrics
