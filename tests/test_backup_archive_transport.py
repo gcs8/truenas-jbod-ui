@@ -24,6 +24,7 @@ import threading
 import time
 import types
 import unittest
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2173,6 +2174,8 @@ class SmbTargetTests(_TempCase):
             ("reply refused, not closed yet", refused, True, False),
             ("connection lost", closed, False, False),
             ("socket reset, not closed yet", ConnectionResetError(104, "Connection reset by peer"), True, False),
+            ("socket timeout, not closed yet", TimeoutError("timed out"), True, False),
+            ("no route to host, not closed yet", OSError(errno.EHOSTUNREACH, "No route to host"), True, False),
             ("disk full", full, True, True),
         ):
             for step in ("open_file", "replace"):
@@ -2203,6 +2206,57 @@ class SmbTargetTests(_TempCase):
                     self.assertIs(caught.exception, error)
                     self.assertEqual(remove.called, cleaned)
                     self.assertIn("could not remove an incomplete upload", logs.output[0])
+
+    def test_smb_clean_up_uses_only_the_connection_of_the_upload(self) -> None:
+        import smbclient
+        from smbprotocol.connection import Connection, Dialects
+        from smbprotocol.session import Session
+        from smbprotocol.tree import TreeConnect
+
+        base = "\\\\nas.example.test\\backups"
+        full = OSError(errno.ENOSPC, "No space left on device")
+        # name, error of the upload, whether the connection is open when it is looked at, requests sent on it
+        for name, error, looks, requests in (
+            ("timeout, closed late", TimeoutError(errno.ETIMEDOUT, "timed out"), [True, False], 0),
+            ("no route to host, closed late", OSError(errno.EHOSTUNREACH, "No route to host"), [True, False], 0),
+            ("disk full, closed late", full, [True, False], 0),
+            ("disk full", full, [True], 1),
+        ):
+            with self.subTest(name):
+                seen = iter(looks)
+
+                class Transport:
+                    send = mock.Mock(side_effect=OSError("the test ends here"))
+                    close = mock.Mock()
+
+                    @property
+                    def connected(self, last: list[bool] = looks[-1:]) -> bool:
+                        return next(seen, last[0])
+
+                connection = Connection(uuid.uuid4(), "nas.example.test", 445)
+                connection.transport = Transport()
+                connection.dialect = Dialects.SMB_3_1_1
+                connection.sequence_window["high"] = 64
+                session = Session(connection, "backup", "pw")
+                session.session_id = 1
+                connection.session_table[1] = session
+                tree = TreeConnect(session, base)
+                tree.tree_connect_id = 1
+                session.tree_connect_table[1] = tree
+                target = transport.SmbTarget(
+                    smbclient, base, encrypted=False, connection_cache={"nas.example.test:445": connection}, session=session,
+                )
+                with (
+                    mock.patch("smbclient._pool.Connection", side_effect=AssertionError("connected again")) as again,
+                    mock.patch.object(target, "_ensure_dir"),
+                    mock.patch.object(smbclient, "open_file", side_effect=error),
+                    self.assertLogs("history_service.backup_archive.transport", "WARNING"),
+                    self.assertRaises(OSError) as caught,
+                ):
+                    target.put(self.source(b"payload"), "a.bin")
+                self.assertIs(caught.exception, error)
+                again.assert_not_called()
+                self.assertEqual(Transport.send.call_count, requests)
 
     def test_smb_disallowed_entry_name_error_gets_safe_plain_sentence(self) -> None:
         import smbclient._io as smb_io

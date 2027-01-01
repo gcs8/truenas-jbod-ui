@@ -54,6 +54,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import paramiko
@@ -1271,6 +1272,24 @@ def _import_smbclient() -> Any:
 
 # STATUS_NETWORK_NAME_DELETED, STATUS_USER_SESSION_DELETED, STATUS_NETWORK_SESSION_EXPIRED
 _SMB_SESSION_GONE = frozenset({0xC00000C9, 0xC0000203, 0xC000035C})
+# What a socket says of a connection that may never answer again, next to ConnectionError and TimeoutError.
+_SOCKET_LOST = frozenset({
+    errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN, errno.ENETRESET, errno.ENOTCONN,
+})
+
+
+class _SignedInConnections(dict[str, Any]):
+    """The open connections of a cache for smbclient, which may not open another.
+
+    Where it finds none, or a closed one, it connects again without the sign-in
+    and the encryption. Here it finds only the first one, and a request on that
+    fails once it is closed.
+    """
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key not in self:
+            raise ConnectionError("SMB archive connection was lost.")
+        return SimpleNamespace(transport=SimpleNamespace(connected=True), session_table=self[key].session_table)
 
 
 class SmbTarget(_TargetBase):
@@ -1325,9 +1344,9 @@ class SmbTarget(_TargetBase):
                 self._client.replace(partial, final, **kwargs)
             except BaseException as exc:
                 removed = False
-                # On a lost connection smbclient would connect again, without the sign-in and the encryption.
                 if not (is_smb_reply_security_error(exc) or self._connection_lost(exc)):
                     with suppress(Exception):  # cleanup must not mask the error of the upload
+                        kwargs["connection_cache"] = _SignedInConnections(self._connection_cache)
                         self._client.remove(partial, **kwargs)
                         removed = True
                 if not removed:
@@ -1392,7 +1411,9 @@ class SmbTarget(_TargetBase):
         error can be anything and says nothing about the file.
         """
         # smbprotocol passes on an error of the socket while it sends, and may not have closed the connection yet.
-        if isinstance(exc, ConnectionError) or getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
+        if isinstance(exc, (ConnectionError, TimeoutError)) or getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
+            return True
+        if isinstance(exc, OSError) and exc.errno in _SOCKET_LOST:
             return True
         transport = getattr(getattr(self._session, "connection", None), "transport", None)
         return transport is not None and not transport.connected
