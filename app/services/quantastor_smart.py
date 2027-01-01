@@ -81,6 +81,7 @@ def is_placeholder_lun(value: str) -> bool:
     text = _lun_text(value)
     return text in {
         "", "none", "null", "na", "n/a", "n.a.", "unknown", "unavailable", "empty", "default", "unset", "invalid",
+        "not available", "to be filled by o.e.m.",
     } or re.fullmatch(r"(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32}))", text) is not None
 
 
