@@ -12703,8 +12703,7 @@
       resetHeatmapHistoryCache();
       resetSasFabricData();
       clearSelectedSlot();
-      applyReusableSnapshot(state.selectedSystemId, null);
-      renderAll();
+      if (!applyReusableSnapshot(state.selectedSystemId, null)) renderAll();
       await refreshSnapshot(false, "system-switch");
       queueIdentifyVerify("system-switch");
     });
@@ -12769,8 +12768,7 @@
       state.storageViewsRuntimeError = null;
       state.storageViewsRuntimeLoading = true;
       resetSasFabricData();
-      applyReusableSnapshot(state.selectedSystemId, state.selectedEnclosureId);
-      renderAll();
+      if (!applyReusableSnapshot(state.selectedSystemId, state.selectedEnclosureId)) renderAll();
       await refreshSnapshot(false, "enclosure-switch");
       queueIdentifyVerify("enclosure-switch");
     });
