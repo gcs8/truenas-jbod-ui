@@ -531,11 +531,16 @@ the pods. Some network storage has none, for example NFS mounted with `nolock`.
 **The state from before is kept.** Before it replaces anything, the command backs
 up the current settings and History as `before-restore-<time>` in the backup
 folder, with the same passphrase. No clean-up deletes this file, so remove it
-yourself when you no longer need it. To go back, restore it the same way. If that
+yourself when you no longer need it. To go back, restore it the same way. Going back
+does not remove address overrides and bay assignments that the restored backup
+brought and that did not exist before. If that
 backup can't be made, nothing is restored. One exception: a damaged History can't be
 backed up. Its files stay in the history folder instead, under a name with
 `damaged-before-restore-<time>`, and the log names it. For segmented History this
 is a full copy and needs that much free space. Existing keys and certificates are never replaced, as in Admin.
+
+**Keep the backup folder apart from the History segments.** A restore replaces the
+whole segments folder. The command refuses to restore if the two lie in one another.
 
 **If the Job is killed halfway,** run it again with the same arguments. With
 segmented History it can answer with a recovery command instead. Run that in

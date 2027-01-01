@@ -35,6 +35,26 @@ Then run it again with --apply."""
 START_AGAIN = "Start the app again (--replicas=1), then turn the backup job and GitOps on again."
 
 
+def _would_be_lost(store: HistoryStore, folder: Path, archive: Path) -> str | None:
+    """Why this restore could delete what it has to keep. It replaces the segments folder with everything in it."""
+    if store.segment_catalog_path is None:
+        return None
+    segments = Path(store.segment_catalog_path).parent
+    replaced = segments.resolve()
+    if folder.resolve().is_relative_to(replaced) or replaced.is_relative_to(folder.resolve()):
+        what = f"The backup folder {folder} and {segments} are not separate, and the restore replaces everything in the second one"
+        fix = "Move the backups to a folder of their own and set SCHEDULED_BACKUP_DIR to it"
+    elif archive.resolve().is_relative_to(replaced):
+        what = f"The backup {archive} lies in {segments}, which the restore replaces"
+        fix = "Move it to the folder set in SCHEDULED_BACKUP_DIR"
+    elif store.file_path.parent.resolve().is_relative_to(replaced):
+        what = f"The History database in {store.file_path.parent} lies in {segments}, which the restore replaces"
+        fix = "Set HISTORY_SQLITE_PATH to a place outside of it"
+    else:
+        return None
+    return f"{what}. {fix}, then try again. Nothing was changed."
+
+
 def _keep_damaged_history(store: HistoryStore) -> None:
     """Copy all of a segmented History that can't be backed up: the restore would delete its segments."""
     history, segments = store.file_path, Path(str(store.segment_catalog_path)).parent
@@ -108,12 +128,15 @@ def restore(backup: str | None, *, apply: bool) -> None:
         history.sqlite_path, recover_unreadable_database=False, initialize=False,
         segment_catalog_path=history.segment_catalog_path,
     ))
+    blocked = _would_be_lost(service.store, folder, archive)
+    if blocked and apply:
+        raise ValueError(blocked)
     passphrase = ScheduledBackupRunner.read_passphrase(Path(str(settings.passphrase_file)))
     if not apply:
         found = service.inspect_bundle_file(archive, passphrase=passphrase)
-        print(f"This backup can be restored: {archive}")
+        print(f"This backup {'is good, but cannot be restored yet' if blocked else 'can be restored'}: {archive}")
         print(f"Made {found['exported_at']} by v{found['app_version']}. Contains: {', '.join(found['present_groups'])}.")
-        print(f"Nothing was changed.\n\n{HOW_TO_STOP}")
+        print(blocked or f"Nothing was changed.\n\n{HOW_TO_STOP}")
         return
 
     def keep_earlier_state(interrupted: bool) -> None:

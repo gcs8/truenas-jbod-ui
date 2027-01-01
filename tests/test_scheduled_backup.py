@@ -1422,7 +1422,7 @@ class KubernetesBackupTests(unittest.TestCase):
             os.chown(path, -1, self.GROUP)
             path.chmod(stat.S_IMODE(path.stat().st_mode) | (0o2770 if path.is_dir() else 0o660))
 
-    def run_job(self, root: Path, main, *arguments: str, code: int = 0) -> str:
+    def run_job(self, root: Path, main, *arguments: str, code: int = 0, **settings: str) -> str:
         from history_service.config import get_history_settings
         from history_service.system_backup import default_backup_included_paths
 
@@ -1445,6 +1445,7 @@ class KubernetesBackupTests(unittest.TestCase):
         }
         if (root / "history/segments").exists():
             environment["HISTORY_SEGMENT_CATALOG_PATH"] = str(root / "history/segments/catalog.json")
+        environment.update(settings)
         output = io.StringIO()
         get_history_settings.cache_clear()
         self.addCleanup(get_history_settings.cache_clear)
@@ -1591,6 +1592,26 @@ class KubernetesBackupTests(unittest.TestCase):
                 kept, = (used / "history").glob("damaged-before-restore-*")
                 self.assertEqual(files(kept), before)
                 self.assertIn(str(kept), said)
+
+        used = segmented("beta")
+        inside, link = used / "history/segments/backups", used / "backups/link"
+        inside.mkdir(mode=0o700)
+        link.symlink_to(inside)
+        shutil.copy(backup, inside / "chosen.enc")
+        before = files(used / "history")
+        for folder, chosen in (
+            (inside, "chosen.enc"), (used / "backups/../history/segments/backups", "chosen.enc"), (link, "chosen.enc"),
+            (used / "history", backup), (used / "backups", str(inside / "chosen.enc")), (used / "backups", "link/chosen.enc"),
+        ):
+            with self.subTest(folder=folder, chosen=chosen):
+                setting = {"SCHEDULED_BACKUP_DIR": str(folder)}
+                refused = self.run_job(used, restore_backup_main.main, chosen, "--apply", code=1, **setting)
+                self.assertIn("Nothing was changed.", refused)
+                self.assertIn(str(used / "history/segments"), refused)
+                shown = self.run_job(used, restore_backup_main.main, chosen, **setting)
+                self.assertIn(refused.removeprefix("The backup was not restored. ValueError: ").strip(), shown)
+                self.assertEqual(files(used / "history"), before)
+                self.assertEqual([path for path in used.rglob("*before-restore-*")], [])
 
     def test_a_second_restore_stops_while_one_runs_and_works_after_a_kill(self) -> None:
         from history_service import restore_backup_main, scheduled_backup_main
