@@ -93,7 +93,8 @@ pause/restart checkboxes are hidden. Admin asks for one extra confirmation that
 names the risk (with Cancel focused), and the server requires that confirmation
 (`stop_services=false&confirm_unpaused=true`). Do not give Admin cluster
 permissions or point it at an unrelated Docker socket. Issue #2054 will let
-Admin pause its own parts before a restore.
+Admin pause its own parts before a restore. On Kubernetes you can also restore
+while the app is stopped, see [Backups on Kubernetes](#backups-on-kubernetes).
 
 **If History is busy,** the restore stops and Admin says what happened:
 
@@ -445,6 +446,150 @@ Segmented hot-data retention runs only when the status file records a recent suc
 Mount the whole history directory writable in the one-shot backup container. Do not file-bind only `history.db`; segmented locking rejects database-file mount points. Size the backup destination and temporary workspace for the hot database and every active segment.
 
 See [Segmented history v2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SEGMENTED_HISTORY_V2.md) for migration, recovery, rollback, and catalog procedures.
+
+### Backups on Kubernetes
+
+**Full Backup** and **Restore** in Admin work on Kubernetes too. Admin can't stop
+the main UI and History there, and in one shared pod you can't stop them without
+Admin. For a restore with everything stopped, run the Job below. It needs no
+Docker socket, no cluster permissions and no network.
+
+- **Back up:** use this pod template in a CronJob with
+  `command: ["python", "-m", "history_service.scheduled_backup_main"]`. The app
+  keeps running. `config` and `data` may be read-only for it.
+- **Restore:** the same template with the `restore_backup_main` command shown here.
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: jbod-restore
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:            # the same IDs as the app's pod
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: restore
+          image: IMAGE-OF-THE-APP   # exactly the same tag or digest, see below
+          command: ["python", "-m", "history_service.restore_backup_main"]
+          args: []                # first empty, then ["NAME"], then ["NAME", "--apply"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          env:
+            - {name: TMPDIR, value: /app/backups}
+            - {name: APP_GID, value: "10001"}          # the fsGroup
+            - {name: HISTORY_SQLITE_PATH, value: /app/history/history.db}
+            # Only with segmented History:
+            # - {name: HISTORY_SEGMENT_CATALOG_PATH, value: /app/history/segments/catalog.json}
+            - {name: SCHEDULED_BACKUP_ENABLED, value: "true"}
+            - {name: SCHEDULED_BACKUP_DIR, value: /app/backups/scheduled}
+            - {name: SCHEDULED_BACKUP_STATUS_FILE, value: /app/backup-status/scheduled-backup.json}
+            - {name: SCHEDULED_BACKUP_RETENTION_COUNT, value: "14"}
+            - {name: SCHEDULED_BACKUP_PASSPHRASE_FILE, value: /run/backup-secrets/passphrase}
+            - name: SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON
+              value: '["config_file","runtime_overrides_file","profile_file","mapping_file","sas_fabric_alias_file","slot_detail_file","history_db","ssh_keys","tls_trust","known_hosts"]'
+          volumeMounts:           # one volume with folders, or separate volumes
+            - {name: state, mountPath: /app/config, subPath: config}
+            - {name: state, mountPath: /app/data, subPath: data}
+            - {name: state, mountPath: /app/history, subPath: history}
+            - {name: state, mountPath: /app/backups, subPath: backups}
+            - {name: state, mountPath: /app/backup-status, subPath: backup-status}
+            - {name: tmp, mountPath: /tmp}
+            - {name: passphrase, mountPath: /run/backup-secrets, readOnly: true}
+      volumes:
+        - name: state
+          persistentVolumeClaim: {claimName: jbod-state}
+        - name: tmp
+          emptyDir: {}
+        - name: passphrase
+          secret: {secretName: jbod-backup, defaultMode: 0400}
+```
+
+Replace `IMAGE-OF-THE-APP` with the image the app runs, so that both are the same
+version. Read it before you stop the app (`statefulset` instead of `deployment` if
+you use one):
+
+```bash
+kubectl get deployment APP -o jsonpath='{.spec.template.spec.containers[*].image}'
+```
+
+If that is a tag that moves, such as `latest`, use the digest the pod really runs:
+
+```bash
+kubectl get pod POD -o jsonpath='{.status.containerStatuses[*].imageID}'
+```
+
+To restore:
+
+1. Run the Job without arguments. Its log lists the backups in the folder. To
+   restore into new, empty volumes, put the backup there first.
+2. Run it with the name of a backup. It checks the backup, says what is in it and
+   what you have to stop, and changes nothing.
+3. Stop everything it names: pause GitOps, suspend the backup CronJob, scale the
+   app to `0` and wait until the pods are gone.
+4. Run it with the name and `--apply`.
+5. Start the app, the CronJob and GitOps again.
+
+The command restores only encrypted backups, as the backup job makes them: anyone who can
+write to the backup folder could put an unencrypted one there. If you know where such a
+backup comes from, restore it in Admin.
+
+Delete the finished Job before you run the next one (`kubectl delete job jbod-restore`).
+Keep this one name: then Kubernetes can't run two restores at once. The command
+also refuses a second restore while one runs, but that needs file locks between
+the pods. Some network storage has none, for example NFS mounted with `nolock`.
+
+**The state from before is kept.** Before it replaces anything, the command backs
+up the current settings and History as `before-restore-<time>` in the backup
+folder, with the same passphrase. No clean-up deletes this file, so remove it
+yourself when you no longer need it. To go back, restore it the same way. Going back
+does not remove address overrides and bay assignments that the restored backup
+brought and that did not exist before. Existing keys and certificates are never
+replaced, as in Admin.
+
+If the settings can't be backed up, or History is still in use, nothing is restored.
+If only History can't be backed up, whatever the reason, the command copies its files
+to `history-before-restore-<time>` in the history folder and prints the name. This
+needs as much free space as History itself. Without it, nothing is restored. If History is
+really damaged, the restore also keeps the damaged database as
+`history.db.damaged-before-restore-<time>`, so there can be two copies. Remove both
+when you no longer need them.
+
+After an interrupted restore, the next run makes no new copy, because the files can be
+a mix. The copies of the first run stay. A restore that Admin started makes none.
+
+**Keep the backup folder apart from the History segments.** A restore replaces the
+whole segments folder. The command refuses to restore if the two lie in one another.
+
+**If the Job is killed halfway,** run it again with the same arguments. With
+segmented History it can answer with a recovery command instead. Run that in
+the same pod template with `APP_SERVICE_ROLE=admin`, then restore again. Set
+`fsGroupChangePolicy: OnRootMismatch` on every pod that uses the volume. Without
+it, Kubernetes changes file permissions at each start, and the recovery can refuse
+files that changed. Restore into new volumes then.
+
+**Good to know**
+
+- The restore can't replace a `config.yaml` that comes from a mounted ConfigMap, and it
+  can't run while `config.yaml` can't be read as YAML. Put the file on the volume, or
+  repair or move it away first.
+- All pods that use a `ReadWriteOnce` volume must run on the same node. With
+  `ReadWriteOncePod` a CronJob can't run beside the app, so use **Full Backup** in
+  Admin.
+- Mount `backup-status` read-only in the main UI and History too, and set
+  `SCHEDULED_BACKUP_STATUS_FILE` there. Then they show failed backups, and
+  segmented History can clean up.
+- The long-running backup scheduler does not work on a volume with an `fsGroup` yet.
+  Use the CronJob.
 
 ## Automatic backup archive and remote targets
 

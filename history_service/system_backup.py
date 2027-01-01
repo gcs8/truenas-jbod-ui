@@ -60,6 +60,7 @@ except ImportError:  # pragma: no cover - exercised in runtime validation instea
     zstd = None
 
 from app import __version__
+from app.compose_profiles import owner_for_new_file
 from app.env_values import env_text
 from app.metrics import observe_backup_7z_deadline  # noqa: F401 - backup_7z reads it here
 from app.config import (
@@ -2154,8 +2155,7 @@ class _ImportActivationTransaction:
             return None
         if not directory and not path.is_file():
             return None
-        metadata = path.stat(follow_symlinks=False)
-        return int(metadata.st_uid), int(metadata.st_gid)
+        return owner_for_new_file(path.stat(follow_symlinks=False))
 
     @staticmethod
     def _apply_owner(path: Path, owner: tuple[int, int] | None) -> None:
@@ -2352,6 +2352,10 @@ def seven_zip_timeout_seconds(input_bytes: int) -> int:
 
 # Existing callers of the create policy use the same size-based budget.
 seven_zip_create_timeout_seconds = seven_zip_timeout_seconds
+
+
+class UnexpectedEncryptionError(ValueError):
+    """The archive is encrypted and should not be, or the other way round."""
 
 
 class SystemBackupService:
@@ -2921,7 +2925,7 @@ class SystemBackupService:
             return
         expected_label = "encrypted" if expected_encrypted else "plaintext"
         observed_label = "encrypted" if observed_encrypted else "plaintext"
-        raise ValueError(
+        raise UnexpectedEncryptionError(
             f"Backup import expected {expected_label} content but inspected {observed_label} content."
         )
 
@@ -3396,8 +3400,12 @@ class SystemBackupService:
         expected_encrypted: bool | None = None,
         preflighted_archive_sha256: str | None = None,
         starting_callback: Callable[[], None] | None = None,
+        keep_earlier_state: Callable[[bool], None] = lambda interrupted: None,
     ) -> dict[str, Any]:
         """Import an archive file.
+
+        ``keep_earlier_state`` runs when no other restore can start any more and before
+        the first change. It is told whether an earlier restore was interrupted.
 
         ``preflighted_archive_sha256`` is the digest returned by
         ``preflight_import_bundle_file`` for the same staged file. When the bytes
@@ -3410,6 +3418,7 @@ class SystemBackupService:
             expected_encrypted=expected_encrypted,
             preflighted_archive_sha256=preflighted_archive_sha256,
             starting_callback=starting_callback,
+            keep_earlier_state=keep_earlier_state,
         ))
 
     def _import_parsed_bundle(
@@ -3419,6 +3428,7 @@ class SystemBackupService:
         expected_encrypted: bool | None = None,
         preflighted_archive_sha256: str | None = None,
         starting_callback: Callable[[], None] | None = None,
+        keep_earlier_state: Callable[[bool], None] = lambda interrupted: None,
     ) -> dict[str, Any]:
         manifest, extracted, detected_packaging, archive_meta = parsed
         cleanup_root = archive_meta.pop("_cleanup_root", None)
@@ -3460,7 +3470,11 @@ class SystemBackupService:
             lock_context = patient_history_write_lock(self.store.file_path) if segmented_restore else nullcontext()
             marker: tuple[Path, dict[str, Any]] | None = None
             try:
-                with self._restore_marker(manifest, group_entries, restore_destinations) as notice, lock_context:
+                with (
+                    self._restore_marker(manifest, group_entries, restore_destinations) as notice,
+                    nullcontext(keep_earlier_state(notice.interrupted)),  # A backup takes the History lock itself.
+                    lock_context,
+                ):
                     if restoring_history and not segmented_restore and self.store.file_path.parent.exists():
                         with patient_history_write_lock(self.store.file_path):
                             pass

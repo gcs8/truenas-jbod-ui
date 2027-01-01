@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import sys
@@ -18,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from history_service.backup_capacity import NoSpaceError
 from history_service.config import load_scheduled_backup_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
@@ -1395,6 +1400,346 @@ class OneShotRotationTests(unittest.TestCase):
                 self.assertEqual(self.left(), "ch c", "it settles whatever the kill left behind")
                 self.assertEqual(self.kept()["count"], 1)
         self.assertGreater(step, 30)
+
+
+@unittest.skipIf(os.geteuid() == 0, "root may give files away, a pod without root may not")
+class KubernetesBackupTests(unittest.TestCase):
+    """Split volumes that belong to root and the pod's fsGroup, as the kubelet leaves them (#1676)."""
+
+    GROUP = next((group for group in os.getgroups() if group != os.getegid()), os.getegid())
+
+    def pod(self, name: str) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / name
+        for volume in ("config", "data", "history", "backups", "secret/..data", "tmp"):
+            (root / volume).mkdir(parents=True)
+        (root / "secret/..data/passphrase").write_text("synthetic")
+        (root / "secret/..data/passphrase").chmod(0o440)
+        os.chown(root / "secret/..data/passphrase", -1, self.GROUP)
+        (root / "secret/passphrase").symlink_to("..data/passphrase")
+        self.mount(root)
+        return root
+
+    def mount(self, root: Path) -> None:
+        for path in [path for volume in ("config", "data", "history", "backups") for path in (root / volume, *(root / volume).rglob("*"))]:
+            os.chown(path, -1, self.GROUP)
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | (0o2770 if path.is_dir() else 0o660))
+
+    def run_job(self, root: Path, main, *arguments: str, code: int = 0, **settings: str) -> str:
+        from history_service.config import get_history_settings
+        from history_service.system_backup import default_backup_included_paths
+
+        volumes = {(root / name).stat().st_ino for name in ("config", "data", "history", "backups")}
+        real_stat = os.stat
+
+        def volumes_belong_to_root(*args, **kwargs):
+            found = real_stat(*args, **kwargs)
+            if found.st_ino not in volumes:
+                return found
+            return os.stat_result([*found[:4], 0, *found[5:]], {"st_mtime_ns": found.st_mtime_ns, "st_ctime_ns": found.st_ctime_ns})
+
+        environment = {
+            "KUBERNETES_SERVICE_HOST": "cluster.example.test", "APP_GID": str(self.GROUP),
+            "APP_CONFIG_PATH": str(root / "config/config.yaml"), "HISTORY_SQLITE_PATH": str(root / "history/history.db"),
+            "SCHEDULED_BACKUP_ENABLED": "true", "SCHEDULED_BACKUP_RETENTION_COUNT": "3",
+            "SCHEDULED_BACKUP_DIR": str(root / "backups"), "SCHEDULED_BACKUP_STATUS_FILE": str(root / "backups/status.json"),
+            "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(root / "secret/passphrase"),
+            "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": json.dumps(default_backup_included_paths()),
+        }
+        if (root / "history/segments").exists():
+            environment["HISTORY_SEGMENT_CATALOG_PATH"] = str(root / "history/segments/catalog.json")
+        environment.update(settings)
+        output = io.StringIO()
+        get_history_settings.cache_clear()
+        self.addCleanup(get_history_settings.cache_clear)
+        with (
+            patch.dict(os.environ, environment, clear=True), patch.object(tempfile, "tempdir", str(root / "tmp")),
+            patch("os.stat", volumes_belong_to_root), patch.object(sys, "argv", ["job", *arguments]),
+            patch("history_service.scheduled_backup_main.configure_service_logging"), contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(main(), code, output.getvalue())
+        self.mount(root)  # The next pod.
+        return output.getvalue()
+
+    def fill(self, root: Path, name: str) -> None:
+        from history_service.store import HistoryStore
+
+        (root / "config/config.yaml").write_text(f"systems:\n  - id: {name}\n")
+        store = HistoryStore(str(root / "history/history.db"))
+        store.health_truth_upgrade_cutover(f"2026-01-01T00:00:00+00:00 {name}")
+        self.mount(root)
+
+    def content(self, root: Path) -> tuple[str, list[str]]:
+        with closing(sqlite3.connect(root / "history/history.db")) as connection:
+            return (root / "config/config.yaml").read_text(), list(connection.iterdump())
+
+    def test_backup_and_restore_work_in_every_new_pod_and_keep_the_earlier_state(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+        from history_service.config import HistorySettings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        source, fresh, used = self.pod("source"), self.pod("fresh"), self.pod("used")
+        self.fill(source, "alpha")
+        self.fill(used, "beta")
+        for _ in range(2):
+            self.run_job(source, scheduled_backup_main.main)
+        status = source / "backups/status.json"
+        self.assertIsNone(read_scheduled_backup_status(status))
+        with patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "cluster.example.test"}):
+            self.assertEqual(read_scheduled_backup_status(status)["success_count"], 2)
+        backup = str(next((source / "backups").glob("jbod-*.enc")))
+        alpha, beta = self.content(source), self.content(used)
+
+        self.run_job(fresh, restore_backup_main.main, backup, "--apply")
+        self.assertEqual(self.content(fresh), alpha)
+        self.assertIn("Nothing was changed.", self.run_job(used, restore_backup_main.main, backup))
+        self.assertEqual(self.content(used), beta)
+        self.run_job(used, restore_backup_main.main, backup, "--apply")
+        self.assertEqual(self.content(used), alpha)
+        kept = next((used / "backups").glob("before-restore-*.enc"))
+        self.run_job(used, restore_backup_main.main, kept.name, "--apply")
+        self.assertEqual(self.content(used), beta)
+
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(source / "config/config.yaml")}):
+            artifact = SystemBackupService(
+                HistorySettings(sqlite_path=str(source / "history/history.db")), HistoryStore(str(source / "history/history.db")),
+            ).export_bundle_to_file(included_paths=["config_file", "history_db"])
+        self.addCleanup(artifact.cleanup)
+        planted = used / "backups/jbod-scheduled-backup-planted.tar.zst.enc"
+        shutil.copy(artifact.path, planted)
+        before = {path: path.is_file() and path.read_bytes() for path in used.rglob("*")}
+        for arguments in ((planted.name,), (planted.name, "--apply")):
+            self.assertIn("not encrypted", self.run_job(used, restore_backup_main.main, *arguments, code=1))
+            self.assertEqual({path: path.is_file() and path.read_bytes() for path in used.rglob("*")}, before)
+
+    def stopped_at(self, root: Path, target: str, backup: str, before=lambda: None) -> int:
+        """A restore in another process that stands still where it would call ``target``."""
+        from history_service import restore_backup_main
+
+        reached, tell = os.pipe()
+        ended, running = os.pipe()  # Closes when this test ends, also if it is killed. Then the process ends too.
+        self.addCleanup(os.close, reached)
+        self.addCleanup(os.close, running)
+        process = os.fork()
+        if not process:
+            os.close(running)
+
+            def stop(*_args, **_kwargs):
+                before()
+                os.write(tell, b"x")
+                os.read(ended, 1)
+                os._exit(1)
+
+            try:
+                with patch(target, stop):
+                    self.run_job(root, restore_backup_main.main, backup, "--apply")
+            finally:
+                os._exit(1)
+        os.close(tell)
+        os.close(ended)
+        self.assertEqual(os.read(reached, 1), b"x")
+        return process
+
+    def kill(self, process: int, root: Path) -> None:
+        os.kill(process, signal.SIGKILL)
+        os.waitpid(process, 0)
+        self.mount(root)
+
+    def test_damaged_history_is_kept_and_replaced_also_after_a_kill(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source = self.pod("source")
+        self.fill(source, "alpha")
+        self.run_job(source, scheduled_backup_main.main)
+        backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), self.content(source)
+        for lost_database in (False, True):
+            with self.subTest(lost_database=lost_database):
+                used = self.pod("used")
+                self.fill(used, "beta")
+                database = used / "history/history.db"
+                damaged = Path(f"{database}-wal") if lost_database else database
+                if lost_database:
+                    database.unlink()
+                damaged.write_bytes(b"damaged" * 100)
+                self.mount(used)
+                self.kill(self.stopped_at(used, "history_service.store.HistoryStore._publish_replacement", backup), used)
+                self.run_job(used, restore_backup_main.main, backup, "--apply")
+                self.assertEqual(self.content(used), alpha)
+                copies, = (used / "history").glob("history-before-restore-*")
+                self.assertEqual((copies / damaged.name).read_bytes(), b"damaged" * 100)
+
+    def test_sound_history_that_cannot_be_backed_up_is_kept(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source, used = self.pod("source"), self.pod("used")
+        self.fill(source, "alpha")
+        self.fill(used, "beta")
+        self.run_job(used, scheduled_backup_main.main)
+        with closing(sqlite3.connect(used / "history/history.db")) as connection:  # Older versions allowed this.
+            connection.execute("UPDATE history_maintenance_state SET backup_at = backup_at || ?", ("x" * 300,))
+            connection.commit()
+        self.run_job(source, scheduled_backup_main.main)
+        backup, before = str(next((source / "backups").glob("jbod-*.enc"))), self.content(used)[1]
+        database = used / "history/history.db"
+        real_copy, real_save = shutil.copy2, ScheduledBackupRunner.save_copy
+
+        def rotate() -> None:
+            shutil.copyfile(database, used / "tmp/new")
+            os.replace(used / "tmp/new", database)
+
+        def copy_then(action):
+            def copy(*args, **kwargs):
+                real_copy(*args, **kwargs)
+                action()
+            return patch("shutil.copy2", copy)
+
+        def rotate_during_backup(runner, name):
+            try:
+                return real_save(runner, name)
+            finally:
+                rotate()
+
+        def no_settings(runner, name):
+            if "history_db" in runner.included_groups:
+                return real_save(runner, name)
+            raise OSError(errno.ENOSPC, "synthetic")
+
+        @contextlib.contextmanager
+        def open_writer():
+            with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                yield
+
+        def files() -> dict[Path, bytes]:
+            return {path: path.read_bytes() for folder in ("backups", "history", "config") for path in (used / folder).rglob("*")
+                    if path.is_file()}
+
+        for label, trouble, text in (
+            ("no space", patch("history_service.restore_backup_main.require_space", side_effect=NoSpaceError("synthetic")), "could not be copied"),
+            ("full halfway", copy_then(lambda: (_ for _ in ()).throw(OSError(errno.ENOSPC, "synthetic"))), "could not be copied"),
+            ("settings fail", patch.object(ScheduledBackupRunner, "save_copy", no_settings), "No space left"),
+            ("open writer", open_writer(), "still in use"),
+            ("rotation during the copy", copy_then(rotate), "still in use"),
+            ("rotation during the backup", patch.object(ScheduledBackupRunner, "save_copy", rotate_during_backup), "still in use"),
+        ):
+            with self.subTest(label), trouble:
+                held = files()
+                said = self.run_job(used, restore_backup_main.main, backup, "--apply", code=1)
+                self.assertIn(text, said)
+                self.assertEqual(files(), held)
+                self.assertEqual(list((used / "history").glob("*history-before-restore-*")), [])
+        said = self.run_job(used, restore_backup_main.main, backup, "--apply")
+        self.assertEqual(self.content(used), self.content(source))
+        kept, = (used / "history").glob("history-before-restore-*")
+        with closing(sqlite3.connect(kept / "history.db")) as connection:
+            self.assertEqual(list(connection.iterdump()), before)
+        self.assertIn(str(kept), said)
+        self.assertNotIn("damaged", said)
+
+    def test_damaged_segmented_history_is_kept_and_replaced(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+        from history_service.segment_migration import migrate_segmented_history
+
+        def segmented(name: str) -> Path:
+            root = self.pod(name)
+            self.fill(root, name)
+            with closing(sqlite3.connect(root / "history/history.db")) as connection:
+                connection.execute(
+                    "INSERT INTO metric_samples (observed_at, system_id, enclosure_key, slot, slot_label, metric_name, value_integer) "
+                    "VALUES ('2026-01-01T00:00:00+00:00', ?, 'shelf', 1, '1', 'temperature_c', 30)", (name,))
+                connection.commit()
+                connection.execute("PRAGMA journal_mode=DELETE")
+            migrate_segmented_history(
+                source=root / "history/history.db", segments_directory=root / "history/segments",
+                cutoff="2026-06-01T00:00:00+00:00", key_id="synthetic", apply=True,
+            )
+            self.mount(root)
+            return root
+
+        def files(folder: Path) -> dict[str, bytes]:
+            return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*")
+                    if path.is_file() and path.parts[len(folder.parts)] in ("history.db", "segments")}
+
+        source = segmented("alpha")
+        self.run_job(source, scheduled_backup_main.main)
+        backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), files(source / "history/segments")
+        for damage in ("database", "segment", "catalog", "only a segment left"):
+            with self.subTest(damage=damage):
+                used = segmented("beta")
+                database, catalog = used / "history/history.db", used / "history/segments/catalog.json"
+                if damage == "database":
+                    database.write_bytes(b"damaged")
+                elif damage == "segment":
+                    next((used / "history/segments").glob("segment-*")).unlink()
+                elif damage == "catalog":
+                    catalog.write_bytes(b"{damaged")
+                else:
+                    database.unlink()
+                    catalog.unlink()
+                self.mount(used)
+                before = files(used / "history")
+                said = self.run_job(used, restore_backup_main.main, backup, "--apply")
+                self.assertEqual(files(used / "history/segments"), alpha)
+                kept, = (used / "history").glob("history-before-restore-*")
+                self.assertEqual(files(kept), before)
+                self.assertIn(str(kept), said)
+
+        used = segmented("beta")
+        inside, link = used / "history/segments/backups", used / "backups/link"
+        inside.mkdir(mode=0o700)
+        link.symlink_to(inside)
+        shutil.copy(backup, inside / "chosen.enc")
+        before = files(used / "history")
+        for folder, chosen in (
+            (inside, "chosen.enc"), (used / "backups/../history/segments/backups", "chosen.enc"), (link, "chosen.enc"),
+            (used / "history", backup), (used / "backups", str(inside / "chosen.enc")), (used / "backups", "link/chosen.enc"),
+        ):
+            with self.subTest(folder=folder, chosen=chosen):
+                setting = {"SCHEDULED_BACKUP_DIR": str(folder)}
+                refused = self.run_job(used, restore_backup_main.main, chosen, "--apply", code=1, **setting)
+                self.assertIn("Nothing was changed.", refused)
+                self.assertIn(str(used / "history/segments"), refused)
+                shown = self.run_job(used, restore_backup_main.main, chosen, **setting)
+                self.assertIn(refused.removeprefix("The backup was not restored. ValueError: ").strip(), shown)
+                self.assertEqual(files(used / "history"), before)
+                self.assertEqual([path for path in used.rglob("*before-restore-*")], [])
+
+    def test_a_second_restore_stops_while_one_runs_and_works_after_a_kill(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source, used = self.pod("source"), self.pod("used")
+        self.fill(source, "alpha")
+        self.fill(used, "beta")
+        self.run_job(source, scheduled_backup_main.main)
+        backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), self.content(source)
+        unfinished = used / "backups/.before-restore-20260101T000000.000000Z.tar.zst.enc.synthetic.tmp"
+        for target, keeps_copy in (
+            ("history_service.scheduled_backup.ScheduledBackupRunner._publish", False),
+            ("history_service.system_backup._ImportActivationTransaction.activate_history", True),
+        ):
+            with self.subTest(target=target):
+                process = self.stopped_at(used, target, backup, lambda: unfinished.write_bytes(b"synthetic"))
+                said = self.run_job(used, restore_backup_main.main, backup, "--apply", code=1)
+                self.assertIn("Another restore is still running", said)
+                self.assertNotIn("interrupted", said)
+                self.assertEqual(len(list((used / "backups").glob("before-restore-*"))), int(keeps_copy))
+                self.kill(process, used)
+                # Another try runs. The first one's work folder still holds the earlier files.
+                process = self.stopped_at(used, target, backup)
+                before = {path: path.is_file() and path.read_bytes() for path in used.rglob("*")}
+                self.run_job(used, restore_backup_main.main, backup)
+                self.run_job(used, restore_backup_main.main, backup, "--apply", code=1)
+                self.assertEqual({path: path.is_file() and path.read_bytes() for path in used.rglob("*")}, before)
+                self.kill(process, used)
+                before = {path: path.is_file() and path.read_bytes() for path in used.rglob("*")}
+                self.run_job(used, restore_backup_main.main, backup)
+                self.assertEqual({path: path.is_file() and path.read_bytes() for path in used.rglob("*")}, before)
+                self.run_job(used, restore_backup_main.main, backup, "--apply")
+                self.assertEqual(self.content(used), alpha)
+                self.assertFalse(unfinished.exists())
+                self.assertEqual(list((used / "tmp").iterdir()), [])
+                for copy in (used / "backups").glob("before-restore-*"):
+                    copy.unlink()
 
 
 class ScheduledBackupDeploymentContractTests(unittest.TestCase):

@@ -20,6 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from app.compose_profiles import kubernetes_runtime, mode_without_fs_group, owner_for_new_file
 from history_service import restore_marker
 from history_service.segment_catalog import file_identity, open_regular_file, path_entry_exists
 from history_service.startup import HistoryStartupError
@@ -77,6 +78,14 @@ def _same(path: Path, expected: os.stat_result | None, *, unchanged: bool = Fals
     if unchanged and expected and (found.st_size != expected.st_size or found.st_mtime_ns != expected.st_mtime_ns):
         return False
     return expected is not None and os.path.samestat(found, expected)
+
+
+def _unmoved_identity(info: os.stat_result) -> tuple[int, ...]:
+    """What a rename leaves as it is. Kubernetes can set mode and group again at each start."""
+    identity = list(file_identity(info)[:-1])
+    if kubernetes_runtime():
+        identity[2], identity[5] = mode_without_fs_group(info), 0
+    return tuple(identity)
 
 
 def _code(error: sqlite3.Error) -> int:
@@ -356,7 +365,7 @@ class DamagedHistory:
             record, = (p for p in self.main.parent.iterdir() if _is_record(self.main, p.name))
             with open_regular_file(record, private=True, invalid="Invalid restore record") as (fd, _):
                 info = record.with_suffix("").lstat()
-                expected = repr(file_identity(info)[:-1]).encode()
+                expected = repr(_unmoved_identity(info)).encode()
                 if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.read(fd, len(expected) + 1) == expected:
                     return info
         except (OSError, ValueError):
@@ -381,7 +390,7 @@ class DamagedHistory:
         store._refuse_private_copy_side_files(path)
         prior = self.checked or self._prior_metadata()
         owner = prior or self.main.parent.stat()
-        os.fchown(descriptor, owner.st_uid, owner.st_gid)
+        os.fchown(descriptor, *owner_for_new_file(owner))
         os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else 0o600)
         prepared = store._hash_private_publication_descriptor(descriptor)
         self.set_aside(os.fstat(descriptor), lambda: store._publish_replacement(
@@ -425,7 +434,7 @@ class DamagedHistory:
 
     def _record_intent(self) -> None:
         try:
-            identity = file_identity(self.checked)[:-1] if self.checked else None
+            identity = _unmoved_identity(self.checked) if self.checked else None
             self.store._publish_quarantine_intent(self.intent, repr(identity).encode())
         except OSError as error:
             if not self.cleared and not self.moved and not isinstance(error, FileExistsError):

@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from app.compose_profiles import mode_without_fs_group
+
 SEGMENTED_BACKUP_SCHEMA_VERSION = 2
 SEGMENT_CATALOG_VERSION = 1
 HISTORY_SEGMENT_GROUP_KEY = "history_segments"
@@ -75,7 +77,7 @@ def open_regular_file(
         if (
             not stat.S_ISREG(metadata.st_mode)
             or (single_link and metadata.st_nlink != 1)
-            or (private and stat.S_IMODE(metadata.st_mode) & 0o077)
+            or (private and mode_without_fs_group(metadata) & 0o077)
         ):
             raise ValueError(invalid)
         yield descriptor, metadata
