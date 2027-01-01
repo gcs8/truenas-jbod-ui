@@ -556,14 +556,9 @@ class MprEventLineWorkTests(BoundedWorkAssertions):
         summary = sas_fabric_parsers.parse_mpr_dmesg_events(many)["by_controller_target"]["mpr0:5"]
         for key in ("operation_counts", "loginfo_counts"):
             self.assertEqual((len(summary[key]), summary[key]["other"], sum(summary[key].values())), (65, 136, 200))
-        # Nor does a disk's summary get its own copy of the controller's names.
-        controller = targets["mpr0:5"]
-        merged = merge_mpr_event_summaries(controller, targets["mpr0:5:da0"])
-        copied = [
-            key for key, value in merged.items()
-            if isinstance(value, dict) and len(value) >= 50 and value is not controller[key]
-        ]
-        self.assertEqual(copied, [])
+        # A disk's own names are added to the controller's.
+        merged = merge_mpr_event_summaries(summary, targets["mpr0:5:da0"])["operation_counts"]
+        self.assertEqual((len(merged), merged["OWN"], sum(merged.values())), (66, 1, 201))
 
     def assert_fabric_bounded(self, build, parse, expected) -> None:  # noqa: ANN001
         self.assert_bounded_rejection(

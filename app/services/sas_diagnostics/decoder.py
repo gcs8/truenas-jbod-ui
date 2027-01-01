@@ -359,19 +359,14 @@ def finalize_mpr_event_summary(summary: dict[str, Any]) -> dict[str, Any]:
 def merge_mpr_event_summaries(controller: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
     """Join the finalized summaries of a target's controller lines and of one disk there.
 
-    No line is read again and no controller table is copied for each disk. Only the
-    fault families, a short fixed list, can be on both sides: the driver's lines
-    about a target ("Controller reported ... tgt") have a loginfo and no operation,
-    CAM status or sense, and a disk's lines have no loginfo.
+    No line is read again, and the count maps are short (see ``_count_name``).
     """
     if not controller or not disk:
         return dict(controller or disk)
     merged: dict[str, Any] = {"devices": disk["devices"], "targets": disk["targets"]}
     for key, value in disk.items():
-        if key == "fault_family_counts":
+        if key.endswith("_counts"):
             merged[key] = dict(Counter(controller[key]) + Counter(value))
-        elif key.endswith("_counts"):
-            merged[key] = value or controller[key]
         elif key.endswith("_count"):
             merged[key] = controller[key] + value
     # Each side has its own top findings; a finding names its disk, so none is on both.
