@@ -1269,14 +1269,15 @@ function wiringChecks(model, fabric) {
       const judged = disks.filter(({ bay }) => bay.ports.length === 1);
       for (const { bay, port, reading, chip, rate, max } of judged) {
         cover.expect(bay.bayId, bay.label);
-        const cap = Math.min(bay.driveMax, max);
-        const near = disks.filter((other) => other.bay !== bay && other.chip === chip);
+        const cap = max === null ? bay.driveMax : Math.min(bay.driveMax, max);
+        const near = judged.filter((other) => other.bay !== bay && other.chip === chip);
         const faster = near.find((other) => other.rate > rate);
         const why = !reading ? "which PHY it is on is not read"
           : rate === null ? "its link rate is not read, or its readings disagree"
           : bay.driveMax === null ? "its drive maximum is not read"
+          : rate >= cap ? ""
           : max === null ? "the maximum of its PHY is not read"
-          : rate >= cap || faster ? ""
+          : faster ? ""
           : !near.length ? "it runs below its maximum, and no other SATA disk is on the same expander or HBA to compare it with"
           : near.some((other) => other.rate === null) ? "it runs below its maximum, and not every SATA disk beside it is read to compare it with" : "";
         if (why) {

@@ -362,6 +362,8 @@ test("a SATA disk is noted only when it is slower than its drive, its PHY and an
   same(one({ 2: [3, 6, 3], 3: [6, 6, 12] }), ["pass"], "a PHY limited to 3 Gb/s");
   same(one({ 2: [3, 6, 12], 3: [3, 6, 12] }), ["pass"], "every SATA disk at the same rate");
   same(one({ 2: [3, null, 12], 3: [6, 6, 12] }), ["not_read"], "a drive maximum not read");
+  same(one({ 2: [6, 6, null], 3: [6, 6, 12] }), ["pass"], "a disk at its own maximum needs no PHY maximum");
+  same(one({ 2: [3, 6, null], 3: [6, 6, 12] }), ["not_read"], "a slower disk does");
   same(one({ 2: [3, null, 12], 3: [6, null, 12] }), [], "nothing to compare: no check at all");
   // Two HBAs read the same expander.
   const two = (disks, change) => statuses("dual-domain-linux", disks, change);
@@ -369,12 +371,14 @@ test("a SATA disk is noted only when it is slower than its drive, its PHY and an
   same(two({ 0: [3, 6, 12], 1: [3, 6, 12, 6] }), ["not_read"], "a neighbour whose readings disagree proves nothing");
   same(two({ 0: [3, 6, 12, null], 1: [6, 6, 12] }), ["not_read"], "a disk one HBA has no reading for");
   same(two({ 0: [3, 6, 12] }), ["not_read"], "no SATA disk beside it");
-  same(two({ 0: [3, 6, 12], 1: [6, 6, 12] }, (fabric) => {
+  const secondPath = (fabric) => {
     const { metrics } = fabric.traces.find((trace) => trace.id === "bay:0");
     const path = { ...metrics.sas_transport_ports[0], controller: "host7", member_device_name: "zda0b" };
     metrics.sas_transport_ports.push(path);
     metrics.path_states.push(path);
-  }), ["pass"], "a SATA disk with two paths is not compared");
+  };
+  same(two({ 0: [3, 6, 12], 1: [6, 6, 12] }, secondPath), ["pass"], "a SATA disk with two paths is not compared");
+  same(two({ 0: [3, 6, 12], 1: [3, 6, 12], 2: [3, 6, 12] }, secondPath), ["pass"], "nor does it stand in the way of the others");
 });
 
 for (const mode of ["unread", "warning"]) {
