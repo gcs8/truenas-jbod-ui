@@ -1036,7 +1036,7 @@ class SegmentedHistoryReader:
                     table_rows = tuple(
                         (key, {"system_id": system_id, "system_label": label, "row_count": count})
                         for table_name, key in SUMMARY_TABLE_KEYS
-                        for system_id, (count, label) in sorted(
+                        for system_id, (count, label, _seen) in sorted(
                             hot_table_counts[table_name].items(),
                             key=lambda item: sqlite_order(item[0]),
                         )

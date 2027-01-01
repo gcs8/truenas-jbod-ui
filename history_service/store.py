@@ -25,7 +25,6 @@ from history_service.domain import MetricSample, SlotEvent, SlotStateRecord, his
 from history_service.hot_summary_counts import (
     SUMMARY_TABLE_KEYS,
     HotSystemSummaryCounts,
-    sqlite_max,
     sqlite_order,
 )
 from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous
@@ -4612,20 +4611,20 @@ class HistoryStore:
 
     @staticmethod
     def _summaries_from_table_counts(
-        table_counts: dict[str, dict[str, tuple[int, Any]]],
+        table_counts: dict[str, dict[str, tuple[int, Any, Any]]],
         *,
         exclude_system_ids: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        """Shape per-table counts exactly as ``_list_history_system_summaries`` does.
+        """One entry per system over every table, without the excluded raw ids and blank ones.
 
-        That query excludes raw ids, takes ``MAX(system_label)`` over every
-        table, orders by raw id, then strips ids and drops blank ones.
+        After a rename the newest name counts; the current slots win a tie (#1988).
         """
 
         excluded = set(exclude_system_ids)
         merged: dict[str, dict[str, Any]] = {}
+        name_seen: dict[str, float] = {}
         for table_name, key in SUMMARY_TABLE_KEYS:
-            for system_id, (count, label) in table_counts.get(table_name, {}).items():
+            for system_id, (count, label, seen) in table_counts.get(table_name, {}).items():
                 if system_id in excluded:
                     continue
                 entry = merged.setdefault(
@@ -4639,7 +4638,8 @@ class HistoryStore:
                     },
                 )
                 entry[key] += int(count)
-                entry["system_label"] = sqlite_max(entry["system_label"], label)
+                if label is not None and (seen or 0.0) > name_seen.get(system_id, -1.0):
+                    entry["system_label"], name_seen[system_id] = label, seen or 0.0
         summaries: list[dict[str, Any]] = []
         for raw_system_id in sorted(merged, key=sqlite_order):
             system_id = str(raw_system_id or "").strip()
@@ -5361,87 +5361,11 @@ class HistoryStore:
         *,
         exclude_system_ids: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        parameters: list[str] = []
-        query = """
-            SELECT
-                system_id,
-                MAX(system_label) AS system_label,
-                SUM(tracked_slots) AS tracked_slots,
-                SUM(event_count) AS event_count,
-                SUM(metric_sample_count) AS metric_sample_count,
-                SUM(metric_rollup_count) AS metric_rollup_count
-            FROM (
-                SELECT
-                    system_id,
-                    MAX(system_label) AS system_label,
-                    COUNT(*) AS tracked_slots,
-                    0 AS event_count,
-                    0 AS metric_sample_count,
-                    0 AS metric_rollup_count
-                FROM slot_state_current
-                GROUP BY system_id
-                UNION ALL
-                SELECT
-                    system_id,
-                    MAX(system_label) AS system_label,
-                    0 AS tracked_slots,
-                    COUNT(*) AS event_count,
-                    0 AS metric_sample_count,
-                    0 AS metric_rollup_count
-                FROM slot_events
-                GROUP BY system_id
-                UNION ALL
-                SELECT
-                    system_id,
-                    MAX(system_label) AS system_label,
-                    0 AS tracked_slots,
-                    0 AS event_count,
-                    COUNT(*) AS metric_sample_count,
-                    0 AS metric_rollup_count
-                FROM metric_samples
-                GROUP BY system_id
-                UNION ALL
-                SELECT
-                    system_id,
-                    MAX(system_label) AS system_label,
-                    0 AS tracked_slots,
-                    0 AS event_count,
-                    0 AS metric_sample_count,
-                    COUNT(*) AS metric_rollup_count
-                FROM metric_rollups
-                GROUP BY system_id
-            )
-        """
-        if exclude_system_ids:
-            placeholders = ", ".join("?" for _ in exclude_system_ids)
-            query += f" WHERE system_id NOT IN ({placeholders})"
-            parameters.extend(exclude_system_ids)
-        query += """
-            GROUP BY system_id
-            ORDER BY system_id
-        """
-        rows = connection.execute(query, parameters).fetchall()
-        summaries: list[dict[str, Any]] = []
-        for row in rows:
-            system_id = str(row["system_id"] or "").strip()
-            if not system_id:
-                continue
-            tracked_slots = int(row["tracked_slots"] or 0)
-            event_count = int(row["event_count"] or 0)
-            metric_sample_count = int(row["metric_sample_count"] or 0)
-            metric_rollup_count = int(row["metric_rollup_count"] or 0)
-            summaries.append(
-                {
-                    "system_id": system_id,
-                    "system_label": row["system_label"],
-                    "tracked_slots": tracked_slots,
-                    "event_count": event_count,
-                    "metric_sample_count": metric_sample_count,
-                    "metric_rollup_count": metric_rollup_count,
-                    "total_rows": tracked_slots + event_count + metric_sample_count + metric_rollup_count,
-                }
-            )
-        return summaries
+        """Count everything again with the rules of the cached counts, for a purge to compare with its preview."""
+        return HistoryStore._summaries_from_table_counts(
+            {table_name: HotSystemSummaryCounts.full_counts_of(connection, table_name) for table_name, _ in SUMMARY_TABLE_KEYS},
+            exclude_system_ids=exclude_system_ids,
+        )
 
     @staticmethod
     def _list_cleanup_system_ids(

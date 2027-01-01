@@ -1,7 +1,7 @@
 """Per-system row counts of the hot history database without a full rescan (#664).
 
 The admin orphaned-history preview needs, for every system, the row count and
-the greatest ``system_label`` of each history table. Counting the hot database
+the newest ``system_label`` of each history table (#1988). Counting the hot database
 in full on every request reads all of ``metric_samples`` and ``slot_events``,
 which are by far the largest tables.
 
@@ -53,8 +53,8 @@ MAX_CACHED_CHUNKS = 256
 MAX_CACHED_SYSTEM_COUNTS = 8192
 MAX_CACHED_BYTES = 2 * 1024 * 1024
 
-# {system_id: (row_count, MAX(system_label), normally text or None)}
-SystemCounts = dict[str, tuple[int, Any]]
+# {system_id: (row_count, newest system_label or None, when its row was observed, as a julian day)}
+SystemCounts = dict[str, tuple[int, Any, Any]]
 
 
 class _Uncacheable(Exception):
@@ -74,24 +74,27 @@ def sqlite_order(value: Any) -> tuple[int, Any]:
     return (3, bytes(value))
 
 
-def sqlite_max(left: Any, right: Any) -> Any:
-    """SQLite ``MAX`` over two values, ignoring NULL as aggregate MAX does."""
+def _newest_name(table_name: str) -> str:
+    """Columns for the label of the newest row that has one, and when it was observed.
 
-    if left is None:
-        return right
-    if right is None:
-        return left
-    return left if sqlite_order(left) >= sqlite_order(right) else right
+    SQLite takes the other columns from the row with the single MAX. Ids grow
+    with time, so the big tables need no date of every row.
+    """
+
+    column = {"slot_state_current": "last_seen_at", "metric_rollups": "last_observed_at"}.get(table_name, "observed_at")
+    newest = "id" if table_name in APPEND_ONLY_TABLES else f"julianday({column})"
+    return (
+        f"CASE WHEN system_label != '' THEN system_label END, julianday({column}), "
+        f"MAX(CASE WHEN system_label != '' THEN {newest} END)"
+    )
 
 
-def _merge(target: SystemCounts, system_id: Any, count: int, label: Any) -> None:
+def _merge(target: SystemCounts, system_id: Any, count: int, label: Any, seen: Any) -> None:
+    """Add newer rows: their label wins if they have one."""
     if not isinstance(system_id, str):
         raise _Uncacheable("non-text system id")
-    previous = target.get(system_id)
-    if previous is None:
-        target[system_id] = (int(count), label)
-    else:
-        target[system_id] = (previous[0] + int(count), sqlite_max(previous[1], label))
+    previous = target.get(system_id, (0, None, None))
+    target[system_id] = (previous[0] + int(count), *((label, seen) if label is not None else previous[1:]))
 
 
 class _BoundedChunks:
@@ -112,7 +115,7 @@ class _BoundedChunks:
         self._check()
 
     @staticmethod
-    def _value_size(value: tuple[int, Any]) -> int:
+    def _value_size(value: tuple[int, Any, Any]) -> int:
         return sys.getsizeof(value) + sum(sys.getsizeof(part) for part in value)
 
     @classmethod
@@ -141,7 +144,7 @@ class _BoundedChunks:
         self.size += sys.getsizeof(self.chunks) - before + self._counts_size(counts)
         self._check()
 
-    def merge(self, chunk: int, system_id: Any, count: int, label: Any) -> None:
+    def merge(self, chunk: int, system_id: Any, count: int, label: Any, seen: Any) -> None:
         if not isinstance(system_id, str):
             raise _Uncacheable("non-text system id")
         if chunk not in self.chunks:
@@ -154,7 +157,7 @@ class _BoundedChunks:
             self.size += sys.getsizeof(system_id)
         else:
             self.size -= self._value_size(old)
-        _merge(target, system_id, count, label)
+        _merge(target, system_id, count, label, seen)
         self.size += sys.getsizeof(target) - before + self._value_size(target[system_id])
         self._check()
 
@@ -187,10 +190,9 @@ class HotSystemSummaryCounts:
         self, connection: sqlite3.Connection, path: Path, *,
         opened_identity: tuple[int, int] | None,
     ) -> dict[str, SystemCounts]:
-        """Return ``{table: {system_id: (count, max_label)}}`` for the summary tables.
+        """Return ``{table: {system_id: (count, newest label, when)}}`` for the summary tables.
 
-        Every value equals ``SELECT system_id, COUNT(*), MAX(system_label)
-        FROM <table> GROUP BY system_id`` on one read snapshot of
+        Every value equals ``full_counts_of`` on one read snapshot of
         ``connection``. The caller captures ``opened_identity`` before opening
         the connection, so an old connection cannot seed a replacement's cache.
         """
@@ -215,7 +217,8 @@ class HotSystemSummaryCounts:
                         continue
                     except _Uncacheable:
                         self._tables.pop((key_path, table_name), None)
-                result[table_name] = self._full(connection, table_name)
+                self.full_counts += 1
+                result[table_name] = self.full_counts_of(connection, table_name)
             if identity is not None and self.file_identity(path) != identity:
                 # The file was replaced while it was read; trust nothing cached.
                 for table_name in APPEND_ONLY_TABLES:
@@ -246,18 +249,14 @@ class HotSystemSummaryCounts:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
 
-    def _full(self, connection: sqlite3.Connection, table_name: str) -> SystemCounts:
-        self.full_counts += 1
-        counts: SystemCounts = {}
-        for system_id, label, count in connection.execute(
-            f"""
-            SELECT system_id, MAX(system_label), COUNT(*)
-            FROM {table_name}
-            GROUP BY system_id
-            """
-        ):
-            counts[system_id] = (int(count), label)
-        return counts
+    @staticmethod
+    def full_counts_of(connection: sqlite3.Connection, table_name: str) -> SystemCounts:
+        return {
+            system_id: (int(count), label, seen)
+            for system_id, label, seen, _newest, count in connection.execute(
+                f"SELECT system_id, {_newest_name(table_name)}, COUNT(*) FROM {table_name} GROUP BY system_id"
+            )
+        }
 
     def _chunk_rows(
         self, connection: sqlite3.Connection, table_name: str, low: int, high: int
@@ -265,16 +264,16 @@ class HotSystemSummaryCounts:
         bounded = _BoundedChunks({})
         # NOT INDEXED keeps the rowid range scan; a scope index would read the
         # whole index to group by system_id.
-        for system_id, label, count in connection.execute(
+        for system_id, label, seen, _newest, count in connection.execute(
             f"""
-            SELECT system_id, MAX(system_label), COUNT(*)
+            SELECT system_id, {_newest_name(table_name)}, COUNT(*)
             FROM {table_name} NOT INDEXED
             WHERE id BETWEEN ? AND ?
             GROUP BY system_id
             """,
             (low, high),
         ):
-            bounded.merge(0, system_id, count, label)
+            bounded.merge(0, system_id, count, label, seen)
         return bounded.chunks.get(0, {})
 
     def _chunk_bounds(self, chunk: int, high_id: int) -> tuple[int, int]:
@@ -318,7 +317,7 @@ class HotSystemSummaryCounts:
 
     @staticmethod
     def _total(chunks: dict[int, SystemCounts]) -> int:
-        return sum(count for counts in chunks.values() for count, _label in counts.values())
+        return sum(count for counts in chunks.values() for count, *_ in counts.values())
 
     def _incremental(
         self, connection: sqlite3.Connection, cache_key: tuple[str, str], identity: tuple[int, int]
@@ -371,16 +370,16 @@ class HotSystemSummaryCounts:
         added: dict[int, SystemCounts] = {}
         added_budget = _BoundedChunks(added)
         if new_high > cache.high_id:
-            for chunk, system_id, label, count in connection.execute(
+            for chunk, system_id, label, seen, _newest, count in connection.execute(
                 f"""
-                SELECT id >> ?, system_id, MAX(system_label), COUNT(*)
+                SELECT id >> ?, system_id, {_newest_name(table_name)}, COUNT(*)
                 FROM {table_name} NOT INDEXED
                 WHERE id > ?
                 GROUP BY 1, 2
                 """,
                 (self.chunk_bits, cache.high_id),
             ):
-                added_budget.merge(int(chunk), system_id, count, label)
+                added_budget.merge(int(chunk), system_id, count, label, seen)
 
         excess = self._total(chunks) + self._total(added) - expected_total
         if excess:
@@ -404,8 +403,8 @@ class HotSystemSummaryCounts:
 
         candidate_budget = _BoundedChunks(chunks)
         for chunk, counts in added.items():
-            for system_id, (count, label) in counts.items():
-                candidate_budget.merge(chunk, system_id, count, label)
+            for system_id, value in counts.items():
+                candidate_budget.merge(chunk, system_id, *value)
         self._tables[cache_key] = _TableCache(identity=identity, high_id=new_high, chunks=chunks)
         return self._flatten(chunks)
 
@@ -413,6 +412,6 @@ class HotSystemSummaryCounts:
     def _flatten(chunks: dict[int, SystemCounts]) -> SystemCounts:
         counts: SystemCounts = {}
         for chunk in sorted(chunks):
-            for system_id, (count, label) in chunks[chunk].items():
-                _merge(counts, system_id, count, label)
+            for system_id, value in chunks[chunk].items():
+                _merge(counts, system_id, *value)
         return counts
