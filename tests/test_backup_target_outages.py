@@ -117,10 +117,6 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         super().setUp()
         self.tmp = self.root
         self.opener = super().open_target
-        # Items of one night go by id. Number them backwards, so that the target
-        # that goes away comes first and everything else would be cut off.
-        numbers = iter(range(10_000, 0, -1))
-        self.enterContext(mock.patch.object(service, "new_artifact_id", lambda: f"{next(numbers):032x}"))
         self.away = self.root / "away"
         self.away.mkdir()
 
@@ -132,7 +128,8 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
     def check(self, target, fail, recover, files, message) -> None:
         scheduler = self.make({
             "full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
-            "targets": [TARGET, {"target_id": "away", "label": "Away", **target}],
+            # Clean-up goes in this order: the other target would be cut off.
+            "targets": [{"target_id": "away", "label": "Away", **target}, TARGET],
         })
         names = []
 
@@ -518,7 +515,7 @@ class DroppedDuringDeleteTests(SchedulerTestBase):
         other = self.root / "other"
         scheduler = self.make({
             "full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
-            "targets": [{**TARGET, "root": str(other)}, {**TARGET, "target_id": "away", "root": str(self.away)}],
+            "targets": [{**TARGET, "target_id": "away", "root": str(self.away)}, {**TARGET, "root": str(other)}],
         })
         scheduler.run_now("full")
         get = transport.LocalDirectoryTarget.get

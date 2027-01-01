@@ -102,7 +102,8 @@ class CatalogCase(unittest.TestCase):
         self.addCleanup(self.catalog.close)
 
     def add_series(self, count: int, **kwargs) -> list[ArtifactRecord]:
-        return [self.catalog.add(make_record(i, **kwargs), now=NOW) for i in range(count)]
+        """Added oldest first, as in real use; returned newest first."""
+        return [self.catalog.add(make_record(i, **kwargs), now=NOW) for i in reversed(range(count))][::-1]
 
 
 class ArtifactCatalogTests(CatalogCase):
@@ -215,9 +216,9 @@ class ArtifactCatalogTests(CatalogCase):
 
     def test_deletion_claim_blocks_verify_unverify_and_clear_preserve(self) -> None:
         # Keep a newer verified copy so the older records can be claimed.
-        self.catalog.add(make_record(0, verified=True), now=NOW)
-        unverified = self.catalog.add(make_record(1, verified=False), now=NOW)
         verified = self.catalog.add(make_record(2, verified=True), now=NOW)
+        unverified = self.catalog.add(make_record(1, verified=False), now=NOW)
+        self.catalog.add(make_record(0, verified=True), now=NOW)
 
         self.catalog.claim_deletion(unverified, actor="scheduler", now=NOW)
         self.catalog.claim_deletion(verified, actor="scheduler", now=NOW)
@@ -491,8 +492,9 @@ class LifecyclePlanTests(CatalogCase):
         expected = {r.artifact_id for r in local[30:]} | {r.artifact_id for r in remote[90:]}
         self.assertEqual(set(self.planned_ids(plan)), expected)
         self.assertEqual(len(plan.items), 20)
-        created = [item.record.created_at for item in plan.items]
-        self.assertEqual(created, sorted(created), "plan must be oldest first")
+        for location in ("local", "nas-1"):
+            created = [item.record.created_at for item in plan.items if item.record.location == location]
+            self.assertEqual(created, sorted(created), "plan must be oldest first")
         self.assertTrue(all(item.kind == "retention" and "keep_count" in item.reason for item in plan.items))
         self.assertEqual(plan.guarded, ())
 
@@ -604,8 +606,8 @@ class LifecyclePlanTests(CatalogCase):
 class LifecycleApplyTests(CatalogCase):
     def setUp(self) -> None:
         super().setUp()
-        self.local_records = self.add_series(8, location="local")
-        self.remote_records = self.add_series(8, location="nas-1")
+        added = [self.catalog.add(make_record(i, location=place), now=NOW) for i in range(7, -1, -1) for place in ("local", "nas-1")]
+        self.local_records, self.remote_records = added[-2::-2], added[::-2]
         self.remote = FakeTarget({r.name: r.size for r in self.remote_records})
         self.backup_dir = Path(self._tmp.name) / "backups"
         for record in self.local_records:
@@ -803,7 +805,7 @@ class LifecycleApplyTests(CatalogCase):
             files: dict[str, str] = {}
             keep = rng.choice([None, 1, 2, 3])
             rule = RetentionRule("full", location, keep, None if keep else timedelta(days=2))
-            for index in range(rng.randrange(2, 9)):
+            for index in reversed(range(rng.randrange(2, 9))):
                 groups = frozenset(g for g in ("config_file", "history_db") if rng.random() < .8)
                 record = self.catalog.add(replace(
                     make_record(index, backup_class="full", location=location, verified=rng.random() < .8),
@@ -841,8 +843,8 @@ class LifecycleApplyTests(CatalogCase):
         self.assertGreater(deletions, 100, "the damage must not simply stop every clean-up")
 
     def test_apply_refuses_to_delete_newest_verified(self) -> None:
-        self.catalog.add(make_record(1, location="solo"), now=NOW)
         record = self.catalog.add(make_record(2, location="solo"), now=NOW)
+        self.catalog.add(make_record(1, location="solo"), now=NOW)
         manager = LifecycleManager(self.catalog, (RetentionRule("config", "solo", keep_count=1),))
         plan = manager.plan(NOW)
         self.assertEqual([i.record.artifact_id for i in plan.items], [record.artifact_id])
@@ -1062,8 +1064,8 @@ class LifecycleApplyTests(CatalogCase):
         self.assertIsNotNone(self.catalog.get(pinned.artifact_id))
 
     def test_apply_unknown_location_stops(self) -> None:
-        self.catalog.add(make_record(20, location="gone-target"), now=NOW)
         self.catalog.add(make_record(21, location="gone-target"), now=NOW)
+        self.catalog.add(make_record(20, location="gone-target"), now=NOW)
         manager = LifecycleManager(self.catalog, (RetentionRule("config", "gone-target", keep_count=1),))
         result = manager.apply(manager.plan(NOW), local_target_resolver(self.backup_dir))
         self.assertIn("LookupError", str(result.error))

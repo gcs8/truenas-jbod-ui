@@ -2,7 +2,8 @@
 
 One rule decides every deletion, per backup class and location (#1964, #1965):
 a copy may go only when enough newer copies that stay there contain every
-group it contains. :func:`deletion_plan` is that rule. It does no I/O, so a
+group it contains. Newer means added later, and a copy of one History never
+stands in for a copy of another. :func:`deletion_plan` is that rule. It does no I/O, so a
 preview, a clean-up and any later caller all get the same answer.
 
 ``LifecycleManager.apply`` then does the reading and deleting. Before it
@@ -204,8 +205,9 @@ def _describe(delta: timedelta) -> str:
     return f"{seconds}s"
 
 
-def _age_key(record: ArtifactRecord) -> tuple[datetime, str]:
-    return record.created_at, record.artifact_id
+def _age_key(record: ArtifactRecord) -> tuple[int, datetime, str]:
+    """Copies in the order they were added. Dates count only without a catalogue."""
+    return record.added, record.created_at, record.artifact_id
 
 
 def deletion_plan(
@@ -217,6 +219,7 @@ def deletion_plan(
     claimed: Collection[str] = frozenset(),
     unreadable: Collection[str] = frozenset(),
     grace: timedelta = DEFAULT_UNVERIFIED_GRACE,
+    histories: Mapping[str, str | None] | None = None,
 ) -> GroomingPlan:
     """Decide which copies of ``rule``'s class and location may go. Pure: no I/O.
 
@@ -232,6 +235,14 @@ def deletion_plan(
     unknown contents. An unknown copy is itself taken to hold every group seen
     here, and at least the core ones.
 
+    ``histories`` has the start mark of the History in a copy. Copies with the
+    same mark, and settings backups, replace each other in the order they were
+    added. Copies with different marks never do. Without a mark (an older version
+    made the copy, or someone started over) nobody can tell whose History it is:
+    such a copy replaces another only if its date isn't older either, and a marked
+    one replaces it only if it has no History. A copy that isn't in ``histories``
+    never recorded whether it has a mark. It never replaces a marked one.
+
     An unverified copy past ``grace`` is listed as ``"unverified"``. It must be
     read again, and only a copy found missing or damaged may go.
     """
@@ -245,6 +256,7 @@ def deletion_plan(
         key=_age_key,
         reverse=True,
     )
+    marks = histories or {}
     everything = _CORE_GROUPS[rule.backup_class].union(*(contents.get(r.artifact_id, ()) for r in group))
     staying: list[ArtifactRecord] = []
     items: list[PlanItem] = []
@@ -254,8 +266,16 @@ def deletion_plan(
             continue
         age = now - record.created_at
         held = contents.get(record.artifact_id, everything)
+        began = marks.get(record.artifact_id)
+        replaced_by_any = began is None and HISTORY_GROUP not in held
         covers = tuple(
-            newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id]
+            newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id] and (
+                rule.backup_class == "config"
+                or (mark := marks.get(newer.artifact_id)) == began is not None
+                or (newer.created_at >= record.created_at and (
+                    replaced_by_any or (mark is None and (began is None or newer.artifact_id in marks))
+                ))
+            )
         )
         if not record.verified:
             if age > grace:
@@ -336,6 +356,8 @@ class LifecycleManager:
     payload_digest: PayloadDigest | None = None
     # Contents of copies catalogued before the catalogue recorded them.
     legacy_contents: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # When the History in each copy began, or None if the copy doesn't say.
+    histories: Mapping[str, str | None] = field(default_factory=dict)
     # False after a settings backup: a FULL that already failed is not downloaded again for it.
     retry_fulls: bool = True
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)
@@ -367,6 +389,7 @@ class LifecycleManager:
             claimed={record.artifact_id for record, _, _ in self.catalog.claimed_deletions()},
             unreadable=unreadable,
             grace=self.unverified_grace,
+            histories=self.histories,
         )
         kept = self.catalog.kept_elsewhere()
         return replace(plan, items=tuple(item for item in plan.items if item.record.artifact_id not in kept))

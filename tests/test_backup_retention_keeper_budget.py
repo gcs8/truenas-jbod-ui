@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import http.client
 import json
@@ -80,10 +81,10 @@ class KeeperReadScopeTests(CatalogCase):
         return manager.apply(manager.plan(NOW), local_target_resolver(self.backup_dir), now=lambda: NOW)
 
     def test_a_passing_newest_keeper_ends_the_check(self) -> None:
-        newest, _ = self.add_copy(1)
-        self.add_copy(2, corrupt=True)  # a later keeper that is never read
+        older = [self.add_copy(day) for day in (5, 4)]
         self.add_copy(3)
-        older = [self.add_copy(day) for day in (4, 5)]
+        self.add_copy(2, corrupt=True)  # a later keeper that is never read
+        newest, _ = self.add_copy(1)
 
         result = self.groom(keep_count=3)
 
@@ -96,9 +97,9 @@ class KeeperReadScopeTests(CatalogCase):
         self.assertEqual(result.downgraded, ())
 
     def test_reading_stops_once_no_deletion_remains(self) -> None:
-        newest, _ = self.add_copy(1, corrupt=True)
-        middle, _ = self.add_copy(2, corrupt=True)
         oldest, oldest_path = self.add_copy(3)
+        middle, _ = self.add_copy(2, corrupt=True)
+        newest, _ = self.add_copy(1, corrupt=True)
 
         result = self.groom(keep_count=1)
 
@@ -110,8 +111,8 @@ class KeeperReadScopeTests(CatalogCase):
         self.assertTrue(self.catalog.get(oldest.artifact_id).verified)
 
     def test_cascading_corrupt_keepers_stop_at_the_read_budget(self) -> None:
-        corrupt = [self.add_copy(day, corrupt=True)[0] for day in range(1, 20)]
         oldest, oldest_path = self.add_copy(20)
+        corrupt = [self.add_copy(day, corrupt=True)[0] for day in range(19, 0, -1)][::-1]
 
         result = self.groom(keep_count=1)
 
@@ -124,10 +125,10 @@ class KeeperReadScopeTests(CatalogCase):
             self.assertTrue(self.catalog.get(record.artifact_id).verified, "unread copies keep their flag")
 
     def test_running_out_of_reads_never_permits_a_deletion(self) -> None:
-        for day in (1, 2, 3):
-            self.add_copy(day, corrupt=True)
+        older = [self.add_copy(day) for day in (6, 5)]
         good, good_path = self.add_copy(4)  # would pass, but lies past the budget
-        older = [self.add_copy(day) for day in (5, 6)]
+        for day in (3, 2, 1):
+            self.add_copy(day, corrupt=True)
 
         result = self.groom(keep_count=1)
 
@@ -1692,6 +1693,49 @@ class CoverageSchedulerTests(SchedulerTestBase):
         self.now -= timedelta(days=365)
         back = self.night(scheduler)
         self.survivors(scheduler, names[-2:] + [future, back], locations=("nas",))
+
+    def test_a_wrong_clock_or_another_history_never_costs_the_newest_backups(self):
+        first = "2026-09-01T00:00:00+00:00"
+        rule = {"enabled": True, "local_keep": 3, "remote_keep": 3}
+        for wrong in (timedelta(days=365), timedelta(days=-1825)):
+            with self.subTest(wrong), patch.object(FakeRunner, "last_history_started_at", first, create=True):
+                if wrong < timedelta(0):
+                    self.setUp()
+                scheduler = self.make({"full": rule, "config": rule, "targets": [TARGET]})
+                names = [self.night(scheduler) for _ in range(5)]
+                settings = [self.night(scheduler, kind="config") for _ in range(5)]
+                for jump in (wrong, -wrong):
+                    self.now += jump
+                    for _ in range(4):
+                        names.append(self.night(scheduler))
+                        self.survivors(scheduler, names[-3:])
+                        settings.append(self.night(scheduler, kind="config"))
+                        self.survivors(scheduler, settings[-3:], kind="config")
+                        self.assertTrue(scheduler.library()["grooming"]["ok"])
+                # Another History, from a loss or a mistaken restore, has a line of its own, whatever the dates say.
+                others = []
+                for began in (self.now + wrong, self.now - timedelta(days=40)):
+                    FakeRunner.last_history_started_at = began.isoformat()
+                    self.now += wrong
+                    others += [self.night(scheduler) for _ in range(5)][-3:]
+                    self.now -= wrong
+                    self.survivors(scheduler, names[-3:] + others)
+                # Disk full while the details of an offsite copy are saved: nobody knows its History, so it replaces none.
+                unsaved, save = "2026-08-01T00:00:00+00:00", scheduler._write_meta
+
+                def disk_full(payload):
+                    if any("upload_check" in meta and meta.get("history_started_at") == unsaved for meta in payload.values()):
+                        raise OSError(errno.ENOSPC, "no space")
+                    save(payload)
+
+                FakeRunner.last_history_started_at = unsaved
+                with patch.object(scheduler, "_write_meta", disk_full):
+                    others += [self.night(scheduler) for _ in range(3)]
+                self.survivors(scheduler, names[-3:] + others)
+                # Someone starts over: now the usual limit holds for all of them.
+                FakeRunner.last_history_started_at = None
+                self.now += timedelta(days=400)
+                self.survivors(scheduler, [self.night(scheduler) for _ in range(5)][-3:])
 
     def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
         from history_service.backup_archive.policy import policy_from_section

@@ -18,6 +18,9 @@ and marks it as being deleted (``set_preserve``, ``clear_preserve``,
 the caller removes the object, then ``record_deletion`` tombstones it or
 ``release_deletion`` drops the claim. A claim left by a crash stays visible in
 ``claimed_deletions()`` and keeps the artifact out of later plans.
+
+The newest copy is the one added last (``rowid``), whatever its date says: the
+clock may have been wrong when a copy was made.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ import stat
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -122,7 +125,7 @@ class CatalogError(ValueError):
 def _newest_verified_id(connection: sqlite3.Connection, backup_class: str, location: str) -> str | None:
     row = connection.execute(
         "SELECT artifact_id FROM artifacts WHERE backup_class = ? AND location = ? AND verified = 1 "
-        "ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
+        "ORDER BY rowid DESC LIMIT 1",
         (backup_class, location),
     ).fetchone()
     return None if row is None else row[0]
@@ -143,6 +146,8 @@ class ArtifactRecord:
     preserve_reason: str = ""
     preserved_by: str = ""
     contents: frozenset[str] | None = None
+    # The place in the order of adding. Only ``ArtifactCatalog.list`` fills it in.
+    added: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,11 +351,11 @@ class ArtifactCatalog:
                 connection.execute("ALTER TABLE artifacts ADD COLUMN payload_mismatch INTEGER")
 
     def damaged_full_dates(self, locations: Iterable[str]) -> list[str]:
-        """One index seek per location. A missing copy sets check_failed but isn't a mismatch."""
+        """The newest FULL per location, if damaged. A missing copy sets check_failed but isn't a mismatch."""
         with self._lock:
             return [date for location in locations for date, failed, mismatch in self._connection.execute(
                 "SELECT created_at, check_failed, payload_mismatch FROM artifacts WHERE backup_class = 'full' "
-                "AND location = ? AND deletion_claimed_at IS NULL ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
+                "AND location = ? AND deletion_claimed_at IS NULL ORDER BY rowid DESC LIMIT 1",
                 (location,),
             ) if failed and mismatch]
 
@@ -388,7 +393,7 @@ class ArtifactCatalog:
     )
 
     @staticmethod
-    def _record_from_row(row: tuple) -> ArtifactRecord:
+    def _record_from_row(row: tuple, added: int = 0) -> ArtifactRecord:
         return ArtifactRecord(
             artifact_id=row[0],
             backup_class=row[1],
@@ -403,6 +408,7 @@ class ArtifactCatalog:
             preserve_reason=row[10],
             preserved_by=row[11],
             contents=None if row[12] is None else frozenset(json.loads(row[12])),
+            added=added,
         )
 
     def add(self, record: ArtifactRecord, *, now: datetime | None = None) -> ArtifactRecord:
@@ -465,7 +471,7 @@ class ArtifactCatalog:
     def list(
         self, *, backup_class: str | None = None, location: str | None = None
     ) -> list[ArtifactRecord]:
-        """Live records, oldest first (ties broken by id), optionally filtered."""
+        """Live records in the order they were added, optionally filtered."""
 
         clauses: list[str] = []
         params: list[str] = []
@@ -478,10 +484,10 @@ class ArtifactCatalog:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._connection.execute(
-                f"SELECT {self._COLUMNS} FROM artifacts {where} ORDER BY created_at, artifact_id",
+                f"SELECT {self._COLUMNS}, rowid FROM artifacts {where} ORDER BY rowid",
                 params,
             ).fetchall()
-        return [self._record_from_row(row) for row in rows]
+        return [self._record_from_row(row[:-1], row[-1]) for row in rows]
 
     def locations(self) -> list[str]:
         with self._lock:
