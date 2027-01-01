@@ -533,11 +533,19 @@ up the current settings and History as `before-restore-<time>` in the backup
 folder, with the same passphrase. No clean-up deletes this file, so remove it
 yourself when you no longer need it. To go back, restore it the same way. Going back
 does not remove address overrides and bay assignments that the restored backup
-brought and that did not exist before. If that
-backup can't be made, nothing is restored. One exception: a damaged History can't be
-backed up. Its files stay in the history folder instead, under a name with
-`damaged-before-restore-<time>`, and the log names it. For segmented History this
-is a full copy and needs that much free space. Existing keys and certificates are never replaced, as in Admin.
+brought and that did not exist before. Existing keys and certificates are never
+replaced, as in Admin.
+
+If the settings can't be backed up, or History is still in use, nothing is restored.
+If only History can't be backed up, whatever the reason, the command copies its files
+to `history-before-restore-<time>` in the history folder and prints the name. This
+needs as much free space as History itself. Without it, nothing is restored. If History is
+really damaged, the restore also keeps the damaged database as
+`history.db.damaged-before-restore-<time>`, so there can be two copies. Remove both
+when you no longer need them.
+
+After an interrupted restore, the next run makes no new copy, because the files can be
+a mix. The copies of the first run stay. A restore that Admin started makes none.
 
 **Keep the backup folder apart from the History segments.** A restore replaces the
 whole segments folder. The command refuses to restore if the two lie in one another.

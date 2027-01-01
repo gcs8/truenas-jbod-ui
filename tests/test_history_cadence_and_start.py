@@ -361,8 +361,8 @@ class OldSqliteTests(_TempFolder):
         for error, kind, text in (
             (sqlite3.OperationalError("no such function: synthetic"), store_backup.HistoryCheckError, "could not be checked"),
             (sqlite3.OperationalError("database or disk is full"), store_backup.HistoryCheckError, "could not be checked"),
-            (sqlite3.DatabaseError("database disk image is malformed"), store_backup.HistoryUnusableError, "damaged. Restore"),
-            (ValueError("synthetic"), store_backup.HistoryUnusableError, "damaged. Restore"),
+            (sqlite3.DatabaseError("database disk image is malformed"), store_backup.HistoryBackupError, "damaged. Restore"),
+            (ValueError("synthetic"), store_backup.HistoryBackupError, "damaged. Restore"),
         ):
             with (
                 self.subTest(error=error),

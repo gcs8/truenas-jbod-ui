@@ -1500,13 +1500,18 @@ class KubernetesBackupTests(unittest.TestCase):
         from history_service import restore_backup_main
 
         reached, tell = os.pipe()
+        ended, running = os.pipe()  # Closes when this test ends, also if it is killed. Then the process ends too.
         self.addCleanup(os.close, reached)
+        self.addCleanup(os.close, running)
         process = os.fork()
         if not process:
+            os.close(running)
+
             def stop(*_args, **_kwargs):
                 before()
                 os.write(tell, b"x")
-                signal.pause()
+                os.read(ended, 1)
+                os._exit(1)
 
             try:
                 with patch(target, stop):
@@ -1514,6 +1519,7 @@ class KubernetesBackupTests(unittest.TestCase):
             finally:
                 os._exit(1)
         os.close(tell)
+        os.close(ended)
         self.assertEqual(os.read(reached, 1), b"x")
         return process
 
@@ -1542,8 +1548,27 @@ class KubernetesBackupTests(unittest.TestCase):
                 self.kill(self.stopped_at(used, "history_service.store.HistoryStore._publish_replacement", backup), used)
                 self.run_job(used, restore_backup_main.main, backup, "--apply")
                 self.assertEqual(self.content(used), alpha)
-                kept = [path.read_bytes() for path in (used / "history").glob("history.db.damaged-before-restore-*")]
-                self.assertEqual(kept, [b"damaged" * 100])
+                copies, = (used / "history").glob("history-before-restore-*")
+                self.assertEqual((copies / damaged.name).read_bytes(), b"damaged" * 100)
+
+    def test_sound_history_that_cannot_be_backed_up_is_kept(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source, used = self.pod("source"), self.pod("used")
+        self.fill(source, "alpha")
+        self.fill(used, "beta")
+        with closing(sqlite3.connect(used / "history/history.db")) as connection:  # Older versions allowed this.
+            connection.execute("UPDATE history_maintenance_state SET backup_at = backup_at || ?", ("x" * 300,))
+            connection.commit()
+        self.run_job(source, scheduled_backup_main.main)
+        backup, before = str(next((source / "backups").glob("jbod-*.enc"))), self.content(used)[1]
+        said = self.run_job(used, restore_backup_main.main, backup, "--apply")
+        self.assertEqual(self.content(used), self.content(source))
+        kept, = (used / "history").glob("history-before-restore-*")
+        with closing(sqlite3.connect(kept / "history.db")) as connection:
+            self.assertEqual(list(connection.iterdump()), before)
+        self.assertIn(str(kept), said)
+        self.assertNotIn("damaged", said)
 
     def test_damaged_segmented_history_is_kept_and_replaced(self) -> None:
         from history_service import restore_backup_main, scheduled_backup_main
@@ -1589,7 +1614,7 @@ class KubernetesBackupTests(unittest.TestCase):
                 before = files(used / "history")
                 said = self.run_job(used, restore_backup_main.main, backup, "--apply")
                 self.assertEqual(files(used / "history/segments"), alpha)
-                kept, = (used / "history").glob("damaged-before-restore-*")
+                kept, = (used / "history").glob("history-before-restore-*")
                 self.assertEqual(files(kept), before)
                 self.assertIn(str(kept), said)
 
