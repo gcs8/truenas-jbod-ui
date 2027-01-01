@@ -884,15 +884,15 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=admission.status_code or 409,
             headers=headers,
         )
-    refused = False
+    refused = True  # Until this copy may collect: a refresh that ends before that starts no cooldown.
     try:
         # Only an admitted refresh takes the lock, so a refused one can't release it.
         if not await asyncio.to_thread(collector._collector_lock.acquire):
-            refused = True
             return JSONResponse(
                 {"ok": False, "mode": normalized_mode, "detail": HISTORY_COLLECTOR_STANDBY_NOTICE},
                 status_code=409,
             )
+        refused = False
         await collector.run_once(
             force_fast=True,
             force_slow=normalized_mode == "full",
