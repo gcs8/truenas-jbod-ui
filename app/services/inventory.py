@@ -8766,7 +8766,7 @@ class InventoryService(
             capabilities=capabilities,
             summary=summary,
         )
-        if discovery_failure_reason(snapshot) and not any(slot.presence_known for slot in slots):
+        if discovery_failure_reason(snapshot) and all(slot_occupancy(slot) == "unknown" for slot in slots):
             snapshot.last_updated = None  # Only the saved layout: no bay was read.
         if self.system.truenas.platform == "core":
             populate_core_observed_paths(
