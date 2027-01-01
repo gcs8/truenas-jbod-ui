@@ -1897,6 +1897,7 @@ class InventoryService(
         self._scale_preferred_ses_host: str | None = None
         self._quantastor_preferred_ses_host: str | None = None
         self._quantastor_learned_names: dict[str, list[Any]] = {}
+        self._quantastor_floating: set[str | None] = set()
         self._core_ses_enclosure_id_cache: tuple[list[Any], dict[tuple[str | None, str], str]] | None = None
         self._sg_ses_device_cache: dict[str, tuple[list[str], datetime]] = {}
 
@@ -7396,7 +7397,7 @@ class InventoryService(
             return SmartSummaryView(available=False, message=str(exc) or "SMART response identifies a different disk; refresh inventory and retry.")
         if not self._smart_request_is_current(cache_key, generation_token):
             return self._replaced_disk_smart_summary()
-        if summary.available is False or summary.unavailable_reason:
+        if summary.available is False or summary.unavailable_reason or summary.message == UNPROVEN_DISK.public_message:
             self._store_negative_smart_summary(cache_key, summary, expected_generation=generation_token)
         elif self._smart_cache_generation_token(cache_key) == generation_token:
             self._smart_negative_cache.pop(cache_key, None)
@@ -7488,6 +7489,8 @@ class InventoryService(
                         summary.message = ssh_error.public_message
                 elif ssh_error is UNPROVEN_DISK:
                     summary.message = ssh_error.public_message
+                    self._observe_smart_summary_request("quantastor-live")
+                    return summary  # Not saved for five minutes: the disk's own node may be back sooner.
             await persist(summary)
             self._observe_smart_summary_request("quantastor-live")
             return summary
@@ -11642,6 +11645,7 @@ class InventoryService(
         selected_system_id: str | None,
         platform_context: dict[str, Any],
     ) -> None:
+        self._quantastor_node_names(raw_data)  # Learned here too: without a node list, no enclosure read does it.
         system_labels = self._quantastor_system_label_index(raw_data)
         hosts_by_system = {
             system_id: host
@@ -13113,6 +13117,11 @@ class InventoryService(
     ) -> NodeNames:
         if raw_data is not None:
             gateways = self._admit_quantastor_gateway_hosts(raw_data)[0]
+            # A virtual interface moves between nodes, so its address may be any of them.
+            self._quantastor_floating = {
+                self._normalize_host_identity(port.get("ipAddress"))
+                for port in raw_data.cli_network_ports if port.get("isVirtualInterface") is True
+            }
             self._quantastor_learned_names = {
                 node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, [])]
                 for row in raw_data.systems if (node := normalize_value_text(row.get("id")))
@@ -13123,9 +13132,15 @@ class InventoryService(
             if not learned or node in learned
         }
         in_bay = slot_view.raw_status.get("quantastor_ssh_hosts_by_system_id") if slot_view else None
+        api_host = self._quantastor_api_endpoint_host()
+        # For SMART, so may the API's IP address, unless the settings name it as one node's own.
+        api_may_move = slot_view and api_host and not NodeNames.label(api_host) and not any(
+            self._quantastor_hosts_match(host, api_host) for host in configured.values()
+        )
         return NodeNames(
-            self._normalize_host_identity, learned,
+            self._normalize_host_identity, learned, dict.fromkeys(learned, [api_host]) if api_may_move else {},
             *({node: [host]} for hosts in (configured, in_bay or {}) for node, host in hosts.items()),
+            floating=self._quantastor_floating,
         )
 
     def _configured_quantastor_host_for_system(

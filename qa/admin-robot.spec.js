@@ -190,6 +190,12 @@ async function run(page, scenario, mock, platform) {
       expect(mock.checks.at(-1)).toMatchObject(request);
       await expect(install).toBeEnabled({ enabled: Boolean(scenario.retry) });
     }
+    if (scenario.recheck) {
+      mock.code = null;
+      await check.click();
+      await expect(result).toContainText(`${system.host} · pass`);
+      await expect(install).toBeEnabled();
+    }
     expect(mock.installs).toHaveLength(0);
     if (scenario.code === "auth_password_disabled_scale") await capture(page, "blocked", result);
     return;
