@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable, Sequence
 from history_service import restore_remainders
 from history_service.rename_noreplace import rename_noreplace_in
 from history_service.restore_damaged_history import finish_pending
+from history_service.restore_marker import sibling as restore_sibling
 from history_service.segment_catalog import (
     PublicationLink,
     hash_descriptor,
@@ -1343,16 +1344,17 @@ def recover_segmented_restore(
     staged_segments = paths["staged_segments_path"]
     previous_segments = paths["previous_segments_path"]
 
-    _require_known_location(
-        source,
-        allowed=((file_matches, prior_hot), (file_matches, candidate_hot)),
-        label="live hot database",
-    )
-    _require_known_location(
-        segments_directory,
-        allowed=((tree_matches, prior_segments), (tree_matches, candidate_segments)),
-        label="live segment tree",
-    )
+    # A live copy that is neither generation was changed as it was installed.
+    # It is set aside, never deleted, and only once the whole prior generation
+    # is known to be there (#1436).
+    mismatched = [
+        live
+        for live, matcher, known in (
+            (source, file_matches, (prior_hot, candidate_hot)),
+            (segments_directory, tree_matches, (prior_segments, candidate_segments)),
+        )
+        if path_entry_exists(live) and not any(matcher(live, record) for record in known)
+    ]
     _require_known_location(
         staged_hot,
         allowed=((file_matches, candidate_hot),),
@@ -1514,6 +1516,12 @@ def recover_segmented_restore(
     remainder_report = restore_remainders.settle(
         sorted(retired_paths), artifacts, transaction_id=journal["transaction_id"], apply=apply,
     )
+    set_aside = {
+        live: restore_sibling(live, "mismatch", journal["transaction_id"])
+        for live in (source, segments_directory)
+    }
+    if kept := [str(aside) for live, aside in set_aside.items() if live in mismatched or path_entry_exists(aside)]:
+        remainder_report["mismatched_copies"] = kept
     if not apply:
         return {
             **remainder_report,
@@ -1521,6 +1529,9 @@ def recover_segmented_restore(
             "phase": journal["phase"],
             "recovery_state": "prior-generation-ready-to-restore",
         }
+    for live in mismatched:
+        _rename_new(live, set_aside[live])
+        _fsync_directory(live.parent)
     _restore_prior_file(source, previous_hot, prior_hot, candidate_hot)
     _restore_prior_tree(
         segments_directory,

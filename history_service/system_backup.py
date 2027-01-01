@@ -465,9 +465,9 @@ class _ImportRollbackEntry:
     backup_path: Path | None = None
     history_store: HistoryStore | None = None
     mutated: bool = False
-    # Recorded staging name and candidate record of a journaled configuration
-    # target; rollback reuses the name so recovery can authenticate and remove
-    # a displaced candidate after process loss (#1196).
+    # Recorded staging name of a journaled configuration target; rollback reuses
+    # it so recovery can authenticate and remove a displaced candidate after
+    # process loss (#1196). The candidate record tells what was installed.
     journal_staged_path: Path | None = None
     journal_candidate_record: dict[str, Any] | None = None
 
@@ -761,6 +761,8 @@ class _ImportActivationTransaction:
         self._rollback_completed = False
         self._prepared_segmented_restore: _PreparedSegmentedRestore | None = None
         self._preserve_segmented_evidence = False
+        # Installed copies that were not the recorded candidate; kept (#1436).
+        self._mismatched_copies: list[Path] = []
         # Durable whole-import journal (#1196): once bound, every activated
         # target is indexed in it. The journal lives where lower-trust services
         # can write, so recovery acts only on what the folder records list.
@@ -837,6 +839,11 @@ class _ImportActivationTransaction:
                     f"was preserved at {self.root}: {cleanup_error}"
                 ) from exc
             self._rollback_completed = True
+            if self._mismatched_copies:
+                raise ValueError(
+                    f"{exc} The earlier files are back. What did not match the backup is kept as "
+                    f"{', '.join(map(str, self._mismatched_copies))}; delete it when you no longer need it."
+                ) from exc
             return False
 
         if self._committed:
@@ -1511,12 +1518,13 @@ class _ImportActivationTransaction:
             if not matcher(previous_path, prior_record):
                 self._preserve_segmented_evidence = True
                 raise ValueError(integrity_message("parked prior"))
+        entry.journal_candidate_record = candidate_record
         os.replace(staged_path, entry.target_path)
         self._sibling_artifacts.pop(staged_path, None)
         entry.mutated = True
         self._fsync_directory(entry.target_path.parent)
         if not matcher(entry.target_path, candidate_record):
-            self._preserve_segmented_evidence = True
+            # Rollback sets this copy aside and brings the earlier one back (#1436).
             raise ValueError(integrity_message("activated candidate"))
 
     def activate_segmented_history(
@@ -1851,6 +1859,7 @@ class _ImportActivationTransaction:
         if not entry.mutated:
             return
         displaced_path: Path | None = None
+        mismatched = False
         # An ordinary file is replaced in one step below, so it is never missing.
         in_one_step = entry.kind == "file" and self._activation_journal is None
         if in_one_step:
@@ -1860,7 +1869,14 @@ class _ImportActivationTransaction:
                 entry.target_path,
                 expected_kind=entry.expected_kind,
             )
-            if (
+            matches = restore_file_matches if entry.expected_kind == "file" else restore_tree_matches
+            mismatched = entry.journal_candidate_record is not None and not matches(
+                entry.target_path, entry.journal_candidate_record
+            )
+            if mismatched:
+                # Never under the staging name: recovery accepts only the candidate there.
+                displaced_path = self._new_sibling_path(entry.target_path, "mismatch")
+            elif (
                 entry.journal_staged_path is not None
                 and entry.journal_candidate_record is not None
                 and not self._path_exists(entry.journal_staged_path)
@@ -1875,7 +1891,11 @@ class _ImportActivationTransaction:
             else:
                 displaced_path = self._new_sibling_path(entry.target_path, "restore")
             os.replace(entry.target_path, displaced_path)
-            self._sibling_artifacts[displaced_path] = entry.expected_kind
+            if mismatched:
+                logger.error("%s did not match the backup; it is kept as %s.", entry.target_path, displaced_path)
+                self._mismatched_copies.append(displaced_path)
+            else:
+                self._sibling_artifacts[displaced_path] = entry.expected_kind
             self._fsync_directory(entry.target_path.parent)
 
         try:
@@ -1912,7 +1932,7 @@ class _ImportActivationTransaction:
                 ) from restore_error
             raise
 
-        if displaced_path is not None:
+        if displaced_path is not None and not mismatched:
             self._cleanup_sibling_artifact(displaced_path)
         entry.mutated = False
 
@@ -2168,7 +2188,7 @@ class _ImportActivationTransaction:
             return False
         return common_path == first_path or common_path == second_path
 
-    def _new_sibling_path(self, target_path: Path, artifact_kind: Literal["previous", "restore"]) -> Path:
+    def _new_sibling_path(self, target_path: Path, artifact_kind: Literal["previous", "restore", "mismatch"]) -> Path:
         candidate = restore_sibling(target_path, artifact_kind, self.restore_id)
         if self._path_exists(candidate):
             raise ValueError("Restore artifact already exists.")

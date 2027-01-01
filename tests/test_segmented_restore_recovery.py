@@ -8,11 +8,12 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from history_service import segment_migration
+from history_service import segment_migration, system_backup
 from history_service.config import HistorySettings
 from history_service.segment_catalog import activation_pending_path
 from history_service.segment_rotation import recover_pending_rotation
@@ -656,6 +657,61 @@ class SegmentedRestoreRecoveryTests(unittest.TestCase):
                             - import_roots_before
                         ):
                             shutil.rmtree(import_root, ignore_errors=True)
+
+    def test_copy_changed_between_its_check_and_its_rename_is_kept_and_the_earlier_history_returns(self) -> None:
+        """Refs #1436: also when the process dies right after the rename."""
+        for part, killed in (("hot", False), ("segments", False), ("hot", True), ("segments", True)):
+            with self.subTest(part=part, killed=killed), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                source_service = self._service(*self._create_generation(root / "source", "candidate"))
+                target, segments = self._create_generation(root / "target", "prior")
+                target_service = self._service(target, segments)
+                artifact = source_service.export_bundle_to_file(packaging="zip", included_paths=[HISTORY_DB_KEY])
+                self.addCleanup(artifact.cleanup)
+                prior = (self._file_record(target), record_restore_tree(segments))
+                live = target if part == "hot" else segments
+                name = "restore_file_matches" if part == "hot" else "restore_tree_matches"
+                original_matches = getattr(system_backup, name)
+                original_replace = os.replace
+
+                def change_after_match(path: Path, record: Any) -> bool:
+                    matched = original_matches(path, record)
+                    if matched and path.name.startswith(f".{live.name}.restore-"):
+                        changed = path if part == "hot" else path / "segment-0001.sqlite3"
+                        with changed.open("r+b") as stream:
+                            stream.write(b"changed")
+                    return matched
+
+                def die_after_rename(source_path: Path, target_path: Path) -> None:
+                    original_replace(source_path, target_path)
+                    if killed and target_path == live:
+                        raise SimulatedRestoreCrash
+
+                with (
+                    patch.object(system_backup, name, change_after_match),
+                    patch.object(system_backup.os, "replace", die_after_rename),
+                    patch.object(_ImportActivationTransaction, "__exit__", return_value=False)
+                    if killed
+                    else nullcontext(),
+                    self.assertRaises(SimulatedRestoreCrash if killed else ValueError) as refused,
+                ):
+                    target_service.import_bundle_from_file(artifact.path)
+                if killed:
+                    kept = self._recover_or_fail(target, segments)["mismatched_copies"]
+                else:
+                    kept = [str(path) for path in target.parent.glob(".*.mismatch-*")]
+                    self.assertIn(kept[0], str(refused.exception))
+
+                self.assertEqual((self._file_record(target), record_restore_tree(segments)), prior)
+                self.assertFalse(activation_pending_path(target).exists())
+                self.assertEqual(len(kept), 1)
+                changed = Path(kept[0]) if part == "hot" else Path(kept[0]) / "segment-0001.sqlite3"
+                self.assertTrue(changed.read_bytes().startswith(b"changed"))
+
+                # The same backup can be restored next, and that keeps the evidence.
+                target_service.import_bundle_from_file(artifact.path)
+                self.assertEqual(self._event_types(target), ["candidate-hot"])
+                self.assertTrue(changed.is_file())
 
     def test_schema_v2_staging_crash_happens_before_activation_marker(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
