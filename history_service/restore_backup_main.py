@@ -140,6 +140,8 @@ def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupS
     else:
         try:
             saved = save(groups)
+        except HistoryWriteLockBusy as exc:
+            raise ValueError(IN_USE) from exc
         except Exception:  # noqa: BLE001 - whatever the reason is, nothing may be lost
             kept = _copy_history_files(store, seen)
             try:
