@@ -558,12 +558,12 @@ class _BootstrapClient(paramiko.SSHClient):
         else:
             # An anonymous login cannot verify the submitted credentials.
             raise paramiko.AuthenticationException()
+        if key_filenames and "publickey" not in methods:
+            if not password:
+                raise _LoginMethodDisabled()
+            key_filenames = []
         if key_filenames:
-            if "publickey" not in methods:
-                if not password or "password" not in methods:
-                    raise _LoginMethodDisabled()
-                key_filenames = []
-            elif "password" not in methods:
+            if "password" not in methods:
                 passphrase, password = password, None
         elif "password" not in methods:
             if "keyboard-interactive" in methods:
