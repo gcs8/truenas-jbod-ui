@@ -155,16 +155,6 @@ class MappingSlotDiskUnverifiableBeforeClear(MappingSlotDiskUnverifiable):
     public_detail = "The disk in this bay could not be checked right now. Nothing was cleared. Reload and try again."
 
 
-class MappingDiskAssignedElsewhere(MappingRevisionConflict):
-    """The disk already fills another bay by hand, and one disk can't be in two bays."""
-
-    error_code = "mapping_disk_assigned_elsewhere"
-
-    def __init__(self, current_revision: str, bay: str) -> None:
-        self.public_detail = f"This disk is assigned to bay {bay}. Nothing was saved. Clear bay {bay} first, then save again."
-        super().__init__(current_revision)
-
-
 class MappingImportBaysChanged(MappingRevisionConflict):
     """A bay the confirmed restore writes holds another disk than at its preview (#1141)."""
 

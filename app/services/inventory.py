@@ -146,7 +146,6 @@ from app.services.mapping_store import (
     MappingRevisionConflict,
     MappingSlotDiskChanged,
     MappingSlotDiskChangedBeforeClear,
-    MappingDiskAssignedElsewhere,
     MappingSlotDiskUnverifiable,
     MappingSlotDiskUnverifiableBeforeClear,
     MappingStore,
@@ -6730,15 +6729,6 @@ class InventoryService(
             slot_view, lambda: self.mapping_store.save_revision(self.system.id, enclosure_id, slot), binding,
             MappingSlotDiskUnverifiable,
         )
-        # One BMC disk fills one bay (#2039).
-        other = next((
-            view for view in snapshot.slots
-            if self.system.truenas.platform == "ipmi" and view.slot != slot and view.mapping_source == "manual"
-            and mapping.serial and (view.serial or "").casefold() == mapping.serial.casefold()
-        ), None)
-        if other is not None:
-            revision = self.mapping_store.save_revision(self.system.id, enclosure_id, slot)
-            raise MappingDiskAssignedElsewhere(bind_mapping_revision(revision, binding), other.slot_label)
 
         def invalidate_after_save(_saved: ManualMapping) -> None:
             self.invalidate_physical_enclosure_snapshot_cache(
@@ -9898,35 +9888,10 @@ class InventoryService(
             # Beside bays that the layout numbers, the order tells nothing unless every other bay has its disk.
             open_numbers = []
         bay_numbers = {slot: bmc_slot_hints.get(slot) for slot in bays} | dict(zip(open_bays, open_numbers))
-        manual_only = _profile_is_manual_only(selected_profile)
         drive_list = self._drive_list_check(frame, listed, bay_numbers, gap)
 
         empty_ssh = ParsedSSHData()
         loaded_mappings = frame.loaded_mappings
-        mappings = {
-            slot: self.mapping_store.get_mapping(
-                self.system.id,
-                selected_option.id,
-                slot,
-                allow_legacy_fallback=allow_legacy_mapping_fallback,
-                loaded_entries=loaded_mappings,
-            )
-            for slot in bay_numbers
-        }
-        # The one bay that shows each disk: where the BMC reports it, or else its newest assignment.
-        newest_first = sorted(
-            (slot for slot, mapping in mappings.items() if mapping),
-            # A bay that the list proves empty shows no disk, so it comes last.
-            key=lambda slot: (drive_list.occupancy(slot) is not False, mappings[slot].updated_at), reverse=True,
-        )
-        reported = {} if manual_only else {slot: disks_by_slot[n] for slot, n in bay_numbers.items() if n in disks_by_slot}
-        shown_in = {id(disk): slot for slot, disk in reported.items()}
-        for slot in newest_first:
-            saved = self._resolve_disk_for_slot(
-                slot, selected_option.id, mappings[slot], disks_by_key, {}, {}, {}, empty_ssh, manual_only=True,
-            ).disk
-            if saved and slot not in reported:
-                shown_in.setdefault(id(saved), slot)
         slot_views: list[SlotView] = []
         for slot, mapped_bmc_slot in bay_numbers.items():
             row_index, column_index = _slot_grid_position(
@@ -9944,6 +9909,8 @@ class InventoryService(
                 "enclosure_name": selected_option.name,
                 "present": drive_list.occupancy(slot),
             }
+            if bmc_slot_hints and mapped_bmc_slot is None and not gap:
+                raw_slot_status[UNPLACED_DISKS_KEY] = True  # The list was read, so the bay can be assigned or cleared by hand.
             if ambiguous_rows:
                 record_ambiguous_bmc_bay(raw_slot_status, warnings, mapped_bmc_slot, ambiguous_rows)
             disk = disks_by_slot.get(mapped_bmc_slot) if isinstance(mapped_bmc_slot, int) else None
@@ -9953,8 +9920,13 @@ class InventoryService(
                 disk = None
             if disk is not None:
                 self._apply_bmc_drive_to_raw_slot_status(raw_slot_status, disk)
-            mapping = mappings[slot]
-            elsewhere = ""
+            mapping = self.mapping_store.get_mapping(
+                self.system.id,
+                selected_option.id,
+                slot,
+                allow_legacy_fallback=allow_legacy_mapping_fallback,
+                loaded_entries=loaded_mappings,
+            )
             resolution = DiskResolution(
                 disk=disk,
                 source="bmc-slot" if disk is not None else "unknown",
@@ -9972,13 +9944,6 @@ class InventoryService(
                     manual_only=_profile_is_manual_only(frame.selected_profile),
                 )
                 disk = resolution.disk
-                if disk and (bay := shown_in.get(id(disk), slot)) != slot:
-                    # Keep the assignment, but draw and count the disk once.
-                    label = printed_bay_number(bay, selected_meta.get("slot_number_base"), self.settings.layout.slot_number_base)
-                    elsewhere = f"The saved disk is {'reported in' if bay in reported else 'also assigned to'} bay {label} and shown there."
-                    disk, resolution = None, DiskResolution(disk=None, source="unknown")
-            if mapping and not gap:
-                raw_slot_status[UNPLACED_DISKS_KEY] = True  # The list was read, so the assignment can be cleared or changed.
             raw_slot_status["mapping_resolution_source"] = resolution.source
             raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
             drive_list.settle(slot, raw_slot_status, disk)
@@ -9989,18 +9954,17 @@ class InventoryService(
                 enclosure_meta=selected_meta,
                 raw_slot_status=_manual_only_slot_status(raw_slot_status, frame.selected_profile),
                 disk=disk,
-                mapping=mapping if first is None and not elsewhere else None,
+                mapping=mapping if first is None else None,
                 ssh_data=empty_ssh,
                 api_topology_members={},
                 api_enclosure_ids=set(),
             )
-            if (first is not None or elsewhere) and mapping:
+            if first is not None and mapping:
                 slot_view.notes = mapping.notes  # The bay keeps its note, never the saved disk's identity.
                 slot_view.search_text += f" {mapping.notes.lower()}" if mapping.notes else ""
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk", slot_view)
             no_serial = first is not None and mapping and mapping.serial and disk and not disk.serial
-            if not elsewhere:
-                _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk", slot_view)
-            bay_assignments.warn(warnings, slot_view, mapping, disk, "No serial read here." if no_serial else elsewhere)
+            bay_assignments.warn(warnings, slot_view, mapping, disk, "No serial read here." if no_serial else "")
             slot_views.append(slot_view)
 
         drive_list.warn(slot_views, warnings, first=first)

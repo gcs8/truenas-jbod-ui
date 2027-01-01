@@ -26,7 +26,7 @@ BMC, RAID_CARD = "the BMC", "the RAID card"
 BMC_UNREAD = "the BMC could not be read"
 LIST_MISFIT = "the listed disks don't match this layout's bay numbers"
 RAID_LIST_UNREAD = "the RAID card's disk list was not read completely"
-# On the bays that may hold a listed disk that could not be placed. They can
+# On the bays of a layout that the listed disks could not be placed in. They can
 # still be assigned by hand, unlike the bays of a list that was not read in full.
 UNPLACED_DISKS_KEY = "listed_disks_unplaced"
 SHOWN_ITEMS = 12
@@ -315,8 +315,7 @@ class DriveListCheck:
 
     def settle(self, slot: int, raw_slot_status: dict[str, Any], disk: DiskRecord | None) -> None:
         """Judge the bay once its reading and its saved assignment have been tried."""
-        unnumbered = slot in self._numbers and self._numbers[slot] is None
-        if (self.unplaceable or unnumbered and self._homeless) and not self._gap:
+        if self.unplaceable and not self._gap:
             raw_slot_status[UNPLACED_DISKS_KEY] = True
         if disk is None:
             if raw_slot_status["present"] is None:
