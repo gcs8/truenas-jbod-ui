@@ -58,7 +58,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
       return route.abort();
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: fixtureHtml });
-    if (["admin_elements.js", "admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin_bmc_bays.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
+    if (["admin_elements.js", "admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin_bmc_bays.js", "admin_failed_disks.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
       // Optional exact predecessor bytes allow semantic RED replay without editing the candidate.
       const source = url.pathname === "/static/admin.js" && process.env.ADMIN_DRAFT_SCRIPT
         ? path.resolve(process.env.ADMIN_DRAFT_SCRIPT) : path.join(root, "admin_service", url.pathname);
@@ -100,6 +100,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
     }
     if (url.pathname === "/api/admin/storage-views/live-enclosures") return json({ enclosures: [], system_id: url.searchParams.get("system_id") });
     if (url.pathname === "/api/admin/history/orphaned") return json({ orphaned_systems: [] });
+    if (url.pathname === "/api/admin/history/failed-disks") return json({ history: true, disks: [], more: 0, counted: 0 });
     if (url.pathname === "/api/admin/system-setup/sudoers-preview") return json({ content: "Synthetic preview" });
     pending.unexpected.push(url.pathname);
     return json({ detail: "Unmocked synthetic endpoint" }, 404);
@@ -181,7 +182,7 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
   const state = { systems: [configStep(null)], default_system_id: "box", ssh_keys: [] };
   const reads = require("./ui-crawl/transport").fixtureHandler({ pages: { "admin:/": renderFixture(state) }, api: {
     "admin:/api/admin/state": state, "admin:/api/admin/ssh-keys": { keys: [] },
-    "admin:/api/admin/history/orphaned": { orphaned_systems: [] }, "admin:/api/admin/backups": { artifacts: [] },
+    "admin:/api/admin/history/orphaned": { orphaned_systems: [] }, "admin:/api/admin/history/failed-disks": { history: true, disks: [], more: 0, counted: 0 }, "admin:/api/admin/backups": { artifacts: [] },
     "admin:/api/admin/storage-views/live-enclosures": { enclosures: [] }, "admin:/api/admin/storage-views/candidates": { candidates: [] },
   } });
   await page.route("**/*", route => {

@@ -499,6 +499,11 @@ async def build() -> dict:
         "admin:/api/admin/backups/policy": {"policies": {}, "targets": []},
         "admin:/api/admin/ssh-keys": {"keys": ADMIN_BOOTSTRAP["ssh_keys"]},
         "admin:/api/admin/history/orphaned": {"orphaned_systems": []},
+        "admin:/api/admin/history/failed-disks": {"history": True, "more": 0, "counted": 2, "disks": [
+            {"serial": f"SYNTHETIC-FAILED-{number}", "model": "SYN-1", "read_at": f"2030-01-0{number}T00:05:00+00:00",
+             "places": [{"system": "Synthetic system", "enclosure": shelf, "bay": f"0{number}"}]}
+            for number, shelf in ((2, "Front shelf"), (1, "Removed shelf"))
+        ]},
         "admin:/api/admin/storage-views/live-enclosures": {"enclosures": []},
         "admin:/api/admin/storage-views/candidates": {"candidates": []},
         "admin:/api/admin/tls/saved-status": {

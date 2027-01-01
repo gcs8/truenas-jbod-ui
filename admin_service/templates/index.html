@@ -70,6 +70,7 @@
         <a href="#admin-section-containers">Containers</a>
         <a href="#admin-section-timing">Timing and Admin addresses</a>
         <a href="#admin-section-backup">Backup and restore</a>
+        <a href="#admin-section-failed-disks">Failed disks</a>
         <a href="#admin-section-history">History cleanup</a>
       </nav>
       <div class="admin-layout">
@@ -263,6 +264,12 @@
           <p id="backup-import-result" class="subtle action-note">
             Restoring replaces all current settings, mappings and history with the backup.
           </p>
+          <h3 id="admin-section-failed-disks">Failed disks</h3>
+          <p class="subtle action-note">
+            History counts a disk as failed until it is read healthy, its bay is read without it, or its system is deleted in Admin. Until then it stays in this list.
+          </p>
+          <ul id="failed-disks-list" class="failed-disks"></ul>
+          <p id="failed-disks-result" class="subtle action-note" role="status">Reading the failed disks...</p>
           <h3 id="admin-section-history">History cleanup</h3>
           <p class="subtle action-note">
             Renamed a system? Adopt its history below to preserve it. Purge only when you intend to permanently delete removed-system history.

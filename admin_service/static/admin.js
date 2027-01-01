@@ -9696,6 +9696,7 @@
     elements, state, isEditingLoadedSystem, getSystemById, currentPinnedProfile,
     collectSetupPayload, captureAdminEditorOperation, fetchJson,
   });
+  void window.setupFailedDisks?.({ fetchJson, formatLocalTimestamp });
   bindEvents();
   window.addEventListener("beforeunload", handleBeforeUnload);
   document.addEventListener("input", () => { state.adminStopped = false; });
