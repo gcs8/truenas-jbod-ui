@@ -794,7 +794,7 @@ class OneShotRotationTests(unittest.TestCase):
         self.phrase.chmod(0o600)
         self.now = datetime(2030, 1, 1, tzinfo=timezone.utc)
         self.reads: list[str] = []
-        self.no_space = False
+        self.no_space = self.short_read = False
         self.logger = self.enterContext(patch("history_service.scheduled_rotation.logger"))
 
     def archive(self, letters: str) -> bytes:
@@ -807,6 +807,8 @@ class OneShotRotationTests(unittest.TestCase):
             self.reads.append(Path(path).name)
             if self.no_space:
                 raise RuntimeError("clean-up failed too") from NoSpaceError("synthetic")
+            if self.short_read:
+                raise OSError(5, "synthetic")
         content = Path(path).read_bytes()
         if b"locked" in content:
             raise ValueError("synthetic: another passphrase")
@@ -1077,7 +1079,7 @@ class OneShotRotationTests(unittest.TestCase):
                 keep = rng.choice([1, 2, 2, 3])
                 files = sorted(self.dest.glob("jbod-*"))
                 event = rng.choice(["", "", "", "rot", "locked", "future", "old", "forget", "other", "no_space",
-                                    "unreadable", "unreadable", "stuck", "clock", "learn"])
+                                    "unreadable", "unreadable", "stuck", "clock", "learn", "flaky", "same_second"])
                 if event == "rot" and files:
                     path = rng.choice(files)
                     path.write_bytes(b"X" + path.read_bytes()[1:])
@@ -1094,8 +1096,13 @@ class OneShotRotationTests(unittest.TestCase):
                     self.files_file.write_text(json.dumps(payload))
                 elif event == "clock":
                     self.now = start - timedelta(days=rng.randrange(1, 9))
+                elif event == "same_second":
+                    self.now -= timedelta(days=1)
+                elif event == "flaky":
+                    self.put(rng.randrange(20, 60), json.dumps({"contents": rng.choice(["c", "ch", "chs", "s"])}).encode())
                 before = self.good()
                 self.no_space = event == "no_space"
+                self.short_read = event == "flaky"
                 self.logger.reset_mock()
                 target = rng.choice(files).name if files else ""
 
@@ -1118,6 +1125,9 @@ class OneShotRotationTests(unittest.TestCase):
                     else:
                         self.night(rng.choice(["c", "ch", "ch", "chs"]), keep)
                 self.assert_nothing_lost(before)
+                status = read_scheduled_backup_status(self.status_file)
+                assert status is not None
+                self.assertTrue((self.dest / status["last_artifact_name"]).exists(), "the new backup stays")
                 now = self.good()
                 text = self.follow(move)
                 self.assert_nothing_lost(before)
@@ -1172,7 +1182,8 @@ class OneShotRotationTests(unittest.TestCase):
             ("a file disappears", patch.object(self, "preflight", vanish), None),
             ("reading fails", patch.object(OneShotRotation, "_learn", side_effect=ValueError("synthetic")), "reading older backups"),
             ("no room to decide", patch(module + "tempfile.TemporaryDirectory", side_effect=full), "deleting older backups"),
-            ("the report fails", patch.object(OneShotRotation, "_report", side_effect=full), None),
+            # Nothing newer is known, so the last answer stays on record.
+            ("the report fails", patch.object(OneShotRotation, "_report", side_effect=full), "deleting older backups"),
         ), start=1):
             with self.subTest(label):
                 self.put(4, self.archive("ch"))
@@ -1194,6 +1205,46 @@ class OneShotRotationTests(unittest.TestCase):
             with self.assertLogs("history_service.scheduled_backup", logging.ERROR):
                 self.night("ch", 1)
         self.assertEqual(writes.call_count, 2)
+
+    def test_a_failed_clean_up_shows_in_health_and_metrics_until_one_works(self) -> None:
+        from app.metrics import ScheduledBackupStatusCollector
+        from app.services.backup_health import backup_archive_problems
+        from history_service.backup_archive.lifecycle import LocalBackupDirectory
+
+        def shown() -> tuple[int, list[float]]:
+            """How many problems /healthz has, and the value of the metric if there is one."""
+            with patch.dict(os.environ, {"SCHEDULED_BACKUP_STATUS_FILE": str(self.status_file)}):
+                metrics = {metric.name: metric.samples[0].value for metric in ScheduledBackupStatusCollector().collect()}
+                self.assertEqual(metrics["truenas_jbod_ui_scheduled_backup_last_error"], 0, "the backup itself is fine")
+                return (
+                    len(backup_archive_problems(self.root / "absent.json")),
+                    [value for name, value in metrics.items() if name.endswith("_cleanup_error")],
+                )
+
+        self.night("ch", 1)
+        self.assertEqual(shown(), (0, [0]))
+        with patch.object(LocalBackupDirectory, "delete", side_effect=PermissionError(13, "synthetic")):
+            self.night("ch", 1)
+        self.assertEqual(shown(), (1, [1]))
+        # It does not go away while the next run is still at work.
+        with patch.object(OneShotRotation, "run", side_effect=lambda *_: self.assertEqual(shown(), (1, [1])) or 0):
+            self.night("ch", 1)
+        # The backup scheduler took over and writes the same status file: the old answer no longer counts.
+        status = self.status_file.read_text()
+        other = json.loads(status) | {"last_artifact_name": "jbod-scheduled-backup-20310101T000000Z-00000000.tar.zst.enc"}
+        self.status_file.write_text(json.dumps(other))
+        self.assertEqual(shown(), (0, []))
+        self.status_file.write_text(status)
+        self.night("ch", 1)
+        self.assertEqual(shown(), (0, [0]))
+        # Without room to read older backups, none of them can go.
+        old = self.put(50, self.archive("ch"))
+        self.no_space = True
+        self.night("ch", 1)
+        self.assertEqual((old.exists(), shown()), (True, (1, [1])))
+        self.no_space = False
+        self.night("ch", 1)
+        self.assertEqual((old.exists(), shown()), (False, (0, [0])))
 
     def test_the_new_backup_stays_and_dates_in_the_future_take_no_place(self) -> None:
         for days in (-9000, -9001):

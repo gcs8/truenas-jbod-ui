@@ -48,6 +48,8 @@ def _read_capacity_bytes(value: Any) -> int | None:
 def build_lunid_alias_tiers(value: str | None, platform: str) -> tuple[str | None, set[str]]:
     """Split lunid aliases into the exact identity and its shifted neighbors."""
     exact = normalize_hex_identifier(value)
+    if exact == "0":
+        return None, set()  # All zeros names no disk, and neither do its neighbors.
 
     # CORE shelves have mostly matched on exact lunid or +1 shifted SAS hints.
     # On the user's SCALE host, the rear SSD enclosure exposes AES SAS addresses

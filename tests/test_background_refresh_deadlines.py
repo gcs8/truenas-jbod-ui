@@ -82,7 +82,7 @@ class HungAppliance:
             ssh_collected=True,
             warnings=[LATE_MARKER] if late else [],
             sources={
-                "api": SourceStatus(enabled=True, ok=False, message="API unreachable"),
+                "api": SourceStatus(enabled=True, ok=True),
                 "ssh": SourceStatus(enabled=True, ok=True),
             },
             scale_ses_data=ParsedSSHData(),

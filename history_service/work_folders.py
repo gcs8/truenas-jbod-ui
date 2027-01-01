@@ -7,6 +7,7 @@ can tell an abandoned folder from one that another process still uses.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -18,6 +19,7 @@ import time
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl
@@ -149,8 +151,62 @@ def remove_abandoned(keep: Collection[Path] | None) -> int:
     return removed
 
 
-def remove_abandoned_backups(folder: Path, *, keep: Collection[str] = ()) -> tuple[int, int]:
-    """Remove TNJ unfinished backup files in ``folder`` older than a day."""
+def _started(pid: int) -> int:
+    """When a process started, in clock ticks since the system started."""
+    return int(Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()[19])
+
+
+def _this_process() -> dict[str, Any]:
+    """Enough to tell later, without a file lock, that this process has ended.
+
+    ``container`` stays the same when Docker restarts a container. Containers that share a
+    network share the host name file, and two LXCs with Docker can use the same ``upperdir``.
+    """
+    mounts = Path("/proc/self/mountinfo").read_text(errors="replace")
+    name = re.search(r"(\S+ \S*/containers/[0-9a-f]{64}/hostname) /etc/hostname ", mounts)
+    layer = re.search(r"(?m)^\S+ \S+ \S+ / / .*[ ,]upperdir=([^,\s]+)", mounts)
+    return {
+        "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "pids": os.readlink("/proc/self/ns/pid"), "pid": os.getpid(), "started": _started(os.getpid()),
+        "container": [name[1], layer[1]] if name and layer else None,
+    }
+
+
+def note_writer(note: Path, name: str) -> None:
+    """Note that this process starts to write the backup file ``name``. Without a note the file is only kept longer."""
+    with suppress(Exception):  # A backup must not fail because of its note.
+        new = note.with_suffix(".new")
+        new.unlink(missing_ok=True)
+        with new.open("x") as handle:
+            json.dump({"name": name, **_this_process()}, handle)
+        os.replace(new, note)
+
+
+def file_of_ended_writer(note: Path) -> str | None:
+    """The file named in ``note`` if the process that wrote it has surely ended, otherwise None."""
+    try:
+        writer, now = json.loads(note.read_text()), _this_process()
+        if writer["boot"] != now["boot"]:
+            return None  # In a copy of a virtual machine, the original may still be writing.
+        if writer["pids"] == now["pids"]:
+            # The system gives this number out again only when no process of the old container is left.
+            try:
+                os.kill(writer["pid"], 0)
+                ended = _started(writer["pid"]) != writer["started"]
+            except ProcessLookupError:
+                ended = True
+        else:
+            # An earlier start of this same container. Any other container may still be writing.
+            ended = now["container"] is not None and writer["container"] == now["container"]
+        return writer["name"] if ended else None
+    except Exception:  # noqa: BLE001 - not known, so the file waits for a day
+        return None
+
+
+def remove_abandoned_backups(
+    folder: Path, *, keep: Collection[str] = (), ended: str | None = None
+) -> tuple[int, int]:
+    """Remove TNJ unfinished backup files in ``folder`` older than a day, and ``ended``, whose writer is gone."""
     try:
         dir_fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
@@ -164,7 +220,9 @@ def remove_abandoned_backups(folder: Path, *, keep: Collection[str] = ()) -> tup
                     continue
                 with suppress(OSError):
                     meta = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-                    if stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and now - meta.st_mtime > UNLOCKED_KEEP_SECONDS:
+                    if stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and (
+                        entry.name == ended or now - meta.st_mtime > UNLOCKED_KEEP_SECONDS
+                    ):
                         os.unlink(entry.name, dir_fd=dir_fd)
                         removed, removed_bytes = removed + 1, removed_bytes + meta.st_size
     finally:

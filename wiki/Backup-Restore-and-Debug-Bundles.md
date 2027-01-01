@@ -366,7 +366,10 @@ passphrase, delete `scheduled-backup-files.json`; `.7z` archives are then unknow
 
 If the disk is full, the backup fails before anything is removed. Once the new
 backup is saved, an error while reading or removing older ones does not make the
-run fail. It is in the log and under `problem` in `scheduled-backup-files.json`.
+run fail. That includes too little room for temporary files. It is in the log and
+under `problem` in `scheduled-backup-files.json`.
+`/healthz` and the Backups page show it as a warning, and the metric
+`truenas_jbod_ui_scheduled_backup_cleanup_error` is `1`, until a clean-up works.
 
 ### If History is missing, empty or damaged
 

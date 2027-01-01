@@ -328,7 +328,7 @@ class MappingImportRouteTests(unittest.TestCase):
         )
         service.clear_mapping = AsyncMock(return_value=True)
         service.get_snapshot = AsyncMock(
-            return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30)
+            return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30, selected_enclosure_id="enc-a")
         )
         registry = Mock()
         registry.get_service.return_value = service
@@ -2383,7 +2383,7 @@ class MappingImportRouteTests(unittest.TestCase):
         )
         service.set_slot_led = AsyncMock(return_value={"identify_active": False, "confirmed": True})
         service.get_snapshot = AsyncMock(
-            return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30)
+            return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30, selected_enclosure_id="enc-a::dell-md1280-drawer-top-42")
         )
         registry = Mock()
         registry.get_service.return_value = service
@@ -2549,7 +2549,7 @@ class MappingImportRouteTests(unittest.TestCase):
             }
         )
         service.get_snapshot = AsyncMock(
-            return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30)
+            return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30, selected_enclosure_id="enc-a")
         )
         registry = Mock()
         registry.get_service.return_value = service

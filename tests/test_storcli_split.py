@@ -192,7 +192,8 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
     # Python line-event bounds), as measured before the StorCLI readers moved,
     # then remeasured when the drive parser also read per-drive entries beside a
     # table (#1305), the detail reader admitted only an entry's own row (#1306),
-    # and the census checked coverage before declaring absence (#1304).
+    # and the census checked coverage before declaring absence (#1304). A row
+    # that names its controller by number alone costs one event less (#2006).
     @staticmethod
     def _cases() -> tuple:
         from app.services import parsers
@@ -201,7 +202,7 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
         virtual = _response({"VD LIST": [{"DG/VD": "0/1"}], "PDs for VD 1": [{"EID:Slt": "252:3"}], "/c0/v1": {}})
         return (
             ("parse_storcli_physical_drives",
-             lambda: len(parsers.parse_storcli_physical_drives(physical)), 1, 8, 1256, (510, 510)),
+             lambda: len(parsers.parse_storcli_physical_drives(physical)), 1, 8, 1256, (509, 509)),
             ("storcli_physical_drive_list_complete",
              lambda: parsers.storcli_physical_drive_list_complete(physical), True, 9, 1017, (156, 156)),
             # CPython 3.12 builds report 214 or 216 events for the same virtual drive (#1679).

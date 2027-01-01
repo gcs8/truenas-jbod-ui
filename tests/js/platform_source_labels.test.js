@@ -50,6 +50,7 @@ function loadFunctions(names, context = {}) {
 
 const STATUS_FUNCTIONS = [
   "renderStatus",
+  "localInventoryTimes",
   "snapshotSshStatus",
   "apiStatusChipState",
   "sshStatusChipState",

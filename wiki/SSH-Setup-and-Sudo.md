@@ -128,8 +128,9 @@ ssh:
   password: "your-esxi-root-password"
 ```
 
-Later connections must match the preloaded key. A key mismatch fails closed;
-verify the host before replacing its entry.
+In Admin, **Check SSH connection** shows the host key and saves it once you trust
+it, so you don't need the script above. Later connections must match that key. A
+key mismatch fails closed; verify the host before replacing its entry.
 
 ## CORE command ideas
 

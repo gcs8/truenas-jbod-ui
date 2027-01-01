@@ -242,6 +242,42 @@ def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, Da
         return None, DamagedHistory(store, checked)
 
 
+def fold_log(store: HistoryStore, *, undoing: bool) -> None:
+    """Leave the live database as one complete file before another one takes its name (#1967).
+
+    SQLite would replay a log that is still there into the new database, and
+    without its log the earlier one lacks its last writes. ``undoing`` replaces
+    a restore that failed, so what its log holds does not count.
+    """
+    from history_service.store import SQLITE_CONNECT_TIMEOUT_SECONDS
+
+    main = store.file_path
+    side_files = [path for path in _present(main) if path != main]
+    if path_entry_exists(main) and any(p.lstat().st_size for p in side_files if not p.name.endswith("-shm")):
+        try:
+            uri = f"{main.absolute().as_uri()}?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=SQLITE_CONNECT_TIMEOUT_SECONDS)) as connection:
+                connection.execute("SELECT 1 FROM sqlite_master").fetchone()  # Undoes what a journal says.
+                busy, logged, folded = connection.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
+            if busy and not 0 <= logged == folded and not undoing:
+                raise ValueError(
+                    "Another program is still reading History, so it was not replaced. "
+                    "Stop that program, then restore the backup again."
+                )
+        except sqlite3.DatabaseError as error:
+            # Exactly DatabaseError means damaged: then there is nothing whole to keep.
+            if not undoing and type(error) is not sqlite3.DatabaseError:
+                if _code(error) == sqlite3.SQLITE_FULL:
+                    raise ValueError(
+                        "There is too little free space next to History, so it was not replaced. "
+                        "Free some space, then restore the backup again."
+                    ) from error
+                raise
+    for path in reversed(side_files):  # The log goes after its index.
+        path.unlink(missing_ok=True)
+    store._fsync_directory(main.parent)  # Also for a log that closing the last connection removed.
+
+
 def finish_restore(
     store: HistoryStore, import_seeds: tuple[tuple[str, int], ...] | None,
     *, initialize: bool, validated: bool,

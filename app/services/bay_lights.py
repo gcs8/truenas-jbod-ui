@@ -210,11 +210,25 @@ def _drive_id(text: str | None) -> str | None:
     return found[1] if found and found[1].strip("0") else None
 
 
-def _real_serial(disk: DiskRecord) -> str | None:
-    """Without a serial number, sources fill in the LUN ID, a word or zeros."""
-    text = _plain(disk.serial)
-    number = _drive_id(disk.lunid)
-    filled_in = text == _plain(disk.lunid) or _drive_id(disk.serial) or (number and number in text)
+def _serial_and_id(text: str | None) -> tuple[str | None, str | None]:
+    """The two parts of SERIAL_LUNID, which TrueNAS gives for a disk without a serial number of its own."""
+    serial, _, lunid = (text or "").rpartition("_")
+    number = _drive_id(lunid) if serial else None
+    return (serial, number) if number else (text, None)
+
+
+def _real_serial(disk: DiskRecord, *, siblings: bool = False) -> str | None:
+    """Without a serial number, sources fill in the LUN ID, a word or zeros, or give both as SERIAL_LUNID.
+
+    Some real serial numbers look like a drive ID, or end like one. Beside another ID that is no LUN ID.
+    `siblings` says that this disk is compared with another namespace of its NVMe drive.
+    """
+    number, looks_like = _drive_id(disk.lunid), _drive_id(disk.serial)
+    if looks_like:
+        return looks_like if siblings and number and number != looks_like and not _says_nothing(looks_like) else None
+    serial, end = _serial_and_id(disk.serial)
+    text = _plain(serial if end == number else disk.serial)
+    filled_in = text == _plain(disk.lunid) or (number and number in text)
     return None if filled_in or _says_nothing(text) else text
 
 
@@ -242,14 +256,25 @@ def certainly_different(one: DiskRecord, other: DiskRecord, *, namespaces: bool 
         return False
     if any(len(text or "") > 200 for disk in (one, other) for text in (disk.serial, disk.lunid)):
         return False  # No drive has such a name, and every bay would compare it.
-    ids, serials = [_drive_id(disk.lunid) for disk in (one, other)], [_real_serial(disk) for disk in (one, other)]
+    # The names of two namespaces can be out of date. Only then does it take a serial number to tell two drives apart.
+    ids, siblings = [_drive_id(disk.lunid) for disk in (one, other)], _nvme_siblings(one, other)
+    serials = [_real_serial(disk, siblings=siblings) for disk in (one, other)]
     # The same serial or LUN ID is the same disk, unless both only say that there is none.
     alike = [{_plain(disk.serial) for disk in (one, other)}, {_plain(normalize_hex_identifier(disk.lunid)) for disk in (one, other)}]
     if (ids[0] and ids[0] == ids[1]) or any(len(texts) == 1 and not _says_nothing(*texts) for texts in alike):
         return False
+    if all(serials) and _other_serial(*serials):
+        # Between two namespaces without any LUN ID, the ends of SERIAL_LUNID prove nothing.
+        parts = [_serial_and_id(disk.serial) for disk in (one, other)]
+        no_ids = all(_says_nothing(_plain(disk.lunid).removeprefix("0x")) for disk in (one, other))
+        return not (siblings and no_ids and all(end for _, end in parts) and _plain(parts[0][0]) == _plain(parts[1][0]))
     if all(serials):
-        return _other_serial(*serials)
-    return all(ids) and not (namespaces and _nvme_siblings(one, other))
+        # Two serial numbers can be alike and still differ. Then the IDs decide where one was taken out of SERIAL_LUNID
+        # or looks like an ID, unless it is the serial number that the other source gives.
+        plain = [serial == _plain(disk.serial) and not _drive_id(disk.serial) for serial, disk in zip(serials, (one, other))]
+        if all(plain) or (any(plain) and serials[0] == serials[1]):
+            return False
+    return all(ids) and not (namespaces and siblings)
 
 
 def _short(name: str | None) -> str | None:
@@ -292,6 +317,23 @@ def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | 
     view.led_notices[source] = (
         f"Bay {view.slot_label}: the hardware reports {found} at this light, but the page shows {page}. {CHECK_SERIAL}"
     )
+
+
+def is_shelf(name: str | None, label: str | None) -> bool:
+    """The motherboard's SATA ports are listed as an enclosure, too, but aren't a shelf."""
+    return not is_ahci_sgpio_enclosure(SESMapEnclosure(enclosure_name=name, enclosure_label=label))
+
+
+def shelf_ids(enclosures: Iterable[SESMapEnclosure]) -> set[str | None]:
+    return {item.enclosure_id for item in enclosures if is_shelf(item.enclosure_name, item.enclosure_label)}
+
+
+def _of_this_shelf(readings: list[BayReading]) -> list[BayReading]:
+    """With several shelves, SES's bare slot number can be another one's. What this shelf read comes by name, too.
+
+    TrueNAS's always counts: `bay_readings` leaves out the disks that it files under another shelf.
+    """
+    return [reading for reading in readings if reading.mapping_source != "ses-slot-map"]
 
 
 def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: DiskRecord | None) -> None:
@@ -344,6 +386,8 @@ class BayLights:
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
         self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
+        listed = [row for row in api_shelves if is_shelf(row.get("name"), row.get("label"))]
+        self._shares_slots = max(len(shelf_ids(self._ses_shelves)), len(listed)) > 1
         self._enclosure_id = enclosure_id
         self._bmc_drive_of = bmc_drive_of
         self._serial_hints: dict[int, str | None] = {}
@@ -408,8 +452,8 @@ class BayLights:
         The bay with the same number counts only on an enclosure that is certainly another shelf: it can also be this
         very bay, read by the other node. The motherboard's SATA ports never are a shelf.
         """
-        listed = [SESMapEnclosure(enclosure_name=row.get("name"), enclosure_label=row.get("label")) for row in self._api_shelves]
-        several, own = sum(not is_ahci_sgpio_enclosure(row) for row in listed) > 1, shelf_key(self._enclosure_id)
+        several = sum(is_shelf(row.get("name"), row.get("label")) for row in self._api_shelves) > 1
+        own = shelf_key(self._enclosure_id)
         read: set[int] = set()
         for shelf in self._ses_shelves:
             key = shelf_key(shelf.enclosure_id)
@@ -488,11 +532,12 @@ class BayLights:
 
     def _note(self, view: SlotView, shown: DiskRecord | None) -> None:
         readings, hint = self.readings.get(view.slot, []), self._serial_hints.get(view.slot)
-        note_bay_readings(view, readings, shown)
+        known = _of_this_shelf(readings) if self._shares_slots else readings
+        note_bay_readings(view, known, shown)
         if view.slot in self._api_empty and not any(reading.mapping_source.startswith("api-") for reading in readings):
             note_empty_bay(view, "api", shown)
         if view.slot in self.placed:
-            note_other_disk(view, "bmc", [self.placed[view.slot]], shown, [reading.disk for reading in readings])
+            note_other_disk(view, "bmc", [self.placed[view.slot]], shown, [reading.disk for reading in known])
         if hint and not readings and view.slot not in self._api_empty and shown is not None and _other_serial(hint, shown.serial):
             # The bay reported a serial that belongs to no known disk.
             for source in ("api", "ses"):
@@ -501,7 +546,9 @@ class BayLights:
         listed = [reading for reading in readings if view.slot in self._shelf_names and not reading.unscoped]
         truenas = [reading for reading in listed if reading.mapping_source.startswith("api-")]
         agreed = shown is None or not any(certainly_different(reading.disk, shown) for reading in listed)
-        for other, reading in ((b, a) for a in truenas for b in listed if certainly_different(a.disk, b.disk, namespaces=agreed)):
+        pairs = [(b, a) for a in truenas for b in listed if certainly_different(a.disk, b.disk, namespaces=agreed)]
+        # Two drives say more than two namespaces of one drive.
+        for other, reading in sorted(pairs, key=lambda pair: not certainly_different(pair[0].disk, pair[1].disk)):
             unclear = other.mapping_source.startswith("device-") and not self._shelf_names[view.slot]
             text = "the sources disagree about this bay: {} or {}" if unclear else "the shelf reports {} here, but TrueNAS reports {}"
             text = "TrueNAS gives two answers for this bay: {} and {}" if other in truenas else text

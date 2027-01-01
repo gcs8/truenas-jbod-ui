@@ -660,6 +660,18 @@ def scheduled_backup_status() -> dict[str, object] | None:
         return None
 
 
+def scheduled_backup_cleanup_problem(status: dict[str, object] | None) -> str | None:
+    """Why the one-shot job could not clean up older backups, "" if it could, None if not known."""
+    if status is None:
+        return None
+    try:
+        from history_service.scheduled_backup import cleanup_problem
+
+        return cleanup_problem(os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "").strip(), status)
+    except Exception:  # noqa: BLE001 - advisory data must not break health or metrics
+        return None
+
+
 class ScheduledBackupStatusCollector:
     def __init__(self, availability: BackupAvailability | None = None) -> None:
         self.availability = availability
@@ -735,6 +747,15 @@ class ScheduledBackupStatusCollector:
         )
         last_error.add_metric([service_name], 1 if status.get("last_error_code") else 0)
         yield last_error
+        problem = scheduled_backup_cleanup_problem(status)
+        if problem is not None:
+            metric = GaugeMetricFamily(
+                f"{METRICS_NAMESPACE}_scheduled_backup_cleanup_error",
+                "Whether the one-shot backup job's latest clean-up of older backups failed.",
+                labels=["service"],
+            )
+            metric.add_metric([service_name], 1 if problem else 0)
+            yield metric
 
 
 def observe_inventory_snapshot_request(

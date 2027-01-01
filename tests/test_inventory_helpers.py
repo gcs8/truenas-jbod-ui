@@ -55,6 +55,7 @@ from app.services.profile_registry import (
     ESXI_AOC_SLG4_2H8M2_PROFILE_ID,
     SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
     SUPERMICRO_FATTWIN_REAR_2_PROFILE_ID,
+    UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
 from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
 from app.services.storage_views import resolve_system_storage_views
@@ -63,6 +64,42 @@ from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
 
 
 class InventoryHelpersTests(unittest.TestCase):
+    def test_impossible_bay_numbers_and_ids_place_no_disk(self) -> None:
+        disk = {"name": "da0", "serial": "SER-BAD"}
+        zero_bay = ParsedSSHData(ses_enclosures=[SESMapEnclosure(ses_device="/dev/sg0", enclosure_id="shelf-a", slots={
+            2: SESMapSlot(slot_number=2, element_id=2, ses_device="/dev/sg0", present=True,
+                            presence_source="sg_ses_aes", sas_address="0")})])
+        unifi = {"linux_blockdevices": [
+            {"name": name, "type": "disk", "serial": serial} for name, serial in (("sda", "SER-GOOD"), ("sdb", "SER-BAD"))]}
+        cases = (
+            *(("linux", value, {}, ParsedSSHData(**unifi, ubntstorage_disks=[
+                {"node": "sda", "slot": 1}, {"node": "sdb", "slot": value}]), ["SER-GOOD"]) for value in (-1, "-1", 0)),
+            ("quantastor", "00", {"systems": [{"id": "node-a"}], "disks": [
+                {"id": "a", "storageSystemId": "node-a", "serialNumber": "SER-BAD", "slot": "00"}]}, ParsedSSHData(), []),
+            ("quantastor", "zero SAS address", {"systems": [{"id": "node-a"}], "disks": [
+                {"id": name, "storageSystemId": "node-a", "serialNumber": f"SER-{name}"} for name in "AB"
+            ], "hw_disks": [
+                {"id": f"hw-{name}", "physicalDiskId": name, "storageSystemId": "node-a", "serialNum": f"SER-{name}",
+                 "slot": slot, "sasAddress": "0x" + "0" * 16} for name, slot in (("A", "01"), ("B", "02"))
+            ]}, ParsedSSHData(), ["SER-A", "SER-B"]),
+            ("scale", "zero ID", {"disks": [{**disk, "lunid": "0x" + "0" * 16}]}, zero_bay, []),
+            ("core", "0x05000da0", {"disks": [disk], "enclosures": [
+                {"id": "shelf-a", "elements": [{"slot": 5, "status": "OK", "value_raw": "0x05000da0"}]}]}, ParsedSSHData(), []),
+        )
+        for platform, value, api, ssh_data, expected in cases:
+            with self.subTest(platform=platform, value=value), tempfile.TemporaryDirectory() as temp_dir:
+                system = SystemConfig(
+                    id="synthetic", truenas=TrueNASConfig(platform=platform), ssh=SSHConfig(enabled=True),
+                    default_profile_id=UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID if platform == "linux" else None,
+                )
+                service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
+                raw = TrueNASRawData(**{
+                    "enclosures": [], "disks": [], "pools": [], "disk_temperatures": {}, "smart_test_results": [], **api})
+                slots = service._correlate(raw, ssh_data, [], {"linux": None, "quantastor": "node-a"}.get(platform, "shelf-a"))[0]
+                self.assertEqual([slot.serial for slot in slots if slot.serial], expected)
+                if value == "00":
+                    self.assertNotIn(SlotState.empty, {slot.state for slot in slots})
+
     def test_effective_main_view_order_uses_disk_counts_and_tie_rules(self) -> None:
         order = effective_main_view_order(
             enclosure_counts=[("enc-a", 4), ("enc-b", 9), ("enc-c", 4)],
@@ -1353,13 +1390,15 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(
             warnings,
             [
-                "Some SSH commands failed (Linux NVMe subsystem detail). The bay map still works; "
+                "Some SSH commands failed (Linux NVMe subsystem detail: the command was not found on the host). "
+                "The bay map still works; "
                 "see Debug for failure context."
             ],
         )
         self.assertEqual(
             status_message,
-            "Some optional SSH reads failed (Linux NVMe subsystem detail). The bay map is complete.",
+            "Some optional SSH reads failed (Linux NVMe subsystem detail: the command was not found on the host). "
+            "The bay map is complete.",
         )
         self.assertEqual(details[0]["reason"], "command_not_found")
         self.assertEqual(details[0]["context"], "storage_fabric_linux_nvme_subsystems")
@@ -1383,7 +1422,7 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(status_message, "Some SSH commands failed.")
         self.assertEqual(
             warnings,
-            ["SSH command failed (SSH command 1; permission_denied; exit 27)."],
+            ["SSH command failed (SSH command 1; permission_denied; exit 27). Reason: permission was denied."],
         )
         self.assertEqual(
             details,

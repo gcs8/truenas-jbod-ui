@@ -1018,7 +1018,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
             yield hits
         self.assertEqual(hits, [seam], "the named real I/O seam must fail exactly once")
 
-    def check_failed_intent_save(self, seams, *, immediate_retained, recovered_retained):
+    def check_failed_intent_save(self, seams, *, intent_written):
         from dataclasses import replace
 
         original_paths = self._paths
@@ -1041,32 +1041,18 @@ class SchedulerPreservationTests(SchedulerTestBase):
                     immediate = scheduler.library()
                     self.assertFalse(immediate["classes"]["full"]["last_run"]["ok"])
                     self.assertEqual(len(scheduler.catalog.list()), 1)
-                    self.assertEqual(
-                        immediate["storage"]["local"]["count"],
-                        1 + int(immediate_retained),
-                    )
-                    if not immediate_retained:
+                    self.assertEqual(immediate["storage"]["local"]["count"], 1)
+                    self.assertFalse(immediate["detail"])
+                    if not intent_written:
                         self.assertEqual(scheduler._meta_path.read_bytes(), before)
                     if later_verify:
                         self.assertTrue(scheduler.verify(old.artifact_id)["ok"])
                     scheduler.close()
                     reopened = self.real_scheduler().service
                     library = reopened.library()
-                    self.assertEqual(
-                        library["storage"]["local"]["count"],
-                        1 + int(recovered_retained),
-                    )
-                    self.assertEqual(
-                        library["storage"]["local"]["full_bytes"],
-                        len(old_bytes) * (1 + int(recovered_retained)),
-                    )
-                    self.assertEqual(bool(library["detail"]), recovered_retained)
-                    extra = [item for item in library["artifacts"] if item["id"] != old.artifact_id]
-                    for item in extra:
-                        self.assertEqual(item["state"], "missing")
-                        self.assertTrue(item["preserved"])
-                        self.assertFalse(item["restorable"])
-                        self.assertFalse(item["verified"])
+                    self.assertEqual(library["storage"]["local"]["count"], 1)
+                    self.assertEqual(library["storage"]["local"]["full_bytes"], len(old_bytes))
+                    self.assertFalse(library["detail"])
                     self.assertEqual(old_path.read_bytes(), old_bytes)
                     self.assertEqual(reopened._verified_local_full_count(), 1)
                     self.assertEqual(reopened.plan()[2].items, ())
@@ -1076,16 +1062,14 @@ class SchedulerPreservationTests(SchedulerTestBase):
     def test_pre_replace_metadata_failures_do_not_leave_phantom_intents(self):
         self.check_failed_intent_save(
             ("before_save", "temp_open", "write", "json_partial", "flush", "file_fsync", "replace"),
-            immediate_retained=False,
-            recovered_retained=False,
+            intent_written=False,
         )
 
     def test_post_replace_metadata_failures_clear_intents_after_absence_is_proven(self):
         self.check_failed_intent_save(
             ("directory_open", "directory_fsync", "cleanup", "replace_ack_lost",
              "replace_ack_uninspectable", "after_save"),
-            immediate_retained=True,
-            recovered_retained=False,
+            intent_written=True,
         )
 
     def test_first_intent_save_failure_does_not_leak_into_successful_retry(self):
@@ -1477,13 +1461,13 @@ class SchedulerPreservationTests(SchedulerTestBase):
         foreign = self._paths.local_dir / "full" / "jbod-scheduled-backup-20260924T000000Z-deadbeef.tar.zst.enc"
         foreign.parent.mkdir(mode=0o700)
         foreign.write_bytes(b"foreign backup-looking bytes")
-        observed = []
+        observed = set()  # a failed run tries to record its copy again
 
         def fail_after_publication(record, **kwargs):
             path = self._paths.local_dir / record.name
             self.assertTrue(path.is_file())
             self.assertEqual(path.read_bytes(), b"synthetic archive payload")
-            observed.append((record.name, path.stat().st_ino))
+            observed.add((record.name, path.stat().st_ino))
             raise OSError("synthetic catalog failure")
 
         with patch.object(scheduler.catalog, "add", side_effect=fail_after_publication):

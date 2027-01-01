@@ -394,6 +394,22 @@ class PurgeProofTests(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 409)
         self.assertEqual(self.store.list_history_system_summaries()[0]["total_rows"], 1)
 
+    def test_newest_name_is_shown_after_a_rename_and_the_purge_accepts_it(self):
+        def observed(system_id, label, day):
+            with self.store._connect() as connection:
+                connection.execute("INSERT INTO metric_samples (observed_at, system_id, system_label, enclosure_key, slot, slot_label, metric_name, value_integer) VALUES (?, ?, ?, 'synthetic', 1, 'Bay 1', 'temperature', 30)", (day, system_id, label))
+
+        observed("removed-one", "Zeta old", "2026-01-01T00:00:00+00:00")
+        self.run_with_store(self.preview())  # The next count builds on this one.
+        observed("removed-one", "Alpha new", "2026-02-01T00:00:00+00:00")
+        observed("removed-one", None, "2026-02-02T00:00:00+00:00")
+        with self.store._connect() as connection:  # A bay that was gone before the rename.
+            connection.execute("INSERT INTO slot_state_current (system_id, system_label, enclosure_key, slot, slot_label, present, identify_active, last_seen_at) VALUES ('removed-one', 'Zeta old', 'synthetic', 2, 'Bay 2', 1, 0, '2026-01-01T00:00:00+00:00')")
+        preview = json.loads(self.run_with_store(self.preview()).body)
+        self.assertEqual([(s["system_label"], s["total_rows"]) for s in preview["orphaned_systems"]], [("Alpha new", 4)])
+        result = json.loads(self.run_with_store(self.purge({"preview_token": preview["purge_preview_token"], "confirm_irreversible": True})).body)
+        self.assertEqual(result["summary"]["total_rows"], 4)
+
     def test_preview_comparison_holds_sqlite_write_transaction(self):
         self.seed("removed-one")
         expected = self.store.list_history_system_summaries()
