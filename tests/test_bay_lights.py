@@ -481,7 +481,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
 
     def test_a_bare_slot_number_can_be_that_of_another_shelf(self) -> None:
-        """Only on a system with more than one shelf, and only where the bay has another reading."""
+        """Only on a system with more than one shelf. Then it names no disk, also where nothing else is read."""
         def disk(name, serial=None):
             return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
 
@@ -491,7 +491,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             ([BayReading(namespace, "api-slot"), foreign], ({"api": "SER-A", "ses": "SER-A"}, {})),
             ([BayReading(shown, "api-slot"), foreign], ({"ses": "SER-A"}, {})),
             ([BayReading(other, "api-slot"), foreign], ({"api": "SER-B", "ses": "SER-A"}, {"api": "SER-B", "ses": "SER-B"})),
-            ([foreign], ({"api": "SER-A", "ses": "SER-A"},) * 2),
+            ([foreign], ({"api": "SER-A", "ses": "SER-A"}, {})),
             # TrueNAS's own slot number stays, also where the row leaves out the shelf.
             ([BayReading(shown, "device-name"), BayReading(other, "api-slot-fallback", unscoped=True)], ({"api": "SER-B"},) * 2),
             ([BayReading(shown, "device-name"), BayReading(other, "api-slot-fallback", unscoped=True), foreign], ({"api": "SER-B"},) * 2),
@@ -553,6 +553,26 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.replies[0].get("warning"), said and f"Bay 00: {said}. Check the serial number before you pull a drive.")
                     # When TrueNAS's call fails, the shelf's own element is switched.
                     self.assertEqual(await self.commands(0, api_fails=True, actions=[LedAction.identify]), ["sudo -n /usr/sbin/sesutil locate -u /dev/ses0 1 on"])
+
+    async def test_a_shelf_without_an_id_counts_as_this_one_only_if_it_is_the_only_one(self) -> None:
+        nameless = "ses1:\n" + "".join(
+            f"  Element {bay + 101}, Type: Array Device Slot\n    Status: OK\n    Description: Slot{bay:02}\n    Device Names: da{9 - bay}\n" for bay in (0, 1))
+        listed = (f"ses0:\n  Enclosure ID: {SHELF}\n  Element 1, Type: Array Device Slot\n    Description: ArrayDevice\n",
+                  f"ses0:  <ExampleCo SynthShelf 0001>; ID: {SHELF}\nSlot00  -  -  -  Unknown\n")
+        for outputs, said in (({"sesutil map": nameless}, "reports disk SER-Y at this light"), ({"sesutil map": listed[0] + nameless, "sesutil show": listed[1]}, None)):
+            with self.subTest(said=said):
+                self.bays("core", {0: "SER-C"}, bmc=False, listed=True)
+                raw = TrueNASRawData(
+                    enclosures=[dict(id=SHELF, label="Shelf", elements=[dict(slot=1, status="OK")])], pools=[], disk_temperatures={}, smart_test_results=[],
+                    disks=[dict(name="da3", serial="SER-C"), dict(name="da9", serial="SER-Y")])
+                slots = self.service._correlate(raw, parse_ssh_outputs(outputs, 24, None, None), [], None)[0]
+                self.snapshot = InventorySnapshot(slots=slots, selected_enclosure_id=SHELF, refresh_interval_seconds=30)
+                self.service._remember_led_snapshot(SHELF, self.snapshot)
+                self.assertEqual(await self.commands(0), [(SHELF, 1, "IDENTIFY"), (SHELF, 1, "CLEAR")])
+                self.assertIn(said or "", self.replies[0].get("warning") or "")
+                self.assertEqual("warning" in self.replies[0], bool(said))
+                with self.assertRaisesRegex(TrueNASAPIError, "synthetic API failure"):  # It never switches the other shelf's element.
+                    await self.commands(0, api_fails=True)
 
     def test_the_enclosure_of_the_mainboard_hides_no_disk_that_truenas_has_in_the_bay(self) -> None:
         # The shelf reads disk C in bay 0. TrueNAS has disk A in this slot and doesn't say which shelf it means.

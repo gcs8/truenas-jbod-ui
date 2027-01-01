@@ -8915,6 +8915,7 @@ class InventoryService(
             self.settings.layout.api_slot_number_base,
             physical_enclosure_id,
         )
+        one_shelf = len({resolve_physical_mapping_scope(option.id) for option in available_enclosures}) == 1
         if ssh_data.ses_enclosures:
             rebuilt_ses_candidates, _ses_meta = build_slot_candidates_from_ses_enclosures(
                 ssh_data.ses_enclosures,
@@ -8927,8 +8928,13 @@ class InventoryService(
                 slot: candidate
                 for slot, candidate in ssh_data.ses_slot_candidates.items()
                 if slot in rebuilt_ses_candidates
-                and len({candidate.get("enclosure_id"), rebuilt_ses_candidates[slot]["enclosure_id"]} - {None}) < 2
+                and candidate.get("enclosure_id") == rebuilt_ses_candidates[slot]["enclosure_id"]
             }
+            # A shelf without an ID counts as this one only if the system has no other.
+            if not one_shelf or len({enclosure.enclosure_id for enclosure in ssh_data.ses_enclosures}) > 1:
+                ssh_data = replace(ssh_data, ses_slot_to_device={
+                    slot: device for slot, device in ssh_data.ses_slot_to_device.items() if slot in existing_selected_candidates
+                })
             ses_candidates = merge_slot_candidate_maps(
                 rebuilt_ses_candidates,
                 existing_selected_candidates,
@@ -8950,9 +8956,7 @@ class InventoryService(
         disks_by_key, disks_by_slot, disks_by_sas = _index_disk_records(
             disk_records,
             self.system.truenas.platform,
-            allow_unowned_slot_fallback=len({
-                resolve_physical_mapping_scope(option.id) for option in available_enclosures
-            }) == 1,
+            allow_unowned_slot_fallback=one_shelf,
         )
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
         bay_lights = self._find_bay_lights(
