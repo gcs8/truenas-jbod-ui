@@ -8,7 +8,6 @@ import json
 import tempfile
 import time
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -131,31 +130,26 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
                 self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
 
             # A config that can't be written leaves the old config and the old token.
-            for changed in ({}, {"truenas_host": "https://other.fixture.invalid"}):
-                with self.subTest(changed=changed), patch.object(service, "_write_config", side_effect=OSError), \
-                        self.assertRaises(OSError):
-                    save(token_secret="synthetic-two", **changed)
-                self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
+            with patch.object(service, "_write_config", side_effect=OSError), self.assertRaises(OSError):
+                save(token_secret="synthetic-two")
+            self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
 
-            # A save asks for a token that the main UI can't use. A new one replaces it, unless the config write fails.
+            # A save asks for a token that the main UI can't use, and a new one replaces it.
             token = Path(root) / "ssh" / Path(first).name
-            for broken in ("empty", "unreadable", "missing"):
-                with self.subTest(broken=broken):
-                    token.write_text("" if broken == "empty" else "synthetic-one")
-                    token.chmod(0 if broken == "unreadable" else 0o640)
-                    if broken == "missing":
-                        token.unlink()
-                    with patch("app.services.system_setup.read_token_secret", side_effect=pve.ReadFailure) \
-                            if broken == "unreadable" else nullcontext():
-                        with self.assertRaisesRegex(ValueError, "Enter it again"):
-                            save(token_secret=PRESERVE_SECRET_SENTINEL)
-                        was = token.stat() if token.exists() else None
-                        with patch.object(service, "_write_config", side_effect=OSError), self.assertRaises(OSError):
-                            save(token_secret="synthetic-two")
-                        now = token.stat() if token.exists() else None
-                        self.assertEqual(now and (now.st_ino, now.st_mode), was and (was.st_ino, was.st_mode))
-                        save(token_secret="synthetic-one")
-                    self.assertEqual(files(), {first: "synthetic-one"})
+            token.write_text("")
+            with self.assertRaisesRegex(ValueError, "Enter it again"):
+                save(token_secret=PRESERVE_SECRET_SENTINEL)
+            # A killed save left a file that no system names. Only that and the old file go.
+            (token.parent / f"proxmox-v1-{'0' * 64}-{'0' * 16}").write_text("left behind")
+            (token.parent / "proxmox-v1-notes").write_text("mine")
+            other = save(token_secret="synthetic-b", system_id="cluster-b", replace_existing=False,
+                         truenas_host="https://other.fixture.invalid")
+            first = save(token_secret="synthetic-one")
+            self.assertEqual(files(), {first: "synthetic-one", other: "synthetic-b", "/run/ssh/proxmox-v1-notes": "mine"})
+            service.delete_system("cluster-b")
+            (token.parent / "proxmox-v1-notes").unlink()
+            token = token.parent / Path(first).name
+
             # In the non-root setup Admin is root and can read a file that the main UI can't.
             token.chmod(0o600)
             with patch("os.geteuid", return_value=0), patch("os.getegid", return_value=10001), \

@@ -77,7 +77,7 @@ def read_token_secret(path: str) -> str:
 
 
 def read_bound_token(config: TrueNASConfig) -> str:
-    if not proxmox_token_bound(config):
+    if not proxmox_token_bound(config.token_secret_file, config.host, config.token_id, config.tls_leaf_sha256):
         raise ReadFailure("invalid token binding")
     return read_token_secret(config.token_secret_file or "")
 

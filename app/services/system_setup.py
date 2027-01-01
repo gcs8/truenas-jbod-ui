@@ -7,7 +7,6 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -23,7 +22,6 @@ from app.config import (
     HANodeConfig,
     PIN_NEEDS_HTTPS,
     PROXMOX_SAVED_TOKEN_PREFIX,
-    PROXMOX_TOKEN_SECRET_PREFIX,
     Settings,
     SSHConfig,
     TrueNASConfig,
@@ -37,13 +35,14 @@ from app.config import (
     apply_env_overrides,
     is_placeholder_known_hosts_path,
     known_hosts_placeholder_paths,
+    new_proxmox_saved_token_path,
     normalize_text,
+    proxmox_token_bound,
     proxmox_token_secret_path,
     validate_settings_document,
 )
 from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
 from app.secret_files import ReplacedDurabilityUncertainError, write_text_atomically
-from app.services.atomic_write import temporary_path_for, write_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
@@ -665,7 +664,7 @@ class SystemSetupService:
                 next_default_id = None
 
             self._write_config(config)
-            self._remove_saved_token(removed_system)
+            self._remove_unused_tokens(config)
             record_config_change("system.delete", normalized_system_id)
             return removed_system.label or removed_system.id, next_default_id
 
@@ -1039,6 +1038,19 @@ class SystemSetupService:
             # added later, keeps its value instead of returning to the model
             # default. A new system starts from the model defaults.
             base = existing_system if existing_system is not None else SystemConfig()
+            token_file = new_token = None
+            if payload.platform == "proxmox":
+                binding = (truenas_host or "", payload.token_id, payload.tls_leaf_sha256)
+                if payload.token_secret == PRESERVE_SECRET_SENTINEL:
+                    token_file = existing_system.truenas.token_secret_file if existing_system is not None else None
+                    if not proxmox_token_bound(token_file, *binding):
+                        raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
+                    if saved_token_unusable(self.config_path, token_file):
+                        raise ValueError("The saved token secret is missing or can't be read. Enter it again and save.")
+                elif new_token := payload.token_secret:
+                    token_file = new_proxmox_saved_token_path(*binding)
+                else:
+                    token_file = proxmox_token_secret_path(*binding)
             truenas_updates: dict[str, Any] = {
                 "host": truenas_host,
                 "api_key": resolve_secret(
@@ -1052,13 +1064,7 @@ class SystemSetupService:
                 ),
                 "platform": payload.platform,
                 "token_id": payload.token_id if payload.platform == "proxmox" else None,
-                "token_secret_file": (
-                    proxmox_token_secret_path(
-                        truenas_host or "", payload.token_id, payload.tls_leaf_sha256,
-                        prefix=PROXMOX_SAVED_TOKEN_PREFIX if payload.token_secret else PROXMOX_TOKEN_SECRET_PREFIX,
-                    )
-                    if payload.platform == "proxmox" else None
-                ),
+                "token_secret_file": token_file,
                 "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
                 "verify_ssl": payload.verify_ssl,
                 "tls_ca_bundle_path": tls_ca_bundle_path,
@@ -1194,21 +1200,19 @@ class SystemSetupService:
                     if system.first_bmc_bay_number is not None and not payload.make_default else system_id
                 )
 
-            token_write: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
-            if payload.platform == "proxmox" and payload.token_secret:
-                token_file = system.truenas.token_secret_file or ""
-                if payload.token_secret != PRESERVE_SECRET_SENTINEL:
-                    # Refuse an invalid save before it touches a token.
-                    validate_settings_document(config, source=str(self.config_path))
-                    token_write = self._saved_token(token_file, payload.token_secret)
-                elif existing_system is None or existing_system.truenas.token_secret_file != token_file:
-                    raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
-                elif saved_token_unusable(self.config_path, token_file):
-                    raise ValueError("The saved token secret is missing or can't be read. Enter it again and save.")
-            with token_write:
+            try:
+                if new_token:
+                    self._write_token(token_file or "", new_token)
                 published_mode = self._write_config(config)
-            if existing_system is not None and existing_system.truenas.token_secret_file != system.truenas.token_secret_file:
-                self._remove_saved_token(existing_system)
+            except ReplacedDurabilityUncertainError:
+                raise  # The new config is in place and names the new token.
+            except BaseException:
+                if new_token:
+                    with contextlib.suppress(OSError):
+                        saved_token_path(self.config_path, token_file or "").unlink(missing_ok=True)
+                raise
+            if existing_system is not None and existing_system.truenas.token_secret_file != token_file:
+                self._remove_unused_tokens(config)
             if copies_environment_secret and os.name == "posix" and published_mode & 0o044:
                 # The copy neither refuses nor changes the mode: other services
                 # may read this file under another account. It says so instead.
@@ -1217,48 +1221,33 @@ class SystemSetupService:
             record_config_change("system.save", system_id)
             return system, existing_system is not None
 
-    @contextlib.contextmanager
-    def _saved_token(self, runtime_path: str, secret: str) -> Iterator[None]:
-        """Write the token, and bring the old one back if the config can't be written after it."""
-        # Same folder, mode and backup group as the SSH keys that Admin creates.
+    def _write_token(self, runtime_path: str, secret: str) -> None:
+        """Always a new file. The token in use stays as it is until config.yaml names this one."""
         if not re.fullmatch(r"[!-~]{1,1022}", secret):
             raise ValueError("The token secret is too long, or has a space or an unusual character in it. Copy it again from Proxmox.")
         path = saved_token_path(self.config_path, runtime_path)
-        previous = temporary_path_for(path)
-        existed = os.path.lexists(path)
         try:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if existed and not path.is_dir() and (
-                        saved_token_unusable(self.config_path, runtime_path) or not os.access(path, os.R_OK)):
-                    path.rename(previous)  # It may be unreadable, so it can't be copied.
-                elif existed:
-                    old = path.read_bytes()
-                    write_atomically(previous, lambda handle: handle.write(old), binary=True, mode=0o640)
-                write_atomically(path, lambda handle: handle.write(secret.encode("ascii")), binary=True, mode=0o640)
-            except OSError as exc:
-                raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
-                                 "Check that Admin can write to that folder.") from exc
-            yield
-        except ReplacedDurabilityUncertainError:
-            raise  # The new config is in place and needs the new token.
-        except BaseException:
-            if os.path.lexists(previous):
-                previous.replace(path)
-            elif not existed:
-                path.unlink(missing_ok=True)
-            raise
-        finally:
-            with contextlib.suppress(OSError):
-                previous.unlink(missing_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Same folder, mode and backup group as the SSH keys that Admin creates. No .tmp file
+            # first: prepare_nonroot_bind_mounts.py refuses one that a kill left behind.
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640), "wb") as handle:
+                with contextlib.suppress(OSError):
+                    path.chmod(0o640)
+                handle.write(secret.encode("ascii"))
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
+                             "Check that Admin can write to that folder.") from exc
 
-    def _remove_saved_token(self, system: SystemConfig) -> None:
-        runtime_path = system.truenas.token_secret_file or ""
-        if runtime_path.startswith(PROXMOX_SAVED_TOKEN_PREFIX):
-            try:
-                saved_token_path(self.config_path, runtime_path).unlink(missing_ok=True)
-            except OSError:
-                logger.warning("The token file of %s is no longer used but could not be deleted.", system.id)
+    def _remove_unused_tokens(self, config: dict[str, Any]) -> None:
+        """Delete the token files made by Admin that the config just written doesn't name."""
+        for path in (self.config_path.parent / "ssh").glob("proxmox-v1-*"):
+            if re.fullmatch(r"proxmox-v1-[0-9a-f]{64}-[0-9a-f]{16}", path.name) and path.name not in str(config):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("An unused Proxmox token file could not be deleted from %s.", path.parent)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():
