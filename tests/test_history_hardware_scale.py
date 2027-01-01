@@ -277,14 +277,14 @@ class HistoryRequestByteBudgetTests(unittest.TestCase):
             patch.object(app_routes, "resolve_read_layout_slots", AsyncMock(return_value=(None, "unavailable"))),
             patch.object(app_routes, "get_history_backend", return_value=self.client),
             patch.object(history_main, "store", self._store()),
-            patch("app.services.history_backend.urllib.request.urlopen", side_effect=urlopen) as sent,
+            patch("urllib.request.OpenerDirector.open", side_effect=urlopen) as sent,
         ):
             status, text = _asgi_get(app_main.app, "/api/history/scope", params)
         return status, text, sent
 
     def test_client_refuses_an_over_budget_request_before_sending(self) -> None:
         since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-        with patch("app.services.history_backend.urllib.request.urlopen") as sent:
+        with patch("urllib.request.OpenerDirector.open") as sent:
             with self.assertRaises(HistoryBudgetExceeded) as raised:
                 asyncio.run(
                     self.client.get_scopes_history(
