@@ -6144,8 +6144,10 @@ class InventoryService(
                 or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
 
-        if slot_view.identify_refusal and action != LedAction.clear:
-            raise self._led_pre_dispatch_error(slot_view.identify_refusal)
+        if slot_view.lights_other_bay and action != LedAction.clear:
+            raise self._led_pre_dispatch_error(
+                f"Bay {slot_view.slot_label} couldn't be read, and another bay or shelf reports its disk, so no light was turned on."
+            )
 
         # Compared now: a newer reading can arrive while the command runs.
         disk_notice = self.changed_disk_notice(slot_view, shown_serial)

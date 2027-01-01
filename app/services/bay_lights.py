@@ -466,16 +466,13 @@ class BayLights:
                     read |= {id(disk) for disk in disks if disk is not None and disk is not same_bay}
         return read
 
-    def _refuse_other_bays(self, views: Iterable[SlotView]) -> None:
+    def _mark_other_bays(self, views: Iterable[SlotView]) -> None:
         """Identify must not light a disk that this bay didn't read itself while another bay or shelf reads it."""
         lit = [view for view in views if view.led_backend == "supermicro_bmc"]
         elsewhere = self._read_elsewhere() if lit else set()
         for view in lit:
-            disk = self.placed.get(view.slot, self.shown.get(view.slot))
-            if id(disk) in elsewhere and {reading.mapping_source for reading in self.readings.get(view.slot, [])} <= SLOT_NUMBERS:
-                view.identify_refusal = (
-                    f"Bay {view.slot_label} couldn't be read, and another bay or shelf reports its disk, so no light was turned on."
-                )
+            disk, readings = self.placed.get(view.slot, self.shown.get(view.slot)), self.readings.get(view.slot, [])
+            view.lights_other_bay = id(disk) in elsewhere and {reading.mapping_source for reading in readings} <= SLOT_NUMBERS
 
     def _read_anywhere(self) -> set[int]:
         """Every disk that any API row or SES bay of this system places, on this shelf or another."""
@@ -502,7 +499,7 @@ class BayLights:
                 unlit.append((view, shown))
         if unlit:
             self._light_assigned(unlit)
-        self._refuse_other_bays(views)
+        self._mark_other_bays(views)
 
     def _light_assigned(self, unlit: list[tuple[SlotView, DiskRecord]]) -> None:
         read = self._read_anywhere()
