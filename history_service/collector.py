@@ -79,6 +79,7 @@ from history_service.domain import (
     utcnow,
 )
 from history_service.backup_scheduler.service import read_archive_status
+from history_service.lost_history import record_start
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.storcli_unread import storcli_unread_text
@@ -882,6 +883,7 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
                         self._set_collection_activity("creating history database backup")
                         backup_started = time.perf_counter()
                         self._raise_if_stopping()
+                        record_start(self.store, self.settings)
                         backup_path = self.store.create_backup(
                             self.settings.backup_dir,
                             snapshot_label=observed_at,
