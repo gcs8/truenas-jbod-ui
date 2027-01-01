@@ -889,6 +889,59 @@ class SchedulerPreservationTests(SchedulerTestBase):
         self.assertEqual(len(recovered.catalog.list()), 1)
         self.assertTrue(recovered.catalog.list()[0].preserved)
 
+    def test_failed_run_settles_its_own_publication_without_a_restart(self):
+        scheduler = self.real_scheduler().service
+        full = self._paths.local_dir / "full"
+
+        # The disk fills up just before the file gets its final name: nothing was saved.
+        with patch("history_service.scheduled_backup.os.link", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaisesRegex(OSError, "No space left"):
+                scheduler.run_now("full")
+        library = scheduler.library()
+        self.assertEqual((library["artifacts"], library["detail"]), ([], None))
+        self.assertEqual(list(full.glob("*.tar.zst.enc*")), [])
+
+        # Saved, but not catalogued: the copy is real, so it is listed, kept and can be verified.
+        self.now += timedelta(hours=1)
+        add, failures = scheduler.catalog.add, [OSError("synthetic catalog failure")]
+
+        def fail_once(record, **kwargs):
+            if failures:
+                raise failures.pop()
+            return add(record, **kwargs)
+
+        with patch.object(scheduler.catalog, "add", side_effect=fail_once):
+            with self.assertRaisesRegex(OSError, "catalog failure"):
+                scheduler.run_now("full")
+        library = scheduler.library()
+        self.assertEqual((len(library["artifacts"]), library["detail"]), (1, None))
+        record = scheduler.catalog.list()[0]
+        self.assertTrue(record.preserved and not record.verified)
+        self.assertTrue(scheduler.verify(record.artifact_id)["ok"])
+        self.assertIs(scheduler._status["classes"]["full"]["ok"], False)
+
+    def test_next_run_settles_a_publication_the_full_disk_left_behind(self):
+        scheduler = self.real_scheduler().service
+        save, disk_full = scheduler._save_meta, []
+
+        def link(*_args, **_kwargs):
+            disk_full.append(True)
+            raise OSError(28, "No space left on device")
+
+        def save_meta(metadata):
+            if disk_full:
+                raise OSError(28, "No space left on device")
+            save(metadata)
+
+        with patch.object(scheduler, "_save_meta", side_effect=save_meta):
+            with patch("history_service.scheduled_backup.os.link", side_effect=link), self.assertRaises(OSError):
+                scheduler.run_now("full")
+            self.assertEqual(len(scheduler._pending_publications()), 1)
+        self.now += timedelta(hours=1)
+        record = scheduler.run_now("full")
+        library = scheduler.library()
+        self.assertEqual(([a["id"] for a in library["artifacts"]], library["detail"]), ([record.artifact_id], None))
+
     def test_sqlite_operational_error_during_recovery_keeps_library_accounting(self):
         import sqlite3
         from history_service.backup_archive.catalog import ArtifactCatalog
@@ -1018,7 +1071,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
             yield hits
         self.assertEqual(hits, [seam], "the named real I/O seam must fail exactly once")
 
-    def check_failed_intent_save(self, seams, *, immediate_retained, recovered_retained):
+    def check_failed_intent_save(self, seams, *, intent_written):
         from dataclasses import replace
 
         original_paths = self._paths
@@ -1041,32 +1094,18 @@ class SchedulerPreservationTests(SchedulerTestBase):
                     immediate = scheduler.library()
                     self.assertFalse(immediate["classes"]["full"]["last_run"]["ok"])
                     self.assertEqual(len(scheduler.catalog.list()), 1)
-                    self.assertEqual(
-                        immediate["storage"]["local"]["count"],
-                        1 + int(immediate_retained),
-                    )
-                    if not immediate_retained:
+                    self.assertEqual(immediate["storage"]["local"]["count"], 1)
+                    self.assertFalse(immediate["detail"])
+                    if not intent_written:
                         self.assertEqual(scheduler._meta_path.read_bytes(), before)
                     if later_verify:
                         self.assertTrue(scheduler.verify(old.artifact_id)["ok"])
                     scheduler.close()
                     reopened = self.real_scheduler().service
                     library = reopened.library()
-                    self.assertEqual(
-                        library["storage"]["local"]["count"],
-                        1 + int(recovered_retained),
-                    )
-                    self.assertEqual(
-                        library["storage"]["local"]["full_bytes"],
-                        len(old_bytes) * (1 + int(recovered_retained)),
-                    )
-                    self.assertEqual(bool(library["detail"]), recovered_retained)
-                    extra = [item for item in library["artifacts"] if item["id"] != old.artifact_id]
-                    for item in extra:
-                        self.assertEqual(item["state"], "missing")
-                        self.assertTrue(item["preserved"])
-                        self.assertFalse(item["restorable"])
-                        self.assertFalse(item["verified"])
+                    self.assertEqual(library["storage"]["local"]["count"], 1)
+                    self.assertEqual(library["storage"]["local"]["full_bytes"], len(old_bytes))
+                    self.assertFalse(library["detail"])
                     self.assertEqual(old_path.read_bytes(), old_bytes)
                     self.assertEqual(reopened._verified_local_full_count(), 1)
                     self.assertEqual(reopened.plan()[2].items, ())
@@ -1076,16 +1115,14 @@ class SchedulerPreservationTests(SchedulerTestBase):
     def test_pre_replace_metadata_failures_do_not_leave_phantom_intents(self):
         self.check_failed_intent_save(
             ("before_save", "temp_open", "write", "json_partial", "flush", "file_fsync", "replace"),
-            immediate_retained=False,
-            recovered_retained=False,
+            intent_written=False,
         )
 
     def test_post_replace_metadata_failures_clear_intents_after_absence_is_proven(self):
         self.check_failed_intent_save(
             ("directory_open", "directory_fsync", "cleanup", "replace_ack_lost",
              "replace_ack_uninspectable", "after_save"),
-            immediate_retained=True,
-            recovered_retained=False,
+            intent_written=True,
         )
 
     def test_first_intent_save_failure_does_not_leak_into_successful_retry(self):
@@ -1477,13 +1514,13 @@ class SchedulerPreservationTests(SchedulerTestBase):
         foreign = self._paths.local_dir / "full" / "jbod-scheduled-backup-20260924T000000Z-deadbeef.tar.zst.enc"
         foreign.parent.mkdir(mode=0o700)
         foreign.write_bytes(b"foreign backup-looking bytes")
-        observed = []
+        observed = set()  # a failed run tries to record its copy again
 
         def fail_after_publication(record, **kwargs):
             path = self._paths.local_dir / record.name
             self.assertTrue(path.is_file())
             self.assertEqual(path.read_bytes(), b"synthetic archive payload")
-            observed.append((record.name, path.stat().st_ino))
+            observed.add((record.name, path.stat().st_ino))
             raise OSError("synthetic catalog failure")
 
         with patch.object(scheduler.catalog, "add", side_effect=fail_after_publication):
@@ -3045,6 +3082,26 @@ class SchedulerTests(SchedulerTestBase):
             thread.join(5)
         self.assertIsNone(scheduler.running)
         self.assertEqual(len(scheduler.catalog.list()), 1)
+
+    def test_manual_config_run_during_an_automatic_one_still_makes_a_backup(self) -> None:
+        scheduler = self.make({"config": {"enabled": True, "debounce_seconds": 1, "max_delay_seconds": 10}})
+        scheduler.journal.append("system.save", "s1")
+        scheduler.coalescer.poll()
+        self.mono[0] += 20
+        recorded = []
+
+        def snapshot():
+            # The automatic run has started, but does not hold the job yet.
+            if not recorded:
+                recorded.append(None)
+                scheduler.start_run("config").join(10)
+                recorded[0] = scheduler._status["classes"].get("config")
+            return self.snapshot
+
+        with patch.object(scheduler.coalescer, "_snapshot_config", side_effect=snapshot):
+            scheduler.tick()
+        self.assertTrue(recorded[0] and recorded[0]["ok"], recorded)
+        self.assertEqual(scheduler.journal.pending(), [])
 
     def test_idle_scheduler_needs_no_passphrase(self) -> None:
         from history_service.backup_scheduler import main as scheduler_main

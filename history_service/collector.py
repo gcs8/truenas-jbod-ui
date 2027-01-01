@@ -590,8 +590,11 @@ class HistoryCollector(EventIndexMixin):
                 # Only a bay read as empty settles its own debt. A bay whose
                 # occupancy was not read hides a disk that still owes the
                 # failed read, so its debt and degradation stay (#1295, #1401).
+                # A bay that the layout no longer has is gone, not unread (#2007).
+                layout = {slot for row in scope.snapshot.get("layout_rows") or [] for slot in row}
                 bay_debts = {
-                    slot: kinds for slot, kinds in bay_debts.items() if occupancy_by_slot.get(slot) != "empty"
+                    slot: kinds for slot, kinds in bay_debts.items()
+                    if occupancy_by_slot.get(slot) != "empty" and (not layout or slot in layout or slot in occupancy_by_slot)
                 }
                 self._set_pending_smart_metric_bays(scope_key, bay_debts)
             # A pass can pay only the debt of bays it reads: those read present.
@@ -821,7 +824,8 @@ class HistoryCollector(EventIndexMixin):
         self._enter_failure_stage("backup")
         backup_succeeded = False
         retention_backup_at: datetime | None = None
-        if collect_fast:
+        if collect_fast and not (root_only and self.last_fast_metrics_at):
+            # A Quick refresh reads one view, so it must not delay the other systems' next reading (#2007).
             self.last_fast_metrics_at = observed_at
         if collect_slow:
             self.last_slow_metrics_at = observed_at

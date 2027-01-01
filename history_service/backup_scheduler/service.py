@@ -606,6 +606,13 @@ class BackupScheduler:
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
 
+    def _settle_failed_publications(self) -> None:
+        """Between runs, do what a restart would do for a run that failed halfway (#2007). Call it with the job held."""
+        try:
+            self._recover_publications()
+        except Exception as exc:  # noqa: BLE001 - it must not hide the run's own error or stop the next run
+            logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
+
     def _full_schedule_payload(self) -> dict[str, Any]:
         return {
             "enabled": self.policy.full.enabled,
@@ -960,11 +967,12 @@ class BackupScheduler:
                 with self._job("config"):
                     pass  # fail fast with SchedulerBusyError when something is running
             result = self.coalescer.run()
-            if result.status == "busy":
+            if result.status == "busy" and not getattr(self._job_owner, "held", False):
                 raise SchedulerBusyError("A backup or grooming run is already in progress.")
             if result.status == "failed":
                 raise RuntimeError(result.error or "config backup failed")
-            if result.status in {"noop", "idle"}:
+            # Busy here: an automatic run is starting, but this accepted run holds the job (#2007).
+            if result.status in {"noop", "idle", "busy"}:
                 return self._run_class_locked_or_busy("config", ())
             return result.record
         with self._job(backup_class):
@@ -1007,6 +1015,7 @@ class BackupScheduler:
         self, backup_class: str, change_ids: tuple[str, ...],
         snapshot: Mapping[str, Any] | None = None,
     ) -> ArtifactRecord:
+        self._settle_failed_publications()
         if backup_class == "full":
             self._clean_abandoned_backups()
         started = self._clock()
@@ -1065,6 +1074,7 @@ class BackupScheduler:
                         "included_groups": groups,
                     }
         except Exception as exc:
+            self._settle_failed_publications()
             self._record_class(backup_class, RunRecord(at=_iso(started) or "", ok=False, detail=describe_error(exc)))
             raise
         ship_failures = self._ship(record)
