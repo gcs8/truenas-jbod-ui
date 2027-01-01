@@ -108,13 +108,13 @@ def opens_alone(main: Path) -> bool:
     For a copy that a segmented restore set aside: its log was folded in before,
     so one with content beside it means that the file may not be all of it.
     """
-    if _has_open_log(main):
-        return False
     try:
+        if any(_is_special(path) or path.lstat().st_nlink != 1 for path in _present(main)) or _has_open_log(main):
+            return False
         with closing(sqlite3.connect(main.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             # SQLite takes an empty file for a sound database without tables.
             return not _reports_damage(db, snapshot=False) and db.execute("SELECT 1 FROM sqlite_master").fetchone() is not None
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
         return False  # The check could not run, so nobody knows that it opens.
 
 
@@ -125,9 +125,11 @@ def _has_open_log(main: Path) -> bool:
     """
     for suffix in ("-journal", "-wal"):
         try:
-            with open(f"{main}{suffix}", "rb") as stream:
-                if stream.read(1) not in (b"", b"\0"):
+            with open_regular_file(f"{main}{suffix}", invalid="Not a regular file", single_link=False) as (descriptor, _):
+                if os.read(descriptor, 1) not in (b"", b"\0"):
                     return True
+        except ValueError:
+            return True
         except OSError:
             continue
     return False

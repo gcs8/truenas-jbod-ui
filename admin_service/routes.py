@@ -673,6 +673,7 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     async def report_restored(result: dict[str, Any], maintenance: Any, subject: str) -> JSONResponse:
         history_changed()
+        restore_examinations.history_changed()
         record_config_change("backup.restore", subject)
         settings = reload_app_settings()
         runtime_service = get_runtime_service()
