@@ -197,11 +197,12 @@ def live_history(store: HistoryStore, *, own: bool = False, probe: bool = False)
 
 
 def newest_own_copy(
-    folder: str | Path | None, long_term: str | Path | None, stem: str, before: datetime | None = None
+    folder: str | Path | None, long_term: str | Path | None, stem: str, started_at: str | None = None
 ) -> tuple[bool, datetime | None]:
-    """Whether History left a used copy of itself from before ``before``, and the date of the newest readable one.
+    """Whether a History from before ``started_at`` left a used copy, and the date of the newest readable one.
 
-    A copy that cannot be read is still a sign of an earlier History, but never the one to put back.
+    A copy of the same History never counts, also after the clock was set back. A copy that
+    cannot be read is still a sign of an earlier History, but never the one to put back.
     """
     roots = [Path(folder)] if folder else []
     roots += [Path(long_term) / "weekly", Path(long_term) / "monthly"] if long_term else []
@@ -214,21 +215,22 @@ def newest_own_copy(
                     copies.append((datetime.fromtimestamp(metadata.st_mtime, tz=timezone.utc), path))
         except OSError:
             continue
-    found = False
+    found, before = False, parse_time(started_at)
     for at, path in sorted(copies, reverse=True):
         if before is None or at < before:
             try:
                 with _look(path) as connection:
-                    if not never_used(connection):  # History also copies a database that has no readings yet.
+                    same = started_at is not None and _marks(connection).get(START_STATE_NAME, (None,))[0] == started_at
+                    if not same and not never_used(connection):  # History also copies a database without readings.
                         return True, at
             except (OSError, sqlite3.Error):
                 found = True
     return found, None
 
 
-def _own_copies(settings: HistorySettings) -> Callable[[datetime | None], tuple[bool, datetime | None]]:
+def _own_copies(settings: HistorySettings) -> Callable[[str | None], tuple[bool, datetime | None]]:
     stem = Path(settings.sqlite_path).stem
-    return lambda before: newest_own_copy(settings.backup_dir, settings.long_term_backup_dir, stem, before)
+    return lambda started_at: newest_own_copy(settings.backup_dir, settings.long_term_backup_dir, stem, started_at)
 
 
 def recorded_backups(settings: HistorySettings) -> list[Backup]:
@@ -268,7 +270,7 @@ def recorded_backups(settings: HistorySettings) -> list[Backup]:
 
 def find_loss(
     store: HistoryStore, live: LiveHistory, backups: Iterable[Backup],
-    newest_copy: Callable[[datetime | None], tuple[bool, datetime | None]], *, leftovers: bool = False,
+    newest_copy: Callable[[str | None], tuple[bool, datetime | None]], *, leftovers: bool = False,
 ) -> dict[str, Any] | None:
     """What is left of a History that is gone, or None. The one rule for History, both backup jobs and Admin.
 
@@ -282,9 +284,9 @@ def find_loss(
         return {"unreadable": True} if any(backup.ours for backup in known) else None
     if live.started_at is not None:
         known = [backup for backup in known if is_another_history(live.started_at, [(backup.made, backup.began)])]
-    if live.kind == "fine" and not known:
-        return None
-    has_copy, copy_at = newest_copy(parse_time(live.started_at))
+    has_copy, copy_at = newest_copy(live.started_at)
+    if live.kind == "fine" and not known and copy_at is None:
+        return None  # A copy that nobody can read does not cast doubt on a History that works.
     if not (live.kind == "lost" or leftovers or has_copy or any(backup.ours for backup in known)):
         return None
     good = max((backup.made for backup in known if backup.state == GOOD), default=None)
@@ -343,12 +345,13 @@ def look_before_start(settings: HistorySettings) -> Before:
     return Before(name in names, any(other.startswith(name) for other in names - own))
 
 
-def record_start(store: HistoryStore, settings: HistorySettings, before: Before) -> None:
+def record_start(store: HistoryStore, settings: HistorySettings, before: Before = Before(True, False)) -> None:
     """Note once when a new database was created, and mark it if an earlier History is missing.
 
     A database that was there already is only looked at when it was never used, as
     an earlier start may have been killed before this note, or when History could not
-    see the earlier backups then and can now.
+    see the earlier backups then and can now. History looks again before each of its own
+    copies, as making one can delete or replace older ones.
     """
     if before.database and _has_segments(store):
         return
