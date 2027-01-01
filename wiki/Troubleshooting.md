@@ -438,9 +438,10 @@ rolling update or with several web workers.
   process keeps one for more than 2 s, a friendly name save asks you to try
   again. A disk detail save is skipped with a warning in the log, and the next
   reading saves it.
-- **History:** every copy answers and accepts a manual refresh, and one copy per
-  database collects. The others say `This copy of History is not collecting
-  because another one is.` and show the time of its last collection. When the
+- **History:** every copy answers, and one copy per database collects. The
+  others say `This copy of History is not collecting because another one is.`,
+  also when you ask them for a manual refresh. They show the time of its last
+  collection and any lasting problem it reported after that one. When the
   collecting copy stops, is killed or fails a collection, another one takes over
   within 30 seconds.
 - **A copy that hangs** keeps the collector lock, so the others can't take over.

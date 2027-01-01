@@ -113,7 +113,7 @@ class HeldFileLock:
         except OSError:
             return ""
         try:
-            return os.read(descriptor, 4096).decode()
+            return os.read(descriptor, 65536).decode()
         except (OSError, UnicodeDecodeError):
             return ""
         finally:
