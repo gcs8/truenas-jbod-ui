@@ -29,6 +29,7 @@ from history_service.scope_enumeration import (
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
+    bays_unread_by_bmc,
     build_storage_view_scopes,
     can_reuse_root_snapshot,
     fresh_read_key,
@@ -568,6 +569,14 @@ class HistoryCollector(EventIndexMixin):
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
             ]
+            if unread := bays_unread_by_bmc(scope.snapshot):
+                recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
+                # A bay recorded empty or with a serial number was read before. Keep all of its row, also its state.
+                slot_records = [
+                    replace(old, presence_known=False)
+                    if record.slot in unread and (old := recorded.get(record.slot)) and (old.serial or slot_occupancy(old) == "empty")
+                    else record for record in slot_records
+                ]
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
             self._record_slot_changes(slot_records, observed_at)

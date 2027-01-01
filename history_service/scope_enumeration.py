@@ -89,6 +89,23 @@ def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
     return False
 
 
+def bays_unread_by_bmc(snapshot: dict[str, Any]) -> set[int]:
+    """Bays that nothing read while the BMC's web page failed: unknown, or a disk without its own serial number (#1979)."""
+    context = snapshot.get("platform_context")
+    if isinstance(context, dict) and normalize_text(snapshot.get("selected_system_platform")) == "esxi":
+        context = context.get("bmc")
+    if not isinstance(context, dict) or context.get("web_list_failed") is not True:
+        return set()
+    unread = set()
+    for slot in snapshot.get("slots") or []:
+        raw_status = slot.get("raw_status") or {}
+        # The bay's serial can come from a saved assignment; ``serial_hint`` is what the hardware said.
+        serial = raw_status.get("serial_hint") if raw_status.get("bmc_slot_number") is not None else slot.get("serial")
+        if slot_occupancy(slot) == "unknown" or (slot_occupancy(slot) == "present" and not normalize_text(serial)):
+            unread.add(int(slot.get("slot") or 0))
+    return unread
+
+
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     """The SCOPE_SKIP_REASONS code that keeps this snapshot out of history, or None to record it."""
     sources = snapshot.get("sources")
