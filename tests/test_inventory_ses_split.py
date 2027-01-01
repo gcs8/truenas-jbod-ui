@@ -90,6 +90,6 @@ class InventorySESHelperSplitTests(unittest.TestCase):
             meta.assert_called_once_with(base.ses_selected_meta, overlay.ses_selected_meta)
             shelves.assert_called_once_with([])
         with patch.object(inventory, "_merge_ses_enclosures", return_value=enclosures) as shelves:
-            self.assertIs(InventoryService._augment_ses_targets_from_redundant_hosts(base, [base, overlay]), base)
-            self.assertIs(base.ses_enclosures, enclosures)
+            merged = InventoryService._augment_ses_targets_from_redundant_hosts(base, [base, overlay])
+            self.assertIs(merged.ses_enclosures, enclosures)
         shelves.assert_called_once_with([])

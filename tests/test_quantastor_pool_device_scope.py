@@ -388,6 +388,29 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                 self.assertEqual(slots[0].state.value, "unknown")
                 self.assertIsNone(slots[0].serial)
 
+    def test_several_raw_paths_are_one_disk_only_below_the_same_multipath_device(self) -> None:
+        common = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a")
+        paths = [dict(common, multipathParentDiskId="mp"),
+                 dict(common, id="disk-a2", devicePath="/dev/sdb", multipathParentDiskId="mp")]
+        layers = [dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId="crypt"),
+                  dict(common, id="crypt", devicePath="/dev/dm-2")]
+        second = paths[1]
+        for name, rows, placed in (
+            ("two paths", [*paths, *layers], "crypt"),
+            ("no encrypted layer", [*paths, dict(layers[0], multipathParentDiskId=None)], "mp"),
+            ("second path without a link", [paths[0], dict(second, multipathParentDiskId=None), *layers], None),
+            ("second path skips the multipath device", [paths[0], dict(second, multipathParentDiskId="crypt"), *layers], None),
+            ("second path leads to another device", [paths[0], dict(second, multipathParentDiskId="mp-2"), *layers,
+                                                     dict(common, id="mp-2", devicePath="/dev/dm-3")], None),
+            ("second path is other hardware", [paths[0], dict(second, hwDiskId="hw-b"), *layers], None),
+            ("multipath device without a hardware ID", [paths[0], dict(layers[0], hwDiskId=" "), layers[1]], None),
+        ):
+            for order in (1, -1):
+                with self.subTest(name, order=order):
+                    slots, *_ = _service()._correlate_quantastor(_raw(disks=rows[::order]), [], "node-a", ParsedSSHData())
+                    self.assertEqual((slots[0].raw_status.get("disk_raw") or {}).get("id"), placed)
+                    self.assertEqual(slots[0].state.value, "healthy" if placed else "unknown")
+
     def test_member_row_cannot_unify_two_block_disks_with_copied_identifiers(self) -> None:
         disks, pools, rows = self._two_disks(disk_fields=lambda n: {"serialNumber": "SER-0", "scsiId": "scsi-0"})
         for order in (disks, list(reversed(disks))):

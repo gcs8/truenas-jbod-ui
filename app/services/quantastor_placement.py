@@ -29,19 +29,22 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
     if any(not p or not p.startswith("/dev/") for p in paths) or len(set(paths)) != len(paths):
         return None
     plain = [d for d, path in zip(group, paths) if path and not _DM_PATH.fullmatch(path)]
-    hardware_ids = {hw for d in group if (hw := _text(d.raw.get("hwDiskId")))}
-    if len(plain) != 1 or len(hardware_ids) > 1:
+    # A row without a hardware ID does not confirm the ID that another row reports.
+    if not plain or len({_text(d.raw.get("hwDiskId")) for d in group}) > 1:
         return None
 
     # The passive node has no local pool member. Follow its own links from
-    # the raw device to the top, consuming each layer exactly once. A cycle,
-    # duplicate ID, dangling link or disconnected row invalidates the stack.
+    # the raw paths to the top, consuming each layer exactly once. Several raw
+    # paths must lead to the same multipath device. A cycle, duplicate ID,
+    # dangling link or disconnected row invalidates the stack.
     if any(_text(d.raw.get("multipathParentDiskId")) for d in group):
         remaining = {_text(d.raw.get("id")): d for d in group}
-        if None in remaining or len(remaining) != len(group):
+        parents = {_text(d.raw.get("multipathParentDiskId")) for d in plain}
+        if None in remaining or len(remaining) != len(group) or len(parents) != 1:
             return None
         current = plain[0]
-        del remaining[_text(current.raw.get("id"))]
+        for path in plain:
+            del remaining[_text(path.raw.get("id"))]
         while parent := _text(current.raw.get("multipathParentDiskId")):
             if parent not in remaining:
                 return None
@@ -50,7 +53,7 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
 
     # Older payloads without links need one corroborating local pool member.
     member = plain[0].raw.get("quantastor_pool_device")
-    if not isinstance(member, dict) or any(d.raw.get("quantastor_pool_device") is not member for d in group):
+    if len(plain) != 1 or not isinstance(member, dict) or any(d.raw.get("quantastor_pool_device") is not member for d in group):
         return None
     member_identity = _identity(member.get("storageSystemId"), member.get("physicalDiskSerialNumber"),
                                 member.get("physicalDiskScsiId"))

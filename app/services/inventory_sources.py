@@ -22,6 +22,7 @@ import shlex
 import time
 from collections import Counter
 from contextvars import copy_context
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import ModuleType
@@ -468,16 +469,14 @@ class InventorySourceCollectionMixin:
         authoritative: ParsedSSHData,
         overlays: list[ParsedSSHData],
     ) -> ParsedSSHData:
+        # Merging changes the shelves and bays it is given, so the hosts' own reads are copied first.
+        overlays = [deepcopy(overlay) for overlay in overlays if overlay is not authoritative]
+        authoritative = deepcopy(authoritative)
         authoritative_enclosures = list(authoritative.ses_enclosures)
         authoritative.ses_enclosures = _facade._merge_ses_enclosures(
             [
                 *authoritative.ses_enclosures,
-                *[
-                    enclosure
-                    for overlay in overlays
-                    if overlay is not authoritative
-                    for enclosure in overlay.ses_enclosures
-                ],
+                *[enclosure for overlay in overlays for enclosure in overlay.ses_enclosures],
             ]
         )
         def _index_enclosures(enclosures: list[Any]) -> dict[tuple[Any, Any], Any]:
@@ -489,8 +488,6 @@ class InventorySourceCollectionMixin:
 
         auth_enclosure_index = _index_enclosures(authoritative_enclosures)
         for overlay in overlays:
-            if overlay is authoritative:
-                continue
             overlay_enclosure_index = _index_enclosures(overlay.ses_enclosures)
             overlay_by_slot_number: dict[Any, list[tuple[dict[str, Any], Any]]] = {}
             for payload in overlay.ses_slot_candidates.values():

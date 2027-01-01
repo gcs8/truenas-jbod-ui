@@ -184,6 +184,22 @@ class QuantastorSesProjectionTests(unittest.TestCase):
         data, _ = _overlay("unknown-presence")
         self.assertIn(0, self.service()._select_quantastor_ses_candidates(raw, "node-a", data, 2, "other"))
 
+    def test_ha_node_with_an_unmatched_logical_id_gets_no_light_on_the_shelf_its_host_reports(self):
+        service = self.service()
+        service.system.ssh.enabled = True
+        raw = _raw()
+        raw.systems = [{"id": node, "storageSystemClusterId": "ha", "sshHost": f"{node}.example.test"}
+                       for node in ("node-a", "node-b")]
+        bay = _bay("unknown-presence")
+        bay.control_targets = [{"ses_device": "/dev/sg2", "ses_element_id": 0, "ses_slot_number": 0}]
+        data = ParsedSSHData(ses_enclosures=[SESMapEnclosure(enclosure_id=SHELF_ID, ses_device="/dev/sg2", slots={0: bay})])
+        service._tag_ses_overlay(data, "node-a.example.test")
+        for logical_id, lit in ((None, True), ("5eeee099", False)):
+            with self.subTest(logical_id=logical_id):
+                raw.hw_enclosures = [{"id": "other", "logicalId": logical_id, "storageSystemId": "node-a"}]
+                slots, *_ = service._correlate_quantastor(raw, [], "node-a", data)
+                self.assertEqual(slots[0].led_supported, lit)
+
     def test_repeated_address_uses_only_independent_sourced_presence(self):
         # The address alone cannot decide occupancy. One bay has independent
         # sysfs presence, one an explicit AES absence, and one only EC status.
