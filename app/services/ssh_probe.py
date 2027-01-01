@@ -28,7 +28,7 @@ from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 import paramiko
-from paramiko.common import MSG_CHANNEL_CLOSE
+from paramiko.common import MSG_CHANNEL_CLOSE, OPEN_FAILED_RESOURCE_SHORTAGE
 from paramiko.transport import Transport
 
 from app.config import AppConfig, SSHConfig
@@ -595,7 +595,14 @@ class _ProbeTransport(Transport):
                 logger.debug("SSH TCP_NODELAY unavailable")
 
     def open_session(self, *args, **kwargs):
-        channel = super().open_session(*args, **kwargs)
+        try:
+            channel = super().open_session(*args, **kwargs)
+        except paramiko.SSHException as exc:
+            # Paramiko keeps one reason per connection. Of two opens refused at the same
+            # moment, the second gets this text instead: still a refusal to retry (#2134).
+            if str(exc) != "Unable to open channel." or not self.is_active():
+                raise
+            raise paramiko.ChannelException(OPEN_FAILED_RESOURCE_SHORTAGE, str(exc)) from exc
         if hasattr(self._worker, "planned_channel"):
             channel.close_confirmed = threading.Event()
             self._worker.planned_channel = channel

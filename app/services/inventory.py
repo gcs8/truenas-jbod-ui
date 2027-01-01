@@ -573,6 +573,14 @@ STABLE_SMART_DETAIL_FIELDS = (
     "attached_sas_address",
     "negotiated_link_rate",
 )
+# What a failed smartctl read leaves not read, whatever the disk type: no wear or
+# traffic counters, which many disks do not have.
+SMARTCTL_DETAIL_FIELDS = ("temperature_c", "smart_health_status", *STABLE_SMART_DETAIL_FIELDS)
+# What only smartctl's text output adds to its JSON.
+SMARTCTL_TEXT_FIELDS = (
+    "read_cache_enabled", "writeback_cache_enabled", "trim_supported", "protocol_version", "logical_unit_id",
+    "sas_address", "attached_sas_address", "negotiated_link_rate",
+)
 # smartctl exit metadata describes the read, not a SMART measurement, so it
 # must not make a summary count as available (#1171).
 SMART_SUMMARY_READ_METADATA_FIELDS = frozenset({"smartctl_exit_status", "smartctl_status_flags"})
@@ -7478,6 +7486,9 @@ class InventoryService(
                     device_type=smartctl_device_type,
                     slot_view=slot_view,
                 )
+                if ssh_summary is None and ssh_error is not None and summary.available:
+                    # QuantaStor's own values stand; what smartctl would have added was not read (#2134).
+                    self._mark_smart_fields_unread(summary, SMARTCTL_DETAIL_FIELDS)
                 if ssh_summary is not None:
                     if ssh_summary.available:
                         summary.unavailable_reason = None
@@ -8078,6 +8089,8 @@ class InventoryService(
                     )
                     if nvme_summary is not None:
                         summary = self._merge_missing_smart_fields(summary, nvme_summary)
+                    if text_result is not None and text_result.local_failure is not None:
+                        self._mark_smart_fields_unread(summary, SMARTCTL_TEXT_FIELDS)
                     if summary.transport_protocol is None and transport != "unknown":
                         summary.transport_protocol = transport
                     if target_host in to_prove and not reply_names_disk(slot_view, summary.logical_unit_id, [
@@ -17687,6 +17700,12 @@ class InventoryService(
                 setattr(summary, name, None)
                 summary.unread_fields = sorted({*summary.unread_fields, name})
         return summary
+
+    @staticmethod
+    def _mark_smart_fields_unread(summary: SmartSummaryView, names: Iterable[str]) -> None:
+        """Name the fields a failed read would have filled, unless another source did."""
+        summary.unread_fields = [*summary.unread_fields, *names]
+        InventoryService._prune_unread_smart_fields(summary)
 
     @staticmethod
     def _prune_unread_smart_fields(summary: SmartSummaryView) -> None:
