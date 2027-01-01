@@ -6455,6 +6455,8 @@
         && system.id !== systemId && typeof system.label === "string")
       && (result.default_system_id === null || (isNonEmptyString(result.default_system_id)
         && result.systems.some((system) => system.id === result.default_system_id)))
+      && (result.profiles === undefined || (Array.isArray(result.profiles)
+        && result.profiles.every((profile) => profile && isNonEmptyString(profile.id))))
       && purge && purge.requested === purgeHistory && typeof purge.ok === "boolean"
       && typeof purge.detail === "string"
       && (purge.summary === null || (purge.summary && Number.isInteger(purge.summary.total_rows)
@@ -8690,6 +8692,12 @@
       state.systems = payload.systems;
       state.defaultSystemId = payload.default_system_id;
       state.runtime = payload.runtime || state.runtime;
+      if (Array.isArray(payload.profiles)) {
+        state.profiles = payload.profiles;
+        renderProfilePreview();
+        renderProfileCatalog();
+        renderProfileBuilder();
+      }
 
       if (deletingLoadedSystem && ownsDraft) {
         resetSetupForm();
