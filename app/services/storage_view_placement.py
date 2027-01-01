@@ -45,28 +45,6 @@ def used_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
     return values
 
 
-def _slot_values_by_address(ordered: list[Candidate], saved: list[tuple[str, str]]) -> dict[str, str]:
-    """The saved serial that belongs to each saved address, or nothing when that is not clear.
-
-    Admin saves both of a drive at once, so the two lists name the same drives
-    when they are as long and no drive reported now contradicts them. Lists put
-    in different orders by hand go unnoticed once only the drives that agree are
-    left. Device names are left out: they can change with a restart.
-    """
-    serials = [value for field, value in saved if field == "serial"]
-    addresses = list(dict.fromkeys(value for field, value in saved if field == "pcie"))
-    if len(serials) != len(addresses):
-        return {}
-    by_address = dict(zip(addresses, serials))
-    known = {serial.casefold() for serial in serials}
-    for candidate in ordered:
-        serial = (normalize_text(candidate.get("serial")) or "").casefold()
-        expected = by_address.get(normalize_text(candidate.get("transport_address")) or "")
-        if serial in known and expected and expected.casefold() != serial:
-            return {}
-    return by_address
-
-
 def place_candidates(
     ordered: list[Candidate], saved: list[tuple[str, str]], slot_count: int, is_reported: Callable[[str, str], bool],
     is_in_a_bay: Callable[[str], bool],
@@ -77,9 +55,10 @@ def place_candidates(
     ``ordered`` follows every saved value. ``saved`` is ``used_values``: its first
     kind keeps its slots, in saved order. A pool keeps none. A saved serial that a
     bay holds keeps its slot like a missing one, and leaves it empty when no drive
-    takes it. With several held slots a new drive takes one only when its address
-    names it or every open slot fills anyway. Otherwise it does not fit, and all
-    these slots stay held, since it can be in any of them.
+    takes it. With several held slots a new drive takes one only when every open
+    slot fills anyway. Otherwise it does not fit, and all these slots stay held,
+    since it can be in any of them. Its address does not tell which: Admin can
+    save the addresses in another order than the serials.
     """
     matched: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in ordered:
@@ -97,14 +76,6 @@ def place_candidates(
     waiting += [candidate for group in matched.values() for candidate in group]
     slots = (rows + [None] * slot_count)[:slot_count]
     open_slots = [index for index, row in enumerate(slots) if not isinstance(row, dict)]
-    by_address = _slot_values_by_address(ordered, saved)
-    for candidate in list(waiting):
-        serial = by_address.get(normalize_text(candidate.get("transport_address")) or "")
-        if serial is not None and serial in slots:
-            index = slots.index(serial)
-            slots[index] = candidate
-            open_slots.remove(index)
-            waiting.remove(candidate)
     # When every open slot fills anyway, keep slot order: a stale saved serial then moves no drive.
     fills_view = len(waiting) >= len(open_slots)
     several_held = sum(isinstance(row, str) for row in slots) > 1

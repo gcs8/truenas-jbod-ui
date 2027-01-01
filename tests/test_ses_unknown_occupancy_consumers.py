@@ -1333,7 +1333,7 @@ class SavedViewStableSlotTests(unittest.TestCase):
         for name, binding, live, drawn, named in (
             ("the rest is in the pool only", {"serials": full["serials"][:2], "pool_names": ["fast"]}, [a, c, d], "A-CD", ""),
             ("its socket filled", full, [a, n, c, d], "ANCD", ""),
-            ("its socket filled, then another one dies", full, [a, n, d], "AN?D", "C"),
+            ("its socket filled, then another one dies", full, [a, n, d], "A??D", "CN"),
         ):
             for order in (live, live[::-1]):
                 with self.subTest(name, first=order[0]["serial"]):
@@ -1345,18 +1345,23 @@ class SavedViewStableSlotTests(unittest.TestCase):
                     ), drawn)
                     self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings], [[letter] for letter in named])
 
-    def test_a_new_drive_takes_one_of_several_held_slots_only_when_its_address_names_it(self) -> None:
+    def test_a_new_drive_takes_none_of_several_held_slots_unless_all_fill(self) -> None:
         a, b, c, d = disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
         n = self.drive("N", 1)
         serials = [disk["serial"] for disk in disks]
         full = {"serials": serials, "pcie_addresses": [disk["transport_address"] for disk in disks]}
+        # What Admin saves when A is added in socket 1, moves to socket 0, and is added again with B, C and D.
+        reordered = full | {"pcie_addresses": [disk["transport_address"] for disk in (b, a, c, d)]}
         pool = {"serials": serials, "pool_names": ["fast"]}
         # name, binding, in a bay, live, drawn, missing, not placed
         cases: list[tuple[str, dict[str, Any], str, list[Any], str, str, str]] = [
-            ("the first one died, the second one's socket filled", full, "B", [n, c, d], "?NCD", "A", ""),
-            ("the first one moved, the second one's socket filled", full, "A", [n, c, d], "-NCD", "B", ""),
-            ("two died, the second one's socket filled", full, "", [n, c, d], "?NCD", "AB", ""),
+            ("the first one died, the second one's socket filled", full, "B", [n, c, d], "??CD", "A", "N"),
+            ("the first one moved, the second one's socket filled", full, "A", [n, c, d], "??CD", "B", "N"),
+            ("two died, the second one's socket filled", full, "", [n, c, d], "??CD", "AB", "N"),
             ("all four slots of drives known by address", full, "B", [n, dict(a, serial="SANITIZED-M"), c, d], "MNCD", "A", ""),
+            ("reordered addresses, the first one's socket filled", reordered, "", [dict(n, transport_address=a["transport_address"]), c, d], "??CD", "AB", "N"),
+            ("reordered addresses, the second one's socket filled", reordered, "", [n, c, d], "??CD", "AB", "N"),
+            ("reordered addresses, one drive gone", reordered, "", [dict(n, transport_address=a["transport_address"]), b, c, d], "NBCD", "A", ""),
             ("no address saved", pool, "B", [n, c, d], "??CD", "A", "N"),
             ("no address saved, two moved", pool, "AB", [n, c, d], "??CD", "", "N"),
             ("no address saved, all slots filled", pool, "B", [n, self.drive("M", 0), c, d], "MNCD", "A", ""),
@@ -1417,9 +1422,10 @@ class SavedViewStableSlotTests(unittest.TestCase):
         n = self.drive("N", 1)
         serials = [disk["serial"] for disk in disks]
         start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
-        for name, binding, identities in (
-            ("its address names the slot", {"pcie_addresses": [disk["transport_address"] for disk in disks]}, [1]),
-            ("its slot is not known", {"pool_names": ["fast"]}, []),
+        for name, binding in (
+            ("addresses saved", {"pcie_addresses": [disk["transport_address"] for disk in disks]}),
+            ("addresses saved in another order", {"pcie_addresses": [disk["transport_address"] for disk in (b, a, c, d)]}),
+            ("no address saved", {"pool_names": ["fast"]}),
         ):
             for order in (1, -1):
                 with self.subTest(name, order=order):
@@ -1439,7 +1445,7 @@ class SavedViewStableSlotTests(unittest.TestCase):
                             asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
                     events = [store.list_slot_events("s", "storage-view:card", slot) for slot in range(4)]
                     self.assertEqual([slot for slot, found in enumerate(events)
-                                      if any(n["serial"] in json.dumps(event) for event in found)], identities)
+                                      if any(n["serial"] in json.dumps(event) for event in found)], [])
                     self.assertEqual(events[2:], [[], []])
 
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
