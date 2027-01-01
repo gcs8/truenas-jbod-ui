@@ -68,7 +68,7 @@ from app.services.parsers import (
 from app.services import sas_fabric_parsers
 from app.services.sas_diagnostics import scsi
 from app.services.sas_diagnostics.scsi import MAX_CDB_TEXT_CHARS, decode_scsi_cdb_message
-from app.services.sas_diagnostics.decoder import MAX_DIAGNOSTIC_TEXT_LENGTH
+from app.services.sas_diagnostics.decoder import MAX_DIAGNOSTIC_TEXT_LENGTH, merge_mpr_event_summaries
 from app.services.sas_fabric_parsers import (
     parse_mpr_dmesg_events,
     parse_mpr_expanders,
@@ -542,15 +542,23 @@ class MprEventLineWorkTests(BoundedWorkAssertions):
             line
             for index in range(50)
             for line in (
-                f"(da{index}:mpr0:0:5:0): Retrying command",
-                f"mpr0: Controller reported scsi ioc terminated tgt 5 SMID {index} loginfo 31120302",
+                f"(da{index}:mpr0:0:5:0): OWN. CDB: ff",
+                f"mpr0: NAME{index}. CDB: ff tgt 5 SMID {index} loginfo 31120302",
             )
         ]
         with mock.patch.object(
             sas_fabric_parsers, "record_mpr_event_summary", wraps=sas_fabric_parsers.record_mpr_event_summary
         ) as record:
-            sas_fabric_parsers.parse_mpr_dmesg_events("\n".join(lines))
+            targets = sas_fabric_parsers.parse_mpr_dmesg_events("\n".join(lines))["by_controller_target"]
         self.assertLessEqual(record.call_count, 3 * len(lines))
+        # Nor does a disk's summary get its own copy of the controller's names.
+        controller = targets["mpr0:5"]
+        merged = merge_mpr_event_summaries(controller, targets["mpr0:5:da0"])
+        copied = [
+            key for key, value in merged.items()
+            if isinstance(value, dict) and len(value) >= 50 and value is not controller[key]
+        ]
+        self.assertEqual(copied, [])
 
     def assert_fabric_bounded(self, build, parse, expected) -> None:  # noqa: ANN001
         self.assert_bounded_rejection(
