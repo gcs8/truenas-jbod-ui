@@ -99,6 +99,7 @@ DISK_WARNINGS = (
     "SCSI sense: UNIT ATTENTION asc:29,1 (Power on occurred)",
     "SCSI sense: No sense data present",
     "SCSI sense: NO SENSE asc:zz,0 (No additional sense information)",
+    "SCSI sense: NO SENSE asc:38,7 (Thin provisioning soft threshold reached)",
     "Attempting to start unit",
     "a text no list knows",
 )
@@ -144,6 +145,32 @@ class ControllerMessageTests(unittest.TestCase):
         self.assertEqual(healthy["operator_summary"], "Kernel reported 2 MPR/CAM events")
         self.assertEqual(unknown["operator_summary"], "Kernel reported 3 MPR/CAM events: 1 warning")
         self.assertEqual(faulty["operator_summary"], "Kernel reported 3 MPR/CAM events: 1 error")
+
+    def test_a_line_under_the_scan_or_pass_name_counts_for_its_disk(self) -> None:
+        healthy = (
+            "REPORT LUNS. CDB: a0 00 00 00 00 00 00 00 00 10 00 00", "CAM status: SCSI Status Error",
+            "SCSI status: Check Condition", "SCSI sense: UNIT ATTENTION asc:29,0 (Power on, reset, or bus device reset occurred)",
+            "Retrying command (per sense data)",
+            # A healthy disk that still spins up.
+            "SCSI sense: NOT READY asc:4,1 (Logical unit is in process of becoming ready)",
+            "Retrying command, 3 more tries remain",
+            # A healthy disk that does not know an optional command.
+            "SCSI sense: ILLEGAL REQUEST asc:20,0 (Invalid command operation code)", "Error 22, Unretryable error",
+        )
+        lines = [f"(probe0:mpr0:0:11:0): {message}" for message in healthy] + [
+            "(pass3:mpr0:0:11:0): passmemsetup: data length 131072 > max allowed 65536 bytes",
+            "(pass4:mpr0:0:12:0): INQUIRY. CDB: 12 00 00 00 24 00 length 36 SMID 9 Command timeout on target 12(0x000c)",
+            "(probe1:mpr0:0:13:0): SCSI sense: HARDWARE FAILURE asc:44,0 (Internal target failure)",
+        ]
+        # The enclosure behind the same target is not the disk.
+        lines.append("(pass7:mpr0:0:11:1): SCSI sense: HARDWARE FAILURE asc:44,0 (Internal target failure)")
+        parsed = parse_mpr_dmesg_events("\n".join(lines), {"mpr0:0:11:0": "da3", "mpr0:0:12:0": "da4"})
+        by_device = parsed["by_device"]
+        counts = {name: (item["error_count"], item["warning_count"]) for name, item in by_device.items()}
+        # No disk is known at target 13: the kernel's own name stays.
+        self.assertEqual(counts, {"da3": (0, 0), "da4": (1, 0), "probe1": (1, 0), "pass7": (1, 0)})
+        targets = {key: item["error_count"] for key, item in parsed["by_controller_target"].items()}
+        self.assertEqual(targets, {"mpr0:11:da3": 0, "mpr0:12:da4": 1})
 
     def test_a_sense_event_has_its_decoded_severity_everywhere(self) -> None:
         cases = {
