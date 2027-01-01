@@ -664,7 +664,6 @@ class SystemSetupService:
                 next_default_id = None
 
             self._write_config(config)
-            self._remove_replaced_token(removed_system)
             record_config_change("system.delete", normalized_system_id)
             return removed_system.label or removed_system.id, next_default_id
 
@@ -1214,8 +1213,6 @@ class SystemSetupService:
                     with contextlib.suppress(OSError):
                         saved_token_path(self.config_path, token_file or "").unlink(missing_ok=True)
                 raise
-            if existing_system is not None and existing_system.truenas.token_secret_file != token_file:
-                self._remove_replaced_token(existing_system)
             if copies_environment_secret and os.name == "posix" and published_mode & 0o044:
                 # The copy neither refuses nor changes the mode: other services
                 # may read this file under another account. It says so instead.
@@ -1242,18 +1239,6 @@ class SystemSetupService:
         except OSError as exc:
             raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
                              "Check that Admin can write to that folder.") from exc
-
-    def _remove_replaced_token(self, system: SystemConfig) -> None:
-        """Delete the token file that Admin made for this system, unless the config on disk still names it."""
-        token_file = system.truenas.token_secret_file or ""
-        if system.truenas.platform != "proxmox" or not token_file.startswith(PROXMOX_SAVED_TOKEN_PREFIX):
-            return
-        path = saved_token_path(self.config_path, token_file)
-        try:
-            if path.name not in self.config_path.read_text(encoding="utf-8"):
-                path.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            logger.warning("The token file that %s used before could not be deleted.", system.id)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():

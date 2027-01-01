@@ -11,13 +11,13 @@ Use a privilege-separated read-only API token. The ID is `user@realm!token`.
 Enter its secret in Admin. Admin saves it as a file in `config/ssh`, next to the
 SSH keys, and the other services already read that folder at `/run/ssh`. The
 secret is not written to `config.yaml`, and only encrypted full backups that
-include the SSH keys contain it. Deleting the system deletes the file. After a
-change of address, token ID or certificate, enter the secret again.
+include the SSH keys contain it. After a change
+of address, token ID or certificate, enter the secret again. The old secret stays
+as an unused file in `config/ssh` and in full backups with secrets: if it must
+stop working, revoke the token in Proxmox, then delete the file by hand.
 
 You can also leave the secret out and mount it as a file yourself, read-only in
-each service that collects inventory. Admin names the path after you save. Once
-Admin has saved a secret, only an edit of `token_secret_file` in `config.yaml`
-goes back to a mounted file. The path is
+each service that collects inventory. Admin names the path after you save. It is
 `/run/secrets/proxmox-v1-<binding sha256>`, where the
 suffix is the lowercase SHA-256 hex digest of this compact ASCII JSON array:
 

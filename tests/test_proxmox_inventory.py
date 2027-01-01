@@ -98,7 +98,7 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
             self.assertNotIn(PIN, str(caught.exception))
 
     def test_admin_saved_token_follows_its_system_and_binding(self):
-        """#1973: enter, keep, refuse for another binding, replace and delete the token that Admin saves."""
+        """#1973: enter, keep, refuse for another binding, and replace the token that Admin saves. No old one is deleted."""
         from app.services.system_setup import PRESERVE_SECRET_SENTINEL
 
         with tempfile.TemporaryDirectory() as root:
@@ -142,17 +142,9 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
             token.write_text("")
             with self.assertRaisesRegex(ValueError, "Enter it again"):
                 save(token_secret=PRESERVE_SECRET_SENTINEL)
-            other = save(token_secret="synthetic-b", system_id="cluster-b", replace_existing=False,
-                         truenas_host="https://other.fixture.invalid")
+            # The old file stays: older settings that name it can come back.
             first = save(token_secret="synthetic-one")
-            self.assertEqual(files(), {first: "synthetic-one", other: "synthetic-b"})
-            # Older settings that don't name a token can be back for a while. Its file stays for the newer ones.
-            newer = path.read_bytes()
-            service.delete_system("cluster-a")
-            (token.parent / Path(first).name).write_text("synthetic-one")
-            service.delete_system("cluster-b")
-            self.assertEqual(files(), {first: "synthetic-one"})
-            path.write_bytes(newer)
+            self.assertEqual(files(), {f"/run/ssh/{token.name}": "", first: "synthetic-one"})
             token = token.parent / Path(first).name
 
             # In the non-root setup Admin is root and can read a file that the main UI can't.
@@ -163,9 +155,8 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
                 save(token_secret=PRESERVE_SECRET_SENTINEL)
 
             second = save(token_secret="synthetic-two", tls_leaf_sha256="b" * 64)
-            self.assertEqual(files(), {second: "synthetic-two"})
             service.delete_system("cluster-a")
-            self.assertEqual(files(), {})
+            self.assertEqual((files()[first], files()[second]), ("synthetic-one", "synthetic-two"))
 
     def test_backup_restore_validation_rejects_a_binding_collision_without_values(self):
         from history_service.system_backup import SystemBackupService

@@ -945,6 +945,16 @@ def _load_raw_config_dict(config_file: str) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def unused_token_note(before: Settings, after: Settings, system_id: str) -> str | None:
+    """Admin keeps the token file that a save or delete put out of use, as it keeps SSH keys. Say so."""
+    old, new = (next((item.truenas.token_secret_file for item in settings.systems if item.id == system_id), None) or ""
+                for settings in (before, after))
+    if old == new or not old.startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+        return None
+    return (f"The old token secret stays in config/ssh as the unused file {Path(old).name}, and in full backups with "
+            "secrets: if it must stop working, revoke the token in Proxmox, then delete the file by hand.")
+
+
 def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
     raw_config = _load_raw_config_dict(settings.config_file)
     if system_is_unconfigured_placeholder(settings, raw_config):

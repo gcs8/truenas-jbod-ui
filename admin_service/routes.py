@@ -69,6 +69,7 @@ from admin_service.route_support import (
     stream_limited_request_body_to_file,
     templates,
     validate_admin_export_policy,
+    unused_token_note,
 )
 from admin_service.services.account_bootstrap import (
     BootstrapRefused,
@@ -1077,9 +1078,9 @@ def build_router(admin_settings: Any) -> APIRouter:
                     fixed_device_sg_ses_note(len(skipped_sg_ses_reads)) if skipped_sg_ses_reads else None,
                     setup_service.last_save_note,
                     "Admin has no token secret for this system. Enter it and save again, or mount it in the "
-                    f"main UI as {saved_system.truenas.token_secret_file}. After you save a secret here, only an edit of "
-                    "config.yaml goes back to a mounted file."
+                    f"main UI as {saved_system.truenas.token_secret_file}."
                     if (saved_system.truenas.token_secret_file or "").startswith(PROXMOX_TOKEN_SECRET_PREFIX) else None,
+                    unused_token_note(settings, refreshed_settings, saved_system.id),
                 )
                 if note
             ) or None,
@@ -1192,6 +1193,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             before=settings,
             after=refreshed_settings,
             lead=detail,
+            note=unused_token_note(settings, refreshed_settings, system_id),
         )
 
     @router.post("/api/admin/history/purge-orphaned")
