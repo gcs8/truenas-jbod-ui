@@ -342,12 +342,14 @@ def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | N
 
 def _place_names(connection: sqlite3.Connection, places: set[Bay]) -> dict[Bay, dict[str, str | None]]:
     """One query for all, so that a restored table without its key is read once, not once for each place."""
-    found = {(system_id, scope, slot): labels for system_id, scope, slot, *labels in connection.execute(
+    found: dict[Bay, list[str | None]] = {}
+    for system_id, scope, slot, *labels in connection.execute(
         "SELECT system_id, enclosure_key, slot, substr(CAST(system_label AS TEXT), 1, 81), "
         "substr(CAST(enclosure_label AS TEXT), 1, 81), substr(CAST(slot_label AS TEXT), 1, 81) "  # See ``_short``.
         "FROM slot_state_current WHERE (system_id, enclosure_key, slot) IN "
         "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?))",
-        (json.dumps(list(places)),))}
+        (json.dumps(list(places)),)):
+        found.setdefault((system_id, scope, slot), labels)
     names = {}
     for place in places:
         system, enclosure, bay = found.get(place) or (None, None, None)
