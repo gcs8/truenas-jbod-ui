@@ -7332,6 +7332,11 @@
     // The bay keeps its height; the badge and the labels stay in its content
     // box (the padding holds the latch, LED and chip), the labels at full
     // height.
+    const lineVisible = (line) => {
+      if (typeof line.checkVisibility === "function") return line.checkVisibility({ visibilityProperty: true });
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(line) : null;
+      return !(style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse");
+    };
     const within = (box, area) => box.left >= area.left - 1 && box.top >= area.top - 1
       && box.right <= area.right + 1 && box.bottom <= area.bottom + 1;
     const fits = (member) => {
@@ -7353,7 +7358,7 @@
         return false;
       }
       for (const line of lines) {
-        if (!line.checkVisibility({ visibilityProperty: true })) {
+        if (!lineVisible(line)) {
           continue;
         }
         if (line.scrollHeight > line.clientHeight + 1 || !within(line.getBoundingClientRect(), content)) {
