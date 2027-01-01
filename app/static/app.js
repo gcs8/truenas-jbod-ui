@@ -1260,12 +1260,20 @@
     const ownsCompletion = () => scopeKey === currentEnclosureAliasScopeKey()
       && liveEnclosureId === currentLiveEnclosureId() && enclosureAliasEditorAvailable()
       && selectionEpoch === (state.selectionEpoch || 0)
-      && refreshToken === (state.latestRefreshToken || 0)
+      && refreshToken >= (state.lastPrimaryRefresh || 0)
       && mappingDraft === (state.mappingDraftRevision || 0)
       && editorGeneration === (state.enclosureAliasEditorGeneration || 0)
       && state.enclosureAliasEditorOpen === editorOpen
       && state.enclosureAliasEditorScopeKey === (editorOpen ? scopeKey : null)
       && enclosureAliasInput.value === draft;
+    // The write still changes A after navigation. Retire A's cached labels,
+    // but do not close, report into, or force-refresh a successor scope/draft.
+    const retireCachedNames = () => {
+      for (const [key, snapshot] of Object.entries(state.snapshotReuseCache || {})) {
+        if (snapshot.selected_system_id === systemId) delete state.snapshotReuseCache[key];
+      }
+      if (state.sasFabric) state.sasFabric.scopeKey = null;
+    };
     try {
       await fetchJson(`/api/sas-fabric/aliases?${params.toString()}`, {
         waitStatus: () => ownsCompletion() && statusText,
@@ -1279,11 +1287,7 @@
           scope: "system",
         }),
       });
-      // The write still changes A after navigation. Retire A's cached labels,
-      // but do not close, report into, or force-refresh a successor scope/draft.
-      for (const [key, snapshot] of Object.entries(state.snapshotReuseCache || {})) {
-        if (snapshot.selected_system_id === systemId) delete state.snapshotReuseCache[key];
-      }
+      retireCachedNames();
       if (!ownsCompletion()) return;
       closeEnclosureAliasEditor(true);
       editorGeneration = state.enclosureAliasEditorGeneration || 0;
@@ -1291,9 +1295,10 @@
       setStatus(label ? "Enclosure name saved." : "Enclosure name cleared.");
       if (state.mappingFormDirty) return;
       // Admit the readback's own refresh token; all other ownership stays pinned.
-      refreshToken += 1;
+      refreshToken = (state.latestRefreshToken || 0) + 1;
       await refreshSnapshot(true, "enclosure-alias", ownsCompletion);
     } catch (error) {
+      if (error.unknown) retireCachedNames(); // The new name may have been saved.
       if (!ownsCompletion()) return;
       if (error.unknown) return checkChange(error);
       handleWriteRejection(error);
@@ -3242,6 +3247,17 @@
     state.refreshErrorShown = false;
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
+  }
+
+  // A small message that is not the result of a change. A warning or an error stays in front of it.
+  function setNotice(message, tone = "info") {
+    const last = state.statusNotice;
+    const warning = last?.line === statusText.textContent ? last.warning
+      : ["error", "warning"].includes(statusText.dataset.tone) ? statusText.textContent : "";
+    const line = `${warning} ${message}`.trim();
+    state.statusNotice = { line, warning };
+    setTextIfChanged(statusText, line);
+    if (!warning) statusText.dataset.tone = tone;
   }
 
   function isSelectedBay({ scope, view, slot }) {
@@ -7398,13 +7414,22 @@
   function clearSlotNumberFromLed() {
     // Only labels of four or more characters. A lowered number leaves less room for the state sign,
     // so a faulty or blinking bay and the heat map keep their place for it.
-    const tiles = Array.from(grid.querySelectorAll(".slot-tile[data-slot]"))
-      .map((tile) => [tile, tile.querySelector(":scope > .slot-number"), tile.querySelector(":scope > .slot-status-led")])
-      .filter(([tile, num, led]) => num && led && num.textContent.trim().length > 3
-        && !["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].some((name) => tile.classList.contains(name)));
-    tiles.forEach(([tile]) => tile.classList.remove("slot-number-below-led"));
+    const tiles = [];
+    grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
+      const num = tile.querySelector(":scope > .slot-number");
+      const led = tile.querySelector(":scope > .slot-status-led");
+      if (num && led && num.textContent.trim().length > 3
+        && !["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].some((name) => tile.classList.contains(name))) {
+        tiles.push([tile, num, led]);
+      } else tile.classList.remove("slot-number-below-led");
+    });
+    // A bay that still looks the same keeps its last answer. Measuring all of them took most of a refresh on a large shelf.
+    const look = ([tile, num]) => [window.innerWidth, chassisShell.dataset.faceStyle, tile.className,
+      tile.clientWidth, tile.clientHeight, num.textContent].join("|");
+    const changed = tiles.filter((entry) => entry[0].measuredLook !== look(entry));
+    changed.forEach(([tile]) => tile.classList.remove("slot-number-below-led"));
     const colliding = [];
-    tiles.forEach(([tile, num, led]) => {
+    changed.forEach(([tile, num, led]) => {
       if (!num.clientWidth || !led.clientWidth) {
         return;
       }
@@ -7415,6 +7440,7 @@
       }
     });
     colliding.forEach((tile) => tile.classList.add("slot-number-below-led"));
+    changed.forEach((entry) => { entry[0].measuredLook = look(entry); });
   }
 
   function placeStateChips() {
@@ -7530,6 +7556,8 @@
     }
     let patched = 0;
     pairs.forEach(([tile, next]) => {
+      // Measured after the render, see clearSlotNumberFromLed.
+      if (tile.classList.contains("slot-number-below-led")) next.classList.add("slot-number-below-led");
       if (tile.isEqualNode(next)) {
         return;
       }
@@ -7770,9 +7798,9 @@
       button.addEventListener("click", async () => {
         try {
           await copyTextToClipboard(decodeURIComponent(button.dataset.copy));
-          setStatus("Copied to clipboard.");
+          setNotice("Copied to clipboard.");
         } catch (error) {
-          setStatus(`Copy failed: ${error}`, "error");
+          setNotice(`Copy failed: ${error}`, "error");
         }
       });
     });
@@ -9253,7 +9281,7 @@
       return true;
     }
     if (!window.confirm("You have unsaved changes for this bay. Discard them?")) {
-      setStatus("Selection change canceled. Your unsaved changes were kept.");
+      setNotice("Selection change canceled. Your unsaved changes were kept.");
       return false;
     }
     state.mappingFormScopeKey = null;
@@ -9949,8 +9977,16 @@
       .join("");
   }
 
+  // The server writes read times in UTC for logs and /healthz.
+  function localInventoryTimes(text) {
+    return text.replace(
+      /(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC/g,
+      (_, day, time) => new Date(`${day}T${time}Z`).toLocaleString(),
+    );
+  }
+
   function renderWarnings() {
-    const warnings = [...(state.snapshot.warnings || []), ...((!state.storageViewsOutdated && getSelectedStorageViewRuntime()?.warnings) || [])].map((text) => globalThis.localInventoryTimes?.(text) ?? text);
+    const warnings = [...(state.snapshot.warnings || []), ...((!state.storageViewsOutdated && getSelectedStorageViewRuntime()?.warnings) || [])].map(localInventoryTimes);
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';
@@ -10046,7 +10082,7 @@
     }
 
     const rawSshMessage = typeof ssh.message === "string" ? ssh.message : "";
-    const sshMessage = globalThis.localInventoryTimes?.(rawSshMessage) ?? rawSshMessage;
+    const sshMessage = localInventoryTimes(rawSshMessage);
     if (state.snapshotMode) {
       const snapshotSsh = snapshotSshStatus(ssh);
       sshStatusChip.className = snapshotSsh.className;
@@ -11420,7 +11456,7 @@
       renderAll();
       void fetchStorageViewRuntime(force, true, followsAction, setStatus);
       if (state.sasFabric.open) {
-        void fetchSasFabric(force, true, false, setStatus);
+        void fetchSasFabric(force, true, followsAction, setStatus);
       }
       await waitForNextPaint();
       if (refreshToken !== state.latestRefreshToken || (completionIsCurrent && !completionIsCurrent())) {
@@ -11994,7 +12030,9 @@
     // A failed readback puts its warning in the snapshot too. A light warning is only in the write result.
     const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
     const stale = Boolean(beforeChange);
-    const light = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
+    const lightText = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
+    // Bay numbers repeat across shelves, and the warning stays when a person opens another one.
+    const light = lightText && mutation.label ? `${mutation.label}: ${lightText}` : lightText;
     // Until the other shelf loads, the page still holds the written one's old bays.
     if (elsewhere && mutation.scope !== JSON.stringify([state.snapshot?.selected_system_id || null, state.snapshot?.selected_enclosure_id || null])) {
       // Saved views belong to the system, so a write on another shelf outdates them too.
@@ -12004,7 +12042,7 @@
         renderAll();
         void fetchStorageViewRuntime(false, true);
       }
-      if (light) setStatus(`${mutation.label}: ${light}`, "warning");
+      if (light) setStatus(light, "warning");
       return false;
     }
 
@@ -12019,7 +12057,7 @@
       state.mappingReadback = {
         scope: mutation.scope,
         warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
-        light: elsewhere && light ? `${mutation.label}: ${light}` : light,
+        light,
       };
       state.storageViewsOutdated = true;
       state.storageViewsRuntimeRequestToken += 1;
@@ -12098,7 +12136,8 @@
       });
       succeeded = true;
       if (!applyMappingChangeSnapshot(mutation, result)) return;
-      setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`, result.warning ? "warning" : "info");
+      const warning = result.warning && [mutation.label, result.warning].filter(Boolean).join(": ");
+      setStatus(warning || `Saved mapping for slot ${slot.slot_label}.`, warning ? "warning" : "info");
     } catch (error) {
       if (error.unknown) succeeded = null;
       // A check invalidates the save's snapshot, not the refusal of that save.
@@ -12164,6 +12203,8 @@
         : `Cleared mapping for slot ${slot.slot_label}.`);
     } catch (error) {
       if (error.unknown) succeeded = null;
+      // As in saveMapping, a check does not hide the refusal.
+      if (mutation.epoch >= (state.lastPrimaryRefresh || 0)) mutation.epoch = state.latestRefreshToken;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
         await reloadAfterMappingDiskChange(error);
@@ -12321,6 +12362,8 @@
       setStatus(`Restored ${result.imported} bay assignment${result.imported === 1 ? "" : "s"}.`);
     } catch (error) {
       if (error.unknown) succeeded = null;
+      // As in saveMapping, a check does not hide the refusal.
+      if (mutation.epoch >= (state.lastPrimaryRefresh || 0)) mutation.epoch = state.latestRefreshToken;
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_import_bays_changed") {
         // A bay the restore writes holds another disk than at its preview
@@ -12524,7 +12567,7 @@
       mappingEditorHasUnsavedChanges()
       && !(await confirmActionDialog("Refresh with unsaved changes?", "Refresh now? Unsaved changes for this bay may be lost if its disk changes.", "Refresh anyway", refreshButton))
     ) {
-      setStatus("Refresh canceled. Your unsaved changes were kept.");
+      setNotice("Refresh canceled. Your unsaved changes were kept.");
       return false;
     }
     showLightNotice(null);
@@ -12775,7 +12818,7 @@
     renderRefreshControls();
     renderStatus();
     scheduleAutoRefresh();
-    setStatus(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
+    setNotice(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
   });
   if (upgradeNoticeDismiss) {
     upgradeNoticeDismiss.addEventListener("click", () => {

@@ -43,6 +43,7 @@ function renderStatusWith(sources) {
   const historyStatusChip = chip();
   const { renderStatus } = loadFunctions([
     "renderStatus",
+    "localInventoryTimes",
     "snapshotSshStatus",
     "apiStatusChipState",
     "sshStatusChipState",
@@ -155,6 +156,7 @@ test("header, bay status, and status-line copy avoids developer vocabulary", () 
     "mappingHealthSourceNote",
     "summarizeMappingHealth",
     "renderStatus",
+    "localInventoryTimes",
     "heatmapMetricContextText",
     "refreshStatusMessage",
     "diskInventorySyncModeSpec",
@@ -201,9 +203,9 @@ function livePage(serverTime) {
     refreshIntervalSeconds: 300, history: { configured: false },
   };
   page.render = loadFunctions([
-    "renderStatus", "apiStatusChipState", "sshStatusChipState", "platformApiName", "currentPlatform",
+    "renderStatus", "apiStatusChipState", "sshStatusChipState", "platformApiName", "currentPlatform", "localInventoryTimes",
   ], {
-    state: page.state, renderInventoryAge: sandbox.renderInventoryAge, localInventoryTimes: sandbox.localInventoryTimes, snapshotStatusChip: element(), historyStatusChip: element(),
+    state: page.state, renderInventoryAge: sandbox.renderInventoryAge, snapshotStatusChip: element(), historyStatusChip: element(),
     apiStatusChip: elements["api-status-chip"], sshStatusChip: elements["ssh-status-chip"],
     lastUpdated: {}, formatTimestamp: String, renderTimezoneLabel() {}, renderSnapshotBanner() {}, syncLocation() {},
   }).renderStatus;
