@@ -108,10 +108,12 @@ from app.services.bay_lights import (
     BayLights,
     bay_readings,
     led_readback_result,
+    is_shelf,
     note_bay_readings,
     note_empty_bay,
     note_other_disk,
     point_light_at,
+    shelf_ids,
     slot_has_live_empty_evidence,
     withhold_light_off,
 )
@@ -8927,11 +8929,22 @@ class InventoryService(
                 self.system.truenas.enclosure_filter,
                 physical_enclosure_id,
             )
+            # Where no shelf was selected yet, the parser can have read these bays from another shelf than the page shows.
             existing_selected_candidates = {
                 slot: candidate
                 for slot, candidate in ssh_data.ses_slot_candidates.items()
                 if slot in rebuilt_ses_candidates
+                and candidate.get("enclosure_id") == rebuilt_ses_candidates[slot]["enclosure_id"]
             }
+            # A shelf without an ID counts as this one only if the system has no other.
+            shelves = {
+                resolve_physical_mapping_scope(option.id) for option in available_enclosures
+                if is_shelf(option.name, option.label)
+            }
+            if shelves != {physical_enclosure_id} or len(shelf_ids(ssh_data.ses_enclosures)) != 1:
+                ssh_data = replace(ssh_data, ses_slot_to_device={
+                    slot: device for slot, device in ssh_data.ses_slot_to_device.items() if slot in existing_selected_candidates
+                })
             ses_candidates = merge_slot_candidate_maps(
                 rebuilt_ses_candidates,
                 existing_selected_candidates,
