@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import tempfile
 import unittest
 from datetime import timedelta
 from unittest import mock
 
+from history_service import work_folders
 from history_service.backup_scheduler import service
 from tests import test_backup_integration as fixtures
 
@@ -127,6 +129,59 @@ class BackupDetailsTests(fixtures.SchedulerTestBase):
             with mock.patch.object(service.work_folders, "remove_abandoned_backups", look):
                 self.night(scheduler)
         self.assertEqual(seen, [(False, False)] * 2 + [(True, True)] * 2)
+
+    def test_a_restart_removes_only_the_file_of_a_scheduler_that_was_killed(self) -> None:
+        folder = self._paths.local_dir / "full"
+        folder.mkdir(parents=True, mode=0o700)
+        archive = "jbod-scheduled-backup-20260923T120000Z-1234abcd.tar.zst.enc"
+        others = {folder / archive, folder / f".{archive}.{'a' * 32}.tmp"}  # finished, and the one-shot job's
+        for path in others:
+            path.write_bytes(b"synthetic")
+
+        def restart() -> set:
+            fixtures.SchedulerPreservationTests.real_scheduler(self).service.close()
+            return {path for path in folder.iterdir() if "jbod-" in path.name}
+
+        ready, tell = os.pipe()
+        child = os.fork()
+        if child == 0:
+            def stop(_source, target, **_options):
+                target.write(b"partial")
+                target.flush()
+                os.write(tell, b"x")
+                signal.pause()
+
+            try:
+                with mock.patch("history_service.scheduled_backup.shutil.copyfileobj", stop):
+                    fixtures.SchedulerPreservationTests.real_scheduler(self).service.run_now("full")
+            finally:
+                os._exit(1)
+        os.close(tell)
+        try:
+            self.assertEqual(os.read(ready, 1), b"x")
+            self.assertEqual(len(restart() - others), 1, "the writer still runs")
+        finally:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            os.close(ready)
+        self.assertEqual(restart(), others)
+
+    def test_only_the_same_container_counts_as_restarted(self) -> None:
+        note, archive = self.root / "note.json", self.root / "finished.7z"
+        archive.write_bytes(b"finished")
+        note.symlink_to(archive)
+        writer = {"boot": "b", "pids": "pid:[1]", "pid": 1, "started": 50, "container": ["c" * 64, "/layers/1"]}
+        with mock.patch.object(work_folders, "_this_process", lambda: writer):
+            work_folders.note_writer(note, "file")
+        self.assertEqual(archive.read_bytes(), b"finished")
+        for change, ended in (
+            ({"pids": "pid:[2]"}, True),
+            ({"boot": "a restored copy of this machine", "pids": "pid:[2]"}, False),
+            ({"pids": "pid:[2]", "container": ["d" * 64, "/layers/1"]}, False),  # another Docker on this system
+            ({"pids": "pid:[2]", "container": ["c" * 64, "/layers/2"]}, False),  # shares the network
+        ):
+            with self.subTest(change), mock.patch.object(work_folders, "_this_process", lambda now=writer | change: now):
+                self.assertEqual(work_folders.file_of_ended_writer(note), "file" if ended else None)
 
 
 if __name__ == "__main__":

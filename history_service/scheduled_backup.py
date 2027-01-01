@@ -238,6 +238,7 @@ class ScheduledBackupRunner:
         apply_retention: bool = True,
         rotation: Callable[..., Any] | None = None,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
+        before_write: Callable[[str], None] | None = None,
         before_publish: Callable[[Path, Path], None] | None = None,
         count_contents: Callable[[Any], frozenset[str] | None] | None = None,
     ) -> None:
@@ -256,6 +257,7 @@ class ScheduledBackupRunner:
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
         self.last_history_started_at: str | None = None
+        self.before_write = before_write
         self.before_publish = before_publish
         self._count_contents = count_contents
         # Passed in, because the main UI imports this module only to read the status.
@@ -539,6 +541,8 @@ class ScheduledBackupRunner:
     ) -> tuple[int, str, list[str]]:
         require_space(target.parent, source.stat().st_size, "Scheduled backup")
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        if self.before_write is not None:
+            self.before_write(temporary.name)
         descriptor: int | None = None
         identity_mismatch = False
         try:

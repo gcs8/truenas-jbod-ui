@@ -294,6 +294,7 @@ class BackupScheduler:
         paths.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.catalog = ArtifactCatalog(paths.state_dir / "catalog.sqlite3")
         self._meta_path = paths.state_dir / "artifact-meta.json"
+        self._writer_note = paths.state_dir / "unfinished-backup.json"
         try:
             self._meta: dict[str, dict[str, Any]] = self._load_meta()
             self._recover_publications()
@@ -634,8 +635,9 @@ class BackupScheduler:
     def _clean_abandoned_backups(self) -> None:
         keep = {n for m in self._metadata_snapshot().values()
                 if isinstance(p := m.get("publication"), dict) and isinstance(n := p.get("temporary_name"), str)}
+        ended = work_folders.file_of_ended_writer(self._writer_note)
         for cls in BACKUP_CLASSES:
-            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep)
+            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep, ended=ended)
 
     def _clean_abandoned_copies(self) -> None:
         for target in (t for t in self.policy.enabled_targets() if t.settings.provider == "filesystem"):
@@ -998,6 +1000,7 @@ class BackupScheduler:
             app_gid=self.app_gid,
             clock=self._clock,
             apply_retention=False,
+            before_write=lambda name: work_folders.note_writer(self._writer_note, name),
             before_publish=before_publish,
             count_contents=count_contents,
             archive_format=self.policy.full.archive_format if backup_class == "full" else "7z",
