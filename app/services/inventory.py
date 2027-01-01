@@ -9884,13 +9884,12 @@ class InventoryService(
             undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
             warnings.extend([undrawn] if undrawn else [])
             listed = [disk for disk in disk_records if disk.slot is None or disk.slot in bmc_slot_hints.values()]
-        open_bays = [slot for slot in bays if slot not in bmc_slot_hints]
-        open_disks = [disk for disk in disk_records if disk.slot not in bmc_slot_hints.values()]
-        open_numbers = [number for number in discovered_slot_numbers if number not in bmc_slot_hints.values()]
-        if bmc_slot_hints and (gap or not len(open_bays) == len(open_numbers) == len(open_disks)):
-            # Beside bays that the layout numbers, the order tells nothing unless every other bay has its disk.
-            open_numbers = []
-        bay_numbers = {slot: bmc_slot_hints.get(slot) for slot in bays} | dict(zip(open_bays, open_numbers))
+        if bmc_slot_hints:
+            discovered_slot_numbers = []  # The order of the list can't place a disk beside bays that the layout numbers.
+        bay_numbers = {
+            slot: bmc_slot_hints.get(slot, discovered_slot_numbers[ordinal] if ordinal < len(discovered_slot_numbers) else None)
+            for ordinal, slot in enumerate(bays)
+        }
         drive_list = self._drive_list_check(frame, listed, bay_numbers, gap)
 
         empty_ssh = ParsedSSHData()

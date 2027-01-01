@@ -237,12 +237,12 @@ class UnreadBmcBayTests(BmcHost):
                 self.assertEqual((bays, {bay.serial for bay in after.slots}), ("??????", {None}))
                 self.assert_warns(after, reason, "order of the bays")
 
-    async def test_bays_without_a_number_never_take_the_disk_of_a_numbered_bay(self) -> None:
+    async def test_bays_without_a_number_are_never_filled_by_position(self) -> None:
         for name, controllers, serials in (
             ("no other disk", [[0, 1]], [None, None, 0, 1]),
             ("one disk for two bays", [[0, 1, 7]], [None, None, 0, 1]),
-            ("a disk for every bay", [[0, 1, 6, 7]], [6, 7, 0, 1]),
-            ("a numbered bay is empty", [[1, 6, 7]], [6, 7, None, 1]),
+            ("a disk for every bay", [[0, 1, 6, 7]], [None, None, 0, 1]),
+            ("a numbered bay is empty", [[1, 6, 7]], [None, None, None, 1]),
             ("list with a gap", [[0, 1, 6, 7], None], [None, None, 0, 1]),
         ):
             with self.subTest(name):
