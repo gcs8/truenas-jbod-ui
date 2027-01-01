@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import ssl
 import tempfile
@@ -18,9 +19,11 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from websockets.asyncio.server import serve
 
 from admin_service.services.tls_trust import TLSTrustStoreService
-from app.config import BMCConfig, TrueNASConfig
+from app.config import BMCConfig, HistoryConfig, TrueNASConfig
+from app.services.history_backend import HistoryBackendClient, HistoryBackendResponseError
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.services.tls_context import (
@@ -30,7 +33,7 @@ from app.services.tls_context import (
     resolve_tls_server_name,
     urlopen_with_tls_config,
 )
-from app.services.truenas_ws import TrueNASAPIError, TrueNASWebsocketClient
+from app.services.truenas_ws import LocalServiceError, TrueNASAPIError, TrueNASWebsocketClient
 
 
 def build_self_signed_pem(
@@ -617,6 +620,7 @@ class _RedirectProbeServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - stdlib handler name
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 probe.requests.append((self.path, self.headers.get("Authorization")))
                 if probe.location and self.path != "/final":
                     self.send_response(302)
@@ -630,6 +634,8 @@ class _RedirectProbeServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            do_POST = do_GET
 
             def log_message(self, *_args) -> None:
                 return
@@ -910,6 +916,44 @@ class CredentialRedirectTests(unittest.TestCase):
         self.assertNotIn("synthetic-password", str(raised.exception))
         self.assertEqual(other.requests, [])
 
+    def test_truenas_websocket_sends_the_api_key_only_to_the_configured_server(self) -> None:
+        async def check() -> None:
+            seen: list[tuple[str, str]] = []
+            location = ""
+
+            def appliance(name: str):
+                def redirect(connection, request):
+                    seen.append((name, request.path))
+                    if request.path == "/final":
+                        return None
+                    response = connection.respond(302, "")
+                    response.headers["Location"] = location
+                    return response
+
+                async def answer(ws) -> None:
+                    async for message in ws:
+                        call = json.loads(message)
+                        seen.append((name, call["method"]))
+                        await ws.send(json.dumps({"id": call["id"], "result": call["method"].startswith("auth.") or []}))
+
+                return serve(answer, "127.0.0.1", 0, process_request=redirect)
+
+            async with appliance("configured") as configured, appliance("other") as other:
+                port, other_port = (server.sockets[0].getsockname()[1] for server in (configured, other))
+                client = TrueNASWebsocketClient(TrueNASConfig(
+                    host=f"http://127.0.0.1:{port}", api_key="synthetic-key", api_dialect="jsonrpc", timeout_seconds=5,
+                ))
+                location = f"ws://127.0.0.1:{other_port}/final"
+                with self.assertRaises(LocalServiceError):
+                    await client.fetch_disk_sync_jobs()
+                self.assertEqual(seen, [("configured", "/api/current")])
+
+                location = "/final"
+                self.assertEqual(await client.fetch_disk_sync_jobs(), [])
+                self.assertIn(("configured", "auth.login_with_api_key"), seen)
+
+        asyncio.run(check())
+
     def test_bmc_requests_refuse_cross_origin_redirect(self) -> None:
         other = self.start_server()
         origin = self.start_server(location=f"{other.base_url}/final")
@@ -928,6 +972,19 @@ class CredentialRedirectTests(unittest.TestCase):
 
         self.assertEqual(other.requests, [])
         self.assertEqual(len(origin.requests), 1)
+
+    def test_history_refresh_sends_its_token_only_to_the_configured_service(self) -> None:
+        other = self.start_server()
+        origin = self.start_server(location=f"{other.base_url}/final")
+        client = HistoryBackendClient(
+            HistoryConfig(service_url=origin.base_url, refresh_token="synthetic-token", timeout_seconds=5)
+        )
+
+        with self.assertRaises(HistoryBackendResponseError):
+            asyncio.run(client.refresh("fast"))
+
+        self.assertEqual(other.requests, [])
+        self.assertEqual(origin.requests, [("/api/history/refresh", "Bearer synthetic-token")])
 
 
 class TLSBundleStagingTests(unittest.TestCase):

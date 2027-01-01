@@ -16,6 +16,7 @@ from app.config import HistoryConfig
 from app.models.domain import utcnow
 from app.request_context import request_id_headers
 from app.services.history_status import project_public_collector_status
+from app.services.tls_context import urlopen_with_tls_config
 from history_service.operation_bounds import (
     ALLOWED_HISTORY_METRICS,
     MAX_REQUEST_BYTES,
@@ -582,7 +583,7 @@ class HistoryBackendClient:
             headers=request_id_headers(headers),
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
+            with urlopen_with_tls_config(request, timeout=self.config.timeout_seconds, context=None) as response:
                 return response.read(), dict(response.headers.items())
         except (http.client.HTTPException, ConnectionError) as exc:
             # Closed before or during the reply, for example by a restart. Handled like a refused connection.
@@ -590,7 +591,7 @@ class HistoryBackendClient:
                 "History backend request failed: the reply was cut off or invalid.", reason=type(exc).__name__
             ) from exc
         except ValueError as exc:
-            # urlopen propagates getresponse()'s integer digit-limit error.
+            # The opener propagates getresponse()'s integer digit-limit error.
             raise HistoryBackendResponseError(502, "History backend returned an invalid response.") from exc
         except urllib.error.HTTPError as exc:
             if exc.code == 503:
