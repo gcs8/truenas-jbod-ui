@@ -8283,8 +8283,8 @@
       const report = await fetchJson("/api/admin/ssh-keys/check-login", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          system_id: systemId, new_system: !systemId, platform: setup.platform,
-          host: setup.ssh_host, port: setup.ssh_port, user: setup.ssh_user,
+          system_id: systemId, new_system: !systemId, platform: setup.platform, host: setup.ssh_host,
+          port: setup.ssh_port, user: setup.ssh_user,
           key_path: setup.ssh_key_path || null, password: setup.ssh_password || null,
           strict_host_key_checking: setup.ssh_strict_host_key_checking, timeout_seconds: setup.ssh_timeout_seconds,
         }),

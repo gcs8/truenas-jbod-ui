@@ -120,7 +120,7 @@ test.describe("admin sidecar smoke", () => {
       await page.setViewportSize({ width, height: 1080 });
       await page.locator("#setup-platform").selectOption("proxmox");
       await expect(page.getByLabel("Read-only token ID")).toBeVisible();
-      await expect(page.getByLabel(/Leaf certificate SHA-256/)).toBeVisible();
+      await expect(page.getByLabel(/Certificate SHA-256 fingerprint/)).toBeVisible();
       await expect(page.locator("#setup-create-button")).toBeVisible();
       for (const id of ["setup-api-key", "setup-api-password", "setup-ssh-enabled", "setup-bmc-enabled", "setup-profile"]) {
         await expect(page.locator(`#${id}`)).toBeHidden();
