@@ -155,6 +155,20 @@ class QuantastorPoolDeviceScopeTests(unittest.TestCase):
                     ],
                 )
 
+    def test_a_disk_whose_rows_name_two_bays_is_in_neither_and_neither_looks_empty(self) -> None:
+        # Which row won used to change from one start of the app to the next.
+        service = _service()
+        disk = {**DISK_A, "slot": None, "scsiId": "synthetic-scsi-a"}
+        rows = [
+            {"id": "row-0", "storageSystemId": "node-a", "physicalDiskSerialNumber": "SANITIZED-QS-A", "slot": 0},
+            {"id": "row-1", "storageSystemId": "node-a", "physicalDiskScsiId": "synthetic-scsi-a", "slot": 1},
+        ]
+        for step in (1, -1):
+            with self.subTest(step=step):
+                slots, *_ = service._correlate(
+                    _raw(disks=[disk], pool_devices=rows[::step]), ParsedSSHData(), [], selected_enclosure_id="node-a")
+                self.assertEqual([(slot.serial, slot.presence_known) for slot in slots], [(None, False)] * 2)
+
     # An HA peer reports the same physical disk by serial under its own disk id
     # and its own local path.
     PEER_ROW = {

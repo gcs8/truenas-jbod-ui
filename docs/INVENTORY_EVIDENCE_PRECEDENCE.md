@@ -87,4 +87,6 @@ Platform builders can supply a more specific direct source when they resolve a d
 
 On ESXi, a bay whose layout names a BMC number (`bmc-slot:N`) takes only drive N of the RAID card or the BMC, or the disk of a saved assignment. The layout's own bay number is used only for a bay without a BMC number, and only if no other bay names that number.
 
+A name that two drives claim finds neither of them. The name of the disk itself outranks a name it only borrows, such as another path's or a neighboring LUN ID. If two disks share a saved serial number, the bay uses the one it reads itself. If two rows put different disks in one bay, or the rows of one disk name several bays, the disk is left out and the bay is unknown, not empty. Rows that give the same status for the bay keep that status.
+
 The resolver does not use newest-wins behavior. Input ordering only has meaning for duplicate path descriptors within one AES report, as described above.

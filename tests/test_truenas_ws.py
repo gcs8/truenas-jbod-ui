@@ -58,6 +58,15 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([disk["name"] for disk in result], ["sdb", "sda"])
         self.assertEqual([disk["model"] for disk in result], ["B", "A"])
 
+    async def test_disks_with_one_serial_number_keep_their_own_details_in_either_order(self) -> None:
+        client = TrueNASWebsocketClient(TrueNASConfig(api_key="token", platform="scale"))
+        disks = [{"name": name, "serial": "SYNTHETIC-SHARED"} for name in ("sda", "sdb", "sdc")]
+        details = [{**disk, "model": disk["name"].upper()} for disk in disks[:2]]
+        for step in (1, -1):
+            with self.subTest(step=step):
+                result = await client._fetch_disks(AsyncMock(side_effect=[disks, {"used": details[::step], "unused": []}]))
+                self.assertEqual([disk.get("model") for disk in result], ["SDA", "SDB", None])
+
     async def test_scale_disk_details_reject_combined_inventory_above_the_supported_maximum(self) -> None:
         client = TrueNASWebsocketClient(TrueNASConfig(api_key="token", platform="scale"))
         call_method = AsyncMock(

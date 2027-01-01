@@ -58,6 +58,7 @@ from app.services.profile_registry import (
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
 from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
+from app.services.truenas_ws import TrueNASRawData
 from app.services.storage_views import resolve_system_storage_views
 from app.services.storage_view_templates import get_storage_view_template, list_storage_view_templates
 from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
@@ -2637,3 +2638,31 @@ class InventoryHelpersTests(unittest.TestCase):
             self.assertEqual(aoc_view.matched_count, 2)
             self.assertEqual([slot.slot_label for slot in aoc_view.slots], ["M2-1", "M2-2"])
             self.assertEqual([slot.snapshot_slot for slot in aoc_view.slots], [0, 1])
+
+    def test_conflicting_rows_give_the_same_bays_in_either_order_and_no_bay_looks_empty(self) -> None:
+        def bays(platform: str, raw: TrueNASRawData, ssh: ParsedSSHData, profile: str | None = None) -> list[tuple]:
+            system = SystemConfig(id="synthetic", default_profile_id=profile, truenas=TrueNASConfig(platform=platform))
+            with tempfile.TemporaryDirectory() as directory:
+                service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), AsyncMock(), directory)
+                slots, *_ = service._correlate(raw, ssh, [])
+            return [(slot.serial, slot.state) for slot in slots[:2]]
+
+        def raw(disks: list[dict], rows: list[dict]) -> TrueNASRawData:
+            shelf = {"id": "shelf-a", "elements": rows}
+            return TrueNASRawData(enclosures=[shelf], disks=disks, pools=[], disk_temperatures={}, smart_test_results=[])
+
+        disks = [{"name": "da0", "serial": "SER-A"}, {"name": "da1", "serial": "SER-B"}]
+        twins = [{**disk, "name": "da0"} for disk in disks]
+        rows = [{"slot": 1, "dev": "da0", "status": "OK"}, {"slot": 1, "dev": "da1", "status": "OK"}]
+        blocks = [{"name": "sdy", "type": "disk", "serial": "SER-A"}, {"name": "sdz", "type": "disk", "serial": "SER-B"}]
+        vendor = [{"node": "sdy", "slot": 1, "state": "normal"}, {"node": "sdz", "slot": 1, "state": "normal"}]
+        for step in (1, -1):
+            with self.subTest(step=step):
+                # TrueNAS lists two disks for one bay, then two disks under the name that the bay has.
+                for given in (raw(disks, rows[::step]), raw(twins[::step], rows[:1])):
+                    serial, state = bays("core", given, ParsedSSHData())[0]
+                    self.assertIsNone(serial)
+                    self.assertNotEqual(state, SlotState.empty)
+                # The UniFi storage service lists two disks for one bay.
+                ssh = ParsedSSHData(linux_blockdevices=blocks, ubntstorage_disks=vendor[::step])
+                self.assertEqual(bays("linux", raw([], []), ssh, UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID)[0], (None, SlotState.unknown))
