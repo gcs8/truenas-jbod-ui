@@ -140,7 +140,8 @@ from app.services.profile_registry import (
 
 DEVICE_REGEX = re.compile(
     r"(?P<device>"
-    r"(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?"
+    # Never inside a longer word: SES status 0x05000da0 names no disk.
+    r"(?<![A-Za-z0-9])(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?"
     r"|(?<![A-Za-z0-9_./:-])(?:/dev/(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]+\d*)|(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]{1,3}\d*))(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
     r")",
     re.IGNORECASE,
@@ -171,6 +172,7 @@ GEOM_LABEL_NAMESPACES = (
 PERSISTENT_DEVICE_NAMESPACES = (
     "disk/", "mapper/", "md/", "zvol/",
 )
+ALL_ZERO_ID_REGEX = re.compile(r"(?:0x|naa\.)?0+", re.IGNORECASE)
 GUID_REGEX = re.compile(r"^[0-9]{16,}$")
 SLOT_REGEX = re.compile(r"(?:slot|bay|element)\D{0,4}(?P<slot>\d{1,3})", re.IGNORECASE)
 # Profiles support at most 4096 bays, and SES may report two descriptors for a
@@ -450,6 +452,8 @@ def normalize_lookup_keys(value: str | None) -> set[str]:
         return set()
 
     stripped = value.strip().removeprefix("/dev/")
+    if ALL_ZERO_ID_REGEX.fullmatch(stripped):
+        return set()  # Two disks without an ID are not one disk.
     keys = {stripped.lower()}
 
     device = normalize_device_name(value)
@@ -1920,14 +1924,7 @@ def parse_sg_ses_enclosure_status(
             current_slot.identify_active = ident_match.group("ident") == "1"
             continue
 
-        for field_name, attribute in (
-            ("Do not remove", "do_not_remove"),
-            ("Fault sensed", "fault_sensed"),
-            ("Fault reqstd", "fault_requested"),
-        ):
-            value = _sg_ses_flag_value(stripped, field_name)
-            if value is not _SG_SES_FLAG_ABSENT:
-                setattr(current_slot, attribute, value)
+        _apply_sg_ses_flags(current_slot, stripped)
 
     if not enclosure.slots:
         return None
@@ -2098,6 +2095,7 @@ def parse_sg_ses_join_filter(output: str, command: str | None = None) -> SESMapE
             current_slot.identify_active = ident_match.group("ident") == "1"
             continue
 
+        _apply_sg_ses_flags(current_slot, stripped)
         if connections.apply_line(current_slot, stripped, common_field, descriptor_presence_evidence, "sg_ses_join"):
             continue
 
@@ -2155,6 +2153,24 @@ def _sg_ses_flag_value(line: str, field_name: str) -> object:
     return None
 
 
+def _apply_sg_ses_flags(slot: SESMapSlot, line: str) -> None:
+    """Read every flag the line carries; sg_ses spreads them over several lines."""
+    if "=" not in line:
+        return
+    for field_name, attribute in (
+        ("Predicted failure", "predicted_failure"),
+        ("Disabled", "disabled"),
+        ("Swap", "swapped"),
+        ("Hot spare", "hot_spare"),
+        ("Do not remove", "do_not_remove"),
+        ("Fault sensed", "fault_sensed"),
+        ("Fault reqstd", "fault_requested"),
+    ):
+        value = _sg_ses_flag_value(line, field_name)
+        if value is not _SG_SES_FLAG_ABSENT:
+            setattr(slot, attribute, value)
+
+
 def _apply_sg_ses_status_line(
     slot: SESMapSlot,
     line: str,
@@ -2175,15 +2191,7 @@ def _apply_sg_ses_status_line(
         # latch Critical onto every EMPTY bay (documented minimum-drive-count rule),
         # so treating "anything but not installed" as present invented drives.
         # Those statuses leave presence undecided for stronger evidence.
-    for field_name, attribute in (
-        ("Predicted failure", "predicted_failure"),
-        ("Disabled", "disabled"),
-        ("Swap", "swapped"),
-        ("Hot spare", "hot_spare"),
-    ):
-        value = _sg_ses_flag_value(line, field_name)
-        if value is not _SG_SES_FLAG_ABSENT:
-            setattr(slot, attribute, value)
+    _apply_sg_ses_flags(slot, line)
     if apply_presence:
         _apply_ses_presence_evidence(slot, presence, source)
     return presence

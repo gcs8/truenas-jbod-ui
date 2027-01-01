@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
 from app.config import TrueNASConfig, normalized_proxmox_endpoint, proxmox_token_secret_path
+from app.services.quantastor_smart import reported_lun
 from app.services.tls_context import (
     HostnameOverrideHTTPSConnection as HTTPSConnection,
     build_tls_client_context,
@@ -371,9 +372,10 @@ class ProxmoxClient:
                 continue
             disk = LocalDisk(
                 path.removeprefix("/dev/"),
-                text(row.get("serial")),
-                text(row.get("model")),
-                text(row.get("wwn")),
+                # Proxmox writes "unknown" for a value it does not have.
+                reported_lun(text(row.get("serial"))),
+                reported_lun(text(row.get("model"))),
+                reported_lun(text(row.get("wwn"))),
                 unsigned(row.get("size")),
             )
             member.disks.append(disk)

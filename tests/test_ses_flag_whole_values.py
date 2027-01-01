@@ -103,11 +103,12 @@ class StatusLineFlagWholeValueTests(unittest.TestCase):
 
 class ElementControlFlagWholeValueTests(unittest.TestCase):
     def test_whole_zero_and_one_set_each_control_flag(self) -> None:
-        for field_name, attribute in CONTROL_FIELDS:
-            for value, expected in (("1", True), ("0", False)):
-                with self.subTest(field=field_name, value=value):
-                    slot = _ec_slot(_status_line({}) + _control_lines({field_name: value}))
-                    self.assertIs(getattr(slot, attribute), expected)
+        for reader_name, read in READERS:
+            for field_name, attribute in CONTROL_FIELDS:
+                for value, expected in (("1", True), ("0", False)):
+                    with self.subTest(reader=reader_name, field=field_name, value=value):
+                        slot = read(_status_line({}) + _control_lines({field_name: value}))
+                        self.assertIs(getattr(slot, attribute), expected)
 
     def test_malformed_control_flag_values_stay_unknown(self) -> None:
         for field_name, attribute in CONTROL_FIELDS:
