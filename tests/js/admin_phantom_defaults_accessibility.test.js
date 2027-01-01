@@ -402,7 +402,7 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
         elements,
         getSystemById: (id) => state.systems.find((item) => item.id === id) || null,
         isEditingLoadedSystem: () => Boolean(state.loadedSystemId && elements.setupSystemId.value === state.loadedSystemId),
-        completeProxmoxAddress: noop,
+        window: { AdminProxmox: { completeAddress: noop } },
         loadSetupSshKey: noop,
         loadSshCommandState: noop,
         maybeLoadRecommendedSshUser: () => {

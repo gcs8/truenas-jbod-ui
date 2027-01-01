@@ -482,7 +482,7 @@ class AdminAuthenticationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         for name, html in (("app", page.decode()), ("crawl fixture", render_admin())):
             assets = re.findall(r'(?:<script src|rel="stylesheet" href)="([^"]+)"', html)
-            self.assertEqual(len(assets), 8, name)
+            self.assertEqual(len(assets), 9, name)
             for address in assets:
                 with self.subTest(name, address=address):
                     self.assertRegex(address, rf"^/static/[\w.]+\?v={re.escape(__version__)}$")

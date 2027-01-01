@@ -1250,11 +1250,7 @@
     const system = getSystemById(state.loadedSystemId);
     const copying = Boolean(system) && !isEditingLoadedSystem();
     const changed = !copying && apiCredentialSettingsChanged(system);
-    // The saved token file belongs to one address, token ID and fingerprint.
-    const tokenChanged = !copying && system?.platform === "proxmox" && (
-      apiEndpointIdentity(elements.setupTruenasHost?.value) !== apiEndpointIdentity(system.truenas_host)
-      || elements.setupProxmoxToken?.value.trim() !== system.token_id
-      || elements.setupProxmoxPin?.value.trim().replace(/:/g, "").toLowerCase() !== system.tls_leaf_sha256);
+    const tokenChanged = !copying && system?.platform === "proxmox" && window.AdminProxmox.tokenChanged(elements, system, apiEndpointIdentity);
     const tokenUnusable = !copying && !tokenChanged && Boolean(system?.token_secret_unusable) && currentSetupPlatform() === "proxmox";
     const pending = [];
     secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
@@ -6720,14 +6716,6 @@
     return elements.setupTruenasHost?.value?.trim() || "";
   }
 
-  // The app reads Proxmox over HTTPS on port 8006. Write that in the box, so the same certificate is shown and pinned.
-  function completeProxmoxAddress() {
-    const host = elements.setupTruenasHost?.value.trim();
-    if (!host || currentSetupPlatform() !== "proxmox") return;
-    const url = /^[a-z][a-z0-9+.-]*:\/\//i.test(host) ? host : "https://" + host;
-    elements.setupTruenasHost.value = /^https:\/\/([^/?#:[\]]+|\[[^\]]*\])\/?$/i.test(url) ? `${url.replace(/\/$/, "")}:8006` : url;
-  }
-
   function readTextFile(file) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -8512,13 +8500,8 @@
     }
     if (payload.bmc_enabled && !payload.bmc_host) return [elements.setupBmcHost, "Enter a BMC host."];
     if (!payload.truenas_host) return [elements.setupTruenasHost, "Enter a host address."];
-    if (payload.platform === "proxmox") {
-      if (!/^https:/i.test(payload.truenas_host)) return [elements.setupTruenasHost, "Enter an HTTPS address."];
-      if (!/^[\w.-]+@[\w.-]+![\w.-]+$/.test(payload.token_id)) return [elements.setupProxmoxToken, "Enter the token ID as user@realm!token."];
-      if (!/^[0-9a-f]{64}$/i.test(payload.tls_leaf_sha256.replace(/:/g, ""))) {
-        return [elements.setupProxmoxPin, "Press Pin this certificate, or paste the SHA-256 fingerprint of the certificate."];
-      }
-    }
+    const proxmoxFault = payload.platform === "proxmox" && window.AdminProxmox.invalidField(elements, payload);
+    if (proxmoxFault) return proxmoxFault;
     if (payload.bmc_enabled && !payload.bmc_username) return [elements.setupBmcUsername, "Enter a BMC username."];
     if (payload.bmc_enabled && !payload.bmc_password) return [elements.setupBmcPassword, "Enter a BMC password."];
     if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
@@ -9184,7 +9167,7 @@
     });
     // The platform is part of the API credential authority too.
     elements.setupPlatform?.addEventListener("change", () => {
-      completeProxmoxAddress();
+      window.AdminProxmox.completeAddress(elements, currentSetupPlatform());
       syncVerifySslHelp();
       syncApiSecretReentry();
     });
@@ -9549,7 +9532,7 @@
     elements.setupGenerateKeyName?.addEventListener("input", syncKeyHelp);
     elements.setupSshKeyPath?.addEventListener("input", syncKeyHelp);
     elements.setupTruenasHost?.addEventListener("change", () => {
-      completeProxmoxAddress();
+      window.AdminProxmox.completeAddress(elements, currentSetupPlatform());
       clearTlsInspection();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
