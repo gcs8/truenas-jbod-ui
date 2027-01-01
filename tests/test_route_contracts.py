@@ -112,6 +112,7 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/system-setup/{system_id}", ("DELETE",), "delete_system", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/history/purge-orphaned", ("POST",), "purge_orphaned_history", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/history/start-over", ("POST",), "start_over_with_new_history", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/history/failed-disks", ("GET",), "list_remembered_failed_disks", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/orphaned", ("GET",), "list_orphaned_history", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/systems", ("GET",), "list_history_systems", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/history/adopt-removed-system", ("POST",), "adopt_removed_system_history", "starlette.responses.JSONResponse", None, "admin-write"),

@@ -151,6 +151,14 @@ and `Failed disks` says `not read` until the next collection.
 A failure that an earlier version recorded only in memory is not known after
 the upgrade until the disk is read again.
 
+Admin lists the remembered disks under **Failed disks**, newest first and at most
+500, with serial number, last bay, system and the time each was read as failed.
+The list only shows them. A failed disk that only a storage view shows, without
+any identifier, counts but can't be listed. The line under the list says how many
+are saved, or that older entries are not shown, and, if it differs, how many the
+last collection counted. After a restore the two can differ until the next
+collection.
+
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
 storage-view reads wait on the appliance itself and get their own deadline,
@@ -292,8 +300,9 @@ If the History folder is suddenly empty, for example because a drive or share
 wasn't mounted, History starts a new database. The app then says "The earlier
 History is gone" and names the date of the newest backup that has it. It looks
 for backups made from the same database path, for History's own copies in
-`backups/` and for leftover files in its folder. A real first start shows
-nothing, and neither does a second copy of History in another folder.
+`backups/` and for leftover files in its folder. Copies in `backups/` also count
+when that folder comes back only after the new database was made. A real first
+start shows nothing, and neither does a second copy of History in another folder.
 
 Until you decide, no backup that has the earlier History is deleted because of
 newer ones, and neither are History's own older copies. Settings are still
