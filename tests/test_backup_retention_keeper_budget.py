@@ -610,6 +610,34 @@ class AdminCleanupApplyWaitTests(unittest.TestCase):
                 with self.subTest(path):
                     self.assertEqual(self.call(method, path, body), (503, expected))
 
+    def test_request_rejects_incomplete_declared_json_bodies(self) -> None:
+        import http.client
+        import io
+        from unittest.mock import Mock
+
+        client = self.client_module.BackupSchedulerClient(str(self.socket_path))
+        for name, raw, expected in (
+            ("empty eof", b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", None),
+            ("parseable prefix", b'HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{"ok":true}', None),
+            ("normal", b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}', (200, {"ok": True})),
+            ("zero length", b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", (204, {})),
+        ):
+            with self.subTest(name), patch.object(client, "_connection") as connect:
+                sock = Mock()
+                sock.makefile.return_value = io.BytesIO(raw)
+                upstream = http.client.HTTPResponse(sock)
+                upstream.begin()
+                connect.return_value.sock = sock
+                connect.return_value.getresponse.return_value = upstream
+                if expected is None:
+                    with self.assertRaises(self.client_module.SchedulerNoAnswerError):
+                        client.request("POST", "/internal/backups/lifecycle/apply", body={"plan_token": "t"})
+                else:
+                    resp = client.request("POST", "/internal/backups/lifecycle/apply", body={"plan_token": "t"})
+                    self.assertEqual((resp.status, resp.payload), expected)
+                self.assertEqual(connect.call_count, 1)
+                connect.return_value.close.assert_called_once_with()
+
     def test_page_uses_the_same_words_as_the_route(self) -> None:
         import re
 
