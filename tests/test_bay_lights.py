@@ -6,7 +6,7 @@ import itertools
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
@@ -858,6 +858,36 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(slots[bay].led_backend, backend)
                         element = f" {bay + 10} on" if platform == "core" else f"--dev-slot-num={bay} --set=ident"
                         self.assertIn(element, (await self.commands(bay))[0])
+
+    async def test_identify_refuses_a_disk_that_another_shelf_reads_and_clear_stays(self) -> None:
+        from app.services.inventory import InventoryService
+
+        correlate = InventoryService._correlate
+        # The API gives disk A the number of bay 0. " B": this shelf couldn't read that bay.
+        for platform, ses, other, number, refused in (
+            ("core", " B", "shelf-b", 0, True), ("scale", " B", "shelf-b", 0, True), ("quantastor", " B", "shelf-b", 5, True),
+            ("core", " B", None, 0, True),  # An enclosure without an ID, beside the one of this shelf.
+            ("quantastor", " B", "peer", 0, False),  # The other node can read this very bay.
+            ("core", "AB", "shelf-b", 0, False),  # This shelf reads the disk itself. Two paths can look like two shelves.
+            ("core", " B", "shelf-a", 0, False),  # One shelf that names its disk twice.
+        ):
+            def with_second(service, raw, data, *args, **kwargs):
+                device = "/dev/ses1" if platform == "core" else "/dev/sg1"
+                (kwargs["quantastor_ses_data"] if platform == "quantastor" else data).ses_enclosures.append(SESMapEnclosure(
+                    ses_device=device, enclosure_id=other, slots={number: SESMapSlot(
+                        slot_number=number, element_id=10, ses_device=device, present=True, serial="SER_A")}))
+                return correlate(service, raw, data, *args, **kwargs)
+
+            with self.subTest(platform=platform, ses=ses, other=other), patch.object(InventoryService, "_correlate", with_second):
+                self.assertTrue(self.bays(platform, ses=ses, api="AB")[0].led_supported)
+                if refused:
+                    with self.assertRaisesRegex(TrueNASAPIError, "another bay or shelf reports its disk, so no light was turned on") as caught:
+                        await self.commands(0, actions=[LedAction.identify])
+                    self.assertTrue(caught.exception.not_dispatched)
+                    self.service.bmc_service.set_drive_identify.assert_not_called()
+                else:
+                    self.assertEqual(await self.commands(0, actions=[LedAction.identify]), [(2, BMC_INDEX, True)])
+                self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(2, BMC_INDEX, False)])
 
     def test_the_page_shows_the_light_of_the_bay_not_of_the_assigned_disk(self) -> None:
         for platform in ("core", "scale", "quantastor"):

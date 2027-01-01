@@ -1645,6 +1645,10 @@ class BackupScheduler:
                     if not records or contents[-1] is None:
                         continue
                     missing = frozenset().union(*(groups for groups in contents if groups)) - contents[-1]
+                    if records[-1].contents is None:
+                        # An older version made it and lists what was selected. Those files may be in it.
+                        listed = self._meta.get(records[-1].artifact_id, {}).get("groups")
+                        missing -= set(listed if isinstance(listed, list) else ()) - {HISTORY_GROUP}
                     # The page already says that History is gone, and what to do.
                     missing -= {HISTORY_GROUP} if history_lost else set()
                     if missing:
