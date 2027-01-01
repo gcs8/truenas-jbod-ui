@@ -189,8 +189,14 @@ def normalized_proxmox_endpoint(host: str) -> str:
     return f"{url.scheme.lower()}://{authority_host}:{url.port or PROXMOX_DEFAULT_API_PORT}"
 
 
+def plain_fingerprint(value: str | None) -> str | None:
+    """Certificate pages and openssl show capitals with colons. Keep one form (#1973)."""
+    return value.strip().replace(":", "").lower() if isinstance(value, str) else value
+
+
 def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: str | None) -> str:
     """Stable, filesystem-safe path for one endpoint/token/pin credential binding."""
+    tls_leaf_sha256 = plain_fingerprint(tls_leaf_sha256)
     binding = json.dumps(
         ["proxmox-token-binding-v1", normalized_proxmox_endpoint(host), token_id or "", tls_leaf_sha256 or ""],
         ensure_ascii=True,
@@ -238,6 +244,8 @@ class TrueNASConfig(BaseModel):
         default=None, ge=1, le=TRUENAS_MIDDLEWARE_SOFT_CALL_LIMIT,
     )
 
+    _plain_leaf_sha256 = field_validator("tls_leaf_sha256", mode="before")(plain_fingerprint)
+
     @model_validator(mode="after")
     def validate_leaf_pin(self) -> "TrueNASConfig":
         if self.tls_pin_leaf:
@@ -260,7 +268,7 @@ class TrueNASConfig(BaseModel):
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+![a-zA-Z0-9_.-]+", self.token_id or ""):
             raise ValueError("Proxmox requires a token ID in user@realm!token form.")
         if not re.fullmatch(r"[0-9a-f]{64}", self.tls_leaf_sha256 or ""):
-            raise ValueError("Proxmox requires a lowercase SHA-256 leaf certificate fingerprint.")
+            raise ValueError("Proxmox requires the SHA-256 fingerprint of its certificate.")
         # A form must never turn an arbitrary mounted file into an HTTP credential.
         expected_secret_file = proxmox_token_secret_path(self.host, self.token_id, self.tls_leaf_sha256)
         if self.token_secret_file != expected_secret_file:

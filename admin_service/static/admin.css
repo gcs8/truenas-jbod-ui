@@ -564,6 +564,10 @@ h3 {
   line-height: 1.5;
 }
 
+#setup-check-ssh-result {
+  white-space: pre-line;
+}
+
 .runtime-card-status {
   display: inline-flex;
   align-items: center;

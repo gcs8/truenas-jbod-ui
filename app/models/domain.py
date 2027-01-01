@@ -1718,7 +1718,8 @@ class SystemSetupBootstrapRequest(_SetupStepRequest):
         return self
 
 
-class ESXiHostPrepInstallRequest(_SetupStepRequest):
+class SSHLoginCheckRequest(_SetupStepRequest):
+    platform: Literal["core", "scale", "linux", "quantastor", "esxi"]
     host: str
     port: int = 22
     user: str
@@ -1726,19 +1727,11 @@ class ESXiHostPrepInstallRequest(_SetupStepRequest):
     password: str | None = None
     strict_host_key_checking: bool = True
     timeout_seconds: int = 15
-    upload_token: str
 
     @field_validator("system_id", "host", "user", "key_path")
     @classmethod
     def sanitize_text_fields(cls, value: str | None) -> str | None:
         return trim_optional_text(value, max_length=4096)
-
-    @field_validator("upload_token")
-    @classmethod
-    def validate_upload_token(cls, value: str) -> str:
-        if not value:
-            raise ValueError("Choose a staged ESXi package before installing it.")
-        return validate_esxi_package_token(value)
 
     @field_validator("password")
     @classmethod
@@ -1756,16 +1749,26 @@ class ESXiHostPrepInstallRequest(_SetupStepRequest):
         return max(1, min(int(value), 300))
 
     @model_validator(mode="after")
-    def validate_requirements(self) -> "ESXiHostPrepInstallRequest":
+    def validate_login(self) -> "SSHLoginCheckRequest":
         if not self.host:
-            raise ValueError("An ESXi SSH host is required.")
+            raise ValueError("An SSH host is required.")
         if not self.user:
-            raise ValueError("An ESXi SSH user is required.")
+            raise ValueError("An SSH user is required.")
         if not self.password and not self.key_path:
-            raise ValueError("Provide either an ESXi SSH password or key path.")
-        if not self.upload_token:
-            raise ValueError("Choose a staged ESXi package before installing it.")
+            raise ValueError("Provide either an SSH password or key path.")
         return self
+
+
+class ESXiHostPrepInstallRequest(SSHLoginCheckRequest):
+    platform: Literal["esxi"] = "esxi"
+    upload_token: str
+
+    @field_validator("upload_token")
+    @classmethod
+    def validate_upload_token(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Choose a staged ESXi package before installing it.")
+        return validate_esxi_package_token(value)
 
 
 class SystemSetupSudoPreviewRequest(BaseModel):

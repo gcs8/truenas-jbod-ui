@@ -610,6 +610,8 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
     def test_setup_round_trip_and_unsafe_configs(self):
         setup_values: dict[str, Any] = {k: v for k, v in CONFIG.items() if k != "host"}
         setup_values["token_secret_file"] = "/run/secrets/proxmox-v1-" + "0" * 64
+        # As Show certificate and openssl print it.
+        setup_values["tls_leaf_sha256"] = bytes.fromhex(PIN).hex(":").upper()
         payload = SystemSetupRequest(
             label="Paper cluster",
             truenas_host=CONFIG["host"],
@@ -618,6 +620,7 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         path = self.root / "settings.yaml"
         system, _ = SystemSetupService(str(path)).save_system(payload)
         self.assertEqual(system.truenas.token_secret_file, CONFIG["token_secret_file"])
+        self.assertEqual(system.truenas.tls_leaf_sha256, PIN)
         self.assertNotIn("synthetic-value", path.read_text())
         self.assertFalse(system.ssh.enabled or system.bmc.enabled)
         for field, value in [

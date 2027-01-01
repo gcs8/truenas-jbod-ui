@@ -133,7 +133,7 @@ class AdminManagedConfigTests(unittest.TestCase):
     )
     KEPT = (
         "GET backups", "POST tls/inspect", "POST system-setup/preflight", "POST system-setup/bootstrap",
-        "POST ssh-keys/trust-host", "POST backups/run", "POST backup/inspect", "POST history/purge-orphaned",
+        "POST ssh-keys/trust-host", "POST ssh-keys/check-login", "POST backups/run", "POST backup/inspect", "POST history/purge-orphaned",
         "POST backup/export", "POST debug/export",
     )
 
