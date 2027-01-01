@@ -664,7 +664,7 @@ class SystemSetupService:
                 next_default_id = None
 
             self._write_config(config)
-            self._remove_unused_tokens(config)
+            self._remove_replaced_token(removed_system)
             record_config_change("system.delete", normalized_system_id)
             return removed_system.label or removed_system.id, next_default_id
 
@@ -1041,14 +1041,17 @@ class SystemSetupService:
             token_file = new_token = None
             if payload.platform == "proxmox":
                 binding = (truenas_host or "", payload.token_id, payload.tls_leaf_sha256)
-                if payload.token_secret == PRESERVE_SECRET_SENTINEL:
-                    token_file = existing_system.truenas.token_secret_file if existing_system is not None else None
+                saved_file = existing_system.truenas.token_secret_file if existing_system is not None else None
+                new_token = payload.token_secret if payload.token_secret != PRESERVE_SECRET_SENTINEL else None
+                if new_token:
+                    token_file = new_proxmox_saved_token_path(*binding)
+                # A page opened before the token was saved sends none. That must not drop the saved one.
+                elif payload.token_secret or (saved_file or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+                    token_file = saved_file
                     if not proxmox_token_bound(token_file, *binding):
                         raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
                     if saved_token_unusable(self.config_path, token_file):
                         raise ValueError("The saved token secret is missing or can't be read. Enter it again and save.")
-                elif new_token := payload.token_secret:
-                    token_file = new_proxmox_saved_token_path(*binding)
                 else:
                     token_file = proxmox_token_secret_path(*binding)
             truenas_updates: dict[str, Any] = {
@@ -1212,7 +1215,7 @@ class SystemSetupService:
                         saved_token_path(self.config_path, token_file or "").unlink(missing_ok=True)
                 raise
             if existing_system is not None and existing_system.truenas.token_secret_file != token_file:
-                self._remove_unused_tokens(config)
+                self._remove_replaced_token(existing_system)
             if copies_environment_secret and os.name == "posix" and published_mode & 0o044:
                 # The copy neither refuses nor changes the mode: other services
                 # may read this file under another account. It says so instead.
@@ -1240,14 +1243,17 @@ class SystemSetupService:
             raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
                              "Check that Admin can write to that folder.") from exc
 
-    def _remove_unused_tokens(self, config: dict[str, Any]) -> None:
-        """Delete the token files made by Admin that the config just written doesn't name."""
-        for path in (self.config_path.parent / "ssh").glob("proxmox-v1-*"):
-            if re.fullmatch(r"proxmox-v1-[0-9a-f]{64}-[0-9a-f]{16}", path.name) and path.name not in str(config):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("An unused Proxmox token file could not be deleted from %s.", path.parent)
+    def _remove_replaced_token(self, system: SystemConfig) -> None:
+        """Delete the token file that Admin made for this system, unless the config on disk still names it."""
+        token_file = system.truenas.token_secret_file or ""
+        if system.truenas.platform != "proxmox" or not token_file.startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+            return
+        path = saved_token_path(self.config_path, token_file)
+        try:
+            if path.name not in self.config_path.read_text(encoding="utf-8"):
+                path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            logger.warning("The token file that %s used before could not be deleted.", system.id)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():

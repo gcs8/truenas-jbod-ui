@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from admin_service.services.runtime_control import DockerRuntimeError, reserve_runtime_targets
 from app.models.domain import DebugBundleExportRequest, SystemBackupExportRequest
+from app.services.system_setup import _CONFIG_WRITE_LOCK
 from history_service import work_folders
 from history_service.backup_capacity import require_space
 from history_service.system_backup import DEBUG_STATE_KEY, SystemBackupService
@@ -436,13 +437,15 @@ class AdminMaintenanceService:
                         extra["starting_callback"] = starting_callback
                     elif starting_callback is not None:
                         starting_callback()
-                    return self.backup_service.import_bundle_from_file(
-                        snapshot,
-                        passphrase=passphrase,
-                        expected_encrypted=expected_encrypted,
-                        preflighted_archive_sha256=preflighted_digest,
-                        **extra,
-                    )
+                    # A save deletes the token that it replaced, so config.yaml must not change under it.
+                    with _CONFIG_WRITE_LOCK:
+                        return self.backup_service.import_bundle_from_file(
+                            snapshot,
+                            passphrase=passphrase,
+                            expected_encrypted=expected_encrypted,
+                            preflighted_archive_sha256=preflighted_digest,
+                            **extra,
+                        )
 
                 return self._run_with_quiesced_services(
                     operation,

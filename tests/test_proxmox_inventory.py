@@ -120,9 +120,12 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
             self.assertEqual((Path(root) / "ssh" / Path(first).name).stat().st_mode & 0o777, 0o640)
             self.assertNotIn("synthetic-one", path.read_text())
             self.assertEqual(save(token_secret=PRESERVE_SECRET_SENTINEL, label="Renamed"), first)
+            # A page opened before the token was saved sends no token.
+            self.assertEqual(save(label="Renamed again"), first)
 
             before = path.read_bytes()
             for refused in ({"token_secret": PRESERVE_SECRET_SENTINEL, "truenas_host": "https://other.fixture.invalid"},
+                            {"truenas_host": "https://other.fixture.invalid"},
                             {"token_secret": "synthetic-two", "system_id": "cluster-b", "replace_existing": False},
                             {"token_secret": "two words"}):
                 with self.subTest(refused=refused), self.assertRaises(ValueError):
@@ -139,15 +142,17 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
             token.write_text("")
             with self.assertRaisesRegex(ValueError, "Enter it again"):
                 save(token_secret=PRESERVE_SECRET_SENTINEL)
-            # A killed save left a file that no system names. Only that and the old file go.
-            (token.parent / f"proxmox-v1-{'0' * 64}-{'0' * 16}").write_text("left behind")
-            (token.parent / "proxmox-v1-notes").write_text("mine")
             other = save(token_secret="synthetic-b", system_id="cluster-b", replace_existing=False,
                          truenas_host="https://other.fixture.invalid")
             first = save(token_secret="synthetic-one")
-            self.assertEqual(files(), {first: "synthetic-one", other: "synthetic-b", "/run/ssh/proxmox-v1-notes": "mine"})
+            self.assertEqual(files(), {first: "synthetic-one", other: "synthetic-b"})
+            # Older settings that don't name a token can be back for a while. Its file stays for the newer ones.
+            newer = path.read_bytes()
+            service.delete_system("cluster-a")
+            (token.parent / Path(first).name).write_text("synthetic-one")
             service.delete_system("cluster-b")
-            (token.parent / "proxmox-v1-notes").unlink()
+            self.assertEqual(files(), {first: "synthetic-one"})
+            path.write_bytes(newer)
             token = token.parent / Path(first).name
 
             # In the non-root setup Admin is root and can read a file that the main UI can't.

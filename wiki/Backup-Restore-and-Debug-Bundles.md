@@ -26,7 +26,8 @@ Full Backup exports are encrypted by default. Select the state groups needed for
 Admin also selects these groups by default. Clear all three to turn off encryption.
 Plain exports, Settings backups and debug bundles never include them, even with scrubbing off:
 
-- `config/ssh` (SSH keys, and the Proxmox token secrets that Admin saves)
+- `config/ssh` (SSH keys, and the Proxmox token secrets that Admin saves; a
+  `proxmox-v1-` file that `config.yaml` doesn't name is unused)
 - imported TLS trust bundles
 - shared `known_hosts` and configured pin files under the config or data folder
 

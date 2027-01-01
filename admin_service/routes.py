@@ -100,6 +100,7 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.config import (
     BMCConfig,
+    PROXMOX_TOKEN_SECRET_PREFIX,
     Settings,
     TrueNASConfig,
     restart_only_changes,
@@ -1076,8 +1077,9 @@ def build_router(admin_settings: Any) -> APIRouter:
                     fixed_device_sg_ses_note(len(skipped_sg_ses_reads)) if skipped_sg_ses_reads else None,
                     setup_service.last_save_note,
                     "Admin has no token secret for this system. Enter it and save again, or mount it in the "
-                    f"main UI as {saved_system.truenas.token_secret_file}."
-                    if saved_system.truenas.platform == "proxmox" and not payload.token_secret else None,
+                    f"main UI as {saved_system.truenas.token_secret_file}. After you save a secret here, only an edit of "
+                    "config.yaml goes back to a mounted file."
+                    if (saved_system.truenas.token_secret_file or "").startswith(PROXMOX_TOKEN_SECRET_PREFIX) else None,
                 )
                 if note
             ) or None,
