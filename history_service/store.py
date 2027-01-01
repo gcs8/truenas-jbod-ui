@@ -2958,6 +2958,7 @@ class HistoryStore:
                     damaged.publish(temp_path, temp_fd, validated_content, import_seeds)
                     return
                 os.fchown(temp_fd, ownership_metadata.st_uid, ownership_metadata.st_gid)
+                restore_damaged_history.fold_log(self, undoing=rollback_allowance is not None)
                 publish_descriptor = temp_fd
                 temp_fd = None
                 if validated_content is None:
@@ -2967,8 +2968,6 @@ class HistoryStore:
                         temp_path, self.file_path, temp_descriptor=publish_descriptor,
                         expected_content=validated_content,
                     )
-                for suffix in ("-shm", "-wal"):
-                    Path(f"{self.file_path}{suffix}").unlink(missing_ok=True)
                 self._normalize_database_permissions()
                 self._journal_mode_identity = None
                 restore_damaged_history.finish_restore(
