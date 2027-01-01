@@ -365,6 +365,10 @@ class OneShotRotation:
                 if _out_of_space(exc):
                     self.archives[name] = before
                     self.no_space = True
+                    self._failed(
+                        "reading older backups", "too little room for temporary files",
+                        "Make room for them, but keep the backups. The next run tries again.",
+                    )
                     break
                 if not path.exists():
                     continue

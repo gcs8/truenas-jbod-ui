@@ -1237,6 +1237,14 @@ class OneShotRotationTests(unittest.TestCase):
         self.status_file.write_text(status)
         self.night("ch", 1)
         self.assertEqual(shown(), (0, [0]))
+        # Without room to read older backups, none of them can go.
+        old = self.put(50, self.archive("ch"))
+        self.no_space = True
+        self.night("ch", 1)
+        self.assertEqual((old.exists(), shown()), (True, (1, [1])))
+        self.no_space = False
+        self.night("ch", 1)
+        self.assertEqual((old.exists(), shown()), (False, (0, [0])))
 
     def test_the_new_backup_stays_and_dates_in_the_future_take_no_place(self) -> None:
         for days in (-9000, -9001):
