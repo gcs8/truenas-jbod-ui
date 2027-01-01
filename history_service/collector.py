@@ -160,6 +160,7 @@ HISTORY_NOT_COLLECTED_REASON = (
 # What a waiting copy repeats from the copy that collects, so that its status,
 # its metrics and the alerts on them follow the readings in the database.
 SHARED_PASS_FIELDS = (
+    "shared_degraded_reason",
     "last_success_at",
     "last_inventory_at",
     "last_fast_metrics_at",
@@ -325,6 +326,8 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
             else Path(self.settings.sqlite_path).with_name(f".{Path(self.settings.sqlite_path).name}.collector.lock")
         )
         self._collector_lock = HeldFileLock(collector_lock_path)
+        # Why the copy that collects reported a problem after its last pass.
+        self.shared_degraded_reason: str | None = None
         # The collecting copy's note this copy last took over; see _follow_collecting_copy.
         self._collector_note = ""
         self._collection_yielded_logged = False
@@ -949,6 +952,7 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()
+        self.shared_degraded_reason = self.degraded_reason()
         self._collector_lock.write_note(json.dumps({name: getattr(self, name) for name in SHARED_PASS_FIELDS}))
 
     @property
@@ -1005,6 +1009,7 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
             or self._smart_metric_degraded_reason
             or (self._failed_disks.not_read if self.last_smart_failure_evidence_disks is None else None)
             or old_failures_notice(self.last_smart_failure_unread_disks, self.last_smart_failure_unread_at)
+            or (self.shared_degraded_reason if self._collector_lock.held_elsewhere else None)
         )
 
     def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:
