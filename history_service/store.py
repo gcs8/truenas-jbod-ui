@@ -27,7 +27,7 @@ from history_service.hot_summary_counts import (
     HotSystemSummaryCounts,
     sqlite_order,
 )
-from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous, same_disk
+from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous, not_luns, own_homes
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -3848,6 +3848,7 @@ class HistoryStore:
         limit: int = 500,
         since: str | None = None,
         connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         segmented_reader = self._segmented_reader()
         if segmented_reader is not None:
@@ -3866,6 +3867,9 @@ class HistoryStore:
         if metric_name:
             base_where_clauses.append("metric_name = ?")
             base_parameters.append(metric_name)
+        if other_luns:
+            base_where_clauses.append(not_luns(other_luns))
+            base_parameters.extend(other_luns)
         where_clauses = list(base_where_clauses)
         parameters = list(base_parameters)
         if since:
@@ -3953,6 +3957,7 @@ class HistoryStore:
         since: str | None = None,
         limit: int = MAX_HISTORY_QUERY_LIMIT,
         connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         if type(limit) is not int or not 1 <= limit <= MAX_HISTORY_QUERY_LIMIT:
             raise ValueError("History query limit is invalid.")
@@ -3968,15 +3973,12 @@ class HistoryStore:
             return []
         raw_since_clause = "AND observed_at >= ?" if since else ""
         rollup_since_clause = "AND bucket_start >= ?" if since else ""
-        parameters: list[Any] = [normalized_identity_key]
-        if since:
-            parameters.append(since)
-        parameters.append(normalized_identity_key)
-        if since:
-            parameters.append(since)
-        parameters.append(normalized_identity_key)
-        if since:
-            parameters.append(since)
+        # An empty tuple asks for the LUN IDs of each bay, a filled one leaves those out.
+        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if other_luns == () else ""
+        if other_luns:
+            raw_since_clause += f" AND {not_luns(other_luns)}"
+            rollup_since_clause += f" AND {not_luns(other_luns)}"
+        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *(other_luns or ())] * 3
 
         query = f"""
             SELECT
@@ -3987,7 +3989,7 @@ class HistoryStore:
                 MAX(enclosure_label) AS enclosure_label,
                 slot,
                 MAX(slot_label) AS slot_label,
-                MIN(logical_unit_id) AS first_own_id, MAX(logical_unit_id) AS last_own_id,
+                {luns_column}
                 MIN(first_seen_at) AS first_seen_at,
                 MAX(last_seen_at) AS last_seen_at,
                 SUM(sample_count) AS sample_count
@@ -4052,6 +4054,7 @@ class HistoryStore:
         limit: int = 500,
         since: str | None = None,
         connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         segmented_reader = self._segmented_reader()
         if segmented_reader is not None:
@@ -4070,6 +4073,7 @@ class HistoryStore:
             limit=limit,
             since=since,
             connection=connection,
+            other_luns=other_luns,
         )
         local_samples = self.list_metric_samples(
             system_id,
@@ -4161,24 +4165,23 @@ class HistoryStore:
         current_enclosure_key = enclosure_id or ""
         current_home_key = (system_id, current_enclosure_key, slot)
 
-        homes = self.list_disk_metric_homes(
-            current.disk_identity_key, since=since, connection=connection,
-        ) if current and current.disk_identity_key else []
-        follow_key, homes, left_out = same_disk(connection, asdict(current) if current else None, homes)
+        if current and current.disk_identity_key:
+            homes, other_luns = own_homes(asdict(current), lambda other_luns: self.list_disk_metric_homes(
+                current.disk_identity_key, since=since, connection=connection, other_luns=other_luns,
+            ))
         for metric_name, limit in metric_limits.items():
-            if follow_key:
+            if current and current.disk_identity_key:
                 samples = self.list_followed_metric_samples(
                     system_id,
                     enclosure_id,
                     slot,
-                    follow_key,
+                    current.disk_identity_key,
                     metric_name=metric_name,
-                    limit=MAX_HISTORY_QUERY_LIMIT if left_out else limit,
+                    limit=limit,
                     since=since,
                     connection=connection,
+                    other_luns=other_luns,
                 )
-                if left_out:
-                    samples = [s for s in samples if (s["system_id"], s["enclosure_key"], s["slot"]) not in left_out][:limit]
             else:
                 samples = self.list_metric_samples(
                     system_id,

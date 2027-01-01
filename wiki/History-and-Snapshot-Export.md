@@ -35,7 +35,7 @@ When the history sidecar is available, the main UI provides:
 
 Select a populated slot and click `History`. The window selector applies to the full drawer. Read/write charts support total and average views, and recent events remain visible when you move between slots.
 
-Inventory-bound storage views, including boot devices and internal NVMe carriers, use the same drawer. Disk-oriented metrics follow a disk to another bay, pool or system when its serial number and its own ID (LUN ID, WWN or EUI) are the same. If only the serial number is known, the chart shows the readings of this bay only, because two disks can have the same one. Slot-change events remain attached to the slot where they occurred.
+Inventory-bound storage views, including boot devices and internal NVMe carriers, use the same drawer. Disk-oriented metrics can follow a physical disk between locations when the service has a strong disk identity. Slot-change events remain attached to the slot where they occurred.
 
 If the sidecar is unavailable, the `History` button is hidden. The main UI and snapshot export continue to work, but exports omit historical samples and events. The same happens when the sidecar is busy or answers with an error while the export is made: `About this copy` in the file says that history was unavailable. Wait a minute, then export again to include it.
 

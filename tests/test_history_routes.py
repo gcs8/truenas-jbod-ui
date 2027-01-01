@@ -103,76 +103,38 @@ class SlotHistoryRouteTests(unittest.TestCase):
             store.upsert_slot_state(replace(current, logical_unit_id=None), "2026-01-04T00:00:00+00:00")
             self.assertEqual(json.dumps(bundle()), json.dumps(fallback))
 
-    def test_history_follows_one_disk_and_never_joins_two(self) -> None:
-        import sqlite3
+    def test_history_leaves_out_a_disk_with_the_same_serial_number_and_another_wwn(self) -> None:
         import tempfile
-        from contextlib import closing
 
-        from app.services.inventory_records import resolve_persistent_id
         from history_service.domain import MetricSample, SlotStateRecord
         from history_service.segment_reader import SegmentedHistoryReader
         from history_service.store import HistoryStore
 
-        serial, lun, other, eui = "SANITIZED-ONE", "5" + "c" * 15, "5" + "d" * 15, "00aabb" + "c" * 10
-        gptid, partuuid = ("gptid/part-a", lun), ("/dev/disk/by-partuuid/part-b", lun)
-        dumb, zeros = "{serial}" + serial, "0" * 14
-        cases = {  # The disk's ID and LUN before and after, and whether it is the same disk.
-            "other pool": (gptid, ("gptid/part-b", lun), True),
-            "no pool": (gptid, ("{serial_lunid}" + serial + "_" + lun, lun), True),
-            "CORE to SCALE": (gptid, partuuid, True),
-            "same partition imported": (gptid, ("/dev/disk/by-partuuid/part-a", lun), True),
-            "WWN link": (gptid, ("/dev/disk/by-id/wwn-0x" + lun, None), True),
-            "lsblk WWN": (("0x" + lun, None), partuuid, True),
-            "NVMe": (("gptid/part-a", eui), ("eui." + eui, None), True),
-            "StorCLI": ((serial, "naa." + lun), (serial, "naa." + lun), True),
-            "other LUN": (gptid, ("gptid/part-b", other), False),
-            "StorCLI, other LUN": ((serial, "naa." + lun), (serial, "naa." + other), False),
-            "LUN missing": (("gptid/part-a", None), partuuid, False),
-            "only a serial number": ((dumb, None), (dumb, None), False),
-            "link with only a serial number": (*[("/dev/disk/by-id/usb-Disk_" + serial, None)] * 2, False),
-            "ESXi name with only a serial number": (*[("t10.ATA_____Disk_____" + serial, None)] * 2, False),
-            "blank LUN": (("gptid/part-a", "50" + zeros), ("gptid/part-b", "50" + zeros), False),
-            "blank EUI": (*[("eui.01" + zeros, None)] * 2, False),
-            "blank lsblk WWN": (*[("0x50" + zeros, None)] * 2, False),
-            "WWN made up by the host": (*[("/dev/disk/by-id/wwn-0x3" + "c" * 15, None)] * 2, False),
-            "device name": (("/dev/sdb", "3" + lun), ("/dev/sdb", "3" + lun), True),
-            "device name, other LUN": (("/dev/sdb", "3" + lun), ("/dev/sdb", "3" + other), False),
-        }
-        runs = [(name, *case, "empty") for name, case in cases.items()]
-        # An unread bay keeps its last disk. Two bays read in one pass are two disks, also after one of them was pulled.
-        runs += [("old bay unread", gptid, partuuid, True, "unread"), ("twins", gptid, partuuid, False, "present"),
-                 ("twins with one ID", *[("0x" + lun, None)] * 2, False, "present"),
-                 ("twin pulled", gptid, partuuid, False, "pulled"),
-                 ("StorCLI, only summaries left", *[(serial, "naa." + lun)] * 2, True, "summaries")]
-        for name, before, after, same, old_bay in runs:
+        serial, wwn = "SANITIZED-TWIN", "5" + "c" * 15
+        other = "5" + "d" * 15
+        for name, label, value, lun, left_out in (
+            ("StorCLI", None, serial, "naa." + other, True),
+            ("by-id link", "Disk ID", "ata-Disk_" + serial, other, True),
+            ("device name", None, "/dev/sdb", "3" + other, True),
+            ("WWN not reported", None, serial, None, False),
+            ("WWN left blank", None, serial, "naa.5" + "0" * 15, False),
+            ("other port of the disk", None, serial, "0x" + wwn[:-1] + "d", False),
+            ("partition ID", "GPTID", "gptid/part", other, False),
+        ):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 store = HistoryStore(str(Path(directory) / "history.db"))
-                for slot, (identifier, lunid) in enumerate((before, after)):
-                    value, label = resolve_persistent_id(identifier)
-                    if slot or old_bay in ("present", "unread"):
-                        store.upsert_slot_state(SlotStateRecord.from_snapshot_slot({"selected_system_id": "s"}, {
-                            "slot": slot, "present": True, "serial": serial, "logical_unit_id": lunid, "gptid": value,
-                            "persistent_id_label": label, "state": "unknown" if old_bay == "unread" and not slot else "healthy",
-                        }), "2026-01-04T00:00:00+00:00")
-                    if old_bay == "summaries" and not slot:
-                        with closing(sqlite3.connect(store.file_path)) as db, db:
-                            db.executemany("""INSERT INTO metric_rollups(bucket_start,bucket_seconds,system_id,enclosure_key,slot,
-                                slot_label,metric_name,sample_count,value_sum,value_min,value_max,last_value,last_observed_at,
-                                serial,disk_identity_key,logical_unit_id)
-                                SELECT ?,86400,'s','',0,'0','temperature_c',1,?,?,?,?,?,?,?,?""", [
-                                (stamp := f"2026-01-0{day}T00:00:00+00:00", day, day, day, day, stamp, serial,
-                                 f"{serial}|unknown|{value}".lower(), lunid) for day in (1, 2)])
-                        continue
-                    days = (3, 4) if slot else (1, 2, 3) if old_bay in ("present", "pulled") else (1, 2)
-                    store.insert_metric_samples([
-                        MetricSample(f"2026-01-0{day}T00:00:00+00:00", "s", None, "", None, None, slot, str(slot),
-                                     "temperature_c", day, None, None, serial, None, None, gptid=value,
-                                     persistent_id_label=label, logical_unit_id=lunid) for day in days
-                    ])
+                store.upsert_slot_state(SlotStateRecord.from_snapshot_slot({"selected_system_id": "s"}, {
+                    "slot": 2, "present": True, "serial": serial, "logical_unit_id": wwn, "gptid": value, "persistent_id_label": label,
+                }), "2026-01-05T00:00:00+00:00")
+                store.insert_metric_samples([  # The disk was in bay 0 and is in bay 2. Bay 1 has the other one.
+                    MetricSample(f"2026-01-0{day}T00:00:00+00:00", "s", None, "", None, None, bay, str(bay), "temperature_c", day,
+                                 None, None, serial, None, None, gptid=value, persistent_id_label=label, logical_unit_id=lun_id)
+                    for day, bay, lun_id in ((1, 0, wwn), (2, 1, lun), (3, 1, lun), (4, 2, wwn), (5, 2, wwn))
+                ])
                 for reader in (store, SegmentedHistoryReader(hot_path=store.file_path, segment_paths=[])):
-                    found = reader.get_slot_history_bundle("s", None, 1, metric_limits={"temperature_c": 9})
-                    self.assertEqual([p["value"] for p in found["metrics"]["temperature_c"]], [4, 3, 2, 1] if same else [4, 3])
-                    self.assertEqual(found["disk_history"]["followed"], same)
+                    found = reader.get_slot_history_bundle("s", None, 2, metric_limits={"temperature_c": 3})
+                    self.assertEqual([p["value"] for p in found["metrics"]["temperature_c"]], [5, 4, 1] if left_out else [5, 4, 3])
+                    self.assertEqual([home["slot"] for home in found["disk_history"]["homes"]], [0, 2] if left_out else [0, 1, 2])
 
     def _route(self, path: str):
         return next(route for route in app_main.app.routes if getattr(route, "path", None) == path)

@@ -25,7 +25,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
-from history_service.disk_history import add_previous, same_disk
+from history_service.disk_history import add_previous, not_luns, own_homes
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
@@ -1248,6 +1248,7 @@ class SegmentedHistoryReader:
         limit: int = 500,
         since: str | None = None,
         hot_connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         normalized_identity_key = disk_identity_key.strip()
         if not normalized_identity_key:
@@ -1258,6 +1259,9 @@ class SegmentedHistoryReader:
         if metric_name:
             where_clauses.append("metric_name = ?")
             parameters.append(metric_name)
+        if other_luns:
+            where_clauses.append(not_luns(other_luns))
+            parameters.extend(other_luns)
         return self._list_metric_samples_by_filter(
             where_clauses=where_clauses,
             parameters=parameters,
@@ -1273,6 +1277,7 @@ class SegmentedHistoryReader:
         since: str | None = None,
         limit: int = MAX_HISTORY_QUERY_LIMIT,
         hot_connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         limit = self._require_limit(limit)
         normalized_identity_key = disk_identity_key.strip()
@@ -1280,15 +1285,12 @@ class SegmentedHistoryReader:
             return []
         raw_since_clause = "AND julianday(observed_at) >= julianday(?)" if since else ""
         rollup_since_clause = "AND julianday(bucket_start) >= julianday(?)" if since else ""
-        parameters: list[Any] = [normalized_identity_key]
-        if since:
-            parameters.append(since)
-        parameters.append(normalized_identity_key)
-        if since:
-            parameters.append(since)
-        parameters.append(normalized_identity_key)
-        if since:
-            parameters.append(since)
+        # An empty tuple asks for the LUN IDs of each bay, a filled one leaves those out.
+        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if other_luns == () else ""
+        if other_luns:
+            raw_since_clause += f" AND {not_luns(other_luns)}"
+            rollup_since_clause += f" AND {not_luns(other_luns)}"
+        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *(other_luns or ())] * 3
         parameters.append(normalized_identity_key)
         query = f"""
             SELECT
@@ -1299,7 +1301,7 @@ class SegmentedHistoryReader:
                 MAX(enclosure_label) AS enclosure_label,
                 slot,
                 MAX(slot_label) AS slot_label,
-                MIN(logical_unit_id) AS first_own_id, MAX(logical_unit_id) AS last_own_id,
+                {luns_column}
                 strftime('%Y-%m-%dT%H:%M:%f+00:00', MIN(julianday(first_seen_at))) AS first_seen_at,
                 strftime('%Y-%m-%dT%H:%M:%f+00:00', MAX(julianday(last_seen_at))) AS last_seen_at,
                 SUM(sample_count) AS sample_count
@@ -1371,9 +1373,9 @@ class SegmentedHistoryReader:
                             "last_seen_at",
                         ):
                             existing[label] = item[label]
+                    if other_luns == ():
+                        existing["luns"] = f"{existing['luns'] or ''},{item['luns'] or ''}"
                     existing["sample_count"] = int(existing["sample_count"]) + int(item["sample_count"])
-                    own_ids = [home[name] for home in (existing, item) for name in ("first_own_id", "last_own_id") if home[name]]
-                    existing["first_own_id"], existing["last_own_id"] = min(own_ids, default=None), max(own_ids, default=None)
         return sorted(
             merged.values(),
             key=lambda item: (
@@ -1396,6 +1398,7 @@ class SegmentedHistoryReader:
         limit: int = 500,
         since: str | None = None,
         hot_connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         limit = self._require_limit(limit)
         disk_samples = self.list_disk_metric_samples(
@@ -1404,6 +1407,7 @@ class SegmentedHistoryReader:
             limit=limit,
             since=since,
             hot_connection=hot_connection,
+            other_luns=other_luns,
         )
         local_samples = self.list_metric_samples(
             system_id,
@@ -1488,26 +1492,24 @@ class SegmentedHistoryReader:
             "window_limited": bool(since),
         }
         disk_identity_key = current.get("disk_identity_key") if current else None
-        if current:
-            for field in ("present", "identify_active"):
-                current[field] = current[field] == 1
-        homes = self.list_disk_metric_homes(
-            str(disk_identity_key), since=since, hot_connection=hot_connection,
-        ) if disk_identity_key else []
-        follow_key, homes, left_out = same_disk(hot_connection, current, homes)
+        if disk_identity_key:
+            homes, other_luns = own_homes(current, lambda other_luns: self.list_disk_metric_homes(
+                str(disk_identity_key), since=since, hot_connection=hot_connection, other_luns=other_luns,
+            ))
         for metric_name, limit in metric_limits.items():
             samples = (
                 self.list_followed_metric_samples(
                     system_id,
                     enclosure_id,
                     slot,
-                    follow_key,
+                    str(disk_identity_key),
                     metric_name=metric_name,
-                    limit=MAX_HISTORY_QUERY_LIMIT if left_out else limit,
+                    limit=limit,
                     since=since,
                     hot_connection=hot_connection,
+                    other_luns=other_luns,
                 )
-                if follow_key
+                if disk_identity_key
                 else self.list_metric_samples(
                     system_id,
                     enclosure_id,
@@ -1518,8 +1520,6 @@ class SegmentedHistoryReader:
                     hot_connection=hot_connection,
                 )
             )
-            if left_out:
-                samples = [s for s in samples if (s["system_id"], s["enclosure_key"], s["slot"]) not in left_out][:limit]
             metrics[metric_name] = samples
             latest_values[metric_name] = samples[0].get("value") if samples else None
             sample_counts[metric_name] = len(samples)
@@ -1553,6 +1553,8 @@ class SegmentedHistoryReader:
             "disk_history": disk_history,
         }
         if current and disk_identity_key and len(self.segment_paths) <= self.max_segments_per_query:
+            for field in ("present", "identify_active"):
+                current[field] = current[field] == 1
             paths = (self.hot_path, *self._selected_segment_paths(since=None))
             sources = (self._query_connection(path, hot_connection) for path in paths)
             add_previous(bundle, current, metric_limits, since, sources)
