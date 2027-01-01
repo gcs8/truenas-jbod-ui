@@ -173,6 +173,9 @@
       if (warning?.can_settle) interruptedRestore?.render(item);
       elements.configurationWarningList.appendChild(item);
     });
+    const failed = warnings.some((warning) => warning?.code === "restore_interrupted");
+    elements.configurationWarnings.classList.toggle("is-error", failed);
+    elements.configurationWarnings.classList.toggle("is-warning", !failed);
     elements.configurationWarnings.classList.toggle("hidden", warnings.length === 0);
   }
 
@@ -1125,7 +1128,7 @@
       if (elements.runtimeBehaviorResult) {
         elements.runtimeBehaviorResult.textContent = message;
       }
-      setBanner(message, "error");
+      setBanner(message, [400, 422].includes(error.status) ? "error" : "warning");
     } finally {
       state.runtimeBehaviorSaving = false;
       elements.runtimeBehaviorSaveButton.disabled = Boolean(state.sessionStopped);
@@ -1156,6 +1159,7 @@
     return [
       [elements.setupApiKey, "api_key_configured", "api_key", "API key", ["core", "scale"].includes(platform)],
       [elements.setupApiPassword, "api_password_configured", "api_password", "API password", platform === "quantastor"],
+      [elements.setupProxmoxSecret, "token_secret_configured", "token_secret", "token secret", platform === "proxmox"],
       [elements.setupSshPassword, "ssh_password_configured", "ssh_password", "SSH password", ssh],
       [elements.setupSshSudoPassword, "ssh_sudo_password_configured", "ssh_sudo_password", "sudo password", ssh && platformSupportsSavedSudo()],
       [elements.setupBmcPassword, "bmc_password_configured", "bmc_password", "BMC password", bmc],
@@ -1250,6 +1254,8 @@
     const system = getSystemById(state.loadedSystemId);
     const copying = Boolean(system) && !isEditingLoadedSystem();
     const changed = !copying && apiCredentialSettingsChanged(system);
+    const tokenChanged = !copying && system?.platform === "proxmox" && window.AdminProxmox.tokenChanged(elements, system, apiEndpointIdentity);
+    const tokenUnusable = !copying && !tokenChanged && Boolean(system?.token_secret_unusable) && currentSetupPlatform() === "proxmox";
     const pending = [];
     secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
@@ -1257,7 +1263,8 @@
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
-      const unusable = copying ? used : changed && configuredKey.startsWith("api_");
+      const unusable = copying ? used : configuredKey === "token_secret_configured" ? tokenChanged || tokenUnusable
+        : changed && configuredKey.startsWith("api_");
       const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
       if (needsReentry) {
@@ -1272,9 +1279,10 @@
     const names = pending.join(", ").replace(/, ([^,]*)$/, " and $1");
     const note = elements.setupApiSecretReentryNote;
     if (note) {
-      const reason = copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings";
+      const reason = tokenUnusable ? "The saved token secret is missing or can't be read."
+        : `${copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings"}, so the saved ${names} can't be reused.`;
       note.textContent = pending.length
-        ? `${reason}, so the saved ${names} can't be reused. Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
+        ? `${reason} Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
         : "";
       note.classList.toggle("hidden", pending.length === 0);
     }
@@ -5078,7 +5086,7 @@
     renderEsxiHostPrepPackages(state.selectedEsxiHostPrepToken);
     if (elements.setupEsxiHostPrepCopy) {
       elements.setupEsxiHostPrepCopy.textContent = sshEnabled
-        ? "Upload the StorCLI .zip or .vib from Broadcom, then install it on the host over SSH."
+        ? "Upload the StorCLI .zip or .vib from Broadcom. After you save this system, install it on the host over SSH."
         : "Turn on SSH above first. The install uses the SSH login from this form.";
     }
     if (elements.setupEsxiHostPrepPickButton) {
@@ -5771,6 +5779,10 @@
       view_order: draftViewOrder(),
       ...(platform === "proxmox" ? {
         token_id: elements.setupProxmoxToken?.value.trim(),
+        token_secret: collectSecretField(elements.setupProxmoxSecret, loadedSystem, "token_secret_configured", "token_secret", {
+          preserve: preserveRedactedSecrets,
+          trim: true,
+        }),
         tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
         token_secret_file: null,
         verify_ssl: true, api_key: null, api_user: null, api_password: null, enclosure_filter: null,
@@ -5967,7 +5979,7 @@
       );
     } catch (error) {
       recordAdminEditorOutcome("ha-discovery", setupPayload.system_id, error.adminOutcome || "error");
-      if (owner.owns()) setBanner(describeMutationFailure("QuantaStor node discovery", error), "error");
+      if (owner.owns()) setBanner(describeMutationFailure("QuantaStor node discovery", error), error?.outcomeUnknown ? "warning" : "error");
     } finally {
       if (owner.owns()) {
         state.haNodesLoading = false;
@@ -6077,6 +6089,11 @@
     }
     if (!setupPayload.ssh_password && !setupPayload.ssh_key_path) {
       throw new Error("Provide either the ESXi SSH password or key path before running host prep.");
+    }
+    const saved = getSystemById(state.loadedSystemId);
+    if (saved?.platform !== "esxi" || !sameConnectionHost(saved.ssh_host?.trim() || saved.truenas_host, setupPayload.ssh_host)
+      || Number(saved.ssh_port) !== setupPayload.ssh_port) {
+      throw new Error("Save this system first. Then StorCLI can be installed on the host.");
     }
     const selectedPackage = getSelectedEsxiHostPrepPackage();
     if (!selectedPackage?.token) {
@@ -6803,7 +6820,7 @@
         + `${error.timedOut ? "Admin did not answer in time." : error.message} `
         + "Check the installed software on the host before you install it again.";
       showEsxiHostPrepOutcome(
-        error.outcomeUnknown ? unknown : `ESXi host prep failed: ${error.message || error}`, "error",
+        error.outcomeUnknown ? unknown : `ESXi host prep failed: ${error.message || error}`, error?.outcomeUnknown ? "warning" : "error",
       );
     } finally {
       syncEsxiHostPrepFields();
@@ -6875,7 +6892,7 @@
         validityWarning
           ? `Fetched the TLS certificate for ${payload.inspection?.host || host}. ${validityWarning}`
           : `Fetched the presented TLS certificate details for ${payload.inspection?.host || host}.`,
-        validityWarning ? "error" : "success"
+        validityWarning ? "warning" : "success"
       );
     } catch (error) {
       if (!owner.owns()) return;
@@ -7028,7 +7045,7 @@
       if (sameEditor && elements.setupTlsImportResult) {
         elements.setupTlsImportResult.textContent = message;
       }
-      setBanner(message, "info");
+      setBanner(message, outcome === "unknown" ? "warning" : "info");
     };
     let requestSent = false;
     if (elements.setupTlsImportCaButton) {
@@ -7423,7 +7440,7 @@
       } else if (error?.runtimeActionOutcomeUnknown || error?.outcomeUnknown) {
         // Either this path's own action timeout or fetchJson's unknown
         // mutation outcome: the container state may have changed.
-        setBanner(`${actionLabel} of ${label}: status unknown. ${error.message}`, "error");
+        setBanner(`${actionLabel} of ${label}: status unknown. ${error.message}`, "warning");
       } else {
         setBanner(`${actionLabel} of ${label} failed: ${error.message || error}`, "error");
       }
@@ -7873,7 +7890,7 @@
       if (elements.backupImportResult) {
         elements.backupImportResult.textContent = message;
       }
-      setBanner(message, "error");
+      setBanner(message, error?.outcomeUnknown ? "warning" : "error");
       if (error?.status && !error.outcomeUnknown) {
         // Docker control may have come or gone; offer what the server accepts now.
         await refreshState({ quiet: true, failureMessage: message });
@@ -7937,7 +7954,7 @@
       if (ownsEditor() && elements.setupResult) {
         elements.setupResult.textContent = message;
       }
-      setBanner(message, "error");
+      setBanner(message, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       if (elements.setupCreateDemoButton) {
         elements.setupCreateDemoButton.disabled = Boolean(state.sessionStopped);
@@ -7997,7 +8014,7 @@
       if (elements.historyPurgeOrphanedResult) {
         elements.historyPurgeOrphanedResult.textContent = detail;
       }
-      setBanner(detail, error?.adminOutcome === "unknown" || error?.outcomeUnknown ? "info" : "error");
+      setBanner(detail, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       state.historyPurgePending = false;
       if (elements.historyPurgeOrphanedButton) {
@@ -8173,7 +8190,7 @@
       if (elements.historyAdoptResult) {
         elements.historyAdoptResult.textContent = detail;
       }
-      setBanner(detail, unknown ? "info" : "error");
+      setBanner(detail, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       state.historyAdoptPending = false;
       renderHistoryMaintenance();
@@ -8239,7 +8256,7 @@
       setBanner(`SSH key pair ${desiredName} generated.`, "success");
     } catch (error) {
       recordAdminEditorOutcome("key-generation", desiredName, error.adminOutcome || "error");
-      if (owner.owns()) setBanner(describeMutationFailure("SSH key generation", error), "error");
+      if (owner.owns()) setBanner(describeMutationFailure("SSH key generation", error), error?.outcomeUnknown ? "warning" : "error");
     }
   }
 
@@ -8409,7 +8426,7 @@
         const detailShown = showDetail();
         if (elements.setupBootstrapResult) elements.setupBootstrapResult.textContent = detailShown ? "" : result.detail;
         if (elements.setupResult) elements.setupResult.textContent = "Account setup may have completed, but permissions are unverified. Check the host before retrying.";
-        setBanner(`Bootstrap partially completed on ${payload.host}. Check the host before retrying.`, "error");
+        setBanner(`Bootstrap partially completed on ${payload.host}. Check the host before retrying.`, "warning");
         return;
       }
       const draftBefore = setupDraftSnapshot();
@@ -8470,7 +8487,7 @@
       if (owner.owns() && elements.setupBootstrapResult) {
         elements.setupBootstrapResult.textContent = message;
       }
-      if (owner.owns()) setBanner(message, "error");
+      if (owner.owns()) setBanner(message, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       if (owner.owns()) {
         if (elements.setupPreflightButton) elements.setupPreflightButton.disabled = Boolean(state.sessionStopped);
@@ -8487,6 +8504,8 @@
     }
     if (payload.bmc_enabled && !payload.bmc_host) return [elements.setupBmcHost, "Enter a BMC host."];
     if (!payload.truenas_host) return [elements.setupTruenasHost, "Enter a host address."];
+    const proxmoxFault = payload.platform === "proxmox" && window.AdminProxmox.invalidField(elements, payload);
+    if (proxmoxFault) return proxmoxFault;
     if (payload.bmc_enabled && !payload.bmc_username) return [elements.setupBmcUsername, "Enter a BMC username."];
     if (payload.bmc_enabled && !payload.bmc_password) return [elements.setupBmcPassword, "Enter a BMC password."];
     if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
@@ -8597,7 +8616,7 @@
       if (ownsEditor() && elements.setupResult) {
         elements.setupResult.textContent = message;
       }
-      setBanner(message, "error");
+      setBanner(message, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       if (elements.setupCreateButton) {
         elements.setupCreateButton.disabled = Boolean(state.sessionStopped);
@@ -8715,7 +8734,7 @@
       if (owner.owns() && elements.setupResult) {
         elements.setupResult.textContent = message;
       }
-      if (owner.owns()) setBanner(message, "error");
+      if (owner.owns()) setBanner(message, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       const currentSelectedSystem = getSystemById(elements.existingSystemSelect?.value || state.selectedExistingSystemId);
       if (owner.owns() && elements.existingSystemDeleteButton) {
@@ -8848,7 +8867,7 @@
       if (owner.owns() && elements.profileBuilderResult) {
         elements.profileBuilderResult.textContent = message;
       }
-      if (owner.owns()) setBanner(message, "error");
+      if (owner.owns()) setBanner(message, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       if (owner.owns() && elements.profileBuilderSaveButton) {
         elements.profileBuilderSaveButton.disabled = Boolean(state.sessionStopped);
@@ -8927,7 +8946,7 @@
       if (owner.owns() && elements.profileBuilderResult) {
         elements.profileBuilderResult.textContent = message;
       }
-      if (owner.owns()) setBanner(message, "error");
+      if (owner.owns()) setBanner(message, error?.outcomeUnknown ? "warning" : "error");
     } finally {
       if (owner.owns()) renderProfileBuilder();
     }
@@ -9137,6 +9156,7 @@
       syncApiSecretReentry();
     });
     [elements.setupSystemId, elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser,
+      elements.setupProxmoxToken, elements.setupProxmoxSecret, elements.setupProxmoxPin,
       elements.setupSshEnabled, elements.setupSshPassword, elements.setupSshSudoPassword,
       elements.setupBmcEnabled, elements.setupBmcPassword].forEach((field) => {
       field?.addEventListener("input", () => {
@@ -9151,6 +9171,7 @@
     });
     // The platform is part of the API credential authority too.
     elements.setupPlatform?.addEventListener("change", () => {
+      window.AdminProxmox.completeAddress(elements, currentSetupPlatform());
       syncVerifySslHelp();
       syncApiSecretReentry();
     });
@@ -9515,6 +9536,7 @@
     elements.setupGenerateKeyName?.addEventListener("input", syncKeyHelp);
     elements.setupSshKeyPath?.addEventListener("input", syncKeyHelp);
     elements.setupTruenasHost?.addEventListener("change", () => {
+      window.AdminProxmox.completeAddress(elements, currentSetupPlatform());
       clearTlsInspection();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();

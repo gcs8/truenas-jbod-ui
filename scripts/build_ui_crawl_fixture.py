@@ -25,6 +25,7 @@ from markupsafe import Markup  # noqa: E402
 from app import __version__  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.models.domain import InventorySnapshot, PlatformCapability  # noqa: E402
+from app.services.disk_health import health_words  # noqa: E402
 from app.services.public_demo_fixture import (  # noqa: E402
     PublicDemoHistoryBackend,
     build_public_demo_html,
@@ -278,6 +279,7 @@ def render_fabric(bundle, *, write_policy: dict = WRITE_POLICY, fabric: dict | N
         "enclosureId": snapshot.selected_enclosure_id,
         "appVersion": __version__,
         "writePolicy": write_policy,
+        "healthWords": health_words(),
     }
     context = {
         "request": build_fixture_request(),

@@ -1765,7 +1765,7 @@ for (const [name, imported] of [
     assert.match(message, /new inspection receipt/i);
     assert.doesNotMatch(message, /Import failed|Restore failed|private raw body|scheduler isn't running/i);
     assert.equal(fixture.banners.at(-1)[0], message);
-    assert.equal(fixture.banners.at(-1)[1], "error");
+    assert.equal(fixture.banners.at(-1)[1], "warning");
     assert.equal(fixture.applies().length, 1);
     assert.equal(fixture.refreshCount, 0);
     assert.equal(fixture.library.state.restoreInspection, null);

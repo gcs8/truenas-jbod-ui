@@ -263,7 +263,7 @@ test("a hung action request is aborted before convergence polling begins", async
   assert.ok(elapsedMs < 80, `hung action should abort promptly, elapsed=${elapsedMs}ms`);
   assert.ok(
     banners.some(([message, tone]) =>
-      tone === "error"
+      tone === "warning"
       && /status unknown/i.test(message)
       && /action request timed out after 10 ms/i.test(message)
       && /state may have changed/i.test(message)
@@ -315,7 +315,7 @@ test("an unknown-outcome action failure from fetchJson is reported as status unk
   assert.equal(getCalls, 0);
   assert.ok(
     banners.some(([message, tone]) =>
-      tone === "error"
+      tone === "warning"
       && /of ui: status unknown/i.test(message)
       && /unknown whether the change was applied/i.test(message)
     ),

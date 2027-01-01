@@ -83,7 +83,7 @@
   "admin": {
    "service": "admin",
    "template": "admin_service/templates/index.html",
-   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin_restore.js","admin_service/static/admin_failed_disks.js","admin_service/static/admin_elements.js","admin_service/static/admin.js"],
+   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin_restore.js","admin_service/static/admin_failed_disks.js","admin_service/static/admin_proxmox.js","admin_service/static/admin_elements.js","admin_service/static/admin.js"],
    "scopes": {
     "page": [
      {"method":"GET","path":"/api/admin/backups","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},

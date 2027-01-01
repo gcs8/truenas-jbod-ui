@@ -31,7 +31,7 @@
         <span class="action-status">Refresh from the main page, or with an API token.</span>
         {% endif %}
       </div>
-      <div id="collector-activity-banner" class="collector-banner" role="status" aria-live="polite"{% if not collector_banner_text %} hidden{% endif %}>{{ collector_banner_text | replace('History background collection is backed off for', 'History collection paused for') }}</div>
+      <div id="collector-activity-banner" class="collector-banner{% if status.get('collection_running') %} is-running{% elif collector_banner_text and collector_banner_text == status.get('collector_standby_notice') %} is-standby{% endif %}" role="status" aria-live="polite"{% if not collector_banner_text %} hidden{% endif %}>{{ collector_banner_text | replace('History background collection is backed off for', 'History collection paused for') }}</div>
       <div id="history-storage-degraded" class="collector-banner" role="status" aria-live="polite"{% if not degraded_reason %} hidden{% endif %}>{{ degraded_reason or '' }}</div>
 
       <div id="history-lost-notice" class="collector-banner" role="status" aria-live="polite"{% if not status.get('history_lost_notice') %} hidden{% endif %}>{{ status.get('history_lost_notice') or '' }}</div>
@@ -81,7 +81,7 @@
         <h2>Collector status</h2>
         <p>Times use your browser's local time. Without JavaScript, timestamps include their recorded UTC offset.</p>
         <dl>
-          <dt>Recovery required</dt><dd id="status-history-recovery-required" class="{{ 'status-error' if status.get('history_recovery_required') else '' }}">{{ 'yes, the earlier history is gone and this database started empty' if status.get('history_lost_notice') else 'yes, earlier history was quarantined and this database started empty' if status.get('history_recovery_required') else 'no' }}</dd>
+          <dt>Recovery required</dt><dd id="status-history-recovery-required" class="{{ 'status-error' if status.get('history_recovery_required') else 'status-unknown' if status.get('history_recovery_required') is none else '' }}">{{ 'yes, the earlier history is gone and this database started empty' if status.get('history_lost_notice') else 'yes, earlier history was quarantined and this database started empty' if status.get('history_recovery_required') else 'unknown' if status.get('history_recovery_required') is none else 'no' }}</dd>
           <dt>Collection paused</dt><dd id="status-history-collection-paused" class="{{ 'status-error' if status.get('history_collection_paused') else '' }}">{{ 'yes, the database is damaged; nothing is written until it is recovered' if status.get('history_collection_paused') else 'no' }}</dd>
           <dt>History quarantined or lost at</dt><dd id="status-history-quarantined-at">{{ timestamp(status.get('history_quarantined_at'), 'never') }}</dd>
           <dt>Collecting now</dt><dd id="status-current-collection">{{ current_collection_label if status.get('collection_running') else 'no' }}</dd>
@@ -92,12 +92,12 @@
           <dt>Last full SMART collection attempt</dt><dd id="status-last-slow-metrics-at">{{ timestamp(status.get('last_slow_metrics_at'), 'never') }}</dd>
           <dt>Last backup</dt><dd id="status-last-backup-at">{{ timestamp(status.get('last_backup_at'), 'never') }}</dd>
           <dt>Backup copies on disk</dt><dd id="status-backup-footprint">{{ backup_footprint_label }}</dd>
-          <dt>Backup error</dt><dd id="status-last-backup-error">{{ status.get('last_backup_error') or 'none' }}</dd>
+          <dt>Backup error</dt><dd id="status-last-backup-error" class="{{ 'status-error' if status.get('last_backup_error') else '' }}">{{ status.get('last_backup_error') or 'none' }}</dd>
           <dt>Last cleanup</dt><dd id="status-last-retention-at">{{ timestamp(status.get('last_retention_at'), 'never') }}</dd>
           <dt>Cleanup took</dt><dd id="status-last-retention-duration">{{ last_retention_duration_label }}</dd>
           <dt>Rows removed</dt><dd id="status-last-retention-rows-removed">{{ count(status.get('last_retention_rows_removed')) }}</dd>
           <dt>More cleanup pending</dt><dd id="status-last-retention-has-more">{{ 'yes' if status.get('last_retention_has_more') else 'no' }}</dd>
-          <dt>Cleanup error</dt><dd id="status-last-retention-error">{{ status.get('last_retention_error') or 'none' }}</dd>
+          <dt>Cleanup error</dt><dd id="status-last-retention-error" class="{{ 'status-error' if status.get('last_retention_error') else '' }}">{{ status.get('last_retention_error') or 'none' }}</dd>
           <dt>Cleanup waiting</dt><dd id="status-last-retention-skip-reason">{{ status.get('last_retention_skip_reason') or 'no' }}</dd>
           <dt>{{ 'Health degrades at' if segmented_history else 'Cleanup resumes by' }}</dt><dd id="status-last-retention-skip-until">{{ timestamp(status.get('last_retention_skip_until'), 'not waiting') }}</dd>
           <dt>Last run took</dt><dd id="status-last-collection-duration">{{ last_collection_duration_label }}</dd>
@@ -107,7 +107,7 @@
           <dt>Consecutive collection failures</dt><dd id="status-background-failures">{{ count(status.get('background_consecutive_failures')) }}</dd>
           <dt>Retry wait after errors</dt><dd id="status-background-backoff">{{ backoff_label }}</dd>
           <dt>Retry after</dt><dd id="status-background-backoff-until">{{ timestamp(status.get('background_backoff_until'), 'not active') }}</dd>
-          <dt>Last error</dt><dd id="status-last-error">{{ status.get('last_error') or 'none' }}</dd>
+          <dt>Last error</dt><dd id="status-last-error" class="{{ 'status-error' if status.get('last_error') else '' }}">{{ status.get('last_error') or 'none' }}</dd>
           <dt>What went wrong</dt><dd id="status-last-error-summary">{{ status.get('last_error_summary') or 'nothing recorded' }}</dd>
           <dt>Full refresh available</dt><dd id="status-full-refresh-available">{{ timestamp(refresh.get('full_refresh_available_at'), 'now') }}</dd>
         </dl>

@@ -584,8 +584,8 @@
   "to": "owner.reading.worst"
  },
  "OWN3": {
-  "from": "${phyLine(port.phy)}${otherReading(",
-  "to": "${phyLine(owner.reading.worst || port.phy)}${otherReading("
+  "from": "${phyLine(port.phy, port.phy, bay)}${otherReading(",
+  "to": "${phyLine(owner.reading.worst || port.phy, owner.reading.worst || port.phy, bay)}${otherReading("
  },
  "DST1": {
   "from": "    return `destination ${context.NOT_READ}`;\n  }",

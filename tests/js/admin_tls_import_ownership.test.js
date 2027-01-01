@@ -279,7 +279,7 @@ test("a stale import failure cannot replace another editor's status", async () =
   assert.equal(harness.elements.setupTlsImportResult.textContent, "Bravo has no pending import.");
   assert.strictEqual(harness.state.tlsTrustStatus, bravoTrust);
   assert.strictEqual(harness.state.lastTlsValidation, bravoValidation);
-  assert.deepEqual(harness.banners, [{ message: ALPHA_UNKNOWN_BANNER, tone: "info" }]);
+  assert.deepEqual(harness.banners, [{ message: ALPHA_UNKNOWN_BANNER, tone: "warning" }]);
   assert.equal(harness.elements.setupTlsImportCaButton.disabled, false);
 });
 
@@ -298,7 +298,7 @@ test("an error after a same-editor edit reports an unknown result", async () => 
   assert.equal(harness.elements.setupTlsImportResult.textContent, IMPORT_UNKNOWN);
   assert.strictEqual(harness.state.tlsTrustStatus, trustBefore);
   assert.equal(harness.state.lastTlsValidation, null);
-  assert.deepEqual(harness.banners, [{ message: IMPORT_UNKNOWN, tone: "info" }]);
+  assert.deepEqual(harness.banners, [{ message: IMPORT_UNKNOWN, tone: "warning" }]);
   assert.equal(harness.elements.setupTlsImportCaButton.disabled, false);
 });
 

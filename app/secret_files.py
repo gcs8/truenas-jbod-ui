@@ -128,6 +128,14 @@ def _create_staging_file(path: Path) -> tuple[Path, int]:
     raise FileExistsError(f"Could not create a staging file beside {path.name}.")
 
 
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def write_text_atomically(path: Path, text: str) -> int:
     """Replace ``path`` with ``text`` through a fsynced staging file.
 
@@ -181,11 +189,7 @@ def write_text_atomically(path: Path, text: str) -> int:
     if os.name == "posix":
         # fsync the directory so the rename itself survives a power loss.
         try:
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            fsync_directory(path.parent)
         except OSError as exc:
             # Replacement has already happened. Do not claim either success
             # or that the old bytes survived a failed durability barrier.

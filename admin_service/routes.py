@@ -70,6 +70,7 @@ from admin_service.route_support import (
     stream_limited_request_body_to_file,
     templates,
     validate_admin_export_policy,
+    unused_token_note,
 )
 from admin_service.services.account_bootstrap import (
     BootstrapRefused,
@@ -101,6 +102,7 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.config import (
     BMCConfig,
+    PROXMOX_TOKEN_SECRET_PREFIX,
     Settings,
     TrueNASConfig,
     restart_only_changes,
@@ -1114,8 +1116,10 @@ def build_router(admin_settings: Any) -> APIRouter:
                 for note in (
                     fixed_device_sg_ses_note(len(skipped_sg_ses_reads)) if skipped_sg_ses_reads else None,
                     setup_service.last_save_note,
-                    f"Put the token secret in a file and mount it in the main UI as {saved_system.truenas.token_secret_file}."
-                    if saved_system.truenas.platform == "proxmox" else None,
+                    "Admin has no token secret for this system. Enter it and save again, or mount it in the "
+                    f"main UI as {saved_system.truenas.token_secret_file}."
+                    if (saved_system.truenas.token_secret_file or "").startswith(PROXMOX_TOKEN_SECRET_PREFIX) else None,
+                    unused_token_note(settings, refreshed_settings, saved_system.id),
                 )
                 if note
             ) or None,
@@ -1228,6 +1232,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             before=settings,
             after=refreshed_settings,
             lead=detail,
+            note=unused_token_note(settings, refreshed_settings, system_id),
         )
 
     @router.post("/api/admin/history/purge-orphaned")

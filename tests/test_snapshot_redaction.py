@@ -59,11 +59,11 @@ FIELDS_THAT_STAY = {
         "slot_label device_name smart_device_names smart_device_type model size_human persistent_id_label pool_name vdev_name "
         "vdev_class topology_label health smart_test_overview last_smart_test_type last_smart_test_status transport_protocol sg_device scsi_hctl "
         "phy_identifier target_port_protocol led_backend led_reason ssh_ses_device mapping_source mapping_reason "
-        "mapping_revision mapping_clear_revision notes"
+        "mapping_revision mapping_clear_revision notes maximum_link_rate"
     ),
     "SmartSummaryView": (
         "unavailable_since smart_health_status smart_health_words last_test_type last_test_status form_factor firmware_version "
-        "protocol_version transport_protocol negotiated_link_rate smartctl_status_flags unread_fields message"
+        "protocol_version transport_protocol negotiated_link_rate maximum_link_rate smartctl_status_flags unread_fields message"
     ),
     "SourceStatus": "message",
     "StorageViewBindingRequest": "pool_names pcie_addresses device_names",

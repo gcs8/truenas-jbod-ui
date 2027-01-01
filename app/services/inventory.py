@@ -575,6 +575,7 @@ STABLE_SMART_DETAIL_FIELDS = (
     "sas_address",
     "attached_sas_address",
     "negotiated_link_rate",
+    "maximum_link_rate",
 )
 # smartctl exit metadata describes the read, not a SMART measurement, so it
 # must not make a summary count as available (#1171).
@@ -5822,6 +5823,8 @@ class InventoryService(
             if entry is None or not self._slot_detail_entry_matches(slot_view, entry):
                 continue
 
+            maximum = entry.smart_fields.get("maximum_link_rate")
+            slot_view.maximum_link_rate = maximum if isinstance(maximum, str) else None
             manual_only = _slot_status_is_manual_only(slot_view.raw_status)
             for field_name in STABLE_SLOT_DETAIL_FIELDS:
                 if manual_only and field_name in _BAY_SCOPED_SLOT_DETAIL_FIELDS:

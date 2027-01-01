@@ -1176,7 +1176,7 @@
           const message = scrubText(deps.describeBackupRestoreFailure(error));
           scope.result(message);
           scope.actions(primary("Check backup", "restore-inspect"), cancelButton("Close"));
-          if (scope.live()) setBanner(message, "error");
+          if (scope.live()) setBanner(message, error?.outcomeUnknown ? "warning" : "error");
           if (!error?.status || error.outcomeUnknown) return;
           // Docker control may have come or gone; offer what the server accepts now.
           await deps.refreshAdminState?.({ canPublish: scope.live, failureMessage: message });

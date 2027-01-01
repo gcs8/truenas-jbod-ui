@@ -114,6 +114,7 @@ from app.route_support import (
 from app.services import upgrade_notice
 from app.services.backup_health import backup_archive_problems
 from app.services.bootstrap_grants import BootstrapWritesUnavailable
+from app.services.disk_health import health_words
 from app.services.history_backend import (
     HISTORY_BACKEND_DEGRADED_DETAIL,  # noqa: F401  (kept importable here)
     HistoryBackendBusyError,  # noqa: F401  (kept importable here)
@@ -973,6 +974,7 @@ def build_router() -> APIRouter:
             "enclosureId": snapshot.selected_enclosure_id or enclosure_id,
             "appVersion": __version__,
             "writePolicy": resolve_read_ui_write_policy(request),
+            "healthWords": health_words(),
         }
         return templates.TemplateResponse(
             request,

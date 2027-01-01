@@ -326,6 +326,7 @@ class SmartSummaryView(BaseModel):
     sas_address: str | None = None
     attached_sas_address: str | None = None
     negotiated_link_rate: str | None = None
+    maximum_link_rate: str | None = None
     # None means no supported port log was reported, not an empty measurement.
     sas_ports: list[SasPortView] | None = None
     sata_phy_events: list[SataPhyEventView] | None = None
@@ -471,6 +472,8 @@ class SlotView(BaseModel):
     scsi_hctl: str | None = None
     phy_identifier: str | None = None
     target_port_protocol: str | None = None
+    # The drive's own maximum from its last SMART read, for Storage Fabric only.
+    maximum_link_rate: str | None = Field(default=None, exclude=True, repr=False)
     enclosure_identifier: str | None = None
     physical_location_known: bool = True
     led_supported: bool = False
@@ -1270,6 +1273,7 @@ class SystemSetupRequest(BaseModel):
     label: str
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"] = "core"
     token_id: str | None = None
+    token_secret: str | None = None
     token_secret_file: str | None = None
     tls_leaf_sha256: str | None = None
     truenas_host: str
@@ -1321,6 +1325,7 @@ class SystemSetupRequest(BaseModel):
     @field_validator(
         "system_id",
         "label",
+        "token_secret",
         "truenas_host",
         "api_key",
         "api_user",
