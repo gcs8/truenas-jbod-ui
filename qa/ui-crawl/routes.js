@@ -68,6 +68,7 @@ const READING_NON_GET = new Map([
   ["ui POST /api/export/enclosure-snapshot/estimate", "read-post"],
   ["history POST /api/history/scopes/bundle", "read-post"],
   ["admin POST /api/admin/system-setup/sudoers-preview", "read-post"],
+  ["admin POST /api/admin/restore/interrupted/check", "read-post"],
   ["admin POST /api/admin/system-setup/bmc-bays", "appliance-load"],
   ["admin POST /api/admin/system-setup/quantastor-nodes", "appliance-load"],
   ["admin POST /api/admin/tls/inspect", "appliance-load"],

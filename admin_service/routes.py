@@ -11,7 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Callable, TypeVar
 
 from fastapi import (
     APIRouter,
@@ -173,8 +173,9 @@ class _SummaryScan:
 class HistorySummaryScans:
     """Share running scans. Only the passive listing can reuse a deferred result."""
 
-    def __init__(self, concurrency: int = HISTORY_SCAN_CONCURRENCY) -> None:
+    def __init__(self, concurrency: int = HISTORY_SCAN_CONCURRENCY, read: Callable[[], list[dict[str, Any]]] | None = None) -> None:
         self.concurrency = concurrency
+        self._read = read or (lambda: get_history_store().list_history_system_summaries())
         self._loop: asyncio.AbstractEventLoop | None = None
         self._current: _SummaryScan | None = None
         self._limit: asyncio.Semaphore | None = None
@@ -201,7 +202,7 @@ class HistorySummaryScans:
 
         async def run_scan() -> list[dict[str, Any]]:
             async with limit:
-                return await asyncio.to_thread(lambda: get_history_store().list_history_system_summaries())
+                return await asyncio.to_thread(self._read)
 
         entry = _SummaryScan(loop.create_task(run_scan()), loop.time())
         self._current = entry
@@ -327,6 +328,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     summary_scans = HistorySummaryScans()
     history_changed = summary_scans.history_changed
     scan_history_summaries = summary_scans.scan
+    restore_examinations = HistorySummaryScans(read=lambda: [restore_recovery.examine(get_history_store())])
 
     def without_system_ids(
         summaries: list[dict[str, Any]], system_ids: list[str] | tuple[str, ...]
@@ -822,10 +824,13 @@ def build_router(admin_settings: Any) -> APIRouter:
             if admission is not None:
                 receipt_store.release_admission(admission)
 
-    @router.get("/api/admin/restore/interrupted")
+    # It changes nothing, but it reads the whole History and holds its lock. As a
+    # POST it is refused for another site's page.
+    @router.post("/api/admin/restore/interrupted/check")
     async def examine_interrupted_restore() -> JSONResponse:
         try:
-            return JSONResponse({"ok": True, **await run_retained_thread_worker(restore_recovery.examine, get_history_store())})
+            [found] = await restore_examinations.scan()
+            return JSONResponse({"ok": True, **found})
         except HistoryWriteLockBusy as exc:
             raise HTTPException(status_code=409, detail="History is busy. Nothing was changed. Try again in a minute.") from exc
         except ValueError as exc:

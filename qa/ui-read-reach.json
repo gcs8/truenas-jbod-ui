@@ -92,10 +92,10 @@
      {"method":"GET","path":"/api/admin/history/failed-disks","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_failed_disks.js#load"]},
      {"method":"GET","path":"/api/admin/history/orphaned","class":"read","query":["wait_for_preview"],"bind":[],"sites":["admin_service/static/admin.js#purgeOrphanedHistory","admin_service/static/admin.js#runOrphanedHistoryScan"]},
      {"method":"GET","path":"/api/admin/history/systems","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#loadHistoryRowCounts"]},
-     {"method":"GET","path":"/api/admin/restore/interrupted","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_restore.js#check"]},
      {"method":"GET","path":"/api/admin/runtime","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#waitForRuntimeConvergence"]},
      {"method":"GET","path":"/api/admin/ssh-keys","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#loadSshKeys"]},
      {"method":"GET","path":"/api/admin/state","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#runRefreshState"]},
+     {"method":"POST","path":"/api/admin/restore/interrupted/check","class":"read-post","query":[],"bind":[],"sites":["admin_service/static/admin_restore.js#check"]},
      {"method":"POST","path":"/api/admin/system-setup/sudoers-preview","class":"read-post","query":[],"bind":[],"sites":["admin_service/static/admin.js#refreshSudoersPreview"]}
     ]
    },

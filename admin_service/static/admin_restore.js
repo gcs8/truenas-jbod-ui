@@ -39,7 +39,7 @@ window.setupInterruptedRestore = function setupInterruptedRestore({ state, fetch
   async function check() {
     show("Checking the files. With a large History this can take a few minutes.");
     try {
-      checked = await fetchJson("/api/admin/restore/interrupted", { timeoutMs });
+      checked = await fetchJson("/api/admin/restore/interrupted/check", { method: "POST", timeoutMs });
     } catch (error) {
       checked = null;
       setBanner(`The interrupted restore could not be checked. ${error.message}`, "error");
