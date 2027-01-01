@@ -170,6 +170,7 @@
     warnings.forEach((warning) => {
       const item = document.createElement("li");
       item.textContent = String(warning?.message || "Unknown enclosure profile reference.");
+      if (warning?.can_settle) interruptedRestore?.render(item);
       elements.configurationWarningList.appendChild(item);
     });
     const failed = warnings.some((warning) => warning?.code === "restore_interrupted");
@@ -9714,6 +9715,11 @@
     setTimeout: (callback, ms) => window.setTimeout(callback, ms),
   }) || null;
   backupLibrary?.bind();
+
+  const interruptedRestore = window.setupInterruptedRestore?.({
+    state, fetchJson, confirmAction: confirmActionDialog, describeMaintenanceOutcome, setBanner, refreshState,
+    redraw: renderConfigurationWarnings,
+  });
 
   elements.bmcBays = window.setupBmcBays?.({
     elements, state, isEditingLoadedSystem, getSystemById, currentPinnedProfile,

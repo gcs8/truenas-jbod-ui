@@ -10,11 +10,11 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Literal, Sequence
 
 from history_service import restore_remainders
 from history_service.rename_noreplace import rename_noreplace_in
-from history_service.restore_damaged_history import finish_pending
+from history_service.restore_damaged_history import finish_pending, opens_alone
 from history_service.restore_marker import sibling as restore_sibling
 from history_service.segment_catalog import (
     PublicationLink,
@@ -1280,6 +1280,37 @@ def _remove_import_seals(folder_records: list[dict[str, Any]], transaction_id: s
         )
 
 
+def _can_undo_finished(
+    paths: dict[str, Any], configuration_targets: list[dict[str, Any]],
+) -> bool:
+    """Whether everything from before a restore that is fully in place can still come back (#2106).
+
+    Undoing it deletes the restored copy, so the earlier History must also
+    open. The caller has compared every earlier copy that exists with its record.
+    """
+    previous_hot, previous_segments = paths["previous_hot_path"], paths["previous_segments_path"]
+    if not (path_entry_exists(previous_hot) and path_entry_exists(previous_segments)) or any(
+        target["prior"].get("kind") != "missing" and not path_entry_exists(target["previous"])
+        for target in configuration_targets
+    ):
+        return False
+    try:
+        SegmentedHistoryReader.from_catalog(
+            hot_path=previous_hot, catalog_path=previous_segments / "catalog.json",
+        ).verify_catalog_segments()
+    except ValueError:
+        return False
+    return opens_alone(previous_hot)
+
+
+def _record_undo(folder_record: dict[str, Any], transaction_id: str) -> None:
+    """Replace the commit decision before the first change, so that a repeated recovery undoes too."""
+    path = folder_record["path"]
+    _journal_update_path(path, transaction_id).unlink(missing_ok=True)  # Of an undo killed right here.
+    payload = {**folder_record["payload"], "decision": "rollback"}
+    folder_record["record"] = replace_restore_journal(path, payload, current_record=folder_record["record"])
+
+
 def recover_segmented_restore(
     *,
     source: Path,
@@ -1290,8 +1321,12 @@ def recover_segmented_restore(
     apply: bool,
     configuration_records: Sequence[dict[str, Any]] = (),
     retired: Sequence[Path] = (),
+    choice: Literal["finish", "undo"] | None = None,
 ) -> dict[str, Any]:
     """Recover one segmented restore journal.
+
+    Without a ``choice`` the recorded decision is followed. A person can also
+    undo a restore that is fully in place, while all earlier files are there.
 
     ``configuration_records`` are the restore records found, by name only,
     in the configuration folders the application's own settings name (see
@@ -1392,6 +1427,18 @@ def recover_segmented_restore(
         finish_candidate = candidate_live
     else:
         finish_candidate = decision == "commit"
+    if choice == "finish" and not finish_candidate:
+        raise SegmentedRestoreRecoveryRefused(
+            "finish-unavailable",
+            "The restore stopped before it was complete, so it can only be undone.",
+        )
+    if choice == "undo" and finish_candidate:
+        if not (candidate_live and configuration_candidate_live and _can_undo_finished(paths, configuration_targets)):
+            raise SegmentedRestoreRecoveryRefused(
+                "undo-unavailable",
+                "There is no complete earlier History that can be read, so the restore can only be finished.",
+            )
+        finish_candidate = False
     # A history-only journal cannot grant new deletion authority. Require the
     # independent first-folder record from a settings-derived configuration
     # folder. The selected side must also be available before anything is removed.
@@ -1439,6 +1486,7 @@ def recover_segmented_restore(
                 "apply": False,
                 "phase": journal["phase"],
                 "recovery_state": "candidate-ready-to-finalize",
+                "undo_possible": _can_undo_finished(paths, configuration_targets),
             }
         _remove_if_present(
             previous_hot,
@@ -1513,6 +1561,8 @@ def recover_segmented_restore(
                 "The configuration from before the interrupted restore is no longer "
                 "available, so recovery cannot return to it; every file was kept.",
             )
+    if apply and decision == "commit":
+        _record_undo(folder_records[0], journal["transaction_id"])
     remainder_report = restore_remainders.settle(
         sorted(retired_paths), artifacts, transaction_id=journal["transaction_id"], apply=apply,
     )

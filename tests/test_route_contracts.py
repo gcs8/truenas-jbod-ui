@@ -95,6 +95,8 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/debug/export", ("POST",), "export_debug_bundle", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/backup/inspect", ("POST",), "inspect_backup", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/backup/import", ("POST",), "import_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/restore/interrupted/check", ("POST",), "examine_interrupted_restore", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/restore/interrupted", ("POST",), "settle_interrupted_restore", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/esxi-host-prep/upload", ("POST",), "upload_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/esxi-host-prep/install", ("POST",), "install_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/ssh-keys", ("GET",), "list_ssh_keys", "starlette.responses.JSONResponse", None, "admin"),
@@ -1676,7 +1678,7 @@ class RouteContractTests(unittest.TestCase):
             "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
             "trust_ssh_host_key", "check_ssh_login", "inspect_tls_certificate", "discover_quantastor_nodes", "check_bmc_bays",
             "purge_orphaned_history", "adopt_removed_system_history", "start_over_with_new_history",
-            "preflight_service_account",
+            "preflight_service_account", "examine_interrupted_restore",
             "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",
             "verify_backup", "preserve_backup", "unpreserve_backup", "inspect_catalog_backup",
         }

@@ -670,6 +670,14 @@ def interrupted_restore_notice() -> str | None:
     return restore_marker.notice("admin", *_restore_marker_folders())
 
 
+def interrupted_restore_warning() -> list[dict[str, Any]]:
+    """The notice, and whether "Finish or undo" can settle it or only another restore can (#2106)."""
+    if not (line := interrupted_restore_notice()):
+        return []
+    journal = restore_marker.journal_operation(restore_marker.history_paths()[0])
+    return [{"code": "restore_interrupted", "message": line, "can_settle": journal not in (None, "rotate")}]
+
+
 def restore_marker_present() -> bool:
     return restore_marker.has_marker(*_restore_marker_folders())
 
@@ -749,7 +757,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "profiles": serialize_profiles(settings),
         "layout_slot_number_base": settings.layout.slot_number_base,
         "configuration_warnings": [
-            *({"code": "restore_interrupted", "message": line} for line in [interrupted_restore_notice()] if line),
+            *interrupted_restore_warning(),
             *settings.admin.address_warnings,
             *build_unknown_config_key_warnings(settings),
             *build_profile_reference_warnings(settings),

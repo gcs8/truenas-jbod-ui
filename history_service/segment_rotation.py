@@ -14,7 +14,7 @@ from contextlib import closing, suppress
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from history_service.migration_lock import history_write_lock
 from history_service.startup import recovery_command
@@ -856,6 +856,7 @@ def _recover_pending_rotation_locked(
     source: Path,
     segments_directory: Path,
     apply: bool,
+    choice: Literal["finish", "undo"] | None = None,
 ) -> dict[str, Any]:
     source = source.absolute()
     segments_directory = segments_directory.absolute()
@@ -910,6 +911,7 @@ def _recover_pending_rotation_locked(
                     apply=apply,
                     configuration_records=configuration_records,
                     retired=retired,
+                    choice=choice,
                 )
             except UnreadableRestoreJSON:
                 return incomplete()
@@ -917,6 +919,8 @@ def _recover_pending_rotation_locked(
             journal_pair = None
     if configuration_records or retired:
         return incomplete()
+    if choice is not None:
+        raise ValueError("No interrupted restore is waiting to be finished or undone.")
     segments_directory = _require_output_directory(segments_directory)
     source_metadata = _require_regular_source(source)
     _require_source_owner(source_metadata)
@@ -1255,6 +1259,7 @@ def recover_pending_rotation(
     source: Path,
     segments_directory: Path,
     apply: bool = False,
+    choice: Literal["finish", "undo"] | None = None,
 ) -> dict[str, Any]:
     with history_write_lock(source, blocking=False):
         settled = restore_marker.journal_id(source)
@@ -1263,6 +1268,7 @@ def recover_pending_rotation(
                 source=source,
                 segments_directory=segments_directory,
                 apply=apply,
+                choice=choice,
             )
         except RecoveryScanLimitReached as exc:
             # Every bounded folder scan runs before recovery's first change.
