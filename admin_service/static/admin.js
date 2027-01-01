@@ -5862,6 +5862,10 @@
       for (const button of [elements.setupTrustHostKey, elements.setupReplaceHostKey]) {
         if (button) { button.classList.add("hidden"); button.onclick = null; }
       }
+      if (elements.setupCheckSshButton) {
+        elements.setupCheckSshButton.disabled = Boolean(state.sessionStopped) || !elements.setupSshEnabled?.checked;
+        elements.setupCheckSshResult.textContent = "";
+      }
       if (elements.setupBootstrapCleanupHint) elements.setupBootstrapCleanupHint.hidden = true;
       for (const control of [elements.setupBootstrapButton, elements.setupPreflightButton]) {
         if (control) control.disabled = Boolean(state.sessionStopped) || !bootstrapEnabledForSession();
@@ -6931,6 +6935,9 @@
       const validated = Boolean(payload.validation?.validated);
       if (elements.setupVerifySsl && validated) {
         elements.setupVerifySsl.checked = true;
+      }
+      if (elements.setupProxmoxPin && validated && !addMode && currentSetupPlatform() === "proxmox") {
+        elements.setupProxmoxPin.value = payload.inspection?.leaf?.sha256_fingerprint || "";
       }
       const leftOff = !validated && !elements.setupVerifySsl?.checked;
       recordSetupDraftChange(draftBefore);
@@ -8257,12 +8264,52 @@
     return true;
   }
 
-  function offerHostKeyReview(owner, row, port, systemId) {
+  async function checkSshConnection() {
+    const setup = collectSetupPayload({ preserveRedactedSecrets: true });
+    const result = elements.setupCheckSshResult;
+    for (const button of [elements.setupTrustHostKey, elements.setupReplaceHostKey]) {
+      button.classList.add("hidden");
+      button.onclick = null;
+    }
+    if (!setup.ssh_host || !setup.ssh_user || !(setup.ssh_password || setup.ssh_key_path)) {
+      result.textContent = "Enter the SSH host and user, and a password or key, then check again.";
+      return;
+    }
+    const owner = captureAdminEditorOperation("ssh-check");
+    const systemId = setup.replace_existing ? setup.system_id : null;
+    elements.setupCheckSshButton.disabled = true;
+    result.textContent = `Checking ${setup.ssh_host}...`;
+    try {
+      const report = await fetchJson("/api/admin/ssh-keys/check-login", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_id: systemId, new_system: !systemId, platform: setup.platform,
+          host: setup.ssh_host, port: setup.ssh_port, user: setup.ssh_user,
+          key_path: setup.ssh_key_path || null, password: setup.ssh_password || null,
+          strict_host_key_checking: setup.ssh_strict_host_key_checking, timeout_seconds: setup.ssh_timeout_seconds,
+        }),
+        acceptPartialResult: (value) => value.ok === false,
+      });
+      if (!owner.owns()) return;
+      result.textContent = report.detail;
+      if (report.code === "host_key_rejected") offerHostKeyReview(owner, report.results[0], setup.ssh_port, systemId, true);
+    } catch (error) {
+      if (owner.owns()) result.textContent = error.message;
+    } finally {
+      if (owner.owns()) elements.setupCheckSshButton.disabled = Boolean(state.sessionStopped);
+    }
+  }
+
+  function offerHostKeyReview(owner, row, port, systemId, loginCheck = false) {
+    const check = loginCheck ? elements.setupCheckSshButton : elements.setupPreflightButton;
+    const result = loginCheck ? elements.setupCheckSshResult : elements.setupPreflightResult;
+    const status = loginCheck ? result : elements.setupBootstrapResult;
     const {host, fingerprint, previous_fingerprint: previous} = row;
     const valid = (value) => typeof value === "string" && /^SHA256:[A-Za-z0-9+/]{43}$/.test(value);
     if (row.port !== port || !valid(fingerprint) || (previous !== null && !valid(previous))) return;
     const button = previous ? elements.setupReplaceHostKey : elements.setupTrustHostKey;
     const action = previous ? "replace" : "trust";
+    result.after(button);
     button.classList.remove("hidden");
     button.onclick = async () => {
       if (!owner.owns() || state.sessionStopped) return;
@@ -8272,7 +8319,7 @@
       if (!owner.owns() || state.sessionStopped) return;
       button.classList.add("hidden");
       button.onclick = null;
-      elements.setupPreflightButton.disabled = true;
+      check.disabled = true;
       try {
         const saved = await fetchJson("/api/admin/ssh-keys/trust-host", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -8280,12 +8327,13 @@
           validateResult: (value) => value?.ok === true && value.action === action && value.fingerprint === fingerprint,
         });
         if (!owner.owns()) return;
-        elements.setupPreflightResult.textContent = `Saved ${saved.fingerprint} for ${host}:${port}.`;
-        elements.setupBootstrapResult.textContent = "Run Check setup again before setting up the user.";
+        if (loginCheck) return void await checkSshConnection();
+        result.textContent = `Saved ${saved.fingerprint} for ${host}:${port}.`;
+        status.textContent = "Run Check setup again before setting up the user.";
       } catch (error) {
-        if (owner.owns()) elements.setupBootstrapResult.textContent = describeMutationFailure("SSH host key trust", error);
+        if (owner.owns()) status.textContent = describeMutationFailure("SSH host key trust", error);
       } finally {
-        if (owner.owns()) elements.setupPreflightButton.disabled = Boolean(state.sessionStopped);
+        if (owner.owns()) check.disabled = Boolean(state.sessionStopped);
       }
     };
   }
@@ -9429,6 +9477,7 @@
     elements.setupGenerateKeyButton?.addEventListener("click", () => {
       void generateSshKey();
     });
+    elements.setupCheckSshButton?.addEventListener("click", () => void checkSshConnection());
     elements.setupPreflightButton?.addEventListener("click", () => void bootstrapServiceAccount(true));
     elements.setupBootstrapButton?.addEventListener("click", () => {
       void bootstrapServiceAccount();

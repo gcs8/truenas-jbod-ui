@@ -152,6 +152,8 @@ globalThis.collectAdminElements = function () {
     setupBootstrapWriteNote: document.getElementById("setup-bootstrap-write-note"),
     setupTrustHostKey: document.getElementById("setup-trust-host-key"),
     setupReplaceHostKey: document.getElementById("setup-replace-host-key"),
+    setupCheckSshButton: document.getElementById("setup-check-ssh-button"),
+    setupCheckSshResult: document.getElementById("setup-check-ssh-result"),
     setupPreflightButton: document.getElementById("setup-preflight-button"),
     setupPreflightResult: document.getElementById("setup-preflight-result"),
     setupBootstrapButton: document.getElementById("setup-bootstrap-button"),

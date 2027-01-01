@@ -107,29 +107,32 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                       patch("admin_service.route_support.SSHProbe", side_effect=OSError) as probe):
                     accounts.return_value.preflight.return_value = {}
                     accounts.return_value.bootstrap_service_account.return_value = {}
+                    accounts.return_value.check_login.return_value = {}
                     replies = [
                         await post("system-setup/preflight", host=host, **account),
                         await post("system-setup/bootstrap", host=host, **account),
                         await post("ssh-keys/trust-host", host=host, port=22, action="trust",
                                    fingerprint="SHA256:" + "A" * 43),
+                        await post("ssh-keys/check-login", platform="esxi", host=host, user="root", password="***"),
                         await post("esxi-host-prep/install", host=host, user="root", password="fixture",
                                    upload_token="a" * 32),
                         await post("system-setup/quantastor-nodes", truenas_host="https://vip.example.test",
                                    api_user="admin", api_password="fixture", ssh_enabled=True, ssh_host=host,
                                    ssh_user="jbodmap", ssh_password="fixture"),
                     ]
-                    self.assertEqual([status for status, _ in replies], [200] * 5, replies)
+                    self.assertEqual([status for status, _ in replies], [200] * 6, replies)
                     used = [call.kwargs["known_hosts_path"] for call in accounts.call_args_list]
                     used.append(host_prep.install_package.call_args.kwargs["known_hosts_path"])
                     used += [call.args[0].known_hosts_path for call in probe.call_args_list]
-                    self.assertEqual(used, [expected] * 5)
+                    self.assertEqual(used, [expected] * 6)
                     # Not the spelling of a saved system.
                     self.assertEqual(accounts.return_value.preflight.call_args.args[0].host, host)
                     self.assertEqual(accounts.return_value.trust_host_key.call_args.args[0], host)
                     # Nor its password: that one belongs with its own trust file.
-                    status, _ = await post("esxi-host-prep/install", host=host, user="root",
-                                           password=PRESERVE_SECRET_SENTINEL, upload_token="a" * 32)
-                    self.assertEqual(status, 400)
+                    for route, extra in (("esxi-host-prep/install", {"upload_token": "a" * 32}),
+                                         ("ssh-keys/check-login", {"platform": "esxi"})):
+                        status, _ = await post(route, host=host, user="root", password=PRESERVE_SECRET_SENTINEL, **extra)
+                        self.assertEqual(status, 400)
 
             with self.subTest(name, step="save"):
                 SystemSetupService(self.config).save_system(SystemSetupRequest(
@@ -182,6 +185,8 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                                            bootstrap_user="root", bootstrap_password="fixture",
                                            service_public_key=SYNTHETIC_PUBLIC_KEY)
                     self.assertEqual(report["results"][0]["previous_fingerprint"], key.fingerprint)
+            _, report = await post("ssh-keys/check-login", system_id="b", platform="esxi", user="root", password="***")
+            self.assertEqual(report["results"][0]["previous_fingerprint"], key.fingerprint)
             for system_id in (None, "removed"):
                 with self.subTest(system_id=system_id):
                     status, error = await post("ssh-keys/trust-host", system_id=system_id, **trust)
