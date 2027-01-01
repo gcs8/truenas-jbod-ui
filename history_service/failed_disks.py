@@ -298,7 +298,7 @@ LIST_LIMIT, PLACES_LIMIT, TEXT_LIMIT = 500, 8, 80
 
 
 def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], bool]:
-    """For Admin: the saved failed disks, newest reading first, and whether there are more.
+    """For Admin: the saved failed disks, newest reading first, and whether there are older rows.
 
     The database can come from a restored backup, so what is read, looked up and sent for each disk has a limit.
     """

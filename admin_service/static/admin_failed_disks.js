@@ -31,7 +31,7 @@ window.setupFailedDisks = function setupFailedDisks({ fetchJson, formatLocalTime
       list.replaceChildren(...disks.map(row));
       const saved = disks.length;
       result.textContent = !history ? "There is no History database yet." : [
-        more ? `This list shows the newest ${saved}. More are saved in History's database.`
+        more ? "This list covers the newest 500 entries in History's database. Older entries are not shown."
           : `${saved || "No"} failed ${saved > 1 ? "disks are" : "disk is"} saved in History's database.`,
         !Number.isInteger(counted) || counted < 0 ? "How many History's last collection counted is not known."
           : more || counted !== saved ? `History's last collection counted ${counted}. The next collection updates that number.` : "",
