@@ -3361,14 +3361,13 @@ class HistoryStoreTests(unittest.TestCase):
             metric_name="temperature_c", limit=10,
             since="2026-01-01T00:00:00+00:00",
         )
-        scope = store.list_scope_history(
-            "archive-core",
-            "enc-a",
-            slots=[5],
-            event_limit=0,
-            metric_limits={"temperature_c": 10},
-            since="2026-01-01T00:00:00+00:00",
-        )
+        with freeze_operation_bounds_now(datetime(2026, 7, 1, tzinfo=timezone.utc)):
+            scope = store.list_scope_history(
+                "archive-core", "enc-a", slots=[5],
+                event_limit=0,
+                metric_limits={"temperature_c": 10},
+                since="2026-01-01T00:00:00+00:00",
+            )
         homes = store.list_disk_metric_homes(
             "serial:SERIAL-5",
             since="2026-01-01T00:00:00+00:00",
@@ -3890,14 +3889,13 @@ class HistoryStoreTests(unittest.TestCase):
             max_batches=2,
         )
 
-        scope = store.list_scope_history(
-            "archive-core",
-            "enc-a",
-            slots=[5],
-            event_limit=0,
-            metric_limits={"temperature_c": 10},
-            since="2026-01-01T00:00:00+00:00",
-        )
+        with freeze_operation_bounds_now(datetime(2026, 7, 1, tzinfo=timezone.utc)):
+            scope = store.list_scope_history(
+                "archive-core", "enc-a", slots=[5],
+                event_limit=0,
+                metric_limits={"temperature_c": 10},
+                since="2026-01-01T00:00:00+00:00",
+            )
         homes = store.list_disk_metric_homes(
             "serial:SERIAL-5",
             since="2026-01-01T00:00:00+00:00",
