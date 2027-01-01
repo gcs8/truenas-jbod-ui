@@ -92,9 +92,11 @@ def end_pause_after_restore(store: HistoryStore, result: dict[str, Any]) -> dict
     paused = store.read_collection_pause()[0]
     follow_up = ""
     try:
-        # Without either there is nothing to end, and the restored database is not opened again.
+        # Without either there is nothing to end.
         if paused or store._quarantine_evidence_timestamps():
             follow_up = " ".join(_settle(store, result.get("exported_at"), paused))
+        if not follow_up and lost_history.live_history(store).started_at:
+            lost_history.settle(store)  # Like Start over: someone chose to go on with this History.
     except Exception as exc:  # noqa: BLE001 - a finished restore stays finished.
         logger.exception("The pause or damage notice of the replaced History could not be ended.")
         follow_up = _not_checked(paused, getattr(exc, "strerror", None) or str(exc))

@@ -1694,8 +1694,9 @@ class CoverageSchedulerTests(SchedulerTestBase):
         self.survivors(scheduler, names[-2:] + [future, back], locations=("nas",))
 
     def test_the_newest_backups_stay_while_and_after_the_clock_is_wrong(self):
+        first = "2026-09-01T00:00:00+00:00"
         for wrong in (timedelta(days=365), timedelta(days=-1825)):
-            with self.subTest(wrong):
+            with self.subTest(wrong), patch.object(FakeRunner, "last_history_started_at", first, create=True):
                 if wrong < timedelta(0):
                     self.setUp()
                 scheduler = self.make(self.policy(3))
@@ -1707,6 +1708,16 @@ class CoverageSchedulerTests(SchedulerTestBase):
                         names.append(self.night(scheduler))
                         self.survivors(scheduler, names[-3:])
                         self.assertTrue(scheduler.library()["grooming"]["ok"])
+                # The clock is wrong again and the History is lost: a new one does not push out its backups.
+                self.now += wrong
+                FakeRunner.last_history_started_at = self.now.isoformat()
+                new = [self.night(scheduler) for _ in range(4)]
+                self.now -= wrong
+                new += [self.night(scheduler) for _ in range(4)]
+                self.survivors(scheduler, names[-3:] + new[-3:])
+                # Once it is restored, the usual limit applies again.
+                FakeRunner.last_history_started_at = first
+                self.survivors(scheduler, [self.night(scheduler) for _ in range(3)])
 
     def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
         from history_service.backup_archive.policy import policy_from_section

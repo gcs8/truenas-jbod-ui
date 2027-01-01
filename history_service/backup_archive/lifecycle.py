@@ -204,10 +204,6 @@ def _describe(delta: timedelta) -> str:
     return f"{seconds}s"
 
 
-def _age_key(record: ArtifactRecord) -> tuple[datetime, str]:
-    return record.created_at, record.artifact_id
-
-
 def deletion_plan(
     records: Iterable[ArtifactRecord],
     contents: Mapping[str, frozenset[str]],
@@ -369,11 +365,16 @@ class LifecycleManager:
         kept = self.catalog.kept_elsewhere()
         return replace(plan, items=tuple(item for item in plan.items if item.record.artifact_id not in kept))
 
+    def _order(self) -> dict[str, int]:
+        """Each copy's place in the catalogue: the only answer to which one is newer."""
+        return {record.artifact_id: place for place, record in enumerate(self.catalog.list())}
+
     def plan(self, now: datetime) -> GroomingPlan:
         """A dry run that reads only the catalogue, oldest copy first."""
         now = utc(now)
         plans = [self._decide(rule, now) for rule in self.rules]
-        items = sorted((item for plan in plans for item in plan.items), key=lambda item: _age_key(item.record))
+        order = self._order()
+        items = sorted((item for plan in plans for item in plan.items), key=lambda item: order.get(item.record.artifact_id, 0))
         return GroomingPlan(now, tuple(items), tuple(item for plan in plans for item in plan.guarded))
 
     # -- applying ------------------------------------------------------------
@@ -444,8 +445,8 @@ class LifecycleManager:
             for item in self._decide(rule, run.now).unverified_items
             if item.record in run.preview
         ]
-        order = self.catalog.probe_order()
-        due.sort(key=lambda record: (order.get(record.artifact_id, 0), _age_key(record)))
+        order, tried = self._order(), self.catalog.probe_order()
+        due.sort(key=lambda record: (tried.get(record.artifact_id, 0), order.get(record.artifact_id, 0)))
         if not self.retry_fulls:
             fulls = [record for record in due if record.backup_class == "full"]
             # Still reported, so a settings backup does not hide a failure it did not check.
@@ -453,7 +454,7 @@ class LifecycleManager:
             run.reads.update(
                 (r.artifact_id, _STILL_BAD if r.artifact_id in bad else _STILL_UNREAD)
                 for r in fulls
-                if r.artifact_id in order
+                if r.artifact_id in tried
             )
             due = [record for record in due if record not in fulls]
         for record in due[:UNVERIFIED_READS_PER_LOCATION]:
@@ -504,25 +505,25 @@ class LifecycleManager:
         return ready, waiting
 
     def _next_keeper(self, rule: RetentionRule, waiting: Iterable[PlanItem], run: _Run) -> ArtifactRecord | None:
-        keeper = self._newest_keeper({r for item in waiting for r in item.witnesses}, run.reads.keys())
+        group = self._group(rule)
+        needed = {r.artifact_id for item in waiting for r in item.witnesses}
+        keeper = self._newest_keeper([r for r in group if r.artifact_id in needed], run.reads.keys())
         if keeper is None:
-            group = self._group(rule)
             reads = {run.reads.get(r.artifact_id) for r in group if r.verified}
             if _MISSING in reads and _MATCH not in reads:
                 # Any copy that matches tells a lost file from an empty mount.
                 keeper = self._newest_keeper(group, run.reads.keys())
         return keeper
 
-    def _newest_keeper(self, records: Iterable[ArtifactRecord], tried: Collection[str]) -> ArtifactRecord | None:
-        """The newest untried copy with the catalogue flag, which is not yet proof of a match."""
-        return max(
+    def _newest_keeper(self, records: list[ArtifactRecord], tried: Collection[str]) -> ArtifactRecord | None:
+        """The last untried one of ``records`` with the catalogue flag, which is not yet proof of a match."""
+        return next(
             (
                 r
-                for r in records
+                for r in reversed(records)
                 if r.verified and r.artifact_id not in tried and not self.catalog.is_deletion_claimed(r.artifact_id)
             ),
-            key=_age_key,
-            default=None,
+            None,
         )
 
     def _read(self, record: ArtifactRecord, run: _Run) -> None:

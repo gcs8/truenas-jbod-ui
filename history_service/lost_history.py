@@ -150,6 +150,18 @@ def is_another_history(started_at: str | None, earlier: Iterable[tuple[datetime,
     return start is not None and any(made < start and began != started_at for made, began in earlier)
 
 
+def other_histories(started_at: str | None, backups: list[Backup], *, in_order: bool = False) -> list[Backup]:
+    """The backups that hold another History than the one that began at ``started_at``.
+
+    ``in_order`` is for a catalogue, whose copies were all added before now: a new
+    History differs from every one in it, whatever the dates say. One that is in it
+    already was restored, so then the dates count, as they do without a catalogue.
+    """
+    if in_order and parse_time(started_at) and all(backup.began != started_at for backup in backups):
+        return backups
+    return [backup for backup in backups if is_another_history(started_at, [(backup.made, backup.began)])]
+
+
 def _has_segments(store: HistoryStore) -> bool:
     try:
         return store.segment_catalog_path is not None and bool(store.segment_catalog_path.lstat().st_size)
@@ -270,12 +282,12 @@ def recorded_backups(settings: HistorySettings) -> list[Backup]:
 
 def find_loss(
     store: HistoryStore, live: LiveHistory, backups: Iterable[Backup],
-    newest_copy: Callable[[str | None], tuple[bool, datetime | None]], *, leftovers: bool = False,
+    newest_copy: Callable[[str | None], tuple[bool, datetime | None]], *, leftovers: bool = False, in_order: bool = False,
 ) -> dict[str, Any] | None:
     """What is left of a History that is gone, or None. The one rule for History, both backup jobs and Admin.
 
     A record that does not name its database is no proof: it may be about another
-    History. It counts only beside another sign.
+    History. It counts only beside another sign. ``in_order``: ``backups`` is a catalogue, newest first.
     """
     if live.kind == "set aside" or (live.kind == "fine" and live.started_at is None):
         return None
@@ -283,13 +295,14 @@ def find_loss(
     if live.kind == "unknown":
         return {"unreadable": True} if any(backup.ours for backup in known) else None
     if live.started_at is not None:
-        known = [backup for backup in known if is_another_history(live.started_at, [(backup.made, backup.began)])]
+        known = other_histories(live.started_at, known, in_order=in_order)
     has_copy, copy_at = newest_copy(live.started_at)
     if live.kind == "fine" and not known and copy_at is None:
         return None  # A copy that nobody can read does not cast doubt on a History that works.
     if not (live.kind == "lost" or leftovers or has_copy or any(backup.ours for backup in known)):
         return None
-    good = max((backup.made for backup in known if backup.state == GOOD), default=None)
+    dates = [backup.made for backup in known if backup.state == GOOD]
+    good = (dates[0] if in_order else max(dates)) if dates else None
     return {
         "backup_at": good.isoformat() if good else None,
         "copy_at": copy_at.isoformat() if copy_at else None,

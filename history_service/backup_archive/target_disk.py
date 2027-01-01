@@ -12,6 +12,7 @@ disk that was never seen mounted, and a folder that falls back to a third disk.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -65,7 +66,7 @@ class TargetDisks:
         previous = seen.get(target_id)
         known = isinstance(previous, str) and Path(previous.strip()) == Path(root)
         if own_disk and not known:
-            with _SAVING:  # A test in Admin can run beside a backup; neither may lose the other's entry.
+            with _SAVING, contextlib.suppress(OSError):  # A test in Admin can run beside a backup; neither may lose the other's entry.
                 self._save({**self._load(), target_id: root})
         elif known and not own_disk:
             if job:

@@ -491,8 +491,9 @@ class LifecyclePlanTests(CatalogCase):
         expected = {r.artifact_id for r in local[30:]} | {r.artifact_id for r in remote[90:]}
         self.assertEqual(set(self.planned_ids(plan)), expected)
         self.assertEqual(len(plan.items), 20)
-        created = [item.record.created_at for item in plan.items]
-        self.assertEqual(created, sorted(created), "plan must be oldest first")
+        for location in ("local", "nas-1"):
+            created = [item.record.created_at for item in plan.items if item.record.location == location]
+            self.assertEqual(created, sorted(created), "plan must be oldest first")
         self.assertTrue(all(item.kind == "retention" and "keep_count" in item.reason for item in plan.items))
         self.assertEqual(plan.guarded, ())
 
@@ -604,8 +605,8 @@ class LifecyclePlanTests(CatalogCase):
 class LifecycleApplyTests(CatalogCase):
     def setUp(self) -> None:
         super().setUp()
-        self.local_records = self.add_series(8, location="local")
-        self.remote_records = self.add_series(8, location="nas-1")
+        added = [self.catalog.add(make_record(i, location=place), now=NOW) for i in range(7, -1, -1) for place in ("local", "nas-1")]
+        self.local_records, self.remote_records = added[-2::-2], added[::-2]
         self.remote = FakeTarget({r.name: r.size for r in self.remote_records})
         self.backup_dir = Path(self._tmp.name) / "backups"
         for record in self.local_records:
