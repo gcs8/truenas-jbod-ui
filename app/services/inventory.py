@@ -15979,11 +15979,12 @@ class InventoryService(
         if not allow_slot_fallback:
             return DiskResolution(disk=None, source="unknown")
 
-        readings = list(bay_readings(
+        readings: Iterable[bay_assignments.BayReading] = bay_readings(
             slot, enclosure_id, raw_slot_status, disks_by_key, disks_by_slot, disks_by_sas, ssh_data,
             self.system.truenas.platform,
-        ))
+        )
         if mapping and mapping.serial:
+            readings = list(readings)
             # Two disks can share the saved serial number. The one that this bay reads is meant.
             for reading in readings:
                 if reading.disk.serial == mapping.serial:
