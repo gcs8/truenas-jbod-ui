@@ -1897,6 +1897,7 @@ class InventoryService(
         self._scale_preferred_ses_host: str | None = None
         self._quantastor_preferred_ses_host: str | None = None
         self._quantastor_learned_names: dict[str, list[Any]] = {}
+        self._quantastor_floating: set[str | None] = set()
         self._core_ses_enclosure_id_cache: tuple[list[Any], dict[tuple[str | None, str], str]] | None = None
         self._sg_ses_device_cache: dict[str, tuple[list[str], datetime]] = {}
 
@@ -13112,9 +13113,12 @@ class InventoryService(
         if raw_data is not None:
             gateways = self._admit_quantastor_gateway_hosts(raw_data)[0]
             # A virtual interface moves between nodes, so its address may be any of them.
-            floating = [port.get("ipAddress") for port in raw_data.cli_network_ports if port.get("isVirtualInterface") is True]
+            self._quantastor_floating = {
+                self._normalize_host_identity(port.get("ipAddress"))
+                for port in raw_data.cli_network_ports if port.get("isVirtualInterface") is True
+            }
             self._quantastor_learned_names = {
-                node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, []), *floating]
+                node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, [])]
                 for row in raw_data.systems if (node := normalize_value_text(row.get("id")))
             }
         learned = self._quantastor_learned_names
@@ -13131,6 +13135,7 @@ class InventoryService(
         return NodeNames(
             self._normalize_host_identity, learned, dict.fromkeys(learned, [api_host]) if api_may_move else {},
             *({node: [host]} for hosts in (configured, in_bay or {}) for node, host in hosts.items()),
+            floating=self._quantastor_floating,
         )
 
     def _configured_quantastor_host_for_system(

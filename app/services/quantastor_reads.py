@@ -107,8 +107,11 @@ def report_failed_requests(raw_data: TrueNASRawData, sources: dict[str, SourceSt
 class NodeNames:
     """Every name and address each node is known by, so that one node is never taken for two."""
 
-    def __init__(self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]]) -> None:
+    def __init__(
+        self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]], floating: set[str | None],
+    ) -> None:
         self._normalize = normalize
+        self._floating = floating
         self.nodes: set[str] = set()
         self._nodes: dict[str, set[str]] = {}
         self._by_label: dict[str, set[str]] = {}
@@ -128,6 +131,8 @@ class NodeNames:
     def of(self, host: str) -> set[str]:
         """The nodes this host may be. More than one if it floats, or if a short name fits several."""
         identity = self._normalize(host) or ""
+        if identity in self._floating:
+            return self.nodes
         label = self.label(identity)
         if identity in self._nodes or not label:
             return self._nodes.get(identity, set())
