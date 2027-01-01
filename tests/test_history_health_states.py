@@ -791,7 +791,7 @@ class MissingStorCLISkippedScopeTests(unittest.IsolatedAsyncioTestCase):
         store.get_slot_states.side_effect = lambda system, _shelf: {0: f"disk of {system}"}
         scopes = [MagicMock(system_id=system, system_label="Same name", enclosure_id="bay") for system in ("a", "b")]
         text = storcli_unread_text(store, [(scope, "storcli_missing") for scope in scopes], {"disk of a", "disk of b"}, str,
-                                   datetime(2030, 12, 23, tzinfo=timezone.utc))
+                                   datetime(2030, 12, 23, tzinfo=timezone.utc), named={"disk of a", "disk of b"})
         lost = "1 disk on Same name can't be read because StorCLI is missing there. Last read on "
         self.assertEqual(text, f"{lost}Dec 21 (UTC). {lost}Nov 5 (UTC). Install StorCLI on the hosts.")
 

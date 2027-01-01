@@ -795,7 +795,14 @@ It restores the complete prior generation when publication stopped before both
 candidate targets became live. It finalizes forward only when the live hot file,
 complete segment tree, catalog digests, and catalog generation ID all match the
 journal. A divergent artifact or replaced marker is preserved and recovery fails
-closed. Ordinary commit cleanup applies the same identity-bound authentication to
+closed, with one exception: a live hot file or segment tree that is neither
+generation, while the complete prior generation is still there. The import
+itself (when the comparison after the rename fails) and recovery (when the
+process ended first) then rename that live copy to
+`.<name>.mismatch-<transaction>` beside it and restore the prior generation.
+The prior copies are checked first. Nothing in the app removes the mismatching
+copy; the log or the recovery receipt (`mismatched_copies`) names it. An import
+that had already recorded its `commit` decision still fails closed. Ordinary commit cleanup applies the same identity-bound authentication to
 the live candidate and parked prior generation. The shared history lock and marker
 remain held through commit cleanup or rollback cleanup, and the marker is removed
 last.

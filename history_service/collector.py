@@ -174,6 +174,8 @@ SHARED_PASS_FIELDS = (
     "last_max_temperature_celsius",
     "last_temperature_evidence_at",
     "last_smart_evidence_at",
+    "last_scope_count",
+    "last_backup_at",
 )
 
 
@@ -240,6 +242,8 @@ class HistoryCollector(EventIndexMixin):
         # perf_counter() where the last scheduled pass took its start time.
         self._background_pass_started = 0.0
         self.last_backup_at: str | None = None
+        # Only shown: another copy's word is no proof of a backup this copy can use.
+        self._shared_backup_at = ""
         self.last_retention_at: str | None = None
         self.last_retention_backup_at: str | None = None
         self.last_retention_attempt_at: str | None = None
@@ -930,14 +934,16 @@ class HistoryCollector(EventIndexMixin):
         else:
             self._trusted_fleet_scopes = {(scope.system_id, scope.enclosure_id) for scope in scopes} - skipped
         previous = self._scope_collection_degraded_reason if root_only or enumeration_failed else None
-        unread = storcli_unread if storcli_unread & failed_at.keys() else storcli_unread - remembered
+        # Only hosts with a failed disk, or with one whose last result isn't known, are named.
+        named = storcli_unread & failed_at.keys() | storcli_unread - remembered
+        unread = storcli_unread if storcli_unread & failed_at.keys() else named
         if not root_only and not has_trusted_scopes and untrusted_scopes:
             self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
         elif unread and (not root_only or not previous or newly_skipped):
-            detail = storcli_unread_text(
+            self._scope_collection_degraded_reason = storcli_unread_text(
                 self.store, zip(scopes, skip_reasons, strict=True), unread, self._smart_evidence_disk_key, run_started,
+                named=named, previous=previous,
             )
-            self._scope_collection_degraded_reason = f"{previous} {detail}" if previous else detail
         elif root_only and not previous and not self._trusted_fleet_scopes and "storcli_missing" in skip_reasons:
             self._scope_collection_degraded_reason = "The quick refresh could not read the ESXi bay map without StorCLI."
         else:
@@ -1064,7 +1070,7 @@ class HistoryCollector(EventIndexMixin):
             "last_temperature_evidence_at": self.last_temperature_evidence_at,
             "last_smart_evidence_at": self.last_smart_evidence_at,
             "last_success_at": self.last_success_at,
-            "last_backup_at": self.last_backup_at,
+            "last_backup_at": max(self.last_backup_at or "", self._shared_backup_at) or None,
             "last_retention_at": self.last_retention_at,
             "last_retention_backup_at": self.last_retention_backup_at,
             "last_retention_attempt_at": self.last_retention_attempt_at,
@@ -1308,6 +1314,10 @@ class HistoryCollector(EventIndexMixin):
         Only once another copy has finished a pass since: while none of them can
         collect, each keeps its failure, so health and the alerts still say so.
         """
+        if self._collector_lock.held_elsewhere and self.collection_pause()[0]:
+            # Nobody collects during a pause, so the wait for news starts when it ends.
+            self._collector_lock.waiting_since = time.monotonic()
+        counts = None
         note = self._collector_lock.read_note()
         if note not in ("", self._collector_note) and not self.collection_running:
             try:
@@ -1315,6 +1325,9 @@ class HistoryCollector(EventIndexMixin):
             except (ValueError, AttributeError):
                 return  # Half written; the next check reads it again.
             self._collector_note = note
+            backup_at = values.pop("last_backup_at")
+            if isinstance(backup_at, str):  # None until the collecting copy looked for a backup.
+                self._shared_backup_at = max(backup_at, self._shared_backup_at)
             if self._collector_lock.held_elsewhere:
                 self._collector_lock.waiting_since = time.monotonic()
             for name, value in values.items():
@@ -1328,9 +1341,13 @@ class HistoryCollector(EventIndexMixin):
             self.last_retention_error = self.last_retention_error_kind = self.last_retention_skip_until = None
             self.retention_consecutive_failures = self._index_build_failures = 0
             self._index_build_waiting_for_space = False
+            try:
+                counts = self.store.estimated_counts()
+            except Exception:  # noqa: BLE001 - only metrics; the next note reads them again.
+                logger.debug("Could not count the stored readings for the metrics.", exc_info=True)
         elif not self._collector_lock.held_elsewhere:
             return
-        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status())
+        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status(), counts)
 
     async def _run_loop_body(self) -> None:
         if self.settings.startup_grace_seconds > 0:

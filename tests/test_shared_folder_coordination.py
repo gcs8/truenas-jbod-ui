@@ -25,6 +25,7 @@ from app.services.file_lock import HeldFileLock
 from app.services.sas_fabric_alias_store import SasFabricAliasStore, SasFabricAliasStoreBusy
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from history_service.collector import (
+    COLLECTION_PAUSED_REASON,
     HISTORY_COLLECTOR_STANDBY_NOTICE,
     HISTORY_NOT_COLLECTED_REASON,
     HistoryCollectionPaused,
@@ -137,6 +138,7 @@ async def main():
             "degraded": collector.degraded_reason(), "standby_metric": metric("collector_standby"),
             "failures_metric": metric("collection_consecutive_failures"),
             "success_metric": metric("last_success_timestamp_seconds"),
+            "backup_metric": metric("last_backup_timestamp_seconds"), "readings_metric": metric("metric_sample_count"),
         }))
         target.with_suffix(".tmp").replace(target)
         await asyncio.sleep(0.05)
@@ -393,6 +395,9 @@ class SharedFolderCoordinationTests(unittest.TestCase):
             "a slow pass that finishes": [
                 (limit + 1, 0, "", True), (minute, 0, "note", False), (limit, 0, "", False), (1, 0, "", True)],
             "a broken note is no news": [(limit + 1, 0, "broken", True)],
+            "a pause for a damaged database": [
+                (10, 0, "pause", False), (limit + 1, 0, "", False), (10, 0, "resume", False),
+                (limit - 10, 0, "", False), (1, 0, "", True)],
             "the lock is free, then taken again": [(limit + 1, 0, "restart", False), (limit + 1, 0, "", True)],
         }
         for case, steps in rows.items():
@@ -420,11 +425,16 @@ class SharedFolderCoordinationTests(unittest.TestCase):
                             self.assertIsNone(history.degraded_reason())
                             history._collector_lock.release()
                             other.acquire()
+                        elif action == "pause":
+                            history.store.record_collection_pause(wall)
+                        elif action == "resume":
+                            history.store.collection_pause_marker_path.unlink()
                         elif action:
                             other.write_note(note() if action == "note" else "{")
                         self.assertFalse(history._collector_lock.acquire())
                         history._follow_collecting_copy()
-                        self.assertEqual(history.degraded_reason(), HISTORY_NOT_COLLECTED_REASON if complains else None)
+                        paused = COLLECTION_PAUSED_REASON if history.collection_pause()[0] else None
+                        self.assertEqual(history.degraded_reason(), HISTORY_NOT_COLLECTED_REASON if complains else paused)
                 other.release()
 
     def test_a_new_waiting_history_shows_the_last_collection_of_the_copy_that_collects(self) -> None:
@@ -462,6 +472,27 @@ class SharedFolderCoordinationTests(unittest.TestCase):
             other.release()
             self.assertTrue(asyncio.run(main.refresh_history(None))["ok"])
             run_once.assert_awaited_once()
+
+    def test_a_takeover_needs_a_backup_of_its_own_before_it_cleans_up(self) -> None:
+        history, other = self.waiting_history()
+        other.acquire()
+        shared = datetime.now(timezone.utc).isoformat()
+        other.write_note(json.dumps({"last_success_at": shared, "last_backup_at": shared}))
+        self.assertFalse(history._collector_lock.acquire())
+        history._follow_collecting_copy()
+        self.assertEqual(history.status()["last_backup_at"], shared)
+
+        other.release()
+        self.assertTrue(history._collector_lock.acquire())
+        with (
+            patch.object(history, "_enumerate_scopes", AsyncMock(return_value=[])),
+            patch.object(history.store, "maintain_retention", wraps=history.store.maintain_retention) as cleanup,
+        ):
+            asyncio.run(history.run_once(force_fast=True, include_due_intervals=False))
+            cleanup.assert_not_called()
+            asyncio.run(history.run_once(force_slow=True))
+            cleanup.assert_called_once()
+        self.assertEqual(len(list((self.folder / "backups").glob("*.sqlite3"))), 1)
 
     def run_loop(self, history: HistoryCollector, on_wait) -> list[float]:
         """Run the collection loop without waiting; ``on_wait`` returns True to end it."""
@@ -548,11 +579,18 @@ class SharedFolderCoordinationTests(unittest.TestCase):
                 ui = self.start_main_ui()
                 copies = {who: self.start_history(ui, who) for who in "ab"}
                 running = tuple(copies.values())
-                _, waiting = self.wait_for_one_collector(ui, *running)
+                collecting, waiting = self.wait_for_one_collector(ui, *running)
                 # The waiting copy says so and repeats the time of the last collection.
                 self.wait_for("the notice", lambda: (
                     self.seen(waiting)["notice"] == HISTORY_COLLECTOR_STANDBY_NOTICE
                     and self.seen(waiting)["standby_metric"] == 1.0 and self.seen(waiting)["success_metric"]
+                ), *running)
+                # The age of the last backup and the number of readings don't stand still while it waits.
+                readings = self.seen(waiting)["readings_metric"] or 0
+                self.wait_for("the backup and new readings", lambda: (
+                    self.seen(waiting)["backup_metric"]
+                    and self.seen(waiting)["backup_metric"] == self.seen(collecting)["backup_metric"]
+                    and (self.seen(waiting)["readings_metric"] or 0) > readings
                 ), *running)
 
                 refresh, reads = self.folder / f"{waiting}.refresh", ui.reads[waiting]

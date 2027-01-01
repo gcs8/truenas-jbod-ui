@@ -107,8 +107,11 @@ def report_failed_requests(raw_data: TrueNASRawData, sources: dict[str, SourceSt
 class NodeNames:
     """Every name and address each node is known by, so that one node is never taken for two."""
 
-    def __init__(self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]]) -> None:
+    def __init__(
+        self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]], floating: set[str | None],
+    ) -> None:
         self._normalize = normalize
+        self._floating = floating
         self.nodes: set[str] = set()
         self._nodes: dict[str, set[str]] = {}
         self._by_label: dict[str, set[str]] = {}
@@ -118,17 +121,19 @@ class NodeNames:
                 for name in names:
                     if isinstance(name, str) and (identity := normalize(name)):
                         self._nodes.setdefault(identity, set()).add(node)
-                        self._by_label.setdefault(self._label(identity), set()).add(node)
+                        self._by_label.setdefault(self.label(identity), set()).add(node)
 
     @staticmethod
-    def _label(identity: str) -> str:
+    def label(identity: str) -> str:
         """The short form of a host name. An IP address has none."""
         return "" if ":" in identity or identity.rpartition(".")[2].isdigit() else identity.partition(".")[0]
 
     def of(self, host: str) -> set[str]:
         """The nodes this host may be. More than one if it floats, or if a short name fits several."""
         identity = self._normalize(host) or ""
-        label = self._label(identity)
+        if identity in self._floating:
+            return self.nodes
+        label = self.label(identity)
         if identity in self._nodes or not label:
             return self._nodes.get(identity, set())
         # Two different full names are never the same host; one of the two has to be short.
@@ -163,10 +168,10 @@ def add_node_failures(
 def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames) -> list[str] | None:
     """The hosts to ask for this disk, without those of nodes that did not report it (#1434).
 
-    Hosts that belong only to nodes that reported it come first. A shared or an
-    unknown address follows, and its reply has to name the disk; see
-    `hosts_to_prove`. None means that no host is left to ask. Nothing changes
-    where this read does not say who reported the disk, as in a saved drive view.
+    Hosts of the node that the device path comes from are first. Any other address
+    follows, and its reply has to name the disk; see `hosts_to_prove`. None means
+    that no host is left to ask. Nothing changes where this read does not say who
+    reported the disk, as in a saved drive view.
     """
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or not hosts:
@@ -177,8 +182,10 @@ def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: 
 
 
 def hosts_to_prove(hosts: Iterable[str | None], raw_status: Mapping[str, Any], names: NodeNames) -> set[str | None]:
-    """The hosts that may be a node without this disk, so their reply has to name the disk."""
+    """The hosts where this device path may be another disk, so their reply has to name the disk."""
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or len(names.nodes | reported) == 1:  # A single node: every address is its own.
         return set()
-    return {host for host in hosts if not (nodes := names.of(host or "")) or not nodes <= reported}
+    path_node = raw_status.get("quantastor_presented_by_system_id")
+    own = {path_node} if path_node else reported
+    return {host for host in hosts if not (nodes := names.of(host or "")) or not nodes <= own}

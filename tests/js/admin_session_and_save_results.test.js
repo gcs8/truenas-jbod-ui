@@ -1142,6 +1142,12 @@ test("admin origin notice warns on unlisted hosts and mismatched public origins 
   const mismatched = run({ public_origin: "https://admin.example.test", write_origin_notice: null });
   assert.ok(!mismatched.classList.contains("hidden"));
   assert.match(mismatched.textContent, /ADMIN_PUBLIC_ORIGIN=http:\/\/wrong-host\.example\.test:8082/);
+
+  // The address Admin receives decides: the same one stays quiet, a proxy's other one warns.
+  assert.ok(run({ accepted_origin: "http://wrong-host.example.test:8082" }).classList.contains("hidden"));
+  const proxied = run({ accepted_origin: "http://wrong-host.example.test" });
+  assert.ok(!proxied.classList.contains("hidden"));
+  assert.match(proxied.textContent, /ADMIN_PUBLIC_ORIGIN=http:\/\/wrong-host\.example\.test:8082/);
 });
 
 test("env-backed system disables Delete with its explanation and blocks delete requests", async () => {

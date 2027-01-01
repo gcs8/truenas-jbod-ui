@@ -510,5 +510,6 @@ class AdminOriginNoticeTests(unittest.TestCase):
                     app = create_app()
                     _, allowed_state = asyncio.run(request(app, "GET", "/api/admin/state", {"Host": "nas-admin.example.test:8082"}))
                 self.assertIsNone(json.loads(allowed_state)["admin"]["write_origin_notice"])
+                self.assertEqual(json.loads(allowed_state)["admin"]["accepted_origin"], "http://nas-admin.example.test:8082")
             get_settings.cache_clear()
             get_admin_settings.cache_clear()

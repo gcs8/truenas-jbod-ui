@@ -174,7 +174,7 @@ class ExportWithFailingHistoryTests(unittest.IsolatedAsyncioTestCase):
                     self._clear_caches()
                     exporter = self._exporter()
                     arguments = self._arguments(scope)
-                    with patch("urllib.request.urlopen", side_effect=answer(failure)):
+                    with patch("urllib.request.OpenerDirector.open", side_effect=answer(failure)):
                         estimate = await exporter.estimate_enclosure_snapshot_export(**arguments)
                         self._clear_caches()
                         artifact = await exporter.build_enclosure_snapshot_export(**arguments)
@@ -209,7 +209,7 @@ class ExportWithFailingHistoryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(exporter, "_history_scope_batches", separate),
             patch("app.services.snapshot_export.datetime", SteppedDateTime),
             patch("history_service.operation_bounds.datetime", SteppedDateTime),
-            patch("urllib.request.urlopen", side_effect=hang) as send,
+            patch("urllib.request.OpenerDirector.open", side_effect=hang) as send,
         ):
             estimate = await exporter.estimate_enclosure_snapshot_export(**arguments)
             self.assertTrue(estimate["history_omitted"])
