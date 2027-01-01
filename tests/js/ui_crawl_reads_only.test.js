@@ -160,6 +160,17 @@ test("#1120 a reading class has to agree with the app's own code", () => {
     assert.match(relabel("history", "POST", "/api/history/refresh", cls), /a POST counts as a change unless READING_NON_GET/, cls);
   }
   assert.equal(relabel("ui", "POST", "/api/slots/{slot}/led", "forbidden"), "", "a stricter class is always fine");
+  // A route that is not a plain read can never be labelled as one by mistake.
+  for (const entry of manifest.routes.filter(({ class: cls }) => !["read", "read-post"].includes(cls))) {
+    for (const cls of ["read", "read-post"]) assert.notEqual(relabel(entry.service, entry.method, entry.path, cls), "", `${entry.service} ${entry.method} ${entry.path} as ${cls}`);
+  }
+  // Nor can the flag that makes a cached read ask the appliance.
+  const flag = structuredClone(manifest);
+  flag.routes.find((entry) => entry.path === "/api/inventory").query_classes.force = "read";
+  assert.match(routes.checkManifest(scanned, flag).join(), /may only make the class stricter/);
+  // A new GET that is not a plain read has to be named in NOT_PLAIN_GET.
+  const fresh = routes.scanRouteSource("app/y.py", '@router.get("/api/y")\nasync def y():\n    return 1\n', "ui");
+  assert.match(routes.checkManifest(fresh, { routes: [{ service: "ui", method: "GET", path: "/api/y", class: "appliance-load", why: "w", fingerprint: fresh.routes[0].fingerprint }] }).join(), /change NOT_PLAIN_GET/);
   // A handler that gains the app's write guard no longer passes as a read.
   const source = '@router.get("/api/x", dependencies=[Depends(require_read_ui_mutation_authorization)])\nasync def x():\n    return 1\n';
   const guarded = routes.scanRouteSource("app/x.py", source, "ui");
