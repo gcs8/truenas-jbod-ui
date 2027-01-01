@@ -1756,6 +1756,23 @@ class CoverageSchedulerTests(SchedulerTestBase):
             mapping.write_text('{"version": 1, "mappings": []}')
             self.survivors(scheduler, [self.night(scheduler) for _ in range(2)])
 
+    def test_a_new_history_never_replaces_the_lost_one_after_a_rollback(self):
+        from history_service import lost_history
+
+        scheduler, store, config = self.real_archives()
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config)}):
+            old = self.night(scheduler)
+            # From here on the database is one that began after that backup.
+            with contextlib.closing(sqlite3.connect(self.root / "history.db")) as db, db:
+                db.execute(lost_history._INSERT, ("history_start", (self.now + timedelta(hours=1)).isoformat(), "ready"))
+            self.survivors(scheduler, [old, self.night(scheduler)])
+            with contextlib.closing(sqlite3.connect(self._paths.state_dir / "catalog.sqlite3")) as db, db:
+                db.execute("UPDATE artifacts SET contents = NULL")  # as an older version leaves them
+            self.night(scheduler)
+            self.survivors(scheduler, [old, self.night(scheduler)])
+            lost_history.settle(store)  # Someone starts over, so the old one may go.
+            self.survivors(scheduler, [self.night(scheduler)])
+
     def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
         scheduler, store, config = self.real_archives()
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config)}):

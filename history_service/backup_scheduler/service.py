@@ -1100,13 +1100,21 @@ class BackupScheduler:
         ]
 
     def _without_another_history(
-        self, runner: Any, contents: frozenset[str] | None, started_at: str | None
+        self, runner: Any | None, contents: frozenset[str] | None, started_at: str | None
     ) -> frozenset[str] | None:
-        """Take History out of a new FULL's contents if older FULLs hold a different, lost one."""
+        """Take History out of a FULL's contents if older FULLs hold a different, lost one, or may hold it.
+
+        Without ``runner`` no older archive is opened for this.
+        """
         if contents is None or (HISTORY_GROUP in contents and started_at is None):
             return contents
-        self._check_claimed_history(runner)
-        earlier = [(record.created_at, meta.get("history_started_at")) for record, meta in self._fulls_with_history()]
+        if runner is not None:
+            self._check_claimed_history(runner)
+        metadata = self._metadata_snapshot()
+        earlier = [
+            (r.created_at, metadata.get(r.artifact_id, {}).get("history_started_at"))
+            for r in self.catalog.list(backup_class="full") if r.contents is None or HISTORY_GROUP in r.contents
+        ]
         return contents - {HISTORY_GROUP} if is_another_history(started_at, earlier) else contents
 
     def _check_claimed_history(self, runner: Any) -> None:
@@ -1125,23 +1133,24 @@ class BackupScheduler:
             read += record.size
             try:
                 with self.materialize(record.artifact_id) as (_, handle):
-                    contents = self._record_older_contents(runner, record, handle)
+                    found = self._read_older_archive(runner, record, handle)
             except Exception as exc:  # noqa: BLE001 - the next copy may be readable
                 failed += 1
                 logger.warning("An older FULL could not be checked for History (%s).", type(exc).__name__)
                 continue
             seen.add((record.name, record.sha256))
-            if HISTORY_GROUP in contents:
+            if HISTORY_GROUP in self._record_older_contents(record, found):
                 return
 
-    def _record_older_contents(self, runner: Any, record: ArtifactRecord, handle: BinaryIO) -> frozenset[str]:
-        """Look inside an older archive and record what every copy of it contains."""
-        found = self.backup_service.preflight_scheduled_bundle_file(
+    def _read_older_archive(self, runner: Any, record: ArtifactRecord, handle: BinaryIO) -> dict[str, Any]:
+        return self.backup_service.preflight_scheduled_bundle_file(
             Path(f"/proc/self/fd/{handle.fileno()}").resolve(), passphrase=runner._read_passphrase(),
             expected_groups=None, archived_at=record.created_at,
         )
+
+    def _record_older_contents(self, record: ArtifactRecord, found: Mapping[str, Any]) -> frozenset[str]:
+        """Record what an older archive turned out to contain, for every copy of it."""
         contents = frozenset(found["contents"])
-        self.catalog.record_contents(record.name, record.sha256, contents)
         if HISTORY_GROUP in contents:
             with self._state_lock:
                 staged = self._meta.copy()
@@ -1152,6 +1161,8 @@ class BackupScheduler:
                             history_checked=True, history_started_at=found["history_started_at"],
                         )
                 self._save_meta(staged)
+        contents = self._without_another_history(None, contents, found["history_started_at"]) or frozenset()
+        self.catalog.record_contents(record.name, record.sha256, contents)
         return contents
 
     def _look_into_older_copies(self, runner: Any, backup_class: str) -> None:
@@ -1188,7 +1199,7 @@ class BackupScheduler:
             try:
                 with self.materialize(record.artifact_id) as (_, handle):
                     opened = True
-                    self._record_older_contents(runner, record, handle)
+                    found = self._read_older_archive(runner, record, handle)
             except Exception as exc:  # noqa: BLE001 - a copy that can't be read stays
                 logger.warning("Older backup %s could not be looked into (%s).", record.name, type(exc).__name__)
                 no_space = _out_of_space(exc)
@@ -1203,6 +1214,8 @@ class BackupScheduler:
                     for _, same in waiting:
                         if (same.name, same.sha256) == (record.name, record.sha256):
                             save_tries(same.artifact_id, tries + 1)
+            else:
+                self._record_older_contents(record, found)
             if opened:
                 done.add((record.name, record.sha256))
 
