@@ -962,15 +962,36 @@ async def readback_after_write(
     background refresh past its bound (#1125), answer with the view from
     before the change and say so, rather than report the stored change as
     failed. Without such a view, answer a retryable 503 that says it was stored.
+    The same goes for a refresh that did not find the enclosure. If that was a
+    reused one, the appliance is read again first.
     """
     options: dict[str, Any] = {} if force_refresh is None else {"force_refresh": force_refresh}
     if reuse_sources:
         options["force_source_refresh"] = False
     try:
-        snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
-    except (SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable) as exc:
-        problem = (exc.summary if isinstance(exc, SnapshotRefreshResultUnavailable)
-                   else "The inventory refresh has not finished.")
+        try:
+            snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
+            enclosure_missing = snapshot is fallback or bool(enclosure_id and snapshot.selected_enclosure_id != enclosure_id)
+        except (UnknownEnclosureError, InventoryDiscoveryUnavailable):
+            if not reuse_sources:
+                raise
+            enclosure_missing = True
+        if reuse_sources and enclosure_missing:
+            # Without an ID: a refresh that missed the enclosure may have dropped it, which would refuse the read.
+            await service.get_snapshot(force_refresh=True)
+            snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
+        # A failed read can also answer with a generic layout instead of an error.
+        if fallback is not None and enclosure_id and snapshot.selected_enclosure_id != enclosure_id:
+            raise UnknownEnclosureError()
+    except (
+        SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable, UnknownEnclosureError, InventoryDiscoveryUnavailable,
+    ) as exc:
+        if isinstance(exc, SnapshotRefreshResultUnavailable):
+            problem = exc.summary
+        elif isinstance(exc, SnapshotRefreshWaitTimeout):
+            problem = "The inventory refresh has not finished."
+        else:
+            problem = "The inventory refresh did not find this enclosure."
         if fallback is None:
             raise HTTPException(
                 status_code=503,
