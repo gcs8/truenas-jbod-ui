@@ -1007,9 +1007,9 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
         return (
             self._scope_collection_degraded_reason
             or self._smart_metric_degraded_reason
+            or (self.shared_degraded_reason if self._collector_lock.held_elsewhere else None)
             or (self._failed_disks.not_read if self.last_smart_failure_evidence_disks is None else None)
             or old_failures_notice(self.last_smart_failure_unread_disks, self.last_smart_failure_unread_at)
-            or (self.shared_degraded_reason if self._collector_lock.held_elsewhere else None)
         )
 
     def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:

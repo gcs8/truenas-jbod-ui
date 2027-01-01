@@ -838,8 +838,9 @@ async def overview_route(exact_counts: bool = Query(default=False)) -> dict[str,
 
 def _end_manual_turn() -> None:
     """Let another copy collect if this one still pauses after a failure."""
-    if collector.background_backoff_seconds_remaining > 0 and not collector.collection_running:
-        collector._collector_lock.release()
+    lock = collector._collector_lock
+    if collector.background_backoff_seconds_remaining > 0 and not (collector.collection_running or lock.held_elsewhere):
+        lock.release()
 
 
 @app.post("/api/history/refresh", response_model=None)
@@ -862,14 +863,8 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             {"ok": False, "mode": normalized_mode, "detail": COLLECTION_PAUSED_REASON},
             status_code=409,
         )
-    if not await asyncio.to_thread(collector._collector_lock.acquire):
-        return JSONResponse(
-            {"ok": False, "mode": normalized_mode, "detail": HISTORY_COLLECTOR_STANDBY_NOTICE},
-            status_code=409,
-        )
     admission = await refresh_admission.try_acquire(normalized_mode)
     if not admission.accepted:
-        _end_manual_turn()
         detail = (
             "History full refresh is cooling down."
             if admission.status_code == 429
@@ -891,6 +886,13 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
         )
     refused = False
     try:
+        # Only an admitted refresh takes the lock, so a refused one can't release it.
+        if not await asyncio.to_thread(collector._collector_lock.acquire):
+            refused = True
+            return JSONResponse(
+                {"ok": False, "mode": normalized_mode, "detail": HISTORY_COLLECTOR_STANDBY_NOTICE},
+                status_code=409,
+            )
         await collector.run_once(
             force_fast=True,
             force_slow=normalized_mode == "full",
