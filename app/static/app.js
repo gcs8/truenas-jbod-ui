@@ -3104,7 +3104,8 @@
   }
 
   function snapshotUpdatedMs(snapshot) {
-    const parsed = Date.parse(snapshot?.last_updated || "");
+    // Two pictures of one host read have the same read time.
+    const parsed = Date.parse(snapshot?.generated_at || snapshot?.last_updated || "");
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
@@ -4072,8 +4073,9 @@
     snapshotGeneratedValue.textContent = generatedLabel;
     snapshotGeneratedValue.title = generatedAt || "";
     if (snapshotBannerCaptured) {
-      snapshotBannerCaptured.textContent = generatedLabel;
-      snapshotBannerCaptured.title = generatedAt || "";
+      const readAt = state.snapshot?.last_updated || generatedAt;
+      snapshotBannerCaptured.textContent = readAt ? formatTimestamp(readAt) : "Unknown";
+      snapshotBannerCaptured.title = readAt || "";
     }
     if (snapshotGeneratedNote) {
       const browserTimeZone = getBrowserTimeZone();
@@ -10682,7 +10684,7 @@
         key: "snapshot",
         label: "Snapshot",
         ttlSeconds: SNAPSHOT_CACHE_TTL_SECONDS,
-        startMs: snapshotStartMs,
+        startMs: parseTimestampMs(state.snapshot?.generated_at),
         title: "Time left before the inventory shown here is considered stale.",
       },
       {

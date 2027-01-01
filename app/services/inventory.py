@@ -2995,6 +2995,10 @@ class InventoryService(
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
                     if discovery_failure_reason(candidate):
+                        self._record_inventory_read(
+                            candidate, self._built_source_publication(source_publications or []).sequence,
+                            retained=self.peek_cached_snapshot(),
+                        )
                         # Discard only this attempt's source publication. Correlation
                         # can overlap a newer source read, which must remain usable.
                         if (source_publications and self._source_bundle is not None
@@ -5011,7 +5015,7 @@ class InventoryService(
         snapshot = self._cache.get(key)
         if snapshot is not None or exact or not self._cache:
             return snapshot
-        return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
+        return max(self._cache.values(), key=lambda snapshot: snapshot.generated_at)
 
     def _schedule_missing_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
@@ -8740,7 +8744,7 @@ class InventoryService(
             selected_system_platform=self.system.truenas.platform,
             disk_temperatures_at=raw_data.disk_temperatures_at if (api := sources.get("api")) and api.ok else None,
             warnings=warnings,
-            last_updated=utcnow(),
+            last_updated=source_bundle.read_at,
             generated_at=utcnow(),
             systems=[
                 SystemOption(
