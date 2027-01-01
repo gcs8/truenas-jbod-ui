@@ -30,6 +30,7 @@ from history_service.domain import (
     slot_occupancy,
     smart_health_result,
 )
+from history_service.lost_history import _look
 from history_service.scope_enumeration import STORAGE_VIEW_SCOPE_PREFIX, ScopeSnapshot
 
 logger = logging.getLogger(__name__)
@@ -296,33 +297,40 @@ LIST_LIMIT = 500
 
 
 def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], int]:
-    """For Admin: the saved failed disks, newest reading first, and how many rows are not in the list.
+    """For Admin: the saved failed disks, newest reading first, and how many more there are.
 
-    The database can come from a restored backup, so the number and the size of what is read have a limit.
+    The database can come from a restored backup, so the size of what is read and the length of the list have a limit.
     """
+    query = ("SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ? "
+             "AND length(name) <= 4096 AND length(backup_at) <= 64 ")
     listed: dict[FailedDisk | str, dict[str, Any]] = {}
-    with store._readonly_connection() as connection:
+    with _look(store.file_path) as connection:
+        connection.text_factory = lambda raw: raw.decode(errors="replace")
         connection.execute("BEGIN")
-        total = left = connection.execute(
-            "SELECT COUNT(*) FROM history_maintenance_state WHERE name >= ? AND name < ?", _STATE_RANGE).fetchone()[0]
-        for name, read_at in connection.execute(
-            "SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ? "
-            "AND length(name) <= 4096 AND length(backup_at) <= 64 ORDER BY backup_at DESC LIMIT ?",
-            (*_STATE_RANGE, LIST_LIMIT),
-        ).fetchall() if total else ():
-            try:
-                disk = _from_row(name, read_at)
-                if disk is None:
-                    continue
-                json.dumps([disk.serial, disk.model], allow_nan=False, ensure_ascii=False).encode()  # Can be sent.
-                places = [_place_names(connection, place) for place in disk.places]
-                entry = listed.setdefault(_count_key(disk), {
-                    "serial": disk.serial, "model": disk.model, "read_at": disk.read_at, "places": []})
-            except (AttributeError, OverflowError, RecursionError, TypeError, ValueError):
-                continue
-            entry["places"] += [place for place in places if place not in entry["places"]]
-            left -= 1
-    return list(listed.values()), left
+        rows = connection.execute(query + "ORDER BY backup_at DESC LIMIT ?", (*_STATE_RANGE, LIST_LIMIT)).fetchall()
+        for key, disk in filter(None, (_to_list(*row) for row in rows)):
+            places = listed.setdefault(key, {
+                "serial": disk.serial, "model": disk.model, "read_at": disk.read_at, "places": []})["places"]
+            places += [place for bay in disk.places if (place := _place_names(connection, bay)) not in places]
+        saved = len(listed) if len(rows) < LIST_LIMIT else len(
+            {found[0] for row in connection.execute(query, _STATE_RANGE) if (found := _to_list(*row))})
+    return list(listed.values()), saved - len(listed)
+
+
+def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | None:
+    """A saved row as its count key and its disk, or None if it is broken or its text can't be sent."""
+    try:
+        disk = _from_row(name, read_at)
+        if disk is None or any(bay[2].bit_length() > 63 for bay in disk.places):
+            return None
+        shown = replace(disk, **{field: value if isinstance(value := getattr(disk, field), str) else None
+                                 for field in ("serial", "model")})
+        json.dumps([shown.places, shown.serial, shown.model], ensure_ascii=False).encode()
+        key = _count_key(disk)
+        hash(key)
+        return key, shown
+    except (AttributeError, OverflowError, RecursionError, TypeError, ValueError):
+        return None
 
 
 def _place_names(connection: sqlite3.Connection, place: Bay) -> dict[str, str]:

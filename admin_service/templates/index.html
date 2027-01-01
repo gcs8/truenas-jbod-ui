@@ -266,7 +266,7 @@
           </p>
           <h3 id="admin-section-failed-disks">Failed disks</h3>
           <p class="subtle action-note">
-            History counts a disk as failed until it is read healthy, its bay is read without it, or its system is deleted in Admin. Until then it stays in this list.
+            History counts a disk as failed until it is read healthy, or until every place where it was last seen is read without it or belongs to a system deleted in Admin. If only a storage view showed the disk, its whole system must be read without it.
           </p>
           <ul id="failed-disks-list" class="failed-disks"></ul>
           <p id="failed-disks-result" class="subtle action-note" role="status">Reading the failed disks...</p>

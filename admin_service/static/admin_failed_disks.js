@@ -24,15 +24,13 @@ window.setupFailedDisks = async function setupFailedDisks({ fetchJson, formatLoc
     const { history, disks, more, counted } = await fetchJson("/api/admin/history/failed-disks");
     if (!Array.isArray(disks)) throw new Error("Invalid answer. Reload the page.");
     list.replaceChildren(...disks.map(row));
-    const unnamed = more ? 0 : counted - disks.length;
-    if (!history) result.textContent = "There is no History database yet.";
-    else if (more) result.textContent = `${more} more ${more === 1 ? "is" : "are"} not listed.`;
-    else if (unnamed > 0) {
-      result.textContent = `History's last collection counted ${unnamed} more. `
-        + "A disk without a serial number or another identifier can't be listed.";
-    } else if (disks.length) result.textContent = "";
-    else if (counted === null) result.textContent = "No failed disk is saved. The result of History's last collection is not known.";
-    else result.textContent = "History remembers no failed disk.";
+    const saved = disks.length + more;
+    result.textContent = !history ? "There is no History database yet." : [
+      `${saved || "No"} failed ${saved > 1 ? "disks are" : "disk is"} saved in History's database.`,
+      more ? `This list shows ${disks.length} of them.` : "",
+      !Number.isInteger(counted) || counted < 0 ? "How many History's last collection counted is not known."
+        : counted !== saved ? `History's last collection counted ${counted}. The next collection updates that number.` : "",
+    ].filter(Boolean).join(" ");
   } catch (error) {
     result.textContent = `Failed disks: not read. ${error.message || error}`;
   }

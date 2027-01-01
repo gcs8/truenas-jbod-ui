@@ -1261,7 +1261,8 @@ def build_router(admin_settings: Any) -> APIRouter:
     async def list_remembered_failed_disks() -> JSONResponse:
         store = get_history_store()
         if not store.file_path.exists():
-            return JSONResponse({"history": False, "disks": [], "more": 0, "counted": None})
+            return JSONResponse({"history": False, "disks": [], "more": 0, "counted": None},
+                                headers={"Cache-Control": "no-store"})
         try:
             disks, more = await asyncio.to_thread(list_failed_disks, store)
         except (OSError, sqlite3.Error) as exc:
@@ -1273,7 +1274,8 @@ def build_router(admin_settings: Any) -> APIRouter:
             counted = json.loads(await asyncio.to_thread(lock.read_note)).get("last_smart_failure_evidence_disks")
         except (AttributeError, ValueError):
             counted = None
-        return JSONResponse({"history": True, "disks": disks, "more": more, "counted": counted},
+        known = type(counted) is int and counted >= 0
+        return JSONResponse({"history": True, "disks": disks, "more": more, "counted": counted if known else None},
                             headers={"Cache-Control": "no-store"})
 
     @router.get("/api/admin/history/orphaned")
