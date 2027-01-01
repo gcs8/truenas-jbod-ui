@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -21,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from history_service.backup_capacity import NoSpaceError
 from history_service.config import load_scheduled_backup_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
@@ -1557,11 +1559,60 @@ class KubernetesBackupTests(unittest.TestCase):
         source, used = self.pod("source"), self.pod("used")
         self.fill(source, "alpha")
         self.fill(used, "beta")
+        self.run_job(used, scheduled_backup_main.main)
         with closing(sqlite3.connect(used / "history/history.db")) as connection:  # Older versions allowed this.
             connection.execute("UPDATE history_maintenance_state SET backup_at = backup_at || ?", ("x" * 300,))
             connection.commit()
         self.run_job(source, scheduled_backup_main.main)
         backup, before = str(next((source / "backups").glob("jbod-*.enc"))), self.content(used)[1]
+        database = used / "history/history.db"
+        real_copy, real_save = shutil.copy2, ScheduledBackupRunner.save_copy
+
+        def rotate() -> None:
+            shutil.copyfile(database, used / "tmp/new")
+            os.replace(used / "tmp/new", database)
+
+        def copy_then(action):
+            def copy(*args, **kwargs):
+                real_copy(*args, **kwargs)
+                action()
+            return patch("shutil.copy2", copy)
+
+        def rotate_during_backup(runner, name):
+            try:
+                return real_save(runner, name)
+            finally:
+                rotate()
+
+        def no_settings(runner, name):
+            if "history_db" in runner.included_groups:
+                return real_save(runner, name)
+            raise OSError(errno.ENOSPC, "synthetic")
+
+        @contextlib.contextmanager
+        def open_writer():
+            with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                yield
+
+        def files() -> dict[Path, bytes]:
+            return {path: path.read_bytes() for folder in ("backups", "history", "config") for path in (used / folder).rglob("*")
+                    if path.is_file()}
+
+        for label, trouble, text in (
+            ("no space", patch("history_service.restore_backup_main.require_space", side_effect=NoSpaceError("synthetic")), "could not be copied"),
+            ("full halfway", copy_then(lambda: (_ for _ in ()).throw(OSError(errno.ENOSPC, "synthetic"))), "could not be copied"),
+            ("settings fail", patch.object(ScheduledBackupRunner, "save_copy", no_settings), "No space left"),
+            ("open writer", open_writer(), "still in use"),
+            ("rotation during the copy", copy_then(rotate), "still in use"),
+            ("rotation during the backup", patch.object(ScheduledBackupRunner, "save_copy", rotate_during_backup), "still in use"),
+        ):
+            with self.subTest(label), trouble:
+                held = files()
+                said = self.run_job(used, restore_backup_main.main, backup, "--apply", code=1)
+                self.assertIn(text, said)
+                self.assertEqual(files(), held)
+                self.assertEqual(list((used / "history").glob("*history-before-restore-*")), [])
         said = self.run_job(used, restore_backup_main.main, backup, "--apply")
         self.assertEqual(self.content(used), self.content(source))
         kept, = (used / "history").glob("history-before-restore-*")

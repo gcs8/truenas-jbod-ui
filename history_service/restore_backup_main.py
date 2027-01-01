@@ -10,6 +10,7 @@ import argparse
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,13 +18,14 @@ from history_service import restore_marker
 from history_service.backup_archive.errors import describe_error
 from history_service.backup_capacity import require_space
 from history_service.config import get_history_settings, load_scheduled_backup_settings
-from history_service.migration_lock import HistoryWriteLockBusy
+from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
 from history_service.restore_damaged_history import _present
 from history_service.scheduled_backup import ScheduledBackupRunner, ScheduledBackupSettings
 from history_service.store import HistoryStore
 from history_service.system_backup import HISTORY_DB_KEY, SystemBackupService, default_backup_included_paths
 
 KEPT = "history-before-restore-"
+IN_USE = "History is still in use. Stop everything that uses it, then try again. Nothing was changed."
 HOW_TO_STOP = """\
 Before you restore, stop everything that uses these folders: the main UI, History,
 Admin, the backup scheduler and scheduled backup jobs. On Kubernetes:
@@ -56,35 +58,57 @@ def _would_be_lost(store: HistoryStore, folder: Path, archive: Path) -> str | No
     return f"{what}. {fix}, then try again. Nothing was changed."
 
 
-def _keep_history_files(store: HistoryStore) -> None:
+def _history_files(store: HistoryStore) -> dict[Path, tuple[int, int, int]]:
+    segments = Path(store.segment_catalog_path).parent.rglob("*") if store.segment_catalog_path else ()
+    return {path: (info.st_ino, info.st_size, info.st_mtime_ns)
+            for path in (*_present(store.file_path), *segments) for info in [path.lstat()]}
+
+
+def _require_unused(history: Path) -> None:
+    """Another program can use the database without the app's lock."""
+    log = Path(f"{history}-wal")
+    try:
+        with closing(sqlite3.connect(f"{history.absolute().as_uri()}?mode=rw", uri=True, timeout=0)) as connection:
+            if log.exists() and log.stat().st_size:  # Closing must not fold it into a damaged database.
+                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            connection.execute("BEGIN EXCLUSIVE")
+    except sqlite3.Error as exc:  # Damaged or missing is fine here.
+        if exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
+            raise HistoryWriteLockBusy from exc
+
+
+def _copy_history_files(store: HistoryStore, seen: dict[Path, tuple[int, int, int]]) -> Path:
     """Copy a History that can't be backed up. The restore sets its files aside only if it finds them damaged."""
-    history = store.file_path
-    segments = Path(store.segment_catalog_path).parent if store.segment_catalog_path else None
-    for unfinished in history.parent.glob(f".{KEPT}*.tmp"):
-        shutil.rmtree(unfinished, ignore_errors=True)
+    history, catalog = store.file_path, Path(store.segment_catalog_path or store.file_path)
     kept = history.parent / f"{KEPT}{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
     unfinished = kept.with_name(f".{kept.name}.tmp")
-    files = _present(history)
     try:
-        needed = sum(path.lstat().st_size for path in (*files, *(segments.rglob("*") if segments else ())))
-        require_space(history.parent, needed, "The copy of the History files")
-        unfinished.mkdir(mode=0o700)
-        for path in files:
-            shutil.copy2(path, unfinished, follow_symlinks=False)
-        if segments and segments.is_dir():
-            shutil.copytree(segments, unfinished / segments.name, symlinks=True)
-        os.sync()
-        unfinished.rename(kept)
+        with history_write_lock(history, blocking=False):
+            _require_unused(history)
+            before = _history_files(store)
+            # A failed backup can fold the log into the database, but it never replaces a file.
+            replaced = any(seen.get(path, (0,))[0] != before.get(path, (0,))[0] for path in (history, catalog))
+            require_space(history.parent, sum(size for _, size, _ in before.values()), "The copy of the History files")
+            unfinished.mkdir(mode=0o700)
+            for path in _present(history):
+                if path.is_symlink():
+                    raise ValueError(f"{path} is a link")
+                shutil.copy2(path, unfinished)
+            if catalog != history and catalog.parent.is_dir():
+                shutil.copytree(catalog.parent, unfinished / catalog.parent.name, symlinks=True)
+            os.sync()
+            if replaced or _history_files(store) != before:
+                raise HistoryWriteLockBusy
+        return unfinished.rename(kept)
+    except HistoryWriteLockBusy as exc:
+        raise ValueError(IN_USE) from exc
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"History here can't be backed up, and its files could not be copied ({describe_error(exc)}). Nothing was changed. "
-            f"Copy {history}*{f' and {segments}' if segments else ''} to a safe place, move them away from here, then restore again."
+            f"Copy {history}*{'' if catalog == history else f' and {catalog.parent}'} to a safe place, move them away from here, then restore again."
         ) from exc
-    print(f"History here can't be backed up. Its files are kept in {kept}", flush=True)
-
-
-def _in_use(exc: Exception) -> bool:
-    return isinstance(exc, HistoryWriteLockBusy) or (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    finally:
+        shutil.rmtree(unfinished, ignore_errors=True)
 
 
 def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupSettings, interrupted: bool) -> None:
@@ -92,6 +116,8 @@ def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupS
     store, folder = service.store, Path(str(settings.destination_dir))
     for unfinished in folder.glob(".before-restore-*.tmp"):  # Of a killed restore. No other one runs now.
         unfinished.unlink(missing_ok=True)
+    for unfinished in store.file_path.parent.glob(f".{KEPT}*.tmp"):
+        shutil.rmtree(unfinished, ignore_errors=True)
     if interrupted:
         print("An earlier restore was interrupted, so the files here can be a mix. This run does not back them up.")
         return
@@ -106,21 +132,22 @@ def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupS
 
     groups = default_backup_included_paths()
     only_settings = [group for group in groups if group != HISTORY_DB_KEY]
-    segments = Path(store.segment_catalog_path).parent if store.segment_catalog_path else None
-    what = "state"
-    if not _present(store.file_path) and not (segments and segments.is_dir() and any(segments.iterdir())):
+    what, seen = "state", _history_files(store)
+    if not seen:
         saved = save(only_settings)
         if not saved:
             print("There are no earlier settings or History to back up.")
     else:
         try:
             saved = save(groups)
-        except Exception as exc:  # noqa: BLE001 - whatever the reason is, nothing may be lost
-            if _in_use(exc):
+        except Exception:  # noqa: BLE001 - whatever the reason is, nothing may be lost
+            kept = _copy_history_files(store, seen)
+            try:
+                saved, what = save(only_settings), "settings"
+            except BaseException:
+                shutil.rmtree(kept)
                 raise
-            # If the settings fail too, it is not about History, and nothing is restored.
-            saved, what = save(only_settings), "settings"
-            _keep_history_files(store)
+            print(f"History here can't be backed up. Its files are kept in {kept}", flush=True)
     if saved:
         print(f"The {what} before this restore {'are' if what == 'settings' else 'is'} kept in {saved}", flush=True)
 
