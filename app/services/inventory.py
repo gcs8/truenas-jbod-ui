@@ -4639,9 +4639,11 @@ class InventoryService(
             lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in candidate_payloads),
             lambda value: any(self._candidate_matches_binding_token(item, "serial", value) for item in elsewhere),
         )
-        warnings, unplaced_drives = placement_warnings(
-            storage_view.label, missing, unplaced, view_full=all(isinstance(row, dict) for row in placed),
-        )
+        view_full = all(isinstance(row, dict) for row in placed)
+        warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced, view_full=view_full)
+        if not view_full:
+            # These drives are in one of this view's held slots, so a later view can't have them.
+            claimed_candidate_ids.update(filter(None, map(self._candidate_identity_key, unplaced)))
         runtime_slots: list[StorageViewRuntimeSlot] = []
         for assignment_rank, (slot_value, candidate) in enumerate(zip(visible_slots, placed), start=1):
             if isinstance(candidate, dict):

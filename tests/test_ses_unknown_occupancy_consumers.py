@@ -1448,6 +1448,44 @@ class SavedViewStableSlotTests(unittest.TestCase):
                                       if any(n["serial"] in json.dumps(event) for event in found)], [])
                     self.assertEqual(events[2:], [[], []])
 
+    def test_a_drive_that_one_view_holds_back_is_no_change_in_the_next_view(self) -> None:
+        from history_service.scope_enumeration import build_storage_view_scopes
+
+        disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCDEFG")]
+        n = self.drive("N", 1)
+        saved = {"serials": [disk["serial"] for disk in disks[:4]], "pcie_addresses": [disk["transport_address"] for disk in disks[:4]]}
+        held = {"serials": [f"SANITIZED-{letter}" for letter in "HEFG"], "pool_names": ["fast"]}
+        pool = {"mode": "pool", "pool_names": ["fast"]}
+        start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        for name, first, second, before, after in (
+            ("the next view takes a pool", saved, pool, "ABCD EFG-", "??CD EFG-"),
+            ("the next view holds a slot too", saved, held, "ABCD ?EFG", "??CD ?EFG"),
+            # A view without a free slot holds nothing back. Its drives follow the device names.
+            ("the first view is full", pool, pool, "ABCD EFG-", "NCDE FG--"),
+        ):
+            for order in (1, -1):
+                with self.subTest(name, order=order):
+                    views = [self.view(**first), self.view(**second).model_copy(update={"id": "next", "label": "Next"})]
+                    collector, store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
+                    drawn = []
+                    for index, live in enumerate([disks, *[[*disks[2:], n]] * 3]):
+                        runtimes = self.service._serialize_storage_views_runtime(
+                            _snapshot(), views, {}, {"enc-a": live[::order]})
+                        drawn.append(" ".join("".join(
+                            slot.serial[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                        ) for runtime in runtimes))
+                        collector._enumerate_scopes = AsyncMock(return_value=build_storage_view_scopes(  # type: ignore[method-assign]
+                            "s", {"selected_system_platform": "core", "sources": {}},
+                            {"views": [runtime.model_dump(mode="json") for runtime in runtimes]},
+                            slot_occupancy_fn=domain_models.slot_occupancy,
+                        ))
+                        collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+                        with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
+                            asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                    self.assertEqual(drawn, [before, *[after] * 3])
+                    if first is saved:
+                        self.assertEqual([store.list_slot_events("s", "storage-view:next", slot) for slot in range(4)], [[]] * 4)
+
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
         from app import main as app_main
         from app import routes as app_routes
