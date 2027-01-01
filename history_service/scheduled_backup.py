@@ -707,7 +707,10 @@ class ScheduledBackupRunner:
             if not artifact.manifest["files"]:
                 return None
             target = self.destination_dir / f"{name}{'.7z' if artifact.filename.endswith('.7z') else _ARCHIVE_SUFFIX}"
-            self._publish(artifact.path, target, passphrase=passphrase)
+            try:
+                self._publish(artifact.path, target, passphrase=passphrase)
+            except FileExistsError as exc:
+                raise ValueError(f"{target} already exists and is never overwritten. Nothing was changed. Run the same command again.") from exc
             return target
         finally:
             artifact.cleanup()

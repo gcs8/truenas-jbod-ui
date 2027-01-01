@@ -35,7 +35,7 @@ def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupS
     groups = default_backup_included_paths()
     if not any(path and path.exists() for path in (service.store.file_path, service.store.segment_catalog_path)):
         groups.remove(HISTORY_DB_KEY)
-    name = f"before-restore-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    name = f"before-restore-{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
     while True:
         runner = ScheduledBackupRunner(
             service, destination_dir=str(settings.destination_dir), status_file=str(settings.status_file),
