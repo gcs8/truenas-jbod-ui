@@ -2260,17 +2260,20 @@
       return {
         meta: "HBA controllers not reported",
         message: "Controller data did not say whether it was read whole. Check the SSH setup for this system in the admin console.",
+        inventoryNotice: "Not attached to a controller. Whether the controller data was read whole was not reported, so these come from the inventory.",
       };
     }
     if (sasFabricCountPhrase(fabric, "controllers", 0, "controller") !== "0 controllers") {
       return {
         meta: "HBA controllers not read",
         message: "Controller data could not be read. Check the SSH setup for this system in the admin console.",
+        inventoryNotice: "Not attached to a controller. Controller data could not be read, so these come from the inventory.",
       };
     }
     return {
       meta: "No HBA controllers reported",
       message: "No controllers were reported. Check the SSH setup for this system in the admin console.",
+      inventoryNotice: "Not attached to a controller. No controllers were reported, so these come from the inventory.",
     };
   }
 
@@ -2679,13 +2682,13 @@
     // claims them (same rule as the Storage Fabric page).
     const coreInventory = !storagePayload && fabric.platform === "core";
     if (!controllerRecords.length) {
-      const { meta, message } = sasFabricNoControllerText(fabric, storagePayload);
+      const { meta, message, inventoryNotice } = sasFabricNoControllerText(fabric, storagePayload);
       const inventorySlots = coreInventory ? sasFabricInventoryBaySlots(fabric) : [];
       return `
         ${scopeNote}
         <div class="sas-fabric-host-row">${renderSasFabricNodeButton(hostNode, { meta })}</div>
         <div class="warning-item muted compact">${message}</div>
-        ${inventorySlots.length ? `<div class="sas-fabric-lane-grid">${renderSasFabricInventoryGroup(inventorySlots, "Not attached to a controller. Controller data could not be read, so these come from the inventory.")}</div>` : ""}
+        ${inventorySlots.length ? `<div class="sas-fabric-lane-grid">${renderSasFabricInventoryGroup(inventorySlots, inventoryNotice)}</div>` : ""}
       `;
     }
     const claimedSlots = new Set();
