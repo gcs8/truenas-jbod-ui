@@ -64,6 +64,7 @@ from app.services.parsers import (
     normalize_text,
     parse_esxcli_smart_get,
 )
+from app.services.inventory_ssh_failures import SSH_READ_FAILURE_WORDS
 from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
 from app.services.quantastor_reads import report_failed_requests
 from app.services.sas_fabric import (
@@ -279,15 +280,6 @@ DEFAULT_SSH_FAILURE_CONTEXT: dict[str, str] = {
     "criticality": "inventory",
 }
 SSH_COMMAND_FAILURE_REASON = "ssh_command_failed"
-# Why a read failed, in plain words. A reason not listed here says no more than that it failed.
-SSH_READ_FAILURE_WORDS: dict[str, str] = {
-    "device_busy": "the controller or device was busy and is read again at the next refresh",
-    "timeout": "no answer in time",
-    "channel_refused": "the SSH server refused another command",
-    "command_not_found": "the command was not found on the host",
-    "permission_denied": "permission was denied",
-    "sudo_password_required": "sudo asked for a password",
-}
 
 
 @dataclass(frozen=True, slots=True)
