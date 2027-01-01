@@ -451,6 +451,27 @@ class SharedFolderCoordinationTests(unittest.TestCase):
         history._follow_collecting_copy()
         self.assertEqual(history.last_success_at, "2026-01-02T00:00:00+00:00")
 
+    def test_a_takeover_needs_a_backup_of_its_own_before_it_cleans_up(self) -> None:
+        history, other = self.waiting_history()
+        other.acquire()
+        shared = datetime.now(timezone.utc).isoformat()
+        other.write_note(json.dumps({"last_success_at": shared, "last_backup_at": shared}))
+        self.assertFalse(history._collector_lock.acquire())
+        history._follow_collecting_copy()
+        self.assertEqual(history.status()["last_backup_at"], shared)
+
+        other.release()
+        self.assertTrue(history._collector_lock.acquire())
+        with (
+            patch.object(history, "_enumerate_scopes", AsyncMock(return_value=[])),
+            patch.object(history.store, "maintain_retention", wraps=history.store.maintain_retention) as cleanup,
+        ):
+            asyncio.run(history.run_once(force_fast=True, include_due_intervals=False))
+            cleanup.assert_not_called()
+            asyncio.run(history.run_once(force_slow=True))
+            cleanup.assert_called_once()
+        self.assertEqual(len(list((self.folder / "backups").glob("*.sqlite3"))), 1)
+
     def run_loop(self, history: HistoryCollector, on_wait) -> list[float]:
         """Run the collection loop without waiting; ``on_wait`` returns True to end it."""
         waits: list[float] = []

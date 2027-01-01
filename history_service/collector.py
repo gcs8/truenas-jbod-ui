@@ -173,6 +173,7 @@ SHARED_PASS_FIELDS = (
     "last_max_temperature_celsius",
     "last_temperature_evidence_at",
     "last_smart_evidence_at",
+    "last_scope_count",
     "last_backup_at",
 )
 
@@ -240,6 +241,8 @@ class HistoryCollector(EventIndexMixin):
         # perf_counter() where the last scheduled pass took its start time.
         self._background_pass_started = 0.0
         self.last_backup_at: str | None = None
+        # Only shown: another copy's word is no proof of a backup this copy can use.
+        self._shared_backup_at = ""
         self.last_retention_at: str | None = None
         self.last_retention_backup_at: str | None = None
         self.last_retention_attempt_at: str | None = None
@@ -1051,7 +1054,7 @@ class HistoryCollector(EventIndexMixin):
             "last_temperature_evidence_at": self.last_temperature_evidence_at,
             "last_smart_evidence_at": self.last_smart_evidence_at,
             "last_success_at": self.last_success_at,
-            "last_backup_at": self.last_backup_at,
+            "last_backup_at": max(self.last_backup_at or "", self._shared_backup_at) or None,
             "last_retention_at": self.last_retention_at,
             "last_retention_backup_at": self.last_retention_backup_at,
             "last_retention_attempt_at": self.last_retention_attempt_at,
@@ -1306,8 +1309,9 @@ class HistoryCollector(EventIndexMixin):
             except (ValueError, AttributeError):
                 return  # Half written; the next check reads it again.
             self._collector_note = note
-            # The note has no backup time until the collecting copy looked for one.
-            values["last_backup_at"] = max(values["last_backup_at"] or "", self.last_backup_at or "") or None
+            backup_at = values.pop("last_backup_at")
+            if isinstance(backup_at, str):  # None until the collecting copy looked for a backup.
+                self._shared_backup_at = max(backup_at, self._shared_backup_at)
             if self._collector_lock.held_elsewhere:
                 self._collector_lock.waiting_since = time.monotonic()
             for name, value in values.items():
