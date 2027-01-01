@@ -1249,32 +1249,51 @@ function wiringChecks(model, fabric) {
     }
 
     // (g) Disk port rates. A lower rate alone is normal: an older drive, an
-    // older expander, a limit someone set. Only a SATA port slower than its
+    // older expander, a limit someone set. Only a SATA disk slower than its
     // drive, its PHY and another SATA disk on the same expander is a finding.
     // smartctl gives no maximum for a SAS drive, so those are never judged.
     {
       checking = "disk link rate";
       severity = "warning";
       const flags = [];
-      const ports = [...portAt.values()].map(({ port, bay }) => {
-        const reading = readingOf(port.expanderId, port.phy?.phy);
-        const rows = reading.observations.map((item) => item.row);
-        const read = bay.protocol === "SATA" && bay.driveMax !== null && context.portPhyOwner(model, port).ok && !reading.conflict && rows.every((row) => row.rate !== null && row.max !== null);
-        return { bay, port, chip: chipOf(port.expanderId), read, rate: Math.max(...rows.map((row) => row.rate)), cap: Math.min(bay.driveMax, ...rows.map((row) => row.max)) };
+      const unread = [];
+      const cover = coverage("SATA disk");
+      const disks = model.bays.filter((bay) => bay.protocol === "SATA" && bay.occupancy !== "no").map((bay) => {
+        const port = bay.ports[0];
+        const reading = bay.ports.length === 1 && context.portPhyOwner(model, port).ok ? readingOf(port.expanderId, port.phy.phy) : null;
+        // Every HBA that sees the PHY has to report the same, or it is not read.
+        const same = reading && !reading.missing.length && !reading.conflict && new Set(reading.observations.map(({ row }) => `${row.rate}|${row.max}`)).size === 1;
+        const row = same ? reading.observations[0].row : null;
+        return { bay, port, reading, chip: chipOf(port.expanderId), rate: row?.rate ?? null, max: row?.max ?? null };
       });
-      const judged = ports.filter((item) => item.read);
-      for (const { bay, port, chip, rate, cap } of judged.filter((item) => item.rate < item.cap)) {
-        const faster = judged.find((other) => other.chip === chip && other.bay !== bay && other.rate > rate);
-        if (!faster) continue;
-        const text = tiered(`${bay.label}${bay.deviceName ? ` (${bay.deviceName})` : ""}: ${rate} Gb/s on PHY ${port.phy.phy} of ${chip.label}; the drive and the PHY can both do ${cap} Gb/s, and ${faster.bay.label} on ${chip.label} runs at ${faster.rate} Gb/s`);
-        flags.push(text);
-        flag("bay", bay.bayId, text);
-        flag("port", port.key, text);
+      const judged = disks.filter(({ bay }) => bay.ports.length === 1);
+      for (const { bay, port, reading, chip, rate, max } of judged) {
+        cover.expect(bay.bayId, bay.label);
+        const cap = Math.min(bay.driveMax, max);
+        const near = disks.filter((other) => other.bay !== bay && other.chip === chip);
+        const faster = near.find((other) => other.rate > rate);
+        const why = !reading ? "which PHY it is on is not read"
+          : rate === null ? "its link rate is not read, or its readings disagree"
+          : bay.driveMax === null ? "its drive maximum is not read"
+          : max === null ? "the maximum of its PHY is not read"
+          : rate >= cap || faster ? ""
+          : !near.length ? "it runs below its maximum, and no other SATA disk is on the same expander or HBA to compare it with"
+          : near.some((other) => other.rate === null) ? "it runs below its maximum, and not every SATA disk beside it is read to compare it with" : "";
+        if (why) {
+          cover.unread(bay.bayId);
+          unread.push(unreadItem("SATA disk", bay.bayId, why, `${bay.label}: ${why}`));
+        } else if (rate < cap && faster) {
+          const text = tiered(`${bay.label}${bay.deviceName ? ` (${bay.deviceName})` : ""}: ${rate} Gb/s on PHY ${port.phy.phy} of ${chip.label}; the drive and the PHY can both do ${cap} Gb/s, and ${faster.bay.label} on ${chip.label} runs at ${faster.rate} Gb/s`);
+          cover.bad(bay.bayId);
+          flags.push(text);
+          flag("bay", bay.bayId, text);
+          flag("port", port.key, text);
+        } else cover.ok(bay.bayId);
       }
-      if (judged.length) {
-        const rest = ports.length - judged.length;
-        check("port-rates", "No SATA disk runs slower than its drive, its PHY and its neighbours can", flags, [], `none of ${context.plural(judged.length, "SATA disk port")} with a known drive maximum`,
-          rest ? [`${context.plural(rest, "disk port")} not compared: a SAS drive's maximum is not in its SMART data, and a SATA drive's or PHY's may not be read yet.`] : []);
+      // Before any drive maximum is read there is nothing to compare.
+      if (judged.some(({ bay }) => bay.driveMax !== null)) {
+        check("port-rates", "No SATA disk runs slower than its drive, its PHY and its neighbours can", flags, unread, `${context.plural(judged.length, "SATA disk")} compared`,
+          ["SAS disks are not compared, because their SMART data has no maximum rate. SATA disks with more than one path are not compared either."], cover);
       }
     }
 
