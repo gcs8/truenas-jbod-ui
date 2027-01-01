@@ -86,7 +86,7 @@ truenas:
   api_user: ""
   api_password: ""
   # Proxmox only. The endpoint/token/pin-bound file contains the secret, never
-  # the YAML. See docs/PROXMOX_VE.md for the derived path.
+  # the YAML. Admin writes it for you. See docs/PROXMOX_VE.md for the derived path.
   token_id: null
   token_secret_file: null
   tls_leaf_sha256: null

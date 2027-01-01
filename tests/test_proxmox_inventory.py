@@ -97,6 +97,67 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
             self.assertNotIn(ID, str(caught.exception))
             self.assertNotIn(PIN, str(caught.exception))
 
+    def test_admin_saved_token_follows_its_system_and_binding(self):
+        """#1973: enter, keep, refuse for another binding, and replace the token that Admin saves. No old one is deleted."""
+        from app.services.system_setup import PRESERVE_SECRET_SENTINEL
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.yaml"
+            service = SystemSetupService(str(path))
+
+            def save(**changes):
+                return service.save_system(SystemSetupRequest(**{
+                    "system_id": "cluster-a", "label": "Cluster A", "truenas_host": "https://cluster.fixture.invalid",
+                    "platform": "proxmox", "token_id": ID, "tls_leaf_sha256": PIN, "verify_ssl": True,
+                    "replace_existing": path.exists(), **changes,
+                }))[0].truenas.token_secret_file
+
+            def files():
+                return {f"/run/ssh/{p.name}": p.read_text() for p in (Path(root) / "ssh").iterdir()}
+
+            first = save(token_secret=" synthetic-one ")
+            self.assertEqual(files(), {first: "synthetic-one"})
+            self.assertEqual((Path(root) / "ssh" / Path(first).name).stat().st_mode & 0o777, 0o640)
+            self.assertNotIn("synthetic-one", path.read_text())
+            self.assertEqual(save(token_secret=PRESERVE_SECRET_SENTINEL, label="Renamed"), first)
+            # A page opened before the token was saved sends no token.
+            self.assertEqual(save(label="Renamed again"), first)
+
+            before = path.read_bytes()
+            for refused in ({"token_secret": PRESERVE_SECRET_SENTINEL, "truenas_host": "https://other.fixture.invalid"},
+                            {"truenas_host": "https://other.fixture.invalid"},
+                            {"token_secret": "synthetic-two", "system_id": "cluster-b", "replace_existing": False},
+                            {"token_secret": "two words"}):
+                with self.subTest(refused=refused), self.assertRaises(ValueError):
+                    save(**refused)
+                self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
+
+            # A config that can't be written leaves the old config and the old token.
+            with patch.object(service, "_write_config", side_effect=OSError), self.assertRaises(OSError):
+                save(token_secret="synthetic-two")
+            self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
+
+            # A save asks for a token that the main UI can't use, and a new one replaces it.
+            token = Path(root) / "ssh" / Path(first).name
+            token.write_text("")
+            with self.assertRaisesRegex(ValueError, "Enter it again"):
+                save(token_secret=PRESERVE_SECRET_SENTINEL)
+            # The old file stays: older settings that name it can come back.
+            first = save(token_secret="synthetic-one")
+            self.assertEqual(files(), {f"/run/ssh/{token.name}": "", first: "synthetic-one"})
+            token = token.parent / Path(first).name
+
+            # In the non-root setup Admin is root and can read a file that the main UI can't.
+            token.chmod(0o600)
+            with patch("os.geteuid", return_value=0), patch("os.getegid", return_value=10001), \
+                    patch.dict("os.environ", {"APP_UID": "10001", "APP_GID": "10001"}), \
+                    self.assertRaisesRegex(ValueError, "Enter it again"):
+                save(token_secret=PRESERVE_SECRET_SENTINEL)
+
+            second = save(token_secret="synthetic-two", tls_leaf_sha256="b" * 64)
+            service.delete_system("cluster-a")
+            self.assertEqual((files()[first], files()[second]), ("synthetic-one", "synthetic-two"))
+
     def test_backup_restore_validation_rejects_a_binding_collision_without_values(self):
         from history_service.system_backup import SystemBackupService
 

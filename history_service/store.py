@@ -27,7 +27,7 @@ from history_service.hot_summary_counts import (
     HotSystemSummaryCounts,
     sqlite_order,
 )
-from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous
+from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous, not_luns, own_homes
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -3848,6 +3848,7 @@ class HistoryStore:
         limit: int = 500,
         since: str | None = None,
         connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         segmented_reader = self._segmented_reader()
         if segmented_reader is not None:
@@ -3856,6 +3857,7 @@ class HistoryStore:
                 metric_name=metric_name,
                 limit=limit,
                 since=since,
+                other_luns=other_luns,
             )
         normalized_identity_key = disk_identity_key.strip()
         if not normalized_identity_key:
@@ -3866,6 +3868,9 @@ class HistoryStore:
         if metric_name:
             base_where_clauses.append("metric_name = ?")
             base_parameters.append(metric_name)
+        if other_luns:
+            base_where_clauses.append(not_luns(other_luns))
+            base_parameters.extend(other_luns)
         where_clauses = list(base_where_clauses)
         parameters = list(base_parameters)
         if since:
@@ -3953,6 +3958,8 @@ class HistoryStore:
         since: str | None = None,
         limit: int = MAX_HISTORY_QUERY_LIMIT,
         connection: sqlite3.Connection | None = None,
+        include_luns: bool = False,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         if type(limit) is not int or not 1 <= limit <= MAX_HISTORY_QUERY_LIMIT:
             raise ValueError("History query limit is invalid.")
@@ -3962,21 +3969,18 @@ class HistoryStore:
                 disk_identity_key,
                 since=since,
                 limit=limit,
+                include_luns=include_luns,
+                other_luns=other_luns,
             )
         normalized_identity_key = disk_identity_key.strip()
         if not normalized_identity_key:
             return []
-        raw_since_clause = "AND observed_at >= ?" if since else ""
-        rollup_since_clause = "AND bucket_start >= ?" if since else ""
-        parameters: list[Any] = [normalized_identity_key]
-        if since:
-            parameters.append(since)
-        parameters.append(normalized_identity_key)
-        if since:
-            parameters.append(since)
-        parameters.append(normalized_identity_key)
-        if since:
-            parameters.append(since)
+        other_clause = f"AND {not_luns(other_luns)}" if other_luns else ""
+        raw_since_clause = f"{'AND observed_at >= ?' if since else ''} {other_clause}"
+        rollup_since_clause = f"{'AND bucket_start >= ?' if since else ''} {other_clause}"
+        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if include_luns else ""
+        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *other_luns] * 3
+        parameters.extend(other_luns)
 
         query = f"""
             SELECT
@@ -3987,13 +3991,14 @@ class HistoryStore:
                 MAX(enclosure_label) AS enclosure_label,
                 slot,
                 MAX(slot_label) AS slot_label,
+                {luns_column}
                 MIN(first_seen_at) AS first_seen_at,
                 MAX(last_seen_at) AS last_seen_at,
                 SUM(sample_count) AS sample_count
             FROM (
                 SELECT
                     system_id, system_label, enclosure_key, enclosure_id,
-                    enclosure_label, slot, slot_label,
+                    enclosure_label, slot, slot_label, logical_unit_id,
                     observed_at AS first_seen_at,
                     observed_at AS last_seen_at,
                     1 AS sample_count
@@ -4002,7 +4007,7 @@ class HistoryStore:
                 UNION ALL
                 SELECT
                     system_id, system_label, enclosure_key, enclosure_id,
-                    enclosure_label, slot, slot_label,
+                    enclosure_label, slot, slot_label, logical_unit_id,
                     bucket_start AS first_seen_at,
                     bucket_start AS last_seen_at,
                     sample_count
@@ -4013,7 +4018,7 @@ class HistoryStore:
                 UNION ALL
                 SELECT
                     system_id, system_label, enclosure_key, enclosure_id,
-                    enclosure_label, slot, slot_label,
+                    enclosure_label, slot, slot_label, logical_unit_id,
                     bucket_start AS first_seen_at,
                     bucket_start AS last_seen_at,
                     sample_count
@@ -4028,7 +4033,7 @@ class HistoryStore:
                         AND hourly.system_id = daily.system_id
                         AND hourly.enclosure_key = daily.enclosure_key
                         AND hourly.slot = daily.slot
-                        AND hourly.bucket_seconds = 3600
+                        AND hourly.bucket_seconds = 3600 {other_clause}
                         AND substr(hourly.bucket_start, 1, 10) = substr(daily.bucket_start, 1, 10)
                   )
             ) history
@@ -4051,6 +4056,7 @@ class HistoryStore:
         limit: int = 500,
         since: str | None = None,
         connection: sqlite3.Connection | None = None,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         segmented_reader = self._segmented_reader()
         if segmented_reader is not None:
@@ -4062,6 +4068,7 @@ class HistoryStore:
                 metric_name=metric_name,
                 limit=limit,
                 since=since,
+                other_luns=other_luns,
             )
         disk_samples = self.list_disk_metric_samples(
             disk_identity_key,
@@ -4069,6 +4076,7 @@ class HistoryStore:
             limit=limit,
             since=since,
             connection=connection,
+            other_luns=other_luns,
         )
         local_samples = self.list_metric_samples(
             system_id,
@@ -4160,6 +4168,10 @@ class HistoryStore:
         current_enclosure_key = enclosure_id or ""
         current_home_key = (system_id, current_enclosure_key, slot)
 
+        if current and current.disk_identity_key:
+            homes, other_luns = own_homes(asdict(current), lambda **luns: self.list_disk_metric_homes(
+                current.disk_identity_key, since=since, connection=connection, **luns,
+            ))
         for metric_name, limit in metric_limits.items():
             if current and current.disk_identity_key:
                 samples = self.list_followed_metric_samples(
@@ -4171,6 +4183,7 @@ class HistoryStore:
                     limit=limit,
                     since=since,
                     connection=connection,
+                    other_luns=other_luns,
                 )
             else:
                 samples = self.list_metric_samples(
@@ -4187,11 +4200,6 @@ class HistoryStore:
             sample_counts[metric_name] = len(samples)
 
         if current and current.disk_identity_key:
-            homes = self.list_disk_metric_homes(
-                current.disk_identity_key,
-                since=since,
-                connection=connection,
-            )
             disk_history["identity_available"] = True
             disk_history["homes"] = homes
             def home_scope_key(home: dict[str, Any]) -> tuple[str | None, str, int]:
