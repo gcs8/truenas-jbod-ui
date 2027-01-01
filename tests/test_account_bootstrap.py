@@ -874,7 +874,7 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
                            {"roles": ["FULL_ADMIN"]}, {"groups": [44]}):
             with self.subTest(drift=self.drift):
                 (root / "installed").unlink()
-                with self.assertRaisesRegex(ValueError, "verify|without full admin access"):
+                with self.assertRaisesRegex(ValueError, "verify|without full admin access|without group sudo grants"):
                     self.service.bootstrap_service_account(payload)
                 self.assertEqual(receipt.read_text(), "scale:unverified\n")
         self.drift = {}
@@ -927,7 +927,8 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
                 self.assertFalse((root / "installed").exists())
         self.scale_user = account
         (root / "missing-admin").touch()
-        with self.assertRaisesRegex(ValueError, "verify builtin_administrators") as caught:
+        self.assertEqual(self.service.preflight(payload)["code"], "scale_admin_group_missing")
+        with self.assertRaisesRegex(ValueError, "did not return the builtin_administrators group") as caught:
             self.service.bootstrap_service_account(payload)
         self.assertNotIn("Users and Groups", str(caught.exception))
         self.assertFalse((root / "installed").exists())

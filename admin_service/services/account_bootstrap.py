@@ -162,13 +162,25 @@ _BOOTSTRAP_REFUSALS = {
     "scale_root_uid": "This TrueNAS SCALE account has UID 0, so it is a root account. Use a dedicated service account.",
     "scale_admin_uid": "UID 950 is reserved for the TrueNAS SCALE administrator. Use a dedicated service account.",
     "scale_admin_group": (
-        "Use a dedicated service account without full admin access, builtin_administrators membership or group sudo grants."
+        "This user belongs to builtin_administrators. Use a dedicated service account without full admin access."
+    ),
+    "scale_full_admin": (
+        "This user has full admin access through the FULL_ADMIN role. "
+        "Use a dedicated service account without full admin access."
+    ),
+    "scale_group_sudo": (
+        "This user gets sudo grants through one of its local groups. "
+        "Use a dedicated service account without group sudo grants."
+    ),
+    "scale_admin_group_missing": (
+        "TrueNAS SCALE middleware did not return the builtin_administrators group, so setup could not verify admin membership. "
+        "Nothing was changed on the host."
     ),
     "scale_roles_unverified": (
         "Could not read the service user's roles from TrueNAS SCALE user.query. Nothing was changed on the host."
     ),
     "scale_groups_unverified": (
-        "Could not verify builtin_administrators or the service user's local group sudo grants from TrueNAS SCALE middleware. "
+        "Could not verify the service user's local group sudo grants from TrueNAS SCALE middleware. "
         "Nothing was changed on the host."
     ),
     "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",
@@ -812,7 +824,7 @@ class ServiceAccountBootstrapService:
             code = code or "preflight_failed"
             detail = _refusal_detail(platform, code, result.stderr)
             if code in {
-                "scale_admin_group", "scale_root_uid", "scale_admin_uid",
+                "scale_admin_group", "scale_full_admin", "scale_group_sudo", "scale_root_uid", "scale_admin_uid",
                 "scale_password_sudo", "scale_foreign_sudo", "core_account_unsafe", "linux_admin",
             }:
                 detail += (
@@ -1146,7 +1158,7 @@ class ServiceAccountBootstrapService:
                     '  if ! installed=$(scale_account "$midclt_payload"); then',
                     # The key and the sudo list are saved by now. Show the check's own reason,
                     # but none that says that nothing was changed.
-                    "    case \"$installed\" in scale_admin_group|scale_root_uid|scale_admin_uid|scale_immutable|"
+                    "    case \"$installed\" in scale_admin_group|scale_full_admin|scale_group_sudo|scale_root_uid|scale_admin_uid|scale_immutable|"
                     "scale_password_sudo|scale_foreign_sudo) ;; *) installed= ;; esac",
                     f'    printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{installed:-scale_policy_unverified}}" >&2',
                     "    exit 1",
@@ -1255,7 +1267,7 @@ if "roles" in user:
     if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
         refuse("scale_roles_unverified")
     if "FULL_ADMIN" in roles:
-        refuse("scale_admin_group")
+        refuse("scale_full_admin")
 # SCALE membership uses middleware IDs, not Unix GIDs. Request only these
 # groups and the built-in admin group, never the full directory or its grants.
 try:
@@ -1268,16 +1280,28 @@ filters = [["local", "=", True], ["OR", [["name", "=", "builtin_administrators"]
 options = {"select": ["id", "name", "sudo_commands", "sudo_commands_nopasswd"]}
 try:
     rows = json.loads(subprocess.check_output(["midclt", "call", "group.query", json.dumps(filters), json.dumps(options)]))
+    if not isinstance(rows, list):
+        refuse("scale_groups_unverified")
     by_id = {row["id"]: row for row in rows if type(row["id"]) is int and row["id"] > 0}
     if len(by_id) != len(rows) or not set(groups) <= by_id.keys():
         refuse("scale_groups_unverified")
-    admin, = (row["id"] for row in rows if row["name"] == "builtin_administrators")
+    admins = [row["id"] for row in rows if row["name"] == "builtin_administrators"]
+    if not admins:
+        refuse("scale_admin_group_missing")
+    if len(admins) != 1:
+        refuse("scale_groups_unverified")
+    admin = admins[0]
+    if admin in groups:
+        refuse("scale_admin_group")
     for group in groups:
         row = by_id[group]
-        if not all(isinstance(row[key], list) for key in ("sudo_commands", "sudo_commands_nopasswd")):
+        if not all(
+            isinstance(row[key], list) and all(isinstance(c, str) for c in row[key])
+            for key in ("sudo_commands", "sudo_commands_nopasswd")
+        ):
             refuse("scale_groups_unverified")
-        if group == admin or row["sudo_commands"] != [] or row["sudo_commands_nopasswd"] != []:
-            refuse("scale_admin_group")
+        if row["sudo_commands"] or row["sudo_commands_nopasswd"]:
+            refuse("scale_group_sudo")
 except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
     refuse("scale_groups_unverified")
 if not isinstance(user["sudo_commands"], list) or not all(isinstance(c, str) for c in user["sudo_commands"]):

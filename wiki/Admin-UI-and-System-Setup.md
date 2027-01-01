@@ -388,9 +388,12 @@ Restore any temporary SSH settings after setup.
 | `scale_root_uid` | The account has UID 0, so it is a root account. Use a dedicated service account. |
 | `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
 | `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
-| `scale_admin_group` | Use a dedicated local service account without `builtin_administrators` membership, an effective `FULL_ADMIN` role or group sudo grants. |
+| `scale_admin_group` | The account belongs to `builtin_administrators`. Use a dedicated local service account without full admin access. |
+| `scale_full_admin` | The account has the `FULL_ADMIN` role. Use a dedicated local service account without full admin access. |
+| `scale_group_sudo` | One of the account's local groups grants sudo commands. Use a dedicated local service account without group sudo grants. |
+| `scale_admin_group_missing` | TrueNAS SCALE middleware did not return `builtin_administrators`, so Admin could not verify admin membership. Nothing was changed on the host. |
 | `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
-| `scale_groups_unverified` | Admin could not verify `builtin_administrators` or the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
+| `scale_groups_unverified` | Admin could not verify the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
