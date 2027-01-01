@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from admin_service.services.linux_account import CREATE, KEY_CHECK, KEY_PREPARE, KEY_RUN, PLANNED_GROUPS, UNDO, setup_notes
 from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_grant_warning, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
-from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
+from app.models.domain import SSHLoginCheckRequest, SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
@@ -536,6 +536,11 @@ class BootstrapRefused(ValueError):
         super().__init__(report["detail"])
 
 
+_LOGIN_PROBLEMS = {
+    "auth_failed": "The host key is trusted, but SSH rejected the login. Check the SSH user and the password or key.",
+    "auth_method_disabled": "SSH on this host does not accept this kind of login. Use a key instead of a password, or the other way round.",
+    **dict.fromkeys(("key_file_missing", "key_file_unreadable", "key_file_invalid"), "Admin cannot use this SSH key. Choose another key."),
+}
 _PLATFORM_NAMES = {"core": "TrueNAS CORE", "scale": "TrueNAS SCALE", "linux": "Linux", "quantastor": "QuantaStor"}
 
 
@@ -558,6 +563,38 @@ class ServiceAccountBootstrapService:
         config = SSHConfig(enabled=True, host=host, port=port, key_path="", commands=[],
                            known_hosts_path=self.known_hosts_path, strict_host_key_checking=True)
         self.probe_factory(config).trust_host_key(fingerprint, previous)
+
+    @staticmethod
+    def _host_key_refusal(host: str, port: int, review: HostKeyReview) -> dict[str, object]:
+        detail = f"Presented {review.key.get_name()}: {review.key.fingerprint}"
+        if review.previous:
+            detail = f"Host key changed. Previous: {review.previous.fingerprint}\n" + detail
+        detail += "\nVerify the fingerprint through a trusted channel before continuing."
+        row = {"host": host, "port": port, "status": "fail", "code": "host_key_rejected",
+               "guidance": detail, **review.fingerprints()}
+        return {"ok": False, "code": "host_key_rejected", "detail": detail, "results": [row]}
+
+    def check_login(self, payload: SSHLoginCheckRequest) -> dict[str, object]:
+        """Sign in and run nothing. An unknown host key ends this before the login is offered."""
+        host = normalize_ssh_host(payload.host)
+        if not host:
+            raise ValueError("Enter a valid SSH host and specify the port separately.")
+        config = SSHConfig(enabled=True, host=payload.host, port=payload.port, user=payload.user,
+                           key_path=payload.key_path or "", password=payload.password or "", commands=[],
+                           known_hosts_path=self.known_hosts_path, strict_host_key_checking=True,
+                           timeout_seconds=payload.timeout_seconds)
+        code = None
+        detail = f"The SSH login works: signed in to {host} as {payload.user}."
+        try:
+            with self.probe_factory(config).bootstrap_session():
+                pass
+        except HostKeyReview as review:
+            return self._host_key_refusal(host, payload.port, review)
+        except Exception as exc:
+            code = ssh_failure_reason(ssh_exception_result("login check", exc))
+            detail = _LOGIN_PROBLEMS.get(code, "Check the SSH host and port, and that SSH is on.") + f" ({code})"
+        row = {"host": host, "port": payload.port, "status": "fail" if code else "pass", "code": code, "guidance": detail}
+        return {"ok": not code, "code": code, "detail": detail, "results": [row]}
 
     def preflight(self, payload: SystemSetupBootstrapRequest) -> dict[str, object]:
         return self._setup(payload, check_only=True)
@@ -618,13 +655,7 @@ class ServiceAccountBootstrapService:
                 elif result.exit_code is not None and result.exit_code > 0 and not result.local_failure:
                     return self._refused(payload, "sudo_password_required", check_only)
             except HostKeyReview as review:
-                detail = f"Presented {review.key.get_name()}: {review.key.fingerprint}"
-                if review.previous:
-                    detail = f"Host key changed. Previous: {review.previous.fingerprint}\n" + detail
-                detail += "\nVerify the fingerprint through a trusted channel before continuing."
-                row = {"host": payload.host, "port": payload.port, "status": "fail", "code": "host_key_rejected",
-                       "guidance": detail, **review.fingerprints()}
-                refusal = {"ok": False, "code": "host_key_rejected", "detail": detail, "results": [row]}
+                refusal = self._host_key_refusal(payload.host, payload.port, review)
                 if check_only:
                     return refusal
                 raise BootstrapRefused(refusal) from None

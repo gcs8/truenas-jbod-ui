@@ -313,6 +313,10 @@ For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 - the recommended saved SSH user stays `root`
 - **Password only (no key)** is a first-class option when the host is using
   direct root password auth instead of a mounted key
+- **Check SSH connection** shows the host key. Compare its fingerprint with the
+  one on the host's own console, then choose **Trust this host key**. Admin sends
+  the password only after that, and says whether the login works. The button is
+  there for every platform that uses SSH
 - the path stays read-only and SSH-only
 - the Linux one-time bootstrap and sudoers preview flow stay disabled because
   ESXi is not using Linux sudo

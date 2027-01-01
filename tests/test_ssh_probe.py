@@ -1718,6 +1718,25 @@ class SSHCommandLifetimeTests(unittest.TestCase):
             self.assertEqual(opened, [(0, False), (1, True), (2, True)])
             self.assertEqual([row.ok for row in results], [False, True, True])
 
+    def test_a_refusal_whose_reason_another_open_took_is_still_a_refusal(self):
+        class FullServer(paramiko.ServerInterface):
+            def check_auth_none(self, username):
+                return paramiko.AUTH_SUCCESSFUL
+
+            def check_channel_request(self, kind, chanid):
+                return paramiko.OPEN_FAILED_CONNECT_FAILED
+
+        left, right = socket.socketpair()
+        with left, right, paramiko.Transport(left) as server, ssh_probe._ProbeTransport(right) as transport:
+            server.add_server_key(paramiko.ECDSAKey.generate())
+            server.start_server(event=threading.Event(), server=FullServer())
+            transport.start_client(timeout=5)
+            transport.auth_none("fixture")
+            # Paramiko hands out the reason once, so of two opens refused together one gets none.
+            transport.get_exception = lambda: None
+            with self.assertRaises(paramiko.ChannelException):  # The planned reads retry this type only.
+                transport.open_session(timeout=5)
+
     def test_group_gate_does_not_release_a_channel_whose_close_failed(self):
         def respond(channel, command):
             MemorySSHWire.feed(channel, b"ok", eof=True, status=0)

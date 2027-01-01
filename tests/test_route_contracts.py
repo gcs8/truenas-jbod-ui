@@ -100,6 +100,7 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/ssh-keys", ("GET",), "list_ssh_keys", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/ssh-keys/generate", ("POST",), "generate_ssh_key", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/ssh-keys/trust-host", ("POST",), "trust_ssh_host_key", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/ssh-keys/check-login", ("POST",), "check_ssh_login", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/inspect", ("POST",), "inspect_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/import", ("POST",), "import_tls_bundle", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/trust-remote", ("POST",), "trust_remote_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),
@@ -1672,7 +1673,7 @@ class RouteContractTests(unittest.TestCase):
         # A new action must say whether it changes the settings (#1863). These do not.
         independent = {
             "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
-            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes", "check_bmc_bays",
+            "trust_ssh_host_key", "check_ssh_login", "inspect_tls_certificate", "discover_quantastor_nodes", "check_bmc_bays",
             "purge_orphaned_history", "adopt_removed_system_history", "start_over_with_new_history",
             "preflight_service_account",
             "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",

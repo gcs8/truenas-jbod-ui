@@ -3428,8 +3428,8 @@ class AdminStatePayloadTests(unittest.TestCase):
             / "admin.js"
         ).read_text(encoding="utf-8")
 
-        # Save, its check for missing fields, and the two requests about a saved system.
-        self.assertEqual(admin_js.count("preserveRedactedSecrets: true"), 4)
+        # Save, its check for missing fields, and the three requests about a saved system.
+        self.assertEqual(admin_js.count("preserveRedactedSecrets: true"), 5)
         self.assertIn(
             "const payload = collectSetupPayload({ preserveRedactedSecrets: true });",
             admin_js,
@@ -5151,7 +5151,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         runtime_service = MagicMock()
         runtime_service.status_payload.return_value = {"available": True, "detail": None, "containers": []}
 
-        with patch("admin_service.routes.reload_app_settings", side_effect=[initial_settings, refreshed_settings]):
+        with patch("admin_service.routes.reload_app_settings", side_effect=[initial_settings, initial_settings, refreshed_settings]):
             with patch("admin_service.routes.ProfileBuilderService", return_value=profile_service):
                 with patch("admin_service.routes.get_runtime_service", return_value=runtime_service):
                     response = asyncio.run(route.endpoint(profile_id="custom-front-24"))

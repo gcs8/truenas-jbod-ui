@@ -969,6 +969,29 @@ class SmartMetricFailureTests(unittest.TestCase):
         self.assertIsNone(self._bay_debts())
         self.assertIsNone(self.collector.degraded_reason())
 
+    def test_bay_that_left_the_layout_owes_nothing(self) -> None:
+        started = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self._leave_both_bays_owing_a_retry(started)
+
+        # The layout still has bay 1, so a list without it only means that it was not read.
+        self.failing.snapshot["layout_rows"] = [[0, 1]]
+        self._pass([self.healthy, self.failing], seconds=1)
+        self.assertEqual(self._bay_debts(), {1: self.BOTH_KINDS})
+
+        self.failing.snapshot["layout_rows"] = [[0, None]]
+        self._pass([self.healthy, self.failing], seconds=2)
+        self.assertIsNone(self._bay_debts())
+        self.assertIsNone(self.collector.degraded_reason())
+
+    def test_quick_refresh_of_one_view_does_not_delay_the_other_systems(self) -> None:
+        self._pass([self.healthy, self.failing], seconds=0)
+        interval = self.collector.settings.fast_interval_seconds
+        self._pass([self.healthy], seconds=interval - 1, force_fast=True, include_due_intervals=False, cached_root_only=True)
+        self._pass([self.healthy, self.failing], seconds=interval)
+        fetch = self.collector._fetch_smart_summaries
+        self.assertEqual([call.args[0].system_id for call in fetch.await_args_list],  # type: ignore[attr-defined]
+                         [self.healthy.system_id, "failing-system"])
+
     def test_control_healthy_pass_advances_cadence_without_retry(self) -> None:
         self.collector._enumerate_scopes = AsyncMock(  # type: ignore[method-assign]
             return_value=[self.healthy, self.failing]

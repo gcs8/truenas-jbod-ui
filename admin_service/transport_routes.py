@@ -30,6 +30,7 @@ from app.services.ssh_key_manager import list_keys_with_warnings
 from app.services.ssh_probe import TrustGroupReadError
 from app.models.domain import (
     SSHHostKeyTrustRequest,
+    SSHLoginCheckRequest,
     SSHKeyGenerateRequest,
     TLSCertificateImportRequest,
     TLSCertificateInspectRequest,
@@ -77,6 +78,19 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
                 "Could not confirm the SSH host key. Check the host, port and trust file, then run Check setup again."
             )) from None
         return JSONResponse({"ok": True, "fingerprint": payload.fingerprint, "action": payload.action})
+
+    @router.post("/api/admin/ssh-keys/check-login")
+    async def check_ssh_login(payload: SSHLoginCheckRequest) -> JSONResponse:
+        settings = routes.reload_app_settings()
+        await routes._check_admin_key(settings, payload.key_path)
+        payload = routes.with_saved_ssh_password(settings, payload)
+        host, path = routes.bootstrap_ssh_target(settings, payload.host, payload.system_id, payload.new_system)
+        service = routes.ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
+        try:
+            result = await asyncio.to_thread(service.check_login, payload.model_copy(update={"host": host}))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(result)
 
     @router.post("/api/admin/tls/inspect")
     async def inspect_tls_certificate(payload: TLSCertificateInspectRequest) -> JSONResponse:

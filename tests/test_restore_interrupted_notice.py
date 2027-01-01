@@ -706,23 +706,27 @@ os._exit(0)
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
 
     def test_a_writer_that_has_history_open_during_the_kill(self) -> None:
-        # Its side files belong to the old database, and the new one is already in place.
-        target = self.install("ordinary")
-        with closing(sqlite3.connect(target.database)) as writer, closing(sqlite3.connect(target.database)) as reader:
-            writer.execute("PRAGMA journal_mode=WAL")
-            reader.execute("SELECT count(*) FROM slot_events").fetchone()
-            writer.execute("CREATE TABLE made_up (value TEXT)")
-            for _ in range(50):
-                writer.execute("INSERT INTO made_up VALUES (hex(randomblob(2000)))")
-            writer.commit()
-            self.assertIsNotNone(self.killed(target, "ordinary", "history.db-shm", calls=("unlink",)))
-            self.assertGreater(Path(f"{target.database}-wal").stat().st_size, 0)
-        self.assertIn("A restore was interrupted", self.notices(target)["history"] or "")
-        self.assertEqual(self.follow(target, "ordinary", self.notices(target)["admin"] or ""), "restored again")
-        self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
-        with closing(sqlite3.connect(target.database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
-        self.assertEqual(set(self.notices(target).values()), {None})
+        # Before its log is removed, and right after the new database took the old one's place.
+        for change, found in (("history.db-shm", "old"), ("unlink .history.db.", "new")):
+            with self.subTest(found=found):
+                target = self.install("ordinary")
+                with (closing(sqlite3.connect(target.database)) as writer,
+                      closing(sqlite3.connect(target.database)) as reader):
+                    writer.execute("PRAGMA journal_mode=WAL")
+                    reader.execute("SELECT count(*) FROM slot_events").fetchone()
+                    writer.execute("CREATE TABLE made_up (value TEXT)")
+                    for _ in range(50):
+                        writer.execute("INSERT INTO made_up VALUES (hex(randomblob(2000)))")
+                    writer.execute("UPDATE slot_events SET slot_label = 'last write'")
+                    writer.commit()
+                    self.assertIsNotNone(self.killed(target, "ordinary", change, calls=("unlink",)))
+                    self.assertEqual(target.history_label(), found)
+                self.assertIn("A restore was interrupted", self.notices(target)["history"] or "")
+                self.assertEqual(self.follow(target, "ordinary", self.notices(target)["admin"] or ""), "restored again")
+                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                with closing(sqlite3.connect(target.database)) as connection:
+                    self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertEqual(set(self.notices(target).values()), {None})
 
     def test_a_target_that_cannot_be_replaced_leaves_everything_as_it_was(self) -> None:
         # A file or folder that is itself a mount can be neither renamed nor replaced.

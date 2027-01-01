@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from string import hexdigits
 from typing import Any
 
 from app.models.domain import slot_occupancy
@@ -132,9 +133,9 @@ def _sas_dual_path_addresses_equivalent(old_value: str | None, new_value: str | 
         return False
     old_port = old_hex[-1]
     new_port = new_hex[-1]
-    if not (old_port.isdigit() and new_port.isdigit()):
+    if not (old_port in hexdigits and new_port in hexdigits):
         return False
-    return abs(int(old_port) - int(new_port)) <= 3
+    return abs(int(old_port, 16) - int(new_port, 16)) <= 3
 
 
 def _field_values_equal(

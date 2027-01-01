@@ -366,7 +366,10 @@ passphrase, delete `scheduled-backup-files.json`; `.7z` archives are then unknow
 
 If the disk is full, the backup fails before anything is removed. Once the new
 backup is saved, an error while reading or removing older ones does not make the
-run fail. It is in the log and under `problem` in `scheduled-backup-files.json`.
+run fail. That includes too little room for temporary files. It is in the log and
+under `problem` in `scheduled-backup-files.json`.
+`/healthz` and the Backups page show it as a warning, and the metric
+`truenas_jbod_ui_scheduled_backup_cleanup_error` is `1`, until a clean-up works.
 
 ### If History is missing, empty or damaged
 
@@ -723,14 +726,11 @@ that each hold half of the old one do not replace it.
   [[start over|History-Maintenance-and-Recovery#the-earlier-history-is-gone]].
   Only such a FULL can replace History's own daily and
   weekly copies.
-- **Unknown contents:** a backup nobody has looked into yet is never deleted and
-  never replaces another one. That applies to backups from before this rule and
-  to one recovered after a crash, in every place. Each backup run looks into
-  some of them, at most 256 MB or one larger archive, local ones and the oldest
-  first. A copy that exists only on a remote target is downloaded for this. More
-  old copies than usual can stay until all are known, and then clean-up goes on.
-  If one can't be opened in two runs, it stays and the Backups page names it. Run
-  **Verify** on it to have the next backup try again.
+- **Unknown contents never replace anything.** To remove a copy with unknown
+  contents, each replacement must hold every group seen in that class and
+  place, and at least Config, plus History for a FULL. Backups from before this
+  rule count for Config, and for History if their details say so. Their
+  optional files are not counted.
 - **When older copies stay because of what they contain,** the Backups page says
   so. If the newest backup in a place lacks something an older one there has, it
   names the place and what is missing. If no older copy with it passed its last

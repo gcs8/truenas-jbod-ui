@@ -798,22 +798,20 @@ class HistoryPublicationDurabilityTests(unittest.TestCase):
                             self.assertTrue(all(i > index + 2 for i, event in enumerate(events) if event[0] == "unlink"))
                             self.assertEqual(self._value(next(prior.parent.glob("*.sqlite3"))), "successor")
 
-    def test_restore_directory_sync_failure_rolls_back_before_sidecar_cleanup(self):
-        for failed in (1, 2):
+    def test_restore_directory_sync_failure_keeps_writes_that_were_only_in_the_log(self):
+        for failed in (1, 2, 3):
             with self.subTest(failed=failed), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 store = self._seed(root)
                 backup = store.create_backup(root / "backups", snapshot_label="2030-01-01T00:00:00Z")
                 self._change(store)
-                before = store.file_path.read_bytes()
-                family = [Path(f"{store.file_path}{suffix}") for suffix in ("-wal", "-shm")]
-                for path in family:
-                    path.write_bytes(b"synthetic-sidecar")
-                with self._observe_publication(store, fail_syncs=(failed,)), self.assertRaises(OSError):
-                    store.restore_backup(backup)
-                self.assertEqual(store.file_path.read_bytes(), before)
-                for path in family:
-                    self.assertEqual(path.read_bytes(), b"synthetic-sidecar")
+                with closing(sqlite3.connect(store.file_path)) as other:  # Open, so that the log stays.
+                    other.execute("UPDATE synthetic_publication SET value = 'last write'")
+                    other.commit()
+                    self.assertGreater(Path(f"{store.file_path}-wal").stat().st_size, 0)
+                    with self._observe_publication(store, fail_syncs=(failed,)), self.assertRaises(OSError):
+                        store.restore_backup(backup)
+                    self.assertEqual(self._value(store.file_path), "last write")
 
     def test_rollback_sync_failure_keeps_prior_generation(self):
         for rollback_failure in (2, 3):

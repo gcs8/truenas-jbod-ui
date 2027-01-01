@@ -73,7 +73,7 @@ The dashboard updates collector health, database size, tracked scopes, and count
 
 A cold-cache fast refresh can record a bounded `smart.failed` stage after about five seconds if the cached SMART batch is unavailable or slow. This does not set `last_error` or leave the collector stuck.
 
-Full refresh has a server-owned cooldown of 900 seconds by default. Concurrent refreshes return `409`, and so does a refresh on a copy of History that waits while another one collects. A refresh during the cooldown returns `429` with `Retry-After`. Failed full-refresh attempts also start the cooldown. Restarting the history process resets the in-memory cooldown timestamp.
+Full refresh has a server-owned cooldown of 900 seconds by default. Concurrent refreshes return `409`. A refresh during the cooldown returns `429` with `Retry-After`. Failed full-refresh attempts also start the cooldown. Restarting the history process resets the in-memory cooldown timestamp.
 
 ### Publish history off-host
 

@@ -4,6 +4,9 @@ Add one **Proxmox VE cluster** in System Setup, or copy the commented `proxmox`
 entry from `config/config.example.yaml`. Without that system entry the app does
 not start a Proxmox collector. Choose a cluster API endpoint, not one system
 entry per member. Include the port in the HTTPS URL (normally 8006).
+**Pin this certificate** fills in the fingerprint. You can also paste it, with or
+without colons, in capitals or lowercase. After you save, Admin shows the name of
+the token file to mount.
 
 Use a privilege-separated read-only API token. The ID is `user@realm!token`;
 the secret belongs in a regular file, not in YAML, a URL or a form field.
@@ -23,7 +26,7 @@ save path derives this value on the server; for a YAML deployment, calculate the
 literal with the same shipping helper:
 
 ```bash
-python -c 'from app.config import proxmox_token_secret_path as p; print(p("https://pve.example.test:8006", "viewer@pve!inventory", "<64-lowercase-hex-pin>"))'
+python -c 'from app.config import proxmox_token_secret_path as p; print(p("https://pve.example.test:8006", "viewer@pve!inventory", "<SHA-256 fingerprint>"))'
 ```
 
 The app requires the configured file to match that endpoint/token/pin binding,

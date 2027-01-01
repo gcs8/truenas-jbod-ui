@@ -32,7 +32,6 @@ from app.services.release_status import ReleaseStatusService
 from history_service import lost_history
 from history_service.collector import (
     COLLECTION_PAUSED_REASON,
-    HISTORY_COLLECTOR_STANDBY_NOTICE,
     SCOPE_SKIP_REASONS,
     HistoryCollectionAlreadyRunning,
     HistoryCollectionPaused,
@@ -836,12 +835,6 @@ async def overview_route(exact_counts: bool = Query(default=False)) -> dict[str,
     return await overview(exact_counts, degrade_missing_catalog=True)
 
 
-def _end_manual_turn() -> None:
-    """Let another copy collect if this one still pauses after a failure."""
-    if collector.background_backoff_seconds_remaining > 0 and not collector.collection_running:
-        collector._collector_lock.release()
-
-
 @app.post("/api/history/refresh", response_model=None)
 async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
     authorize_refresh_request(request, settings)
@@ -862,14 +855,8 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             {"ok": False, "mode": normalized_mode, "detail": COLLECTION_PAUSED_REASON},
             status_code=409,
         )
-    if not await asyncio.to_thread(collector._collector_lock.acquire):
-        return JSONResponse(
-            {"ok": False, "mode": normalized_mode, "detail": HISTORY_COLLECTOR_STANDBY_NOTICE},
-            status_code=409,
-        )
     admission = await refresh_admission.try_acquire(normalized_mode)
     if not admission.accepted:
-        _end_manual_turn()
         detail = (
             "History full refresh is cooling down."
             if admission.status_code == 429
@@ -889,6 +876,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=admission.status_code or 409,
             headers=headers,
         )
+    refused = False
     try:
         await collector.run_once(
             force_fast=True,
@@ -897,6 +885,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             cached_root_only=normalized_mode == "fast",
         )
     except HistoryCollectionAlreadyRunning:
+        refused = True
         return JSONResponse(
             {
                 "ok": False,
@@ -906,6 +895,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=409,
         )
     except HistoryCollectionPaused:
+        refused = True
         return JSONResponse(
             {
                 "ok": False,
@@ -945,8 +935,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=500,
         )
     finally:
-        _end_manual_turn()
-        await refresh_admission.release()
+        await refresh_admission.release(refused=refused)
     payload = await overview(exact_counts=False)
     return {
         "ok": True,

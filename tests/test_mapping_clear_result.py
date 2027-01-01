@@ -27,7 +27,7 @@ class MappingClearResultTests(unittest.TestCase):
                 service.system.truenas.platform = "core"
                 service.clear_mapping = AsyncMock(return_value=cleared)
                 service.get_snapshot = AsyncMock(
-                    return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30)
+                    return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30, selected_enclosure_id="enc-a")
                 )
                 registry = Mock()
                 registry.get_service.return_value = service

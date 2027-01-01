@@ -4,7 +4,9 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -37,6 +39,31 @@ class SSHKeyPermissionTests(unittest.TestCase):
             reload_app_settings=lambda: self.settings, SSHKeyManager=SSHKeyManager))
         route = next(route for route in router.routes if route.path == "/api/admin/ssh-keys")
         return json.loads(asyncio.run(route.endpoint()).body)
+
+    def test_second_creation_of_a_key_never_replaces_the_first(self):
+        manager = SSHKeyManager(self.settings.config_file)
+        write, both_checked, results = manager._write_bytes_atomic, threading.Barrier(2), []
+
+        def slow_write(path, content, *, mode):
+            # Without a lock both creations get past the "already exists" check.
+            with suppress(threading.BrokenBarrierError):
+                both_checked.wait(0.5)
+            write(path, content, mode=mode)
+
+        def create():
+            try:
+                results.append(manager.generate_keypair("shared")["public_key"])
+            except ValueError as exc:
+                results.append(str(exc))
+
+        with patch.object(SSHKeyManager, "_write_bytes_atomic", side_effect=slow_write):
+            threads = [threading.Thread(target=create) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(sum("already exists" in result for result in results), 1, results)
+        self.assertIn(manager.list_keys()[0]["public_key"], results)
 
     def test_public_directory_filters_unsafe_entries_and_matches_runtime_paths(self):
         from admin_service.route_support import serialize_systems

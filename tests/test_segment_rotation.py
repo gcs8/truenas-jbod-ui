@@ -1194,6 +1194,52 @@ rotation.recover_pending_rotation(source=source, segments_directory=segments, ap
             self.assertFalse((segments_directory / "segment-0002.sqlite3").exists())
             self.assertEqual(list(root.glob(".history.db.segmented-*.sqlite3")), [])
 
+    def test_failure_after_staging_removes_the_staged_file_so_recovery_works(self) -> None:
+        rotation = self._rotation_module()
+        write_journal, record_file = rotation._write_rotation_journal, rotation._record_file
+
+        def journal_without(key):
+            def write(path, payload):
+                if key in payload:
+                    raise OSError("injected disk full")
+                return write_journal(path, payload)
+            return patch.object(rotation, "_write_rotation_journal", side_effect=write)
+
+        def record(path, **kwargs):
+            if kwargs.get("final_name") == "catalog.json":
+                raise OSError("injected disk full")
+            return record_file(path, **kwargs)
+
+        for name, failure in (
+            ("hot", journal_without("staged_hot")),
+            ("catalog", journal_without("candidate_catalog")),
+            ("catalog record", patch.object(rotation, "_record_file", side_effect=record)),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                source = root / "history.db"
+                segments_directory = root / "segments"
+                self._create_generation_0001(source, segments_directory)
+                self._append_event(source, "generation-2-sealed", "2025-01-02T12:00:00+00:00")
+                self._append_event(source, "generation-2-hot", "2025-01-03T12:00:00+00:00")
+                backup_directory, backup_status_path = self._create_full_backup_evidence(root)
+                original_hot_sha256 = self._sha256_file(source)
+                with failure, self.assertRaisesRegex(OSError, "injected disk full"):
+                    rotation.rotate_segmented_history(
+                        source=source,
+                        segments_directory=segments_directory,
+                        cutoff="2025-01-03T00:00:00+00:00",
+                        key_id="generation-key-2",
+                        scheduled_backup_directory=backup_directory,
+                        scheduled_backup_status_path=backup_status_path,
+                        apply=True,
+                    )
+                receipt = rotation.recover_pending_rotation(
+                    source=source, segments_directory=segments_directory, apply=True,
+                )
+                self.assertEqual(receipt["recovery_state"], "prior-generation-restored")
+                self.assertEqual(self._sha256_file(source), original_hot_sha256)
+
     def test_rotation_hot_replace_failure_recovers_the_prior_generation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

@@ -11,7 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import (
     APIRouter,
@@ -112,6 +112,7 @@ from app.models.domain import (
     HistoryAdoptRequest,
     QuantastorNodeDiscoveryRequest,
     SSHKeyGenerateRequest,  # noqa: F401  (kept importable here)
+    SSHLoginCheckRequest,
     SystemBackupExportRequest,
     SystemSetupBootstrapRequest,
     SystemSetupRequest,
@@ -263,6 +264,39 @@ def setup_trust_file(settings: Settings, host: str, system_id: str | None, new_s
     """The trust file for a setup step that also runs before the system is saved (#1848)."""
     saved = system_id if any(system.id == system_id for system in settings.systems) else None
     return bootstrap_ssh_target(settings, host, saved, new_system)[1]
+
+
+SSHLogin = TypeVar("SSHLogin", bound=SSHLoginCheckRequest)
+
+
+def with_saved_ssh_password(settings: Settings, payload: SSHLogin) -> SSHLogin:
+    """Fill in a kept password, only for the login it was saved for."""
+    try:
+        password = resolve_saved_secondary_secret(
+            settings,
+            payload.system_id,
+            payload.password,
+            lambda system: system.ssh.password,
+            lambda system: credential_authorities_are_approved(
+                ssh_credential_authorities(
+                    platform=payload.platform,
+                    hosts=[payload.host],
+                    port=payload.port,
+                    username=payload.user,
+                    strict_host_key_checking=payload.strict_host_key_checking,
+                ),
+                ssh_credential_authorities(
+                    platform=system.truenas.platform,
+                    hosts=[system.ssh.host],
+                    port=system.ssh.port,
+                    username=system.ssh.user,
+                    strict_host_key_checking=system.ssh.strict_host_key_checking,
+                ),
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return payload.model_copy(update={"password": password})
 
 
 async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
@@ -849,35 +883,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     async def install_esxi_host_prep_package(payload: ESXiHostPrepInstallRequest) -> JSONResponse:
         settings = reload_app_settings()
         await _check_admin_key(settings, payload.key_path)
-        try:
-            payload = payload.model_copy(
-                update={
-                    "password": resolve_saved_secondary_secret(
-                        settings,
-                        payload.system_id,
-                        payload.password,
-                        lambda system: system.ssh.password,
-                        lambda system: credential_authorities_are_approved(
-                            ssh_credential_authorities(
-                                platform="esxi",
-                                hosts=[payload.host],
-                                port=payload.port,
-                                username=payload.user,
-                                strict_host_key_checking=payload.strict_host_key_checking,
-                            ),
-                            ssh_credential_authorities(
-                                platform=system.truenas.platform,
-                                hosts=[system.ssh.host],
-                                port=system.ssh.port,
-                                username=system.ssh.user,
-                                strict_host_key_checking=system.ssh.strict_host_key_checking,
-                            ),
-                        ),
-                    )
-                }
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        payload = with_saved_ssh_password(settings, payload)
         service = get_esxi_host_prep_service()
         try:
             result = await asyncio.to_thread(
@@ -1067,6 +1073,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                 for note in (
                     fixed_device_sg_ses_note(len(skipped_sg_ses_reads)) if skipped_sg_ses_reads else None,
                     setup_service.last_save_note,
+                    f"Put the token secret in a file and mount it in the main UI as {saved_system.truenas.token_secret_file}."
+                    if saved_system.truenas.platform == "proxmox" else None,
                 )
                 if note
             ) or None,
@@ -1539,8 +1547,15 @@ def build_router(admin_settings: Any) -> APIRouter:
     async def delete_profile(profile_id: str) -> JSONResponse:
         settings = reload_app_settings()
         profile_service = ProfileBuilderService(settings.config_file, settings.paths.profile_file)
+
+        def delete_unused() -> str:
+            # A system saved meanwhile may use the profile, so look again while no other save can run.
+            # delete_profile takes the profile lock: config then profiles, as everywhere.
+            with _CONFIG_WRITE_LOCK:
+                return profile_service.delete_profile(profile_id, reload_app_settings())
+
         try:
-            deleted_label = await asyncio.to_thread(profile_service.delete_profile, profile_id, settings)
+            deleted_label = await asyncio.to_thread(delete_unused)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

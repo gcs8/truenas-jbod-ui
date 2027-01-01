@@ -389,10 +389,12 @@ class LifecyclePlanTests(CatalogCase):
             # Emptied History: any number of them leaves the last good copies.
             ("c c c ch ch ch", 2, None, "0 1 3 4"),
             ("- - - ch", 1, None, "0 3"),
-            # Unknown contents replace nothing, and nothing replaces them.
+            # Unknown contents replace nothing and need every group seen here,
+            # and Config and History even when no copy here has them.
             ("? ? ch", 1, None, "0 1 2"),
-            ("ch ? h", 1, None, "0 1"),
-            ("chm ch ? ch", 1, 1, "0 2"),
+            ("ch ? h", 1, None, "0"),
+            ("ch ? chm", 1, None, "0 1 2"),
+            ("c c ?", 1, None, "0 2"),
             ("- ? ?", 1, None, "0 1 2"),
             ("? ? ?", 1, None, "0 1 2"),
             # Unverified, pinned, claimed and unreadable copies replace nothing.
@@ -463,9 +465,10 @@ class LifecyclePlanTests(CatalogCase):
                 plan = deletion_plan(live, contents, rule, now, claimed=claimed, unreadable=unreadable)
                 victims = {item.record for item in plan.retention_items}
                 here = [x for x in live if x.artifact_id not in claimed]
+                seen = core.union(*(contents.get(x.artifact_id, ()) for x in here))
                 usable = [x for x in here if x.verified and not x.preserved and x.artifact_id not in unreadable]
                 for x in live:
-                    held = contents.get(x.artifact_id, {"not known"})
+                    held = contents.get(x.artifact_id, seen)
                     newer = {k for k in usable if k.created_at > x.created_at
                              and k.artifact_id in contents and held <= contents[k.artifact_id]}
                     enough = [n for n, applies in ((keep, keep), (3, age and now - x.created_at > age)) if applies]

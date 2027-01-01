@@ -64,6 +64,7 @@ from app.services.parsers import (
     normalize_text,
     parse_esxcli_smart_get,
 )
+from app.services.inventory_ssh_failures import SSH_READ_FAILURE_WORDS
 from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
 from app.services.quantastor_reads import report_failed_requests
 from app.services.sas_fabric import (
@@ -743,13 +744,21 @@ class InventorySourceCollectionMixin:
         if outputs and enrichment_failures and len(enrichment_failures) == len(failures):
 
             def contexts_text(details: list[dict[str, Any]]) -> str:
-                affected_contexts = sorted(
-                    {str(detail.get("context_label") or "Storage Fabric enrichment") for detail in details}
-                )
-                text = ", ".join(affected_contexts[:3])
-                if len(affected_contexts) > 3:
-                    text = f"{text}, +{len(affected_contexts) - 3} more"
-                return text
+                reasons: dict[str, set[str]] = {}
+                for detail in details:
+                    label = str(detail.get("context_label") or "Storage Fabric enrichment")
+                    reasons.setdefault(label, set()).add(SSH_READ_FAILURE_WORDS.get(str(detail.get("reason")), ""))
+                by_words: dict[str, set[str]] = {}
+                for label, found in reasons.items():
+                    # Two controllers can fail the same read for different reasons: then none is given.
+                    by_words.setdefault(found.pop() if len(found) == 1 else "", set()).add(label)
+                texts: list[str] = []
+                for words, labels in sorted(by_words.items()):
+                    text = ", ".join(sorted(labels)[:3])
+                    if len(labels) > 3:
+                        text = f"{text}, +{len(labels) - 3} more"
+                    texts.append(f"{text}: {words}" if words else text)
+                return "; ".join(texts)
 
             internal_details = [
                 detail for detail in enrichment_failures if detail.get("reason") == SSH_INTERNAL_ERROR_REASON
@@ -804,6 +813,7 @@ class InventorySourceCollectionMixin:
                 continue
             warnings.append(
                 f"SSH command failed ({context_label}; {reason}; exit {exit_status}).{cls._local_failure_sentence(reason)}"
+                + (f" Reason: {words}." if (words := SSH_READ_FAILURE_WORDS.get(reason)) else "")
             )
         return (warnings, SSH_PARTIAL_INTERNAL_ERROR_STATUS if internal_error_seen else "Some SSH commands failed.")
 

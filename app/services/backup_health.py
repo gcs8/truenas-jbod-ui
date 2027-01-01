@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from app.metrics import scheduled_backup_status
+from app.metrics import scheduled_backup_cleanup_problem, scheduled_backup_status
 
 DEFAULT_STATUS_FILE = "/app/backup-status/backup-archive.json"
 
@@ -43,14 +43,16 @@ def backup_archive_problems(path: str | Path | None = None, *, now: datetime | N
     from history_service import restore_marker
     from history_service.backup_health import evaluate_backup_health
 
+    scheduled = scheduled_backup_status()
     return [
         finding.message
         for finding in evaluate_backup_health(
             archive=_read_archive(path),
-            scheduled=scheduled_backup_status(),
+            scheduled=scheduled,
             archive_expected=_archive_expected(),
             scheduled_expected=bool(os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "").strip()),
             now=now,
             restore_paused=restore_marker.has_marker(restore_marker.config_folder()),
+            cleanup_problem=scheduled_backup_cleanup_problem(scheduled),
         )
     ]
