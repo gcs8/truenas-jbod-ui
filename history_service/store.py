@@ -3857,6 +3857,7 @@ class HistoryStore:
                 metric_name=metric_name,
                 limit=limit,
                 since=since,
+                other_luns=other_luns,
             )
         normalized_identity_key = disk_identity_key.strip()
         if not normalized_identity_key:
@@ -3957,7 +3958,8 @@ class HistoryStore:
         since: str | None = None,
         limit: int = MAX_HISTORY_QUERY_LIMIT,
         connection: sqlite3.Connection | None = None,
-        other_luns: tuple[str, ...] | None = None,
+        include_luns: bool = False,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         if type(limit) is not int or not 1 <= limit <= MAX_HISTORY_QUERY_LIMIT:
             raise ValueError("History query limit is invalid.")
@@ -3967,18 +3969,18 @@ class HistoryStore:
                 disk_identity_key,
                 since=since,
                 limit=limit,
+                include_luns=include_luns,
+                other_luns=other_luns,
             )
         normalized_identity_key = disk_identity_key.strip()
         if not normalized_identity_key:
             return []
-        raw_since_clause = "AND observed_at >= ?" if since else ""
-        rollup_since_clause = "AND bucket_start >= ?" if since else ""
-        # An empty tuple asks for the LUN IDs of each bay, a filled one leaves those out.
-        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if other_luns == () else ""
-        if other_luns:
-            raw_since_clause += f" AND {not_luns(other_luns)}"
-            rollup_since_clause += f" AND {not_luns(other_luns)}"
-        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *(other_luns or ())] * 3
+        other_clause = f"AND {not_luns(other_luns)}" if other_luns else ""
+        raw_since_clause = f"{'AND observed_at >= ?' if since else ''} {other_clause}"
+        rollup_since_clause = f"{'AND bucket_start >= ?' if since else ''} {other_clause}"
+        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if include_luns else ""
+        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *other_luns] * 3
+        parameters.extend(other_luns)
 
         query = f"""
             SELECT
@@ -4031,7 +4033,7 @@ class HistoryStore:
                         AND hourly.system_id = daily.system_id
                         AND hourly.enclosure_key = daily.enclosure_key
                         AND hourly.slot = daily.slot
-                        AND hourly.bucket_seconds = 3600
+                        AND hourly.bucket_seconds = 3600 {other_clause}
                         AND substr(hourly.bucket_start, 1, 10) = substr(daily.bucket_start, 1, 10)
                   )
             ) history
@@ -4066,6 +4068,7 @@ class HistoryStore:
                 metric_name=metric_name,
                 limit=limit,
                 since=since,
+                other_luns=other_luns,
             )
         disk_samples = self.list_disk_metric_samples(
             disk_identity_key,
@@ -4166,8 +4169,8 @@ class HistoryStore:
         current_home_key = (system_id, current_enclosure_key, slot)
 
         if current and current.disk_identity_key:
-            homes, other_luns = own_homes(asdict(current), lambda other_luns: self.list_disk_metric_homes(
-                current.disk_identity_key, since=since, connection=connection, other_luns=other_luns,
+            homes, other_luns = own_homes(asdict(current), lambda **luns: self.list_disk_metric_homes(
+                current.disk_identity_key, since=since, connection=connection, **luns,
             ))
         for metric_name, limit in metric_limits.items():
             if current and current.disk_identity_key:

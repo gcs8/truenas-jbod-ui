@@ -1277,21 +1277,19 @@ class SegmentedHistoryReader:
         since: str | None = None,
         limit: int = MAX_HISTORY_QUERY_LIMIT,
         hot_connection: sqlite3.Connection | None = None,
-        other_luns: tuple[str, ...] | None = None,
+        include_luns: bool = False,
+        other_luns: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         limit = self._require_limit(limit)
         normalized_identity_key = disk_identity_key.strip()
         if not normalized_identity_key:
             return []
-        raw_since_clause = "AND julianday(observed_at) >= julianday(?)" if since else ""
-        rollup_since_clause = "AND julianday(bucket_start) >= julianday(?)" if since else ""
-        # An empty tuple asks for the LUN IDs of each bay, a filled one leaves those out.
-        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if other_luns == () else ""
-        if other_luns:
-            raw_since_clause += f" AND {not_luns(other_luns)}"
-            rollup_since_clause += f" AND {not_luns(other_luns)}"
-        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *(other_luns or ())] * 3
-        parameters.append(normalized_identity_key)
+        other_clause = f"AND {not_luns(other_luns)}" if other_luns else ""
+        raw_since_clause = f"{'AND julianday(observed_at) >= julianday(?)' if since else ''} {other_clause}"
+        rollup_since_clause = f"{'AND julianday(bucket_start) >= julianday(?)' if since else ''} {other_clause}"
+        luns_column = "GROUP_CONCAT(DISTINCT logical_unit_id) AS luns," if include_luns else ""
+        parameters: list[Any] = [normalized_identity_key, *([since] if since else []), *other_luns] * 3
+        parameters.extend((normalized_identity_key, *other_luns))
         query = f"""
             SELECT
                 system_id,
@@ -1341,7 +1339,7 @@ class SegmentedHistoryReader:
                       SELECT system_id, enclosure_key, slot, substr(bucket_start, 1, 10)
                       FROM metric_rollups
                       WHERE disk_identity_key = ?
-                        AND bucket_seconds = 3600
+                        AND bucket_seconds = 3600 {other_clause}
                   )
             ) history
             GROUP BY system_id, enclosure_key, slot
@@ -1373,7 +1371,7 @@ class SegmentedHistoryReader:
                             "last_seen_at",
                         ):
                             existing[label] = item[label]
-                    if other_luns == ():
+                    if include_luns:
                         existing["luns"] = f"{existing['luns'] or ''},{item['luns'] or ''}"
                     existing["sample_count"] = int(existing["sample_count"]) + int(item["sample_count"])
         return sorted(
@@ -1493,8 +1491,8 @@ class SegmentedHistoryReader:
         }
         disk_identity_key = current.get("disk_identity_key") if current else None
         if disk_identity_key:
-            homes, other_luns = own_homes(current, lambda other_luns: self.list_disk_metric_homes(
-                str(disk_identity_key), since=since, hot_connection=hot_connection, other_luns=other_luns,
+            homes, other_luns = own_homes(current, lambda **luns: self.list_disk_metric_homes(
+                str(disk_identity_key), since=since, hot_connection=hot_connection, **luns,
             ))
         for metric_name, limit in metric_limits.items():
             samples = (
