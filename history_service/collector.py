@@ -173,6 +173,7 @@ SHARED_PASS_FIELDS = (
     "last_max_temperature_celsius",
     "last_temperature_evidence_at",
     "last_smart_evidence_at",
+    "last_backup_at",
 )
 
 
@@ -1294,6 +1295,10 @@ class HistoryCollector(EventIndexMixin):
         Only once another copy has finished a pass since: while none of them can
         collect, each keeps its failure, so health and the alerts still say so.
         """
+        if self._collector_lock.held_elsewhere and self.collection_pause()[0]:
+            # Nobody collects during a pause, so the wait for news starts when it ends.
+            self._collector_lock.waiting_since = time.monotonic()
+        counts = None
         note = self._collector_lock.read_note()
         if note not in ("", self._collector_note) and not self.collection_running:
             try:
@@ -1301,6 +1306,8 @@ class HistoryCollector(EventIndexMixin):
             except (ValueError, AttributeError):
                 return  # Half written; the next check reads it again.
             self._collector_note = note
+            # The note has no backup time until the collecting copy looked for one.
+            values["last_backup_at"] = max(values["last_backup_at"] or "", self.last_backup_at or "") or None
             if self._collector_lock.held_elsewhere:
                 self._collector_lock.waiting_since = time.monotonic()
             for name, value in values.items():
@@ -1314,9 +1321,13 @@ class HistoryCollector(EventIndexMixin):
             self.last_retention_error = self.last_retention_error_kind = self.last_retention_skip_until = None
             self.retention_consecutive_failures = self._index_build_failures = 0
             self._index_build_waiting_for_space = False
+            try:
+                counts = self.store.estimated_counts()
+            except Exception:  # noqa: BLE001 - only metrics; the next note reads them again.
+                logger.debug("Could not count the stored readings for the metrics.", exc_info=True)
         elif not self._collector_lock.held_elsewhere:
             return
-        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status())
+        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status(), counts)
 
     async def _run_loop_body(self) -> None:
         if self.settings.startup_grace_seconds > 0:
