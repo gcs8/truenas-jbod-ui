@@ -268,9 +268,9 @@ def _parse_storcli_physical_drive_response(
         enclosure_id, slot, slot_key = _parse_storcli_eid_slot(row.get("EID:Slt") or row.get("EID:Slt "))
         if slot_key is None:
             continue
-        row_controller_id = normalize_text(
-            str(row.get("Ctl") or row.get("Controller") or controller_id)
-        )
+        # Some rows name controller c1 as plain 1.
+        controller = str(row.get("Ctl") or row.get("Controller") or controller_id).strip()
+        row_controller_id = normalize_text(f"c{controller}" if controller.isdecimal() else controller)
         detail = (
             details_by_slot.get(f"{row_controller_id.lower()}:{slot_key}", {})
             if row_controller_id

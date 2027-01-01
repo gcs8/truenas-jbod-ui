@@ -4972,6 +4972,8 @@ class InventoryService(
             cache_keys: set[str | None] = {None}
         else:
             base_enclosure_id = resolve_physical_mapping_scope(enclosure_id)
+            # A combined "A+B" view shows the bays of each shelf in its ID.
+            shelves = {resolve_physical_mapping_scope(part) for part in enclosure_id.split("+")}
             known_enclosure_keys = (
                 self._snapshot_state_keys()
                 | set(self._smart_cache_enclosure_generations)
@@ -4985,8 +4987,8 @@ class InventoryService(
             cache_keys = {
                 key
                 for key in known_enclosure_keys
-                if key != SNAPSHOT_NO_ENCLOSURE_KEY
-                and resolve_physical_mapping_scope(key) == base_enclosure_id
+                if key and key != SNAPSHOT_NO_ENCLOSURE_KEY
+                and not shelves.isdisjoint(resolve_physical_mapping_scope(part) for part in key.split("+"))
             }
             cache_keys.update({base_enclosure_id, enclosure_id, UNSCOPED_KEY})
         self.invalidate_snapshot_cache(
@@ -10162,7 +10164,12 @@ class InventoryService(
         for disk in disk_records:
             for key in disk.lookup_keys:
                 disks_by_key[key] = disk
-        may_look_empty = bays_may_look_empty(raw_data, disk_records, selected_hw_enclosure_id)
+        # A disk in bay "00" is in one of these bays, so none is surely empty.
+        may_look_empty = bays_may_look_empty(raw_data, disk_records, selected_hw_enclosure_id) or any(
+            disk.slot is None and disk.raw.get("slot") == "00"
+            and (selected_hw_enclosure_id is None or disk.enclosure_id in (None, selected_hw_enclosure_id))
+            for disk in disk_records
+        )
         bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None)
         disks_by_slot = bay_claims.unique("bay")
         disks_by_sas = index_disks_by_sas(
@@ -10915,8 +10922,9 @@ class InventoryService(
             slot = self._extract_quantastor_slot(row)
             if slot is None:
                 continue
+            sas_address = normalize_hex_identifier(row.get("sasAddress"))
             group_key = (
-                normalize_hex_identifier(row.get("sasAddress"))
+                (sas_address if sas_address != "0" else None)  # All zeros names no disk.
                 or normalize_text(row.get("serialNum") or row.get("serialNumber"))
                 or normalize_value_text(row.get("physicalDiskId"))
                 or normalize_value_text(row.get("id"))
@@ -13668,9 +13676,11 @@ class InventoryService(
                     # like "0" and "12" with zero-padded single-digit slots like "01".
                     # Only the zero-padded single-digit form should be normalized down.
                     if len(text) > 1 and text.startswith("0") and numeric < 10:
+                        if numeric == 0:
+                            continue  # "00" is no bay in either form.
                         return numeric - 1
                     return numeric
-            if isinstance(value, int):
+            if isinstance(value, int) and value >= 0:
                 return value
         return None
 
@@ -14567,18 +14577,19 @@ class InventoryService(
 
     @staticmethod
     def _extract_linux_vendor_slot(value: Any) -> int | None:
+        # UniFi counts its bays from 1, so zero or less names no bay.
         if isinstance(value, int):
-            return value - 1 if value > 0 else 0
+            return value - 1 if value > 0 else None
         if isinstance(value, float) and value.is_integer():
             parsed = int(value)
-            return parsed - 1 if parsed > 0 else 0
-        if not isinstance(value, str):
+            return parsed - 1 if parsed > 0 else None
+        if not isinstance(value, str) or value.strip().startswith("-"):
             return None
         match = re.search(r"\d+", value.strip())
         if not match:
             return None
         parsed = int(match.group(0))
-        return parsed - 1 if parsed > 0 else 0
+        return parsed - 1 if parsed > 0 else None
 
     @staticmethod
     def _linux_vendor_slot_present(entry: dict[str, Any]) -> bool | None:
@@ -14764,7 +14775,8 @@ class InventoryService(
             ):
                 lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
 
-            logical_block_size = parse_size_to_bytes(drive.get("sector_size"))
+            # StorCLI writes a 4096-byte sector as "4KB".
+            logical_block_size = parse_size_to_bytes((drive.get("sector_size") or "").upper().replace("KB", "KiB"))
             records.append(
                 DiskRecord(
                     raw={

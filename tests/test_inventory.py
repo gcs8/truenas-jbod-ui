@@ -9355,6 +9355,7 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
                 "enc-a",
                 "enc-a::dell-md1280-drawer-top-42",
                 "enc-a::dell-md1280-drawer-bottom-42",
+                "enc-b+enc-a",
                 "__default__",
             }
             unrelated_key = "enc-b::dell-md1280-drawer-top-42"
