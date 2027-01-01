@@ -162,9 +162,7 @@ HISTORY_NOT_COLLECTED_REASON = (
 # What a waiting copy repeats from the copy that collects, so that its status,
 # its metrics and the alerts on them follow the readings in the database.
 SHARED_PASS_FIELDS = (
-    "shared_degraded_reason",
-    "last_success_at",
-    "last_inventory_at",
+    "shared_degraded_reason", "last_success_at", "last_inventory_at",
     "last_fast_metrics_at",
     "last_slow_metrics_at",
     "last_smart_failure_evidence_disks",
@@ -328,7 +326,6 @@ class HistoryCollector(EventIndexMixin):
             else Path(self.settings.sqlite_path).with_name(f".{Path(self.settings.sqlite_path).name}.collector.lock")
         )
         self._collector_lock = HeldFileLock(collector_lock_path)
-        # Why the copy that collects reported a problem after its last pass.
         self.shared_degraded_reason: str | None = None
         # The collecting copy's note this copy last took over; see _follow_collecting_copy.
         self._collector_note = ""
@@ -952,8 +949,8 @@ class HistoryCollector(EventIndexMixin):
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()
-        self.shared_degraded_reason = self.degraded_reason()
-        self._collector_lock.write_note(json.dumps({name: getattr(self, name) for name in SHARED_PASS_FIELDS}))
+        note = {name: getattr(self, name) for name in SHARED_PASS_FIELDS} | {"shared_degraded_reason": self.degraded_reason()}
+        self._collector_lock.write_note(json.dumps(note))
 
     @property
     def _pending_smart_metric_scopes(self) -> dict[tuple[str, str | None], frozenset[str]]:
@@ -1011,15 +1008,6 @@ class HistoryCollector(EventIndexMixin):
             or old_failures_notice(self.last_smart_failure_unread_disks, self.last_smart_failure_unread_at)
             or (self.shared_degraded_reason if self._collector_lock.held_elsewhere else None)
         )
-
-    def begin_manual_turn(self) -> bool:
-        """Take the collector lock for a manual refresh. False while another copy collects."""
-        return self._collector_lock.acquire()
-
-    def end_manual_turn(self) -> None:
-        """Let another copy collect if this one still pauses after a failure."""
-        if self.background_backoff_seconds_remaining > 0 and not self.collection_running:
-            self._collector_lock.release()
 
     def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:
         """Called on the event loop only, once per completed probe read."""
