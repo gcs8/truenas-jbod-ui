@@ -10194,6 +10194,8 @@ class InventoryService(
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, bay_hints, bay_hints, selected_option.id,
             disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures,
+            other_shelves=self._other_quantastor_shelves(
+                raw_data, selected_system_id, quantastor_ses_data, selected_hw_enclosure_id),
         )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
@@ -10474,18 +10476,9 @@ class InventoryService(
             enclosure_owner_ids, _enclosure_rows_by_owner = self._index_quantastor_hw_enclosures(raw_data)
         return enclosure_owner_ids.get(option_id, option_id)
 
-    def _select_quantastor_ses_candidates(
-        self,
-        raw_data: TrueNASRawData,
-        selected_system_id: str,
-        ses_data: ParsedSSHData,
-        slot_count: int,
-        selected_profile_id: str,
-        selected_enclosure_id: str | None = None,
-    ) -> dict[int, dict[str, Any]]:
-        if not ses_data.ses_enclosures:
-            return ses_data.ses_slot_candidates
-
+    def _match_quantastor_ses_enclosures(
+        self, raw_data: TrueNASRawData, selected_system_id: str, ses_data: ParsedSSHData, wanted: Callable[[str | None], bool],
+    ) -> tuple[list[SESMapEnclosure], set[str]]:
         selected_enclosure_aliases: set[str] = set()
         logical_ids: set[str] = set()
         for row in self._quantastor_hw_enclosure_rows(raw_data):
@@ -10495,7 +10488,7 @@ class InventoryService(
             if owner_id != selected_system_id:
                 continue
             row_id = self._quantastor_hw_enclosure_id(row)
-            if selected_enclosure_id and row_id != selected_enclosure_id:
+            if not wanted(row_id):
                 continue
             # The SES primary logical identifier need not be the port SAS address.
             for key in ("logicalId", "logical_id"):
@@ -10522,7 +10515,22 @@ class InventoryService(
             # Count each shelf once. Disagreeing aliases must never pick a winner.
             if normalized_hex in logical_ids or aliases & selected_enclosure_aliases:
                 selected_enclosures.append(enclosure)
+        return selected_enclosures, logical_ids
 
+    def _select_quantastor_ses_candidates(
+        self,
+        raw_data: TrueNASRawData,
+        selected_system_id: str,
+        ses_data: ParsedSSHData,
+        slot_count: int,
+        selected_profile_id: str,
+        selected_enclosure_id: str | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        if not ses_data.ses_enclosures:
+            return ses_data.ses_slot_candidates
+
+        selected_enclosures, logical_ids = self._match_quantastor_ses_enclosures(
+            raw_data, selected_system_id, ses_data, lambda row_id: not selected_enclosure_id or row_id == selected_enclosure_id)
         if not selected_enclosures and selected_enclosure_id is None:
             # On HA grids the last reachable shelf may belong to the peer.
             # Scope weaker profile/single-shelf guesses to the reporting host.
@@ -10553,6 +10561,21 @@ class InventoryService(
             enclosures_are_merged=False,
         )
         return candidates
+
+    def _other_quantastor_shelves(
+        self, raw_data: TrueNASRawData, system_id: str, ses_data: ParsedSSHData, shelf_id: str | None,
+    ) -> set[str | None]:
+        """The SES enclosures that are certainly another shelf than this one: the same node lists them under another name.
+
+        A row of the other node proves nothing. Both nodes can reach the same bays, each through its own expander.
+        """
+        if shelf_id is None:
+            return set()
+        own, others = (
+            {enclosure.enclosure_id for enclosure in self._match_quantastor_ses_enclosures(raw_data, system_id, ses_data, wanted)[0]}
+            for wanted in (lambda row_id: row_id == shelf_id, lambda row_id: row_id != shelf_id)
+        )
+        return others - own
 
     def _build_quantastor_disk_records(
         self,

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from app.models.domain import SlotState, SlotView
@@ -334,6 +334,7 @@ class BayLights:
         api_bays: Mapping[int, Mapping[str, Any]] | None = None,
         api_shelves: Iterable[dict[str, Any]] = (),
         ses_shelves: Iterable[SESMapEnclosure] | None = None,
+        other_shelves: Collection[str | None] = (),
     ) -> None:
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
@@ -370,7 +371,7 @@ class BayLights:
                     reading for reading in self.readings[slot]
                     if from_ses or reading.disk is not disk or reading.mapping_source not in {"device-name", "device-hint"}
                 ] + [BayReading(disk, API_ROW)]
-        self._misplaced = self._read_elsewhere(platform, bays.values()) if any(self.drives.values()) else set()
+        self._misplaced = self._read_elsewhere(platform, bays.values(), other_shelves) if any(self.drives.values()) else set()
         for slot in self._misplaced:
             del self.placed[slot], self.drives[slot]
 
@@ -399,7 +400,7 @@ class BayLights:
         unshelved = disk.enclosure_id in {None, normalize_text(str(disk.raw.get("storageSystemId") or ""))}
         return disk.slot is not None or (not unshelved and shelf(disk.enclosure_id) != shelf(self._enclosure_id))
 
-    def _read_elsewhere(self, platform: str, bays: Iterable[Mapping[str, Any]]) -> set[int]:
+    def _read_elsewhere(self, platform: str, bays: Iterable[Mapping[str, Any]], other_shelves: Collection[str | None]) -> set[int]:
         """The bays that have their disk only from a slot number, while an enclosure reads it in another bay.
 
         That bay can be in a drawer or shelf that isn't shown. A bay whose own enclosure reads the disk keeps it:
@@ -408,16 +409,20 @@ class BayLights:
         numbered = {slot for slot in self.placed if {reading.mapping_source for reading in self.readings[slot]} <= SLOT_NUMBERS}
         if not numbered:
             return set()
-        read: dict[int, set[int]] = {}
-        for shelf in _merge_ses_enclosures(list(self._ses_shelves)):
-            rows, _meta = build_slot_candidates_from_ses_enclosures([shelf], 1 << 16, None, enclosures_are_merged=True)
-            for number, bay in rows.items():
-                if not slot_has_live_empty_evidence(bay):
-                    for reading in bay_readings(number, None, bay, self._by_key, {}, self._by_sas, ParsedSSHData(), platform):
-                        read.setdefault(id(reading.disk), set()).add(number)
         # QuantaStor can't always say which shelf an enclosure is. Then the same number can be this very bay.
         unmatched = platform == "quantastor" and not any(bay.get("ses_targets") for bay in bays)
-        return {slot for slot in numbered if read.get(id(self.placed[slot]), set()) - ({slot} if unmatched else set())}
+        read: dict[int, set[int | None]] = {}
+        for shelf in _merge_ses_enclosures(list(self._ses_shelves)):
+            rows, _meta = build_slot_candidates_from_ses_enclosures([shelf], 1 << 16, None, enclosures_are_merged=True)
+            possibly_here = unmatched and shelf.enclosure_id not in other_shelves
+            for number, bay in rows.items():
+                if slot_has_live_empty_evidence(bay):
+                    continue
+                disks = [reading.disk for reading in bay_readings(
+                    number, None, bay, self._by_key, {}, self._by_sas, ParsedSSHData(), platform)]
+                for disk in (*disks, self._by_serial_text(bay.get("serial_hint"))):
+                    read.setdefault(id(disk), set()).add(number if possibly_here else None)
+        return {slot for slot in numbered if read.get(id(self.placed[slot]), set()) - {slot}}
 
     def _read_anywhere(self) -> set[int]:
         """Every disk that any API row or SES bay of this system places, on this shelf or another."""

@@ -716,6 +716,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 # The shelf reads disk A itself. Two paths to one bay can look like this.
                 self.bays(platform, api="A")
                 self.assertEqual((await self.commands(0))[0], (2, BMC_INDEX, True))
+                if platform != "scale":  # No enclosure of this shelf answers. On SCALE there is no such shelf to show then.
+                    self.assertNotEqual(self.bays(platform, ses="", api="A")[0].led_backend, "supermicro_bmc")
 
     def test_the_page_shows_the_light_of_the_bay_not_of_the_assigned_disk(self) -> None:
         for platform in ("core", "scale", "quantastor"):
