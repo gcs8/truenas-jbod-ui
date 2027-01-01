@@ -199,11 +199,14 @@ class InventoryLedDispatchMixin:
 
     @staticmethod
     def _light_key(view: SlotView) -> tuple[object, ...]:
-        """One light of a bay. Its own API or SES light stays its own, but the BMC's position follows a disk."""
+        """One light of a bay. Its own API or SES light stays its own, but the BMC's position follows a disk.
+
+        Without a bay number, only the place in the BMC's list tells two positions apart.
+        """
         if view.led_backend != "supermicro_bmc":
             return (view.led_backend,)
         controller, index, *bay = (view.raw_status.get(key) for key in BMC_POSITION_KEYS[:4])
-        return (view.led_backend, controller, index is not None, *bay)
+        return (view.led_backend, controller, index if bay[0] is None else index is not None, *bay)
 
     def _remember_lit_light(self, view: SlotView) -> None:
         self._lit_lights.setdefault((view.enclosure_id, view.slot), {})[self._light_key(view)] = view
@@ -219,7 +222,12 @@ class InventoryLedDispatchMixin:
         """
         present = self._light_key(view)
         if lit := self._lit_lights.get((view.enclosure_id, view.slot)):
-            return [view if key == present else light for key, light in lit.items()]
+            lights = [view if key == present else light for key, light in lit.items()]
+            if present not in lit and view.raw_status.get("bmc_physical_index") is not None and any(
+                key[:2] + key[3:] == present[:2] + present[3:] for key in lit
+            ):
+                lights.append(view)  # Without a bay number, the same drive can also have a new place in the list (#926).
+            return lights
         status = view.raw_status
         if view.led_backend == "supermicro_bmc" and status.get("identify_active") and not status.get("bmc_identify_active"):
             own = "ssh" if view.ssh_ses_targets else "api" if self.system.truenas.platform in {"core", "scale"} else None

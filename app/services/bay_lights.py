@@ -467,6 +467,7 @@ class BayLights:
             if not view.led_supported and self._lit.get((view.enclosure_id, view.slot)):
                 # Clear still reaches the light that Identify turned on. Another Identify is refused with the reason.
                 view.led_supported, view.led_backend = True, "supermicro_bmc"
+            view.other_light = bmc_available if view.led_backend != "supermicro_bmc" else bool(self._api_shelves and not view.ssh_ses_targets)
         if not unlit:
             return
         read = self._read_anywhere()
@@ -555,11 +556,13 @@ def led_readback_result(
     }
 
 
-def withhold_light_off(slot_label: str, result: dict[str, Any]) -> None:
-    """A node that was not read may still light the bay, so "off" is not known."""
+def withhold_light_off(
+    slot_label: str, result: dict[str, Any], why: str = "one node couldn't be read, so this light may still be on",
+) -> None:
+    """Another node or another light may still light the bay, so "off" is not known."""
     if result["identify_active"] is not True:
         result.update(identify_active=None)
     result.update(
         confirmed=False,
-        warning=f"Bay {slot_label}: one node couldn't be read, so this light may still be on. Check the light at the bay.",
+        warning=f"Bay {slot_label}: {why}. Check the light at the bay.",
     )

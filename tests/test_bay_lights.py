@@ -127,7 +127,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         inventory = BMCInventory(drives=[BMCDriveRecord(
             controller_id=2, physical_index=BMC_INDEX + bay, slot_number=bay, enclosure_id="252",
             serial=f"SER-{letter}", model=f"BMC-{letter}", identify_active=letter in lit,
-        ) for bay, letter in enumerate(letters)]) if bmc else None
+        ) for bay, letter in enumerate(letters)]) if bmc else BMCInventory()  # Read, and it lists no drives.
         self.warnings: list[str] = []
         slots = service._correlate(
             raw, data, self.warnings, self.shelf, bmc_inventory=inventory, quantastor_ses_data=overlay)[0]
@@ -204,6 +204,14 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("warning", self.replies[0])
             await self.commands(0, api_fails=True, actions=[LedAction.clear])  # No fallback left to verify.
             self.assertNotIn("warning", self.replies[0])
+
+    async def test_off_is_not_confirmed_after_a_restart_while_the_bmc_light_may_be_on(self):
+        for actions, confirmed in (([LedAction.identify], True), ([], False)):  # Without Identify, as after a restart.
+            self.bays("core", ses=" B", letters="BC")  # The BMC lists drives, but none for this bay.
+            await self.commands(0, actions=actions)
+            await self.commands(0, actions=[LedAction.clear], readback=self.OFF)
+            self.assertEqual(self.replies[0]["confirmed"], confirmed)
+            self.assertEqual("another light of this bay may still be on" in self.replies[0].get("warning", ""), not confirmed)
 
     async def test_core_clear_follows_the_same_element_across_paths(self):
         for paths, api_fails in (([1, 0], False), ([1], True)):

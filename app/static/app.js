@@ -4176,7 +4176,8 @@
 
   function ledStatusLabel(slot) {
     if (!slot.led_supported && !slot.identify_active) return "Unavailable";
-    return slot.identify_active ? "On" : "Off";
+    if (slot.identify_active) return "On";
+    return state.lightNotice?.offUnconfirmed && isSelectedBay(state.lightNotice) ? "Not confirmed" : "Off";
   }
 
   // Plain-language source of a locate-light change, kept in the status line so
@@ -11543,6 +11544,9 @@
       });
       succeeded = true;
       notice = payload.warning || "";
+      mutation.offUnconfirmed = payload.requested_active === false && payload.confirmed === false;
+      // Set before the bay is drawn, so that its LED line doesn't say "Off" beside the warning.
+      if (mutation.offUnconfirmed && isSelectedBay(mutation)) showLightNotice({ ...mutation, text: notice, tone: "warning" });
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
