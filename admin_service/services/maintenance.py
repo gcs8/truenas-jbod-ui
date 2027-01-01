@@ -409,13 +409,34 @@ class AdminMaintenanceService:
                 self.runtime_service.require_restore_quiescence(stopped, confirm_unpaused=confirm_unpaused)
                 return restore_recovery.settle(store, choice)
 
-            return self._run_with_quiesced_services(
+            result, outcome = self._run_with_quiesced_services(
                 operation,
                 stop_services=not confirm_unpaused,
                 restart_services=True,
                 stop_targets=("ui", "history"),
                 stop_any_unstopped=True,
             )
+            return {**result, "next_step": self._start_step(outcome, later=result["restore_again"])}, outcome
+
+    def _start_step(self, outcome: MaintenanceOutcome, *, later: bool) -> str:
+        """Which of the two does not run, apart from a failed restart, which is reported by itself.
+
+        Nothing records who stopped them, the interrupted restore or a person, so none is started here.
+        """
+        runtime = self.runtime_service.status_payload()
+        running = {card["key"]: card["running"] for card in runtime["containers"]} if runtime["available"] else {}
+        names = {"ui": "the main UI", "history": "History"}
+        down = [name for key, name in names.items() if running.get(key) is False and key not in outcome.stopped_containers]
+        unknown = [name for key, name in names.items() if running.get(key) is None]
+        when = "after that" if later else "now"
+        steps = []
+        if down:
+            steps.append(f"Start {' and '.join(down)} {when}: {'they were' if len(down) > 1 else 'it was'} already stopped. "
+                         "Use Start under Containers in Setup + Maintenance.")
+        if unknown:
+            steps.append(f"Admin can't tell whether {' and '.join(unknown)} {'are' if len(unknown) > 1 else 'is'} running. "
+                         f"Start what is stopped {when}, and restart what still runs.")
+        return " ".join(steps)
 
     def import_bundle_from_file(
         self,

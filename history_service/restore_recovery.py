@@ -78,8 +78,9 @@ def settle(store: HistoryStore, choice: Literal["finish", "undo"]) -> dict[str, 
     kept = [*receipt.get("retired_remainders", []), *receipt.get("mismatched_copies", [])]
     if kept:
         detail += f" These leftovers were kept: {', '.join(kept)}. Delete them when everything is right."
-    if restore_marker.notice("admin", restore_marker.config_folder(), store.file_path.parent):
+    restore_again = restore_marker.notice("admin", restore_marker.config_folder(), store.file_path.parent) is not None
+    if restore_again:
         detail += " Now restore the same backup again: History or settings are still incomplete."
     if finished:
         detail += " " + end_pause_after_restore(store, {"restored_history_database": True}).get("history_follow_up", "")
-    return {"ok": True, "detail": detail.strip()}
+    return {"ok": True, "detail": detail.strip(), "restore_again": restore_again}

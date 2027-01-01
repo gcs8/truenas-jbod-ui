@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
+from admin_service.services.maintenance import AdminMaintenanceService
 from app.config import Settings
 from history_service import restore_marker, restore_recovery, store_backup, work_folders
 from history_service import store as store_module
@@ -986,6 +987,30 @@ os._exit(0)
                     break
             else:
                 self.fail("It never ended.")
+        # What the interrupted restore or a person had stopped is not started, so the answer names it.
+        for before, step in (
+            ({"ui": False, "history": False}, "the main UI and History now: they were already stopped"),
+            ({"ui": True, "history": False}, "Start History now: it was already stopped"),
+            ({"ui": True, "history": True}, ""),
+            (None, "can't tell whether the main UI and History are running"),
+        ):
+            states = dict(before or {})
+            runtime = Mock()
+            runtime.unstopped_container_keys = lambda keys, states=states: [key for key in keys if states.get(key)]
+            runtime.running_container_keys = runtime.unstopped_container_keys
+            runtime.stop_container = lambda key, states=states: states.update({key: False})
+            runtime.start_container = lambda key, states=states: states.update({key: True})
+            runtime.status_payload = lambda states=states, before=before: {
+                "available": before is not None,
+                "containers": [{"key": key, "running": states.get(key)} for key in ("ui", "history")],
+            }
+            target = stopped()
+            with self.subTest(before=before):
+                result, _ = AdminMaintenanceService(target.service(), runtime, clean_backup_targets=()).settle_interrupted_restore(
+                    target.store(), "finish", confirm_unpaused=before is None)
+                self.assertEqual(states, before or {})
+                self.assertIn(step, result["next_step"])
+                self.assertEqual(bool(step), bool(result["next_step"]))
         # The restored copy stays if the earlier History could not take its place.
         target = stopped()
         segment, = target.history.glob(".segments.previous-*/segment-*.sqlite3")

@@ -51,7 +51,7 @@ window.setupInterruptedRestore = function setupInterruptedRestore({ state, fetch
     const unpaused = Boolean(state.restoreWithoutDocker);
     const services = unpaused
       ? "Admin can't pause the main UI and History here. Stop both yourself before you continue."
-      : "Admin pauses the main UI and History for this and starts them again.";
+      : "Admin pauses the main UI and History for this, if they are running, and starts again what it paused. What is already stopped stays stopped.";
     if (busy || !(await confirmAction(`${option.label}?`, `${option.effect}\n\n${services}`, option.label))) return;
     show("Working. Keep Admin running. If it is stopped anyway, this can be repeated.");
     let message;
@@ -66,7 +66,8 @@ window.setupInterruptedRestore = function setupInterruptedRestore({ state, fetch
         failures: Object.keys(payload.restart_failures || {}).join(","),
       });
       const pauses = outcome.sentence.charAt(0).toUpperCase() + outcome.sentence.slice(1);
-      message = [payload.detail, pauses, unpaused && "Restart History now."].filter(Boolean).join(" ");
+      message = [payload.detail, pauses, payload.next_step].filter(Boolean).join(" ");
+      if (payload.next_step) tone = "warning";
       if (!outcome.ok) tone = "error";
     } catch (error) {
       message = error.message;

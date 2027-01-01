@@ -135,8 +135,11 @@ closed, so nothing is added to the mix. It ends when you follow the advice:
     It is offered when all files of the backup are in place. Undo is offered too
     then, as long as the complete earlier History is still there and can be read.
 
-  Admin pauses the main UI and History for this, as for a restore. Where it can't
-  pause them, stop both yourself first. If Admin is stopped again in the middle,
+  Admin pauses the main UI and History for this, if they are running, and starts
+  again what it paused. What was already stopped, for example by the interrupted
+  restore, stays stopped: Admin names it, and you start it under **Containers**.
+  Where Admin can't pause them, stop both yourself first and start them afterwards;
+  Admin can't tell there whether they are running. If Admin is stopped again in the middle,
   press the button again and make the same choice. If the notice then asks for
   the same backup again, restore it. The second way is the command in the notice,
   run on the server. It finishes a complete restore and undoes any other.
