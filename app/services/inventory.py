@@ -312,7 +312,7 @@ from app.services.inventory_snapshot_reads import (
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
-from app.services.smartctl_status import smartctl_exit_flags
+from app.services.smartctl_status import smartctl_exit_failed, smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
 from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_host
 from app.services.tls_context import TlsLeafChanged, certificate_verification_failure_reason  # noqa: F401
@@ -7493,6 +7493,7 @@ class InventoryService(
                     if ssh_summary.available:
                         summary.unavailable_reason = None
                     summary = self._merge_missing_smart_fields(summary, self._merge_smart_summary(slot_view, ssh_summary))
+                    self._mark_failed_smartctl_read(summary)
                 elif not summary.available:
                     summary.unavailable_reason = smart_failure_reason(ssh_error)
                     if isinstance(ssh_error, SmartSshFailure) and ssh_error.public_message:
@@ -7539,6 +7540,7 @@ class InventoryService(
             )
             if summary is not None:
                 summary = self._merge_smart_summary(slot_view, summary)
+                self._mark_failed_smartctl_read(summary)
                 await persist(summary)
                 self._observe_smart_summary_request("ssh-live")
                 return summary
@@ -8089,7 +8091,8 @@ class InventoryService(
                     )
                     if nvme_summary is not None:
                         summary = self._merge_missing_smart_fields(summary, nvme_summary)
-                    if text_result is not None and text_result.local_failure is not None:
+                    # Saving an unavailable summary drops the last known values of its unread fields.
+                    if summary.available and text_result is not None and smartctl_exit_failed(text_result.exit_code):
                         self._mark_smart_fields_unread(summary, SMARTCTL_TEXT_FIELDS)
                     if summary.transport_protocol is None and transport != "unknown":
                         summary.transport_protocol = transport
@@ -17706,6 +17709,13 @@ class InventoryService(
         """Name the fields a failed read would have filled, unless another source did."""
         summary.unread_fields = [*summary.unread_fields, *names]
         InventoryService._prune_unread_smart_fields(summary)
+
+    @staticmethod
+    def _mark_failed_smartctl_read(summary: SmartSummaryView) -> None:
+        """smartctl also prints valid JSON, with an error and no readings, for a disk it could not open."""
+        status = summary.smartctl_exit_status
+        if summary.available and status is not None and smartctl_exit_failed(status):
+            InventoryService._mark_smart_fields_unread(summary, SMARTCTL_DETAIL_FIELDS)
 
     @staticmethod
     def _prune_unread_smart_fields(summary: SmartSummaryView) -> None:
