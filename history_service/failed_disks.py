@@ -18,7 +18,6 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
-from functools import lru_cache
 from itertools import combinations
 from typing import Any
 
@@ -312,12 +311,13 @@ def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], bool]:
             (*_STATE_RANGE, LIST_LIMIT + 1)).fetchall()
         for key, disk in filter(None, (_to_list(*row) for row in rows[:LIST_LIMIT])):
             listed.setdefault(key, (disk, {}))[1].update(dict.fromkeys(disk.places))
-        place_names = lru_cache(None)(lambda bay: _place_names(connection, bay))
+        shown = {key: list(bays)[:PLACES_LIMIT] for key, (_disk, bays) in listed.items()}
+        names = _place_names(connection, {bay for bays in shown.values() for bay in bays})
         return [{
             "serial": _short(disk.serial), "model": _short(disk.model), "read_at": disk.read_at,
-            "places": [place_names(bay) for bay in list(bays)[:PLACES_LIMIT]],
+            "places": [names[bay] for bay in shown[key]],
             "more_places": max(0, len(bays) - PLACES_LIMIT),
-        } for disk, bays in listed.values()], len(rows) > LIST_LIMIT
+        } for key, (disk, bays) in listed.items()], len(rows) > LIST_LIMIT
 
 
 def _short(text: str | None) -> str | None:
@@ -340,14 +340,20 @@ def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | N
         return None
 
 
-def _place_names(connection: sqlite3.Connection, place: Bay) -> dict[str, str | None]:
-    system, enclosure, bay = connection.execute(
-        "SELECT substr(CAST(system_label AS TEXT), 1, 81), substr(CAST(enclosure_label AS TEXT), 1, 81), "
-        "substr(CAST(slot_label AS TEXT), 1, 81) "  # See ``_short``.
-        "FROM slot_state_current WHERE system_id = ? AND enclosure_key = ? AND slot = ?", place,
-    ).fetchone() or (None, None, None)
-    return {"system": _short(system or place[0]), "enclosure": _short(enclosure or place[1]),
-            "bay": _short(bay or f"{place[2]:02d}")}
+def _place_names(connection: sqlite3.Connection, places: set[Bay]) -> dict[Bay, dict[str, str | None]]:
+    """One query for all, so that a restored table without its key is read once, not once for each place."""
+    found = {(system_id, scope, slot): labels for system_id, scope, slot, *labels in connection.execute(
+        "SELECT system_id, enclosure_key, slot, substr(CAST(system_label AS TEXT), 1, 81), "
+        "substr(CAST(enclosure_label AS TEXT), 1, 81), substr(CAST(slot_label AS TEXT), 1, 81) "  # See ``_short``.
+        "FROM slot_state_current WHERE (system_id, enclosure_key, slot) IN "
+        "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?))",
+        (json.dumps(list(places)),))}
+    names = {}
+    for place in places:
+        system, enclosure, bay = found.get(place) or (None, None, None)
+        names[place] = {"system": _short(system or place[0]), "enclosure": _short(enclosure or place[1]),
+                        "bay": _short(bay or f"{place[2]:02d}")}
+    return names
 
 
 class FailedDiskMemory:
