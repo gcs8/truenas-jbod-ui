@@ -219,7 +219,7 @@ def deletion_plan(
     claimed: Collection[str] = frozenset(),
     unreadable: Collection[str] = frozenset(),
     grace: timedelta = DEFAULT_UNVERIFIED_GRACE,
-    histories: Mapping[str, str] | None = None,
+    histories: Mapping[str, str | None] | None = None,
 ) -> GroomingPlan:
     """Decide which copies of ``rule``'s class and location may go. Pure: no I/O.
 
@@ -240,7 +240,8 @@ def deletion_plan(
     added. Copies with different marks never do. Without a mark (an older version
     made the copy, or someone started over) nobody can tell whose History it is:
     such a copy replaces another only if its date isn't older either, and a marked
-    one replaces it only if it has no History.
+    one replaces it only if it has no History. A copy that isn't in ``histories``
+    never recorded whether it has a mark. It never replaces a marked one.
 
     An unverified copy past ``grace`` is listed as ``"unverified"``. It must be
     read again, and only a copy found missing or damaged may go.
@@ -271,7 +272,9 @@ def deletion_plan(
             newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id] and (
                 rule.backup_class == "config"
                 or (mark := marks.get(newer.artifact_id)) == began is not None
-                or ((mark is None or replaced_by_any) and newer.created_at >= record.created_at)
+                or (newer.created_at >= record.created_at and (
+                    replaced_by_any or (mark is None and (began is None or newer.artifact_id in marks))
+                ))
             )
         )
         if not record.verified:
@@ -353,8 +356,8 @@ class LifecycleManager:
     payload_digest: PayloadDigest | None = None
     # Contents of copies catalogued before the catalogue recorded them.
     legacy_contents: Mapping[str, frozenset[str]] = field(default_factory=dict)
-    # When the History in each copy began, if the copy says so.
-    histories: Mapping[str, str] = field(default_factory=dict)
+    # When the History in each copy began, or None if the copy doesn't say.
+    histories: Mapping[str, str | None] = field(default_factory=dict)
     # False after a settings backup: a FULL that already failed is not downloaded again for it.
     retry_fulls: bool = True
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)

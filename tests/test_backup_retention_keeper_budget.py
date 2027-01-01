@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import http.client
 import json
@@ -1719,6 +1720,18 @@ class CoverageSchedulerTests(SchedulerTestBase):
                     others += [self.night(scheduler) for _ in range(5)][-3:]
                     self.now -= wrong
                     self.survivors(scheduler, names[-3:] + others)
+                # Disk full while the details of an offsite copy are saved: nobody knows its History, so it replaces none.
+                unsaved, save = "2026-08-01T00:00:00+00:00", scheduler._write_meta
+
+                def disk_full(payload):
+                    if any("upload_check" in meta and meta.get("history_started_at") == unsaved for meta in payload.values()):
+                        raise OSError(errno.ENOSPC, "no space")
+                    save(payload)
+
+                FakeRunner.last_history_started_at = unsaved
+                with patch.object(scheduler, "_write_meta", disk_full):
+                    others += [self.night(scheduler) for _ in range(3)]
+                self.survivors(scheduler, names[-3:] + others)
                 # Someone starts over: now the usual limit holds for all of them.
                 FakeRunner.last_history_started_at = None
                 self.now += timedelta(days=400)

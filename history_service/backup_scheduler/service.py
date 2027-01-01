@@ -396,7 +396,7 @@ class BackupScheduler:
 
     def _remember_publication(
         self, artifact_id: str, backup_class: str, created_at: datetime,
-        change_ids: tuple[str, ...], temporary: Path, target: Path,
+        change_ids: tuple[str, ...], temporary: Path, target: Path, history_started_at: str | None,
     ) -> None:
         """Reuse private artifact metadata as a pre-publication ownership intent."""
         metadata = temporary.lstat()
@@ -417,6 +417,7 @@ class BackupScheduler:
                 "temporary_name": temporary.name,
             },
             "history_replacement": False,
+            "history_started_at": history_started_at,
         }
         with self._state_lock:
             # Stage the new intent without exposing it to later unrelated saves
@@ -1039,7 +1040,8 @@ class BackupScheduler:
                 backup_class,
                 snapshot,
                 before_publish=lambda temporary, target: self._remember_publication(
-                    artifact_id, backup_class, started, change_ids, temporary, target
+                    artifact_id, backup_class, started, change_ids, temporary, target,
+                    getattr(runner, "last_history_started_at", None),
                 ),
                 count_contents=count_contents if backup_class == "full" else None,
             )
@@ -1634,10 +1636,10 @@ class BackupScheduler:
             }
         return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
 
-    def _histories(self) -> dict[str, str]:
-        """When the History in each copy began. None is recorded once someone started over."""
+    def _histories(self) -> dict[str, str | None]:
+        """When the History in each copy began. None once someone started over; left out if never recorded."""
         with self._state_lock:
-            return {key: began for key, meta in self._meta.items() if (began := meta.get("history_started_at"))}
+            return {key: meta["history_started_at"] for key, meta in self._meta.items() if "history_started_at" in meta}
 
     def _notices(self, history_lost: bool = False) -> list[str]:
         """Why older copies stay: for the Backups page only, never a health problem (#1965)."""

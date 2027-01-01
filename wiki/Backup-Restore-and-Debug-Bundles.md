@@ -734,6 +734,8 @@ that each hold half of the old one do not replace it.
 - **Full backups that don't say which History they hold,** because an older version made
   them or you started over, go only if the newer ones aren't dated earlier. After
   a clock error up to N of them can stay longer, until the date has passed them.
+  If a copy's details were lost or could not be saved, for example because the disk was
+  full, it never replaces a copy whose History is known.
 - **What a copy contains** is recorded when its archive is checked, not taken
   from the selection. History counts only if the copy inside the archive did
   not need recovery and has at least one reading or event. A new History that
