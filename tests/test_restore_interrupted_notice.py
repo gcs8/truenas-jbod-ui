@@ -32,7 +32,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from app.config import Settings
-from history_service import restore_marker, store_backup, work_folders
+from history_service import restore_marker, restore_recovery, store_backup, work_folders
 from history_service import store as store_module
 from history_service.config import HistorySettings, get_history_settings
 from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
@@ -214,7 +214,7 @@ class KilledRestoreTests(unittest.TestCase):
 
     def killed(
         self, target: Deployment, kind: str, step: int | str | Path, *, calls: tuple[str, ...] = CHANGES, fail: bool = False,
-        recover: bool = False,
+        recover: bool = False, choice: str | None = None,
     ) -> str | None:
         """Restore in a child and kill it before change ``step``, a count, name fragment or exact path.
 
@@ -226,7 +226,7 @@ class KilledRestoreTests(unittest.TestCase):
             code = REFUSED
             try:
                 seen = 0
-                started = recover
+                started = recover or choice is not None
 
                 def wrap(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
                     def call(*args: Any, **kwargs: Any) -> Any:
@@ -259,7 +259,9 @@ class KilledRestoreTests(unittest.TestCase):
                         _ImportActivationTransaction, "commit", side_effect=RuntimeError("made-up failure")))
                 for active in patches:
                     active.start()
-                if recover:
+                if choice:
+                    restore_recovery.settle(target.store(), choice)
+                elif recover:
                     self.recover_prior(target)
                 else:
                     self.restore(target, kind)
@@ -962,6 +964,35 @@ os._exit(0)
                     self.recover_prior(target)
             else:
                 self.fail("Recovery never finished")
+
+    def test_a_restore_in_place_can_be_finished_or_undone_also_when_killed_again(self) -> None:
+        def stopped() -> Deployment:
+            # Everything is in place. The next change would delete the first earlier file.
+            target = self.install("segmented")
+            self.assertIsNotNone(self.killed(target, "segmented", "/.history.db.previous-", calls=("replace",)))
+            return target
+
+        for choice, expected in (("finish", "new"), ("undo", "old")):
+            for step in range(1, 200):
+                target = stopped()
+                name = self.killed(target, "segmented", step, choice=choice)
+                with self.subTest(choice=choice, step=step, before=name):
+                    if activation_pending_path(target.database).exists():
+                        self.assertIn(choice, [item["choice"] for item in restore_recovery.examine(target.store())["choices"]])
+                        restore_recovery.settle(target.store(), choice)
+                    self.assertEqual((target.settings_label(), target.history_label()), (expected, expected))
+                if name is None:
+                    self.assertEqual(set(self.notices(target).values()), {None})
+                    break
+            else:
+                self.fail("It never ended.")
+        # The restored copy stays if the earlier History could not take its place.
+        target = stopped()
+        segment, = target.history.glob(".segments.previous-*/segment-*.sqlite3")
+        segment.unlink()
+        with self.assertRaises(ValueError):
+            restore_recovery.settle(target.store(), "undo")
+        self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
 
     def test_settings_retry_after_marker_damage_does_not_block_recovery(self) -> None:
         target = self.install("segmented")

@@ -123,10 +123,23 @@ closed, so nothing is added to the mix. It ends when you follow the advice:
 
 - Usually: restore the same backup again in Admin. Another backup works too if
   it contains at least the same parts. Admin then removes the kept files.
-- With segmented History, if the restore had already begun to replace files: run
-  the command that Admin shows on the server. Admin can't do this step yet. The
-  command finishes the restore or puts the earlier state back, and says which.
-  If the message then asks for the same backup again, restore it.
+- With segmented History, if the restore had already begun to replace files:
+  press **Finish or undo** in the notice at the top of the Admin page. Admin
+  compares all files with what the restore recorded, says how far it got, and
+  offers what is possible:
+  - **Undo the restore** puts the earlier files back and removes the restored
+    ones. The backup itself is not touched. This is the only way if the restore
+    stopped before it was complete. If you want the backup, undo first, then
+    restore the same backup again.
+  - **Finish the restore** keeps the restored files and deletes the earlier ones.
+    It is offered when all files of the backup are in place. Undo is offered too
+    then, as long as the complete earlier History is still there and can be read.
+
+  Admin pauses the main UI and History for this, as for a restore. Where it can't
+  pause them, stop both yourself first. If Admin is stopped again in the middle,
+  press the button again and make the same choice. If the notice then asks for
+  the same backup again, restore it. The second way is the command in the notice,
+  run on the server. It finishes a complete restore and undoes any other.
 
 A History that is already open answers nothing until then, and opens again by
 itself. One that was started meanwhile says when it needs a restart.

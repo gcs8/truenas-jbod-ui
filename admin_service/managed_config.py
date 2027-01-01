@@ -24,7 +24,7 @@ from admin_service.route_support import admin_error_response
 SETTINGS_ACTIONS = frozenset({
     "create_system", "delete_system", "create_demo_system", "save_profile", "delete_profile",
     "update_runtime_behavior", "save_backup_policy", "generate_ssh_key", "import_tls_bundle",
-    "trust_remote_tls_certificate", "import_backup", "import_catalog_backup",
+    "trust_remote_tls_certificate", "import_backup", "import_catalog_backup", "settle_interrupted_restore",
 })
 CONTAINER_ACTIONS = frozenset({"start_container", "stop_container", "restart_container"})
 EXPORT_ACTIONS = frozenset({"export_backup", "export_debug_bundle"})

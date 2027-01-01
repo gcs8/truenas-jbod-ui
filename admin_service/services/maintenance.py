@@ -6,12 +6,13 @@ import shutil
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from admin_service.services.runtime_control import DockerRuntimeError, reserve_runtime_targets
 from app.models.domain import DebugBundleExportRequest, SystemBackupExportRequest
-from history_service import work_folders
+from history_service import restore_recovery, work_folders
 from history_service.backup_capacity import require_space
+from history_service.store import HistoryStore
 from history_service.system_backup import DEBUG_STATE_KEY, SystemBackupService
 
 logger = logging.getLogger(__name__)
@@ -391,6 +392,27 @@ class AdminMaintenanceService:
                 operation,
                 stop_services=stop_services,
                 restart_services=restart_services,
+            )
+
+    def settle_interrupted_restore(
+        self,
+        store: HistoryStore,
+        choice: Literal["finish", "undo"],
+        *,
+        confirm_unpaused: bool = False,
+    ) -> tuple[dict[str, Any], MaintenanceOutcome]:
+        """Finish or undo it while the main UI and History are paused, as for a restore."""
+        with reserve_runtime_targets((*self._reservation_targets, "ui", "history")):
+            def operation(stopped: list[str]) -> dict[str, Any]:
+                self.runtime_service.require_restore_quiescence(stopped, confirm_unpaused=confirm_unpaused)
+                return restore_recovery.settle(store, choice)
+
+            return self._run_with_quiesced_services(
+                operation,
+                stop_services=not confirm_unpaused,
+                restart_services=True,
+                stop_targets=("ui", "history"),
+                stop_any_unstopped=True,
             )
 
     def import_bundle_from_file(

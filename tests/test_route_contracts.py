@@ -95,6 +95,8 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/debug/export", ("POST",), "export_debug_bundle", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/backup/inspect", ("POST",), "inspect_backup", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/backup/import", ("POST",), "import_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/restore/interrupted", ("GET",), "examine_interrupted_restore", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/restore/interrupted", ("POST",), "settle_interrupted_restore", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/esxi-host-prep/upload", ("POST",), "upload_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/esxi-host-prep/install", ("POST",), "install_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/ssh-keys", ("GET",), "list_ssh_keys", "starlette.responses.JSONResponse", None, "admin"),

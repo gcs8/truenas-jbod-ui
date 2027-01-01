@@ -93,6 +93,8 @@
     {"service":"admin","method":"DELETE","path":"/api/admin/system-setup/{system_id}","class":"forbidden","why":"Deletes a system (optionally its history).","fingerprint":"4c0cc9cd79ee332019d94db2"},
     {"service":"admin","method":"POST","path":"/api/admin/history/purge-orphaned","class":"forbidden","why":"Purges history.","fingerprint":"37d49c28d98cd7887f45c7c5"},
     {"service":"admin","method":"POST","path":"/api/admin/history/start-over","class":"forbidden","why":"Goes on without the earlier History; its backups can then be deleted by the usual limits.","fingerprint":"1c03d6a9874c663dfd6b1664"},
+    {"service":"admin","method":"GET","path":"/api/admin/restore/interrupted","class":"read","why":"Compares the whole History with the records of an interrupted restore; changes nothing.","fingerprint":"7845376855b6f78ad44766d4"},
+    {"service":"admin","method":"POST","path":"/api/admin/restore/interrupted","class":"forbidden","why":"Finishes or undoes an interrupted restore.","fingerprint":"2e2f853683459794f7b3b162"},
     {"service":"admin","method":"GET","path":"/api/admin/history/orphaned","class":"read","why":"Reports count progress or exact orphaned history; only a finished preview issues a token.","fingerprint":"6b01cb2b98f714f8947c5111"},
     {"service":"admin","method":"GET","path":"/api/admin/history/systems","class":"read","why":"Lists saved history systems.","fingerprint":"5e4eca5537558705959b65d3"},
     {"service":"admin","method":"POST","path":"/api/admin/history/adopt-removed-system","class":"forbidden","why":"Adopts history from a removed system.","fingerprint":"d64677ffbb030566d321b7fd"},
