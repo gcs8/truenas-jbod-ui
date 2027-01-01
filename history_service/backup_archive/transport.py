@@ -54,6 +54,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import paramiko
@@ -1120,7 +1121,7 @@ class SftpTarget(_TargetBase):
             except BaseException:
                 try:
                     self._sftp.remove(partial)
-                except OSError:
+                except (OSError, EOFError, paramiko.SSHException):
                     logger.warning("SFTP archive could not remove an incomplete upload.")
                 raise
         return StoredObject(name=name, size=size, sha256=sha, verified=True)
@@ -1271,6 +1272,24 @@ def _import_smbclient() -> Any:
 
 # STATUS_NETWORK_NAME_DELETED, STATUS_USER_SESSION_DELETED, STATUS_NETWORK_SESSION_EXPIRED
 _SMB_SESSION_GONE = frozenset({0xC00000C9, 0xC0000203, 0xC000035C})
+# What a socket says of a connection that may never answer again, next to ConnectionError and TimeoutError.
+_SOCKET_LOST = frozenset({
+    errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN, errno.ENETRESET, errno.ENOTCONN,
+})
+
+
+class _SignedInConnections(dict[str, Any]):
+    """The open connections of a cache for smbclient, which may not open another.
+
+    Where it finds none, or a closed one, it connects again without the sign-in
+    and the encryption. Here it finds only the first one, and a request on that
+    fails once it is closed.
+    """
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key not in self:
+            raise ConnectionError("SMB archive connection was lost.")
+        return SimpleNamespace(transport=SimpleNamespace(connected=True), session_table=self[key].session_table)
 
 
 class SmbTarget(_TargetBase):
@@ -1323,10 +1342,14 @@ class SmbTarget(_TargetBase):
                     back_size, back_sha = _hash_stream(readback, expected_size=size)
                 _check_readback("SMB", size, sha, back_size, back_sha)
                 self._client.replace(partial, final, **kwargs)
-            except BaseException:
-                try:
-                    self._client.remove(partial, **kwargs)
-                except OSError:
+            except BaseException as exc:
+                removed = False
+                if not (is_smb_reply_security_error(exc) or self._connection_lost(exc)):
+                    with suppress(Exception):  # cleanup must not mask the error of the upload
+                        kwargs["connection_cache"] = _SignedInConnections(self._connection_cache)
+                        self._client.remove(partial, **kwargs)
+                        removed = True
+                if not removed:
                     logger.warning("SMB archive could not remove an incomplete upload.")
                 raise
         return StoredObject(name=name, size=size, sha256=sha, verified=True)
@@ -1381,13 +1404,16 @@ class SmbTarget(_TargetBase):
                 raise
             return False
 
-    def _connection_lost(self, exc: Exception) -> bool:
+    def _connection_lost(self, exc: BaseException) -> bool:
         """True when the session this target signed in with is gone.
 
         smbclient then connects again by itself, but without the sign-in, so its
         error can be anything and says nothing about the file.
         """
-        if getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
+        # smbprotocol passes on an error of the socket while it sends, and may not have closed the connection yet.
+        if isinstance(exc, (ConnectionError, TimeoutError)) or getattr(exc, "ntstatus", None) in _SMB_SESSION_GONE:
+            return True
+        if isinstance(exc, OSError) and exc.errno in _SOCKET_LOST:
             return True
         transport = getattr(getattr(self._session, "connection", None), "transport", None)
         return transport is not None and not transport.connected
