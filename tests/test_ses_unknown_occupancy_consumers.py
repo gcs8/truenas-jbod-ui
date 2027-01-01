@@ -1333,7 +1333,7 @@ class SavedViewStableSlotTests(unittest.TestCase):
         for name, binding, live, drawn, named in (
             ("the rest is in the pool only", {"serials": full["serials"][:2], "pool_names": ["fast"]}, [a, c, d], "A-CD", ""),
             ("its socket filled", full, [a, n, c, d], "ANCD", ""),
-            ("its socket filled, then another one dies", full, [a, n, d], "AN?D", "C"),
+            ("its socket filled, then another one dies", full, [a, n, d], "A??D", "CN"),
         ):
             for order in (live, live[::-1]):
                 with self.subTest(name, first=order[0]["serial"]):
@@ -1344,6 +1344,46 @@ class SavedViewStableSlotTests(unittest.TestCase):
                         slot.candidate_id[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
                     ), drawn)
                     self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings], [[letter] for letter in named])
+
+    def test_a_new_drive_takes_none_of_several_held_slots_unless_all_fill(self) -> None:
+        a, b, c, d = disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        n = self.drive("N", 1)
+        serials = [disk["serial"] for disk in disks]
+        full = {"serials": serials, "pcie_addresses": [disk["transport_address"] for disk in disks]}
+        # What Admin saves when A is added in socket 1, moves to socket 0, and is added again with B, C and D.
+        reordered = full | {"pcie_addresses": [disk["transport_address"] for disk in (b, a, c, d)]}
+        pool = {"serials": serials, "pool_names": ["fast"]}
+        # name, binding, in a bay, live, drawn, missing, not placed
+        cases: list[tuple[str, dict[str, Any], str, list[Any], str, str, str]] = [
+            ("the first one died, the second one's socket filled", full, "B", [n, c, d], "??CD", "A", "N"),
+            ("the first one moved, the second one's socket filled", full, "A", [n, c, d], "??CD", "B", "N"),
+            ("two died, the second one's socket filled", full, "", [n, c, d], "??CD", "AB", "N"),
+            ("all four slots of drives known by address", full, "B", [n, dict(a, serial="SANITIZED-M"), c, d], "MNCD", "A", ""),
+            ("reordered addresses, the first one's socket filled", reordered, "", [dict(n, transport_address=a["transport_address"]), c, d], "??CD", "AB", "N"),
+            ("reordered addresses, the second one's socket filled", reordered, "", [n, c, d], "??CD", "AB", "N"),
+            ("reordered addresses, one drive gone", reordered, "", [dict(n, transport_address=a["transport_address"]), b, c, d], "NBCD", "A", ""),
+            ("no address saved", pool, "B", [n, c, d], "??CD", "A", "N"),
+            ("no address saved, two moved", pool, "AB", [n, c, d], "??CD", "", "N"),
+            ("no address saved, all slots filled", pool, "B", [n, self.drive("M", 0), c, d], "MNCD", "A", ""),
+            ("no address read", full | {"pool_names": ["fast"]}, "B", [dict(n, transport_address=None), c, d], "??CD", "A", "N"),
+            ("the lists differ in length", full | {"serials": serials[:3], "pool_names": ["fast"]}, "B", [n, c], "??C-", "A", "N"),
+            ("the lists differ in order", full | {"pcie_addresses": full["pcie_addresses"][::-1]}, "B", [n, c, d], "??CD", "A", "N"),
+        ]
+        for name, binding, in_bays, live, drawn, missing, unplaced in cases:
+            for order in (live, live[::-1]):
+                with self.subTest(name, first=order[0]["serial"]):
+                    runtime = self.service._build_candidate_storage_view_runtime(
+                        self.view(**binding), _snapshot(), order, set(), disk_serials=[f"SANITIZED-{letter}" for letter in in_bays],
+                    )
+                    self.assertEqual("".join(
+                        slot.serial[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                    ), drawn)
+                    warned = [f"No drive with the saved serial SANITIZED-{letter} " for letter in missing]
+                    warned += [f"SANITIZED-{letter} can be in more than one slot" for letter in unplaced]
+                    self.assertEqual(len(runtime.warnings), len(warned), runtime.warnings)
+                    for warning, text in zip(runtime.warnings, warned):
+                        self.assertIn(text, warning)
+                    self.assertEqual([item["serial"] for item in runtime.unplaced_drives], [f"SANITIZED-{letter}" for letter in unplaced])
 
     def test_a_drive_that_moved_to_a_bay_changes_only_its_own_slot_in_history(self) -> None:
         from history_service.scope_enumeration import build_storage_view_scopes
@@ -1374,6 +1414,77 @@ class SavedViewStableSlotTests(unittest.TestCase):
                 events = [store.list_slot_events("s", "storage-view:card", slot) for slot in range(4)]
                 self.assertEqual([events[slot] for slot in (0, 2, 3)], [[]] * 3)
                 self.assertEqual({event["event_type"] for event in events[1]}, kinds)
+
+    def test_a_new_drive_is_no_change_in_history_of_a_slot_it_may_not_be_in(self) -> None:
+        from history_service.scope_enumeration import build_storage_view_scopes
+
+        a, b, c, d = disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        n = self.drive("N", 1)
+        serials = [disk["serial"] for disk in disks]
+        start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        for name, binding in (
+            ("addresses saved", {"pcie_addresses": [disk["transport_address"] for disk in disks]}),
+            ("addresses saved in another order", {"pcie_addresses": [disk["transport_address"] for disk in (b, a, c, d)]}),
+            ("no address saved", {"pool_names": ["fast"]}),
+        ):
+            for order in (1, -1):
+                with self.subTest(name, order=order):
+                    view = self.view(serials=serials, **binding)
+                    # A dies, then B moves to a bay, then N comes.
+                    steps = [(disks, []), ([b, c, d], []), ([c, d], [b["serial"]]), *[([n, c, d], [b["serial"]])] * 3]
+                    collector, store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
+                    for index, (live, in_bays) in enumerate(steps):
+                        runtime = self.service._build_candidate_storage_view_runtime(
+                            view, _snapshot(), live[::order], set(), disk_serials=in_bays)
+                        collector._enumerate_scopes = AsyncMock(return_value=build_storage_view_scopes(  # type: ignore[method-assign]
+                            "s", {"selected_system_platform": "core", "sources": {}}, {"views": [runtime.model_dump(mode="json")]},
+                            slot_occupancy_fn=domain_models.slot_occupancy,
+                        ))
+                        collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+                        with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
+                            asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                    events = [store.list_slot_events("s", "storage-view:card", slot) for slot in range(4)]
+                    self.assertEqual([slot for slot, found in enumerate(events)
+                                      if any(n["serial"] in json.dumps(event) for event in found)], [])
+                    self.assertEqual(events[2:], [[], []])
+
+    def test_a_drive_that_one_view_holds_back_is_no_change_in_the_next_view(self) -> None:
+        from history_service.scope_enumeration import build_storage_view_scopes
+
+        disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCDEFG")]
+        n = self.drive("N", 1)
+        saved = {"serials": [disk["serial"] for disk in disks[:4]], "pcie_addresses": [disk["transport_address"] for disk in disks[:4]]}
+        held = {"serials": [f"SANITIZED-{letter}" for letter in "HEFG"], "pool_names": ["fast"]}
+        pool = {"mode": "pool", "pool_names": ["fast"]}
+        start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        for name, first, second, before, after in (
+            ("the next view takes a pool", saved, pool, "ABCD EFG-", "??CD EFG-"),
+            ("the next view holds a slot too", saved, held, "ABCD ?EFG", "??CD ?EFG"),
+            # A view without a free slot holds nothing back. Its drives follow the device names.
+            ("the first view is full", pool, pool, "ABCD EFG-", "NCDE FG--"),
+        ):
+            for order in (1, -1):
+                with self.subTest(name, order=order):
+                    views = [self.view(**first), self.view(**second).model_copy(update={"id": "next", "label": "Next"})]
+                    collector, store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
+                    drawn = []
+                    for index, live in enumerate([disks, *[[*disks[2:], n]] * 3]):
+                        runtimes = self.service._serialize_storage_views_runtime(
+                            _snapshot(), views, {}, {"enc-a": live[::order]})
+                        drawn.append(" ".join("".join(
+                            slot.serial[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                        ) for runtime in runtimes))
+                        collector._enumerate_scopes = AsyncMock(return_value=build_storage_view_scopes(  # type: ignore[method-assign]
+                            "s", {"selected_system_platform": "core", "sources": {}},
+                            {"views": [runtime.model_dump(mode="json") for runtime in runtimes]},
+                            slot_occupancy_fn=domain_models.slot_occupancy,
+                        ))
+                        collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+                        with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
+                            asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                    self.assertEqual(drawn, [before, *[after] * 3])
+                    if first is saved:
+                        self.assertEqual([store.list_slot_events("s", "storage-view:next", slot) for slot in range(4)], [[]] * 4)
 
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
         from app import main as app_main
