@@ -25,6 +25,7 @@ from app.config import (
 )
 from app.models.domain import ManualMapping, slot_occupancy
 from app.services.inventory import MappingSlotDiskUnverifiable
+from app.services.mapping_store import MappingDiskAssignedElsewhere
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID as FATTWIN
 from app.services.ssh_probe import SSHCommandResult
 from app.services.supermicro_bmc import SupermicroBMCService
@@ -263,6 +264,23 @@ class UnreadBmcBayTests(BmcHost):
         bays, snapshot = await self.read(service)
         self.assertEqual((bays, snapshot.slots[1].serial), ("?DDD", "SANITIZED-7"))
 
+        # The disk is gone from a complete list: the assignment can still be cleared.
+        bmc.controllers = [[0, 1]]
+        await self.read(service)
+        self.assertTrue(await service.clear_mapping(1, "partly-numbered"))
+        bmc.controllers = [[0, 1, 7]]
+        await self.read(service)
+        await service.save_mapping(1, {"serial": "SANITIZED-7"}, "partly-numbered")
+        # One disk fills one bay: a second assignment is refused, and of a stored pair only the newest is shown.
+        with self.assertRaises(MappingDiskAssignedElsewhere) as refused:
+            await service.save_mapping(0, {"serial": "SANITIZED-7"}, "partly-numbered")
+        self.assertIn("bay 01", refused.exception.public_detail)
+        service.mapping_store.save_mapping(ManualMapping(system_id="synthetic", enclosure_id="partly-numbered",
+                                                         slot=0, serial="SANITIZED-7"))
+        bays, snapshot = await self.read(service)
+        self.assertEqual((bays, snapshot.summary.disk_count), ("D?DD", 3))
+        self.assertTrue(await service.clear_mapping(0, "partly-numbered"))
+        self.assertEqual((await self.read(service))[0], "?DDD")
         # The disk moves to a numbered bay. It is shown and counted once, and the old assignment can be cleared.
         bmc.fail = {DRIVES: f"<IPMI><HDDInfo>{drive(0, serial='SANITIZED-7')}{drive(1)}</HDDInfo></IPMI>"}
         bays, snapshot = await self.read(service)
@@ -270,6 +288,15 @@ class UnreadBmcBayTests(BmcHost):
         self.assertEqual((snapshot.summary.disk_count, snapshot.summary.mapped_slot_count), (2, 2))
         self.assertIsNotNone(service.mapping_store.get_mapping("synthetic", "partly-numbered", 1))
         self.assertTrue(await service.clear_mapping(1, "partly-numbered"))
+
+    async def test_an_assigned_disk_stays_while_its_numbered_bay_is_ambiguous(self) -> None:
+        bmc = FakeBMC([[0], [0]])
+        service = self.build("ipmi", bmc, profile="partly-numbered")
+        bmc.fail = {f"{DRIVES} (1,0)": f"<IPMI><HDDInfo>{drive(0, serial='SANITIZED-9')}</HDDInfo></IPMI>"}
+        service.mapping_store.save_mapping(ManualMapping(system_id="synthetic", enclosure_id="partly-numbered",
+                                                         slot=0, serial="SANITIZED-0"))
+        bays, snapshot = await self.read(service)
+        self.assertEqual((bays, snapshot.slots[0].serial, snapshot.summary.disk_count), ("D??-", "SANITIZED-0", 1))
 
     async def test_a_controller_that_answers_without_a_list_holds_back_no_disk_but_proves_no_bay_empty(self) -> None:
         for name, controllers, numbered, by_order in (
