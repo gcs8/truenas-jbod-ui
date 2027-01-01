@@ -29,10 +29,11 @@ from history_service.scope_enumeration import (
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
-    bays_unread_by_bmc,
+    bmc_page_failed,
     build_storage_view_scopes,
     can_reuse_root_snapshot,
     fresh_read_key,
+    keep_identity,
     scope_activity_label,
     scope_skip_reason,
     skip_entry,
@@ -569,21 +570,15 @@ class HistoryCollector(EventIndexMixin):
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
             ]
-            held: set[int] = set()
-            if unread := bays_unread_by_bmc(scope.snapshot):
+            read_records = slot_records
+            if bmc_page_failed(scope.snapshot):
                 recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
-                # A bay recorded empty or with a serial number was read before, so its row stays untouched.
-                # Only a fault that Redfish reports is added to the disk recorded there.
-                for index, record in enumerate(slot_records):
-                    old = recorded.get(record.slot) if record.slot in unread else None
-                    if old and old.serial and record.state == "fault":
-                        slot_records[index] = replace(old, state=record.state, health=record.health)
-                    elif old and (old.serial or slot_occupancy(old) == "empty"):
-                        slot_records[index] = replace(old, presence_known=False)
-                        held.add(record.slot)
+                slot_records = [keep_identity(slot, record, recorded.get(record.slot))
+                                for slot, record in zip(scope.snapshot.get("slots", []), slot_records, strict=True)]
+                read_records = [record for record in slot_records if slot_occupancy(record) != "unknown"]
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
-            self._record_slot_changes([record for record in slot_records if record.slot not in held], observed_at)
+            self._record_slot_changes(read_records, observed_at)
             reading.add_bays(slot_records)
             self._record_collection_stage(
                 "db.slot_state",

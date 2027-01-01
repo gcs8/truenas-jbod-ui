@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from history_service.domain import normalize_text, slot_occupancy
+from history_service.domain import SlotStateRecord, normalize_text, slot_occupancy
 
 STORAGE_VIEW_SCOPE_PREFIX = "storage-view:"
 
@@ -89,29 +89,27 @@ def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
     return False
 
 
-def bays_unread_by_bmc(snapshot: dict[str, Any]) -> set[int]:
-    """Bays that nothing read while the BMC's web page failed: unknown, or a disk that only Redfish lists (#1979).
-
-    Redfish gives no serial number and no enclosure. A disk from the RAID card counts as read, with or without a serial.
-    """
+def bmc_page_failed(snapshot: dict[str, Any]) -> bool:
+    """The BMC's web page gave no full disk list, so bays can be unknown or come from Redfish (#1979)."""
     context = snapshot.get("platform_context")
     if isinstance(context, dict) and normalize_text(snapshot.get("selected_system_platform")) == "esxi":
         context = context.get("bmc")
-    if not isinstance(context, dict) or context.get("web_list_failed") is not True:
-        return set()
+    return isinstance(context, dict) and context.get("web_list_failed") is True
 
-    def only_redfish(slot: dict[str, Any]) -> bool:
-        if snapshot.get("storage_view_id"):
-            return not slot.get("serial") and slot.get("snapshot_slot") is None
-        raw = slot.get("raw_status") or {}
-        # The bay's own serial can come from a saved assignment; ``serial_hint`` is what the hardware said.
-        return (raw.get("bmc_slot_number") is not None and raw.get("bmc_enclosure_id") is None
-                and not raw.get("serial_hint") and not raw.get("storcli_physical_drive"))
 
-    return {
-        int(slot.get("slot") or 0) for slot in snapshot.get("slots") or []
-        if slot_occupancy(slot) == "unknown" or (slot_occupancy(slot) == "present" and only_redfish(slot))
-    }
+def keep_identity(slot: dict[str, Any], record: SlotStateRecord, old: SlotStateRecord | None) -> SlotStateRecord:
+    """Redfish reports a disk's presence and health, but not which disk it is: keep the one recorded in the bay."""
+    raw = slot.get("raw_status")
+    if raw is None:  # A saved view.
+        only_redfish = not slot.get("serial") and slot.get("snapshot_slot") is None
+    else:
+        # ``serial`` can come from a saved assignment; ``serial_hint`` is what the hardware said.
+        only_redfish = (raw.get("bmc_slot_number") is not None and raw.get("bmc_enclosure_id") is None
+                        and not raw.get("serial_hint") and not raw.get("storcli_physical_drive"))
+    if not only_redfish or not old or not old.serial or {slot_occupancy(record), slot_occupancy(old)} != {"present"}:
+        return record
+    # No health, or another word for the same state ("OK", "ONLINE"), is no change.
+    return replace(old, state=record.state, health=record.health) if record.health and record.state != old.state else old
 
 
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
