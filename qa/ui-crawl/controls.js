@@ -74,6 +74,7 @@ const UI_SOURCES = {
     "admin_service/static/admin_backup_model.js",
     "admin_service/static/admin_backups.js",
     "admin_service/static/admin_bmc_bays.js",
+    "admin_service/static/admin_failed_disks.js",
     "admin_service/static/admin_profile_model.js",
     "history_service/static/dashboard.js",
   ],
