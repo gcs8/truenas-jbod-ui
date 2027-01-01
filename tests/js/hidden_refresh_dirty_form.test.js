@@ -235,7 +235,7 @@ test("dirty mapping manual refresh requires confirmation and cancel performs no 
     mappingEditorHasUnsavedChanges: () => true,
     refreshButton: null,
     confirmActionDialog: async () => false,
-    setStatus(message) { events.push(`status:${message}`); },
+    setNotice(message) { events.push(`status:${message}`); },
     async refreshSnapshot() { events.push("refresh"); },
   });
 
@@ -253,7 +253,7 @@ test("clean or confirmed dirty mapping manual refresh remains available", async 
     mappingEditorHasUnsavedChanges: () => dirty,
     refreshButton: null,
     confirmActionDialog: async () => { confirms += 1; return true; },
-    setStatus() {},
+    setNotice() {},
     showLightNotice: (notice) => notices.push(notice),
     async refreshSnapshot(force, reason) {
       assert.equal(force, true);
@@ -464,7 +464,7 @@ test("discard confirmation keeps or releases a dirty calibration draft explicitl
     state,
     mappingEditorHasUnsavedChanges,
     window: { confirm: () => confirmed },
-    setStatus(message) { statuses.push(message); },
+    setNotice(message) { statuses.push(message); },
     scheduleAutoRefresh() { schedules += 1; },
     renderTimingSurfaces() { timingRenders += 1; },
   });

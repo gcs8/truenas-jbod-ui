@@ -2324,27 +2324,28 @@ class HistoryStoreTests(unittest.TestCase):
             self.assertEqual(list(replacement_root.iterdir()), [])
 
     def test_failed_restore_publication_preserves_live_sqlite_family(self) -> None:
+        # The log is folded into the live database first, so its file may go, but not what it holds (#1967).
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             store = HistoryStore(str(root / "history.db"))
             backup_path = store.create_backup(root / "backups", snapshot_label="2030-01-02T03:04:05+00:00")
             if backup_path is None:
                 self.fail("Expected a backup path")
-            main_before = store.file_path.read_bytes()
-            wal_path = Path(f"{store.file_path}-wal")
-            shm_path = Path(f"{store.file_path}-shm")
-            wal_path.write_bytes(b"synthetic-wal")
-            shm_path.write_bytes(b"synthetic-shm")
-
-            with (
-                patch.object(store, "_rename_at2", side_effect=OSError(errno.ENOSYS, "unsupported")),
-                self.assertRaises(OSError),
-            ):
-                store.restore_backup(backup_path)
-
-            self.assertEqual(store.file_path.read_bytes(), main_before)
-            self.assertEqual(wal_path.read_bytes(), b"synthetic-wal")
-            self.assertEqual(shm_path.read_bytes(), b"synthetic-shm")
+            with closing(sqlite3.connect(store.file_path)) as other:  # Open, so that the log stays.
+                other.execute("PRAGMA journal_mode=WAL")
+                other.execute("CREATE TABLE last_write (value TEXT)")
+                other.execute("INSERT INTO last_write VALUES ('kept')")
+                other.commit()
+                self.assertGreater(Path(f"{store.file_path}-wal").stat().st_size, 0)
+                with (
+                    patch.object(store, "_rename_at2", side_effect=OSError(errno.ENOSYS, "unsupported")),
+                    self.assertRaises(OSError),
+                ):
+                    store.restore_backup(backup_path)
+                # Read before the other connection closes: closing would write a lost log back.
+                with closing(sqlite3.connect(store.file_path)) as found:
+                    self.assertEqual(found.execute("SELECT value FROM last_write").fetchall(), [("kept",)])
+                    self.assertEqual(found.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
 
     def test_backup_replacement_uses_private_empty_staging_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

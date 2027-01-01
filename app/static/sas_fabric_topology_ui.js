@@ -2778,7 +2778,7 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
       if (event.target?.closest?.("[data-topology-clear]")) {
         // Focus goes back to what was pinned, which stays quiet.
         const was = live.pin;
-        live.refocusPin = was;
+        live.refocusPin = was || {}; // After a search: on Fit.
         clearView(was);
         return;
       }

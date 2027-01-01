@@ -337,7 +337,7 @@ for (const outcome of ["success", "error"]) {
         // Even an identical draft belongs to the newer editor visit.
         h.input.value = "Submitted";
       } else if (successor === "later-typing") h.input.value = "Later typing";
-      else if (successor === "refresh") h.state.latestRefreshToken += 1;
+      else if (successor === "refresh") h.state.lastPrimaryRefresh = h.state.latestRefreshToken += 1;
       else if (successor === "mapping-draft") {
         h.state.mappingDraftRevision += 1;
         h.state.mappingFormDirty = true;

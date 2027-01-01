@@ -294,6 +294,7 @@ class BackupScheduler:
         paths.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.catalog = ArtifactCatalog(paths.state_dir / "catalog.sqlite3")
         self._meta_path = paths.state_dir / "artifact-meta.json"
+        self._writer_note = paths.state_dir / "unfinished-backup.json"
         try:
             self._meta: dict[str, dict[str, Any]] = self._load_meta()
             self._recover_publications()
@@ -606,6 +607,13 @@ class BackupScheduler:
             except (OSError, ValueError, sqlite3.Error) as exc:
                 logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
 
+    def _settle_failed_publications(self) -> None:
+        """Between runs, do what a restart would do for a run that failed halfway (#2007). Call it with the job held."""
+        try:
+            self._recover_publications()
+        except Exception as exc:  # noqa: BLE001 - it must not hide the run's own error or stop the next run
+            logger.warning("Backup publication recovery remains pending (%s).", type(exc).__name__)
+
     def _full_schedule_payload(self) -> dict[str, Any]:
         return {
             "enabled": self.policy.full.enabled,
@@ -634,8 +642,9 @@ class BackupScheduler:
     def _clean_abandoned_backups(self) -> None:
         keep = {n for m in self._metadata_snapshot().values()
                 if isinstance(p := m.get("publication"), dict) and isinstance(n := p.get("temporary_name"), str)}
+        ended = work_folders.file_of_ended_writer(self._writer_note)
         for cls in BACKUP_CLASSES:
-            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep)
+            work_folders.remove_abandoned_backups(self.paths.local_dir / cls, keep=keep, ended=ended)
 
     def _clean_abandoned_copies(self) -> None:
         for target in (t for t in self.policy.enabled_targets() if t.settings.provider == "filesystem"):
@@ -960,11 +969,12 @@ class BackupScheduler:
                 with self._job("config"):
                     pass  # fail fast with SchedulerBusyError when something is running
             result = self.coalescer.run()
-            if result.status == "busy":
+            if result.status == "busy" and not getattr(self._job_owner, "held", False):
                 raise SchedulerBusyError("A backup or grooming run is already in progress.")
             if result.status == "failed":
                 raise RuntimeError(result.error or "config backup failed")
-            if result.status in {"noop", "idle"}:
+            # Busy here: an automatic run is starting, but this accepted run holds the job (#2007).
+            if result.status in {"noop", "idle", "busy"}:
                 return self._run_class_locked_or_busy("config", ())
             return result.record
         with self._job(backup_class):
@@ -998,6 +1008,7 @@ class BackupScheduler:
             app_gid=self.app_gid,
             clock=self._clock,
             apply_retention=False,
+            before_write=lambda name: work_folders.note_writer(self._writer_note, name),
             before_publish=before_publish,
             count_contents=count_contents,
             archive_format=self.policy.full.archive_format if backup_class == "full" else "7z",
@@ -1007,6 +1018,7 @@ class BackupScheduler:
         self, backup_class: str, change_ids: tuple[str, ...],
         snapshot: Mapping[str, Any] | None = None,
     ) -> ArtifactRecord:
+        self._settle_failed_publications()
         if backup_class == "full":
             self._clean_abandoned_backups()
         started = self._clock()
@@ -1065,6 +1077,7 @@ class BackupScheduler:
                         "included_groups": groups,
                     }
         except Exception as exc:
+            self._settle_failed_publications()
             self._record_class(backup_class, RunRecord(at=_iso(started) or "", ok=False, detail=describe_error(exc)))
             raise
         ship_failures = self._ship(record)

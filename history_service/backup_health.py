@@ -95,7 +95,7 @@ def one_shot_age_notice(scheduled: Mapping[str, Any] | None, archive: Mapping[st
 def evaluate_backup_health(
     *, archive: dict[str, Any] | None, scheduled: dict[str, Any] | None,
     archive_expected: bool, scheduled_expected: bool,
-    now: datetime | None = None, restore_paused: bool = False,
+    now: datetime | None = None, restore_paused: bool = False, cleanup_problem: str | None = None,
 ) -> list[BackupFinding]:
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     findings: list[BackupFinding] = []
@@ -156,6 +156,8 @@ def evaluate_backup_health(
         error_code = BackupDiskNotMounted.job_message
     if isinstance(error_code, str) and error_code and not own:
         findings.append(BackupFinding("scheduled_failed", "error", f"Scheduled full backup failed: {short_detail(error_code)}"))
+    if cleanup_problem:
+        findings.append(BackupFinding("scheduled_cleanup_failed", "warning", f"Older scheduled full backups could not be cleaned up: {short_detail(cleanup_problem)}"))
     return findings
 
 
@@ -164,7 +166,7 @@ def status_file_summary(
     scheduler_full: Mapping[str, Any] | None, restore_paused: bool,
 ) -> tuple[list[str], list[str], str | None]:
     from history_service.backup_scheduler.service import read_archive_status
-    from history_service.scheduled_backup import read_scheduled_backup_status
+    from history_service.scheduled_backup import cleanup_problem, read_scheduled_backup_status
 
     archive = read_archive_status(archive_path) if archive_path else None
     if archive is None and scheduler_full:
@@ -174,6 +176,7 @@ def status_file_summary(
     scheduled = read_scheduled_backup_status(scheduled_path) if scheduled_path else None
     findings = evaluate_backup_health(
         archive=archive, scheduled=scheduled, archive_expected=False, scheduled_expected=bool(scheduled_path), restore_paused=restore_paused,
+        cleanup_problem=cleanup_problem(scheduled_path, scheduled) if scheduled_path else None,
     )
     warnings = [f.message for f in findings if f.code != "lost_history" and f.tone == "warning"]
     problems = [f.message for f in findings if f.code != "lost_history" and f.tone != "warning"]

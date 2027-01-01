@@ -440,7 +440,7 @@ test("clearSlotNumberFromLed drops long bay labels below the status light only w
   const rects = [{ left: 89, top: 10, right: 136, bottom: 32, width: 47, height: 22 }, { left: 123, top: 13, right: 133, bottom: 23, width: 10, height: 10 }];
   const untouched = [makeTile(...rects, "01"), ...["state-fault", "state-identify", "heatmap-active", "heatmap-missing"].map((name) => makeTile(...rects, "1024", name))];
   const sandbox = vm.createContext({
-    Array,
+    window: {}, chassisShell: { dataset: {} },
     grid: { querySelectorAll: () => [colliding, clear, ...untouched] },
   });
   vm.runInContext(`${functionSource("clearSlotNumberFromLed")}\nthis.run = clearSlotNumberFromLed;`, sandbox);

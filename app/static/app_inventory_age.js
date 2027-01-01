@@ -30,12 +30,6 @@
     return 15000;
   };
 
-  // The server writes read times in UTC for logs and /healthz.
-  globalThis.localInventoryTimes = (text) => text.replace(
-    /(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC/g,
-    (_, day, time) => new Date(`${day}T${time}Z`).toLocaleString(),
-  );
-
   function describe(snapshot, apiName) {
     const labels = { api: apiName || "API", ssh: "SSH", bmc: "BMC" };
     const failed = !snapshot.stale_notice ? [] : Object.keys(labels).filter((key) => {

@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -298,6 +298,7 @@ def _stage_catalog(
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        return path, _record_file(path, final_name="catalog.json")
     except BaseException:
         if path_entry_exists(path):
             _remove_created_file(path, created_metadata, label="partial catalog stage")
@@ -305,7 +306,6 @@ def _stage_catalog(
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    return path, _record_file(path, final_name="catalog.json")
 
 
 def _replace_hot(staged_hot_path: Path, source: Path, *, mode: int) -> None:
@@ -700,6 +700,7 @@ def _rotate_segmented_history_locked(
         "backup": backup_record,
     }
     marker_written = False
+    unrecorded: list[tuple[Path, os.stat_result]] = []
     try:
         _write_rotation_journal(journal_path, journal)
         marker_written = True
@@ -741,6 +742,7 @@ def _rotate_segmented_history_locked(
         _write_rotation_journal(journal_path, journal)
 
         staged_hot_path = _stage_hot_replacement(source, cutoff)
+        unrecorded.append((staged_hot_path, os.stat(staged_hot_path, follow_symlinks=False)))
         staged_hot_record = _record_file(staged_hot_path, final_name=source.name)
         staged_hot_counts = _history_row_counts(staged_hot_path)
         _require_exact_partition(source_counts, segment_receipt["row_counts"], staged_hot_counts)
@@ -748,6 +750,7 @@ def _rotate_segmented_history_locked(
             raise ValueError("Segment rotation source changed before hot replacement.")
         journal["staged_hot"] = staged_hot_record
         _write_rotation_journal(journal_path, journal)
+        unrecorded.clear()
 
         candidate_catalog = json.loads(json.dumps(prior_catalog))
         prior_segments = candidate_catalog.get("segments")
@@ -778,9 +781,11 @@ def _rotate_segmented_history_locked(
             candidate_catalog,
             owner=(source_metadata.st_uid, source_metadata.st_gid),
         )
+        unrecorded.append((staged_catalog_path, os.stat(staged_catalog_path, follow_symlinks=False)))
         journal["candidate_catalog"] = staged_catalog_record
         journal["phase"] = "hot-staged"
         _write_rotation_journal(journal_path, journal)
+        unrecorded.clear()
 
         _replace_hot(staged_hot_path, source, mode=int(source_record["mode"]))
         journal["phase"] = "hot-replaced"
@@ -806,6 +811,10 @@ def _rotate_segmented_history_locked(
         )
         _remove_journal(journal_path, journal_record)
     except Exception:
+        # Recovery refuses a staged file that the journal doesn't name, so remove this run's own (#2007).
+        for path, created in unrecorded:
+            with suppress(OSError, ValueError):
+                _remove_created_file(path, created, label="staged file")
         # The first journal link can survive a later publication or fsync error.
         if not marker_written and not path_entry_exists(journal_path):
             _cleanup_unjournaled_artifacts(rollback_records)

@@ -293,7 +293,7 @@ test("a slot held for a missing saved drive names it and offers no History", () 
     const getSelectedStorageViewRuntime = () => ({ source: "inventory_binding", warnings: ["Card: saved drive missing"] });
     const getSelectedStorageViewRuntimeSlot = () => held;
     const currentHistoryWindowHours = () => 24;
-    ${["slotOccupancy", "getSelectedHistoryTarget", "renderWarnings"].map((name) => functionSource(APP_SOURCE, name)).join("\n")}
+    ${["slotOccupancy", "getSelectedHistoryTarget", "localInventoryTimes", "renderWarnings"].map((name) => functionSource(APP_SOURCE, name)).join("\n")}
     renderWarnings();
     this.target = getSelectedHistoryTarget();
   `, sandbox);

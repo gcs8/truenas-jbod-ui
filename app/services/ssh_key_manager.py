@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -14,6 +15,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from app.config import Settings
 from app.services.atomic_write import write_atomically
 from app.services.external_ssh_keys import ExternalSSHKeys
+
+_KEY_WRITE_LOCK = threading.Lock()
 
 
 def configured_key_paths(settings: Settings) -> tuple[str, ...]:
@@ -114,12 +117,6 @@ class SSHKeyManager:
         if any(key["name"].lower() == normalized_name for key in self.external.entries([])):
             raise ValueError("Platform-provided SSH keys are read-only. Choose another name or update the platform.")
 
-        self.key_dir.mkdir(parents=True, exist_ok=True)
-        private_path = self.key_dir / normalized_name
-        public_path = Path(f"{private_path}.pub")
-        if private_path.exists() or public_path.exists():
-            raise ValueError(f"An SSH key named '{normalized_name}' already exists.")
-
         private_key = ed25519.Ed25519PrivateKey.generate()
         private_bytes = private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -131,14 +128,24 @@ class SSHKeyManager:
             format=serialization.PublicFormat.OpenSSH,
         ).decode("ascii")
 
-        # The private key is created group-readable for the app group and never
-        # broader: it does not pass through the umask default on the way in.
-        self._write_bytes_atomic(private_path, private_bytes, mode=0o640)
-        self._write_bytes_atomic(
-            public_path,
-            f"{public_text} truenas-jbod-ui:{normalized_name}\n".encode("utf-8"),
-            mode=0o644,
-        )
+        self.key_dir.mkdir(parents=True, exist_ok=True)
+        private_path = self.key_dir / normalized_name
+        public_path = Path(f"{private_path}.pub")
+        with _KEY_WRITE_LOCK:
+            if private_path.exists() or public_path.exists():
+                raise ValueError(f"An SSH key named '{normalized_name}' already exists.")
+            # The private key is created group-readable for the app group and never
+            # broader: it does not pass through the umask default on the way in.
+            self._write_bytes_atomic(private_path, private_bytes, mode=0o640)
+            try:
+                self._write_bytes_atomic(
+                    public_path,
+                    f"{public_text} truenas-jbod-ui:{normalized_name}\n".encode("utf-8"),
+                    mode=0o644,
+                )
+            except BaseException:
+                private_path.unlink(missing_ok=True)
+                raise
         return self._describe_private_key(private_path)
 
     @staticmethod

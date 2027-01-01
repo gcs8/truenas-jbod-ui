@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
-from app.services.bay_lights import BayReading, certainly_different, note_bay_readings, note_disk_name
-from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
+from app.services.bay_lights import BayLights, BayReading, certainly_different, note_bay_readings, note_disk_name
+from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot, parse_ssh_outputs
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, UNIFI_UNVR_FRONT_4_PROFILE_ID
 from app.services.ssh_probe import SSHCommandResult
 from app.services.supermicro_bmc import BMCDriveRecord, BMCInventory
@@ -49,7 +49,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
              serial_text=False, bay_1=None, letters="AB", assigned_id=None, first_shelf="", saved_as="serial", serials=None, lun=None, path="sdz",
-             rows="", twin=False, names=None, ids=()):
+             rows="", twin=False, names=None, ids=(), two_shelves=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -70,12 +70,17 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         for bay, letter in enumerate(first_shelf):  # sesutil's first shelf fills the bare slot list of every shelf.
             raw.disks.append(dict(name=f"sd{letter.lower()}", serial=f"SER-{letter}"))
             data.ses_slot_to_device[bay] = f"sd{letter.lower()}"
+        if two_shelves:
+            name = "AHCI SGPIO Enclosure 2.00" if two_shelves == "mainboard" else None
+            data.ses_enclosures.append(SESMapEnclosure(ses_device="/dev/ses9", enclosure_id="FIRST", enclosure_name=name, slots={
+                bay: SESMapSlot(slot_number=bay, element_id=bay + 10, ses_device="/dev/ses9", present=True, device_names=[f"sd{letter.lower()}"])
+                for bay, letter in enumerate(first_shelf)}))
         for bay, letter in enumerate(letters):
             name, serial = f"sd{letter.lower()}", f"SER-{letter}"
             if platform in {"core", "scale"}:
                 raw.disks.append(dict(name=name, serial=serial))
                 if letter in api:
-                    raw.disks[-1]["enclosure"] = dict(id=SHELF, slot=api.index(letter) + 1)
+                    raw.disks[-1]["enclosure"] = dict(id=None if letter in no_shelf else SHELF, slot=api.index(letter) + 1)
             elif platform == "quantastor":
                 raw.disks.append(dict(
                     id=letter, serialNumber=serial, devicePath=f"/dev/{name}", storageSystemId="node",
@@ -411,6 +416,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         for serials, names in (
             (dict(A="SER-A", Z=None), {"SER-A", b}), (dict(A=None, Z="SER-Z"), {a, "SER-Z"}),
             (dict(A="unknown", Z="SER-Z"), {"nvme0n1", "SER-Z"}), (dict(A="unknown", Z="unknown"), {a, b}),
+            (dict(A=f"SN1234_{a}", Z="SN12345"), {f"SN1234_{a}", "SN12345"}),
         ):
             for saved in ({}, {0: "nvme0n1"}, {0: "nvme0n2"}):
                 setup = dict(saved_as="device_name", bmc=False, ses=" B", twin=(a, b), serials=serials)
@@ -442,6 +448,20 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         await self.commands(0)
         self.assertIn(f"TrueNAS gives two answers for this bay: disk {naa('B')} and disk {naa('A')}.", self.replies[0].get("warning") or "")
 
+    async def test_two_drives_are_named_before_two_namespaces_of_one_drive(self) -> None:
+        a, b, c = naa("A"), naa("B"), naa("C")
+        for serials, said in ((dict(A=None, B=None, C="SER-C"), "SER-C"), (dict(A="unknown", B="unknown", C="unknown"), "nvme1n1")):
+            for order in itertools.permutations(range(3)):
+                rows = [(("nvme0n1", "nvme0n2", "nvme1n1")[i], (a, b, c)[i], tuple(serials.values())[i]) for i in order]
+                with self.subTest(said=said, names=[name for name, *_ in rows]):
+                    disks = [SimpleNamespace(device_name=name, lunid=lunid, serial=serial, identifier=name) for name, lunid, serial in rows]
+                    view = SimpleNamespace(slot=0, led_supported=True, slot_label="00", led_notices={})
+                    lights = SimpleNamespace(
+                        readings={0: [BayReading(disk, source) for disk, source in zip(disks, ("api-slot", "device-name", "api-enclosure-row"))]},
+                        _shares_slots=False, _serial_hints={}, _api_empty=set(), placed={}, _shelf_names={0: True})
+                    BayLights._note(lights, view, next(disk for disk in disks if disk.device_name == "nvme0n1"))
+                    self.assertIn(f"disk {said}", view.led_notices["bmc"])
+
     def test_the_other_drive_counts_for_each_light_of_the_bay(self) -> None:
         def disk(name, serial=None):
             return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
@@ -459,6 +479,115 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(view.led_notices), lights)
                 for notice in view.led_notices.values():
                     self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
+
+    def test_a_bare_slot_number_can_be_that_of_another_shelf(self) -> None:
+        """Only on a system with more than one shelf. Then it names no disk, also where nothing else is read."""
+        def disk(name, serial=None):
+            return SimpleNamespace(device_name=name, serial=serial, lunid=None, identifier=name)
+
+        shown, namespace, elsewhere, other = disk("nvme0n2", "SER-C"), disk("nvme0n1"), disk("sda", "SER-A"), disk("sdb", "SER-B")
+        foreign = BayReading(elsewhere, "ses-slot-map", unscoped=True)
+        for readings, said in (
+            ([BayReading(namespace, "api-slot"), foreign], ({"api": "SER-A", "ses": "SER-A"}, {})),
+            ([BayReading(shown, "api-slot"), foreign], ({"ses": "SER-A"}, {})),
+            ([BayReading(other, "api-slot"), foreign], ({"api": "SER-B", "ses": "SER-A"}, {"api": "SER-B", "ses": "SER-B"})),
+            ([foreign], ({"api": "SER-A", "ses": "SER-A"}, {})),
+            # TrueNAS's own slot number stays, also where the row leaves out the shelf.
+            ([BayReading(shown, "device-name"), BayReading(other, "api-slot-fallback", unscoped=True)], ({"api": "SER-B"},) * 2),
+            ([BayReading(shown, "device-name"), BayReading(other, "api-slot-fallback", unscoped=True), foreign], ({"api": "SER-B"},) * 2),
+        ):
+            for shares_slots in (False, True):
+                with self.subTest(readings=[reading.disk.device_name for reading in readings], shares_slots=shares_slots):
+                    view = SimpleNamespace(slot=0, led_supported=True, slot_label="1", led_notices={})
+                    lights = SimpleNamespace(readings={0: readings}, _shares_slots=shares_slots, _serial_hints={}, _api_empty=set(), placed={}, _shelf_names={})
+                    BayLights._note(lights, view, shown)
+                    self.assertEqual(set(view.led_notices), set(said[shares_slots]))
+                    for light, serial in said[shares_slots].items():
+                        self.assertIn(f"reports disk {serial} at this light, but the page shows SER-C.", view.led_notices[light])
+
+    async def test_a_disk_in_the_same_slot_of_another_shelf_is_not_named(self) -> None:
+        # The enclosure read nothing in bay 0. TrueNAS knows its disk, and the bare slot list has one of the first shelf.
+        for platform in ("core", "scale"):
+            for bmc in (True, False):
+                with self.subTest(platform=platform, bmc=bmc):
+                    slot = self.bays(platform, first_shelf="Y", two_shelves=True, ses=" B", api="A", bmc=bmc)[0]
+                    self.assertEqual(slot.serial, "SER-A")
+                    self.assertEqual(slot.led_notices, {})
+                    sent = await self.commands(0)
+                    self.bays(platform, ses=" B", api="A", bmc=bmc)
+                    self.assertEqual(sent, await self.commands(0))  # The other shelf changes nothing about the light.
+                    slot = self.bays(platform, {0: "SER-C"}, first_shelf="Y", two_shelves=True, ses=" B", api="A", letters="ABC", bmc=bmc)[0]
+                    self.assertEqual(set(slot.led_notices), {"api", "ses", "bmc"})
+                    for notice in slot.led_notices.values():
+                        self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
+
+    async def test_a_disk_that_sesutil_reads_in_another_shelf_is_not_named(self) -> None:
+        """Before a shelf is selected, the parser keeps the larger one, and the page shows the first one of TrueNAS."""
+        def show(device, shelf, bays, disk):
+            rows = [f"Slot00  {disk}  -  -  {'Unknown' if disk == '-' else 'OK'}"] + [f"Slot{bay:02}  -  -  -  Not Installed" for bay in range(1, bays)]
+            return "\n".join([f"{device}:  <ExampleCo SynthShelf 0001>; ID: {shelf}", "Desc  Device  Model  Serial  Status", *rows, ""])
+
+        def element(device, shelf, disk):
+            return (f"{device}:\n  Enclosure Name: ExampleCo SynthShelf\n  Enclosure ID: {shelf}\n  Element 1, Type: Array Device Slot\n"
+                    f"    Status: OK\n    Description: Slot00\n" + ("" if disk == "-" else f"    Device Names: {disk},pass0\n"))
+
+        for read, said in (("-", None), ("da0", None), ("da1", "the shelf reports disk SER-B here, but TrueNAS reports disk SER-A")):
+            for selected, other_bays in itertools.product((None, SHELF), (8, 24)):
+                with self.subTest(read=read, selected=selected, other_bays=other_bays):
+                    self.bays("core", bmc=False, listed=True)
+                    disks = [("da0", "SER-A", SHELF), ("da9", "SER-Y", "shelf-b"), ("da1", "SER-B", None)]
+                    raw = TrueNASRawData(
+                        enclosures=[dict(id=shelf, label=shelf, elements=[dict(slot=1, status="OK", dev=name)]) for name, _, shelf in disks[:2]],
+                        disks=[dict(name=name, serial=serial, **(dict(enclosure=dict(id=shelf, slot=1)) if shelf else {})) for name, serial, shelf in disks],
+                        pools=[], disk_temperatures={}, smart_test_results=[])
+                    data = parse_ssh_outputs({
+                        "sesutil map": element("ses0", SHELF, read) + element("ses1", "shelf-b", "da9"),
+                        "sesutil show": show("ses0", SHELF, 12, read) + show("ses1", "shelf-b", other_bays, "da9"),
+                    }, 24, None, selected)
+                    slots = self.service._correlate(raw, data, [], selected)[0]
+                    self.snapshot = InventorySnapshot(slots=slots, selected_enclosure_id=SHELF, refresh_interval_seconds=30)
+                    self.service._remember_led_snapshot(SHELF, self.snapshot)
+                    self.service.get_snapshot = AsyncMock(return_value=self.snapshot)
+                    self.assertEqual(slots[0].serial, "SER-A")
+                    self.assertEqual(await self.commands(0), [(SHELF, 1, "IDENTIFY"), (SHELF, 1, "CLEAR")])
+                    self.assertEqual(self.replies[0].get("warning"), said and f"Bay 00: {said}. Check the serial number before you pull a drive.")
+                    # When TrueNAS's call fails, the shelf's own element is switched.
+                    self.assertEqual(await self.commands(0, api_fails=True, actions=[LedAction.identify]), ["sudo -n /usr/sbin/sesutil locate -u /dev/ses0 1 on"])
+
+    async def test_a_shelf_without_an_id_counts_as_this_one_only_if_it_is_the_only_one(self) -> None:
+        nameless = "ses1:\n" + "".join(
+            f"  Element {bay + 101}, Type: Array Device Slot\n    Status: OK\n    Description: Slot{bay:02}\n    Device Names: da{9 - bay}\n" for bay in (0, 1))
+        listed = (f"ses0:\n  Enclosure ID: {SHELF}\n  Element 1, Type: Array Device Slot\n    Description: ArrayDevice\n",
+                  f"ses0:  <ExampleCo SynthShelf 0001>; ID: {SHELF}\nSlot00  -  -  -  Unknown\n")
+        mainboard = "ses2:\n  Enclosure Name: AHCI SGPIO Enclosure 2.00\n  Enclosure ID: 300a\n  Element 1, Type: Array Device Slot\n    Description: Slot 00\n"
+        for outputs, said in (
+            ({"sesutil map": nameless}, "reports disk SER-Y at this light"),
+            ({"sesutil map": nameless + mainboard}, "reports disk SER-Y at this light"),  # Its SATA ports aren't a shelf.
+            ({"sesutil map": mainboard + "    Device Names: da9\n"}, None),
+            ({"sesutil map": listed[0] + nameless, "sesutil show": listed[1]}, None),
+        ):
+            with self.subTest(outputs=outputs):
+                self.bays("core", {0: "SER-C"}, bmc=False, listed=True)
+                raw = TrueNASRawData(
+                    enclosures=[dict(id=SHELF, label="Shelf", elements=[dict(slot=1, status="OK")])], pools=[], disk_temperatures={}, smart_test_results=[],
+                    disks=[dict(name="da3", serial="SER-C"), dict(name="da9", serial="SER-Y")])
+                slots = self.service._correlate(raw, parse_ssh_outputs(outputs, 24, None, None), [], None)[0]
+                self.snapshot = InventorySnapshot(slots=slots, selected_enclosure_id=SHELF, refresh_interval_seconds=30)
+                self.service._remember_led_snapshot(SHELF, self.snapshot)
+                self.assertEqual(await self.commands(0), [(SHELF, 1, "IDENTIFY"), (SHELF, 1, "CLEAR")])
+                self.assertIn(said or "", self.replies[0].get("warning") or "")
+                self.assertEqual("warning" in self.replies[0], bool(said))
+                with self.assertRaisesRegex(TrueNASAPIError, "synthetic API failure"):  # It never switches the other shelf's element.
+                    await self.commands(0, api_fails=True)
+
+    def test_the_enclosure_of_the_mainboard_hides_no_disk_that_truenas_has_in_the_bay(self) -> None:
+        # The shelf reads disk C in bay 0. TrueNAS has disk A in this slot and doesn't say which shelf it means.
+        for two_shelves, first_shelf in ((False, ""), ("mainboard", ""), ("mainboard", "Y")):
+            with self.subTest(two_shelves=two_shelves, first_shelf=first_shelf):
+                slot = self.bays("core", two_shelves=two_shelves, first_shelf=first_shelf, ses="CB", api="A", no_shelf="A", letters="ABC", bmc=False)[0]
+                self.assertEqual(slot.serial, "SER-C")
+                self.assertEqual(set(slot.led_notices), {"api"})
+                self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", slot.led_notices["api"])
 
     async def test_an_empty_bay_with_an_assigned_disk_that_nobody_finds_says_so(self) -> None:
         for platform, status, assigned, said in [
@@ -500,7 +629,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         def disk(serial, lunid, name=None):
             return SimpleNamespace(serial=serial, lunid=lunid, device_name=name, identifier=f"synthetic-{serial}-{lunid}")
 
-        zeros, a, b = "0" * 16, naa("A"), naa("B")
+        zeros, bare, a, b = "0" * 16, "00112233" + "0" * 7, naa("A"), naa("B")
         for one, other, different in (
             (disk("SER-A1", zeros), disk("SER-B2", zeros), True),
             (disk("SER-A1", zeros), disk("SER-B2", None), True),
@@ -520,6 +649,41 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             (disk("SER-A1", a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), True),
             (disk("N/A", a, "nvme0n1"), disk("N/A", b, "nvme1n1"), True),
             (disk("N/A", a, "nvme1n1"), disk("N/A", b, "nvme11n1"), True),
+            # So can one whose serial number looks like a drive ID. It counts beside another ID.
+            (disk(naa("C"), a, "nvme0n1"), disk(naa("D"), b, "nvme0n2"), True),
+            (disk(naa("C"), a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), True),
+            (disk(naa("C"), a, "nvme0n1"), disk(naa("C"), b, "nvme0n2"), False),
+            (disk(a, a, "nvme0n1"), disk(f"naa.{b}", b, "nvme0n2"), False),
+            (disk(naa("C"), None, "nvme0n1"), disk(naa("D"), None, "nvme0n2"), False),
+            (disk("2" * 16, a, "nvme0n1"), disk("5" * 16, b, "nvme0n2"), False),
+            (disk("2" * 16, a, "nvme0n1"), disk("SER-B2", b, "nvme0n2"), False),
+            # Without a serial number of its own, a row has SERIAL_LUNID there.
+            (disk(f"SER-A1_{a}", a, "nvme0n1"), disk(f"SER-B2_{b}", b, "nvme0n2"), True),
+            (disk(f"SER-A1_{a}", None), disk(f"SER-B2_{b}", None), True),
+            (disk(f"SER-A1_{a}", None), disk("SER-B2", None), True),
+            (disk(f"SER-A1_{a}", a, "nvme0n1"), disk(f"SER-A1_{b}", b, "nvme0n2"), False),
+            (disk(f"SER-A1_{a}", None, "nvme0n1"), disk(f"SER-A1_{b}", None, "nvme0n2"), False),
+            (disk(f"SER_A1_naa.{a}", a), disk("SER_A1", None), False),
+            (disk(f"unknown_{a}", a, "nvme0n1"), disk(f"unknown_{b}", b, "nvme0n2"), False),
+            # A serial number can end like that by itself. The end is the disk's ID only if they match.
+            (disk(f"MAKER_{naa('C')}", a), disk(f"MAKER_{naa('D')}", b), True),
+            (disk(f"MAKER_{naa('C')}", a, "nvme0n1"), disk(f"MAKER_{naa('D')}", b, "nvme0n2"), True),
+            (disk(f"MAKER_{naa('C')}", a), disk(f"MAKER_{naa('C')}", b), False),
+            (disk(f"MAKER_{naa('C')}", None, "sda"), disk(f"MAKER_{naa('D')}", None, "sdb"), True),
+            (disk(f"MAKER_{naa('C')}", a), disk(f"MAKER_{naa('D')}", None), True),
+            # Without its ID, a serial number can begin like another one. Then the IDs decide, unless one drive is there in both forms.
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN12345", b, "nvme0n1"), True),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk(f"SN12345_{b}", b, "nvme0n1"), True),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN12345", None, "nvme0n1"), False),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN1234", a, "nvme0n1"), False),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN1234", b, "nvme0n1"), False),
+            (disk(f"SN1234_{a}", a, "nvme0n1"), disk("SN1234", b, "nvme0n2"), False),
+            (disk(f"MAKER_{a}", a), disk(f"MAKER_{b}", b), True),
+            # An ID that isn't recognized is an ID, too. Only two disks without any have nothing but their serial numbers.
+            *((disk(f"AB_{naa('C')}", lun, "nvme0n1"), disk(f"AB_{naa('D')}", other_lun, "nvme0n2"), different) for lun, other_lun, different in (
+                (bare + "1", bare + "2", True), (f"eui.{bare}1", f"eui.{bare}2", True), (bare + "1", None, True), (a, None, True), (None, None, False), ("", "unknown", False), (zeros, f"0x{zeros}", False),
+            )),
+            (disk(f"SN1234_{naa('C')}", None, "nvme0n1"), disk(f"SN12345_{naa('D')}", None, "nvme0n2"), True),
             # No drive has such a name. Every bay would compare it and keep it in its notices.
             (disk("SER-A1" * 99, a), disk("SER-B2" * 99, b), False),
         ):

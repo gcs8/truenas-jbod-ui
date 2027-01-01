@@ -396,9 +396,9 @@
                 <input id="setup-proxmox-token-id" type="text" placeholder="user@realm!token" autocomplete="off">
               </label>
               <label class="field field-span proxmox-only">
-                <span>Leaf certificate SHA-256 (64 lowercase hex digits)</span>
-                <input id="setup-proxmox-pin" type="text" maxlength="64" spellcheck="false">
-                <span class="subtle">Verify this fingerprint independently. The saved config derives an endpoint-bound /run/secrets/proxmox-v1-&lt;binding sha256&gt; path; mount that file in each collecting service. Do not enter the secret here.</span>
+                <span>Certificate SHA-256 fingerprint</span>
+                <input id="setup-proxmox-pin" type="text" maxlength="128" spellcheck="false">
+                <span class="subtle">"Pin this certificate" below fills this in. Compare it with the fingerprint on the server itself before you save. Do not enter the token secret here: after you save, Admin shows which file it belongs in.</span>
               </label>
               <label class="field proxmox-hide">
                 <span>API Key</span>
@@ -668,6 +668,11 @@
 
             <p id="setup-ssh-key-help" class="subtle action-note setup-ssh-body"></p>
             <p id="setup-ssh-key-warnings" role="status" class="action-note"></p>
+            <div class="setup-ssh-body">
+              <button id="setup-check-ssh-button" class="button secondary" data-ssh-field type="button">Check SSH connection</button>
+              <p class="subtle action-note">Shows the server's host key first. Your login is sent only after you trust that key.</p>
+              <p id="setup-check-ssh-result" class="action-note" role="status"></p>
+            </div>
 
             <details id="setup-bootstrap-details" class="setup-details setup-ssh-body">
               <summary>Set up a login on the host for this app (optional, one-time)</summary>
