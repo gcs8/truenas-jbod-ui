@@ -435,18 +435,18 @@ class BackgroundSmartQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service._smart_background_semaphore._value, limiter.limit)
 
     async def test_stuck_inventory_read_stops_waiting_at_deadline(self) -> None:
-        # A reply takes about 0.05 s here. Leave room for a garbage collection in between.
-        self.service.system.truenas.timeout_seconds = 0.3
+        # The wait for the inventory ends after 0.3 s, but a reply may take 30 s: on a slow machine the app
+        # must not ask again under the disk's other names.
+        self.service.system.truenas.timeout_seconds = 30
+        self.enterContext(patch("app.services.inventory.INVENTORY_DEADLINE_MULTIPLIER", 0.01))
         endless = asyncio.create_task(asyncio.Event().wait())
         self.service._source_bundle_refresh_task = endless
         try:
             for key in self.service._smart_cache_until:
                 self.service._smart_cache_until[key] -= timedelta(minutes=30)
-            started = asyncio.get_running_loop().time()
             await self.read(allow_stale_cache=True)
-            await asyncio.wait_for(asyncio.wait(list(self.service._smart_refresh_tasks.values())), 5)
-            elapsed = asyncio.get_running_loop().time() - started
-            self.assertLess(elapsed, 4.0)
+            # Without that end the refresh never finishes. The limit here only stops the test then.
+            await asyncio.wait_for(asyncio.wait(list(self.service._smart_refresh_tasks.values())), 60)
             self.assertEqual(sorted(set(self.appliance.asked)), sorted(f"da{bay}" for bay in range(DISKS)))
             self.over_ssh.assert_not_awaited()
         finally:
