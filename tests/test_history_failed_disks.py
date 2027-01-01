@@ -16,15 +16,18 @@ from unittest.mock import patch
 
 from prometheus_client import REGISTRY
 
+from admin_service import main as admin_main
+from admin_service import routes as admin_routes
 from app.metrics import set_history_collection_status
 from app.models.smart_health import FAILED_WORDS
 from history_service import main as history_main
 from history_service.collector import HistoryCollector
 from history_service.config import HistorySettings
 from history_service.diagnostics import HistorySourceError
-from history_service.failed_disks import FailedDiskMemory, old_failures_notice
+from history_service.failed_disks import FailedDiskMemory, old_failures_notice, list_failed_disks
 from history_service.store import HistoryStore
 from history_service.system_backup import DebugScrubber, SystemBackupService
+from tests.test_backup_integration import asgi_call
 
 PLATFORMS = ("core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox")
 START = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -1263,6 +1266,38 @@ class FailedDiskTests(unittest.TestCase):
         memory.load()
         self.assertLess(time.perf_counter() - started, 2.0)
         self.assertEqual(memory.summary()[:2], (1000, 1000))
+
+    def test_admin_lists_what_health_counts_and_reads_no_more_than_the_limit(self) -> None:
+        """A restored database can hold any number of rows, and any text."""
+        fleet = self.fleet()
+        store = HistoryStore(fleet.path, recover_unreadable_database=False, initialize=False)
+
+        def listed() -> dict[str, Any]:
+            with patch.object(admin_routes, "get_history_store", lambda: store), patch.object(
+                    admin_main, "_basic_auth_matches", return_value=True):
+                status, content = asgi_call(admin_main.app, "GET", "/api/admin/history/failed-disks")
+            self.assertEqual(status, 200)
+            return json.loads(content)
+
+        reply = listed()
+        self.assertEqual([disk["serial"] for disk in reply["disks"]], ["SANITIZED-B"])
+        self.assertEqual((len(reply["disks"]), reply["more"]), (fleet.said()[0], False))
+        rows = [("failed_disk:" + json.dumps({"places": [["s", "s1", n + bay] for bay in range(20)], "serial": serial}),
+                 f"2031-01-01T00:{n // 60:02d}:{n % 60:02d}+00:00")
+                for n, serial in enumerate(["\ud800", {}, "x" * 5000] + [f"SANITIZED-{n}" for n in range(600)])]
+        fleet.store._execute_write(lambda connection: connection.executemany(
+            "INSERT INTO history_maintenance_state VALUES (?, ?, 'ready')", rows))
+        reply = listed()
+        self.assertEqual(reply["disks"][0]["serial"], "SANITIZED-599")
+        self.assertEqual((len(reply["disks"][0]["places"]), reply["disks"][0]["more_places"]), (8, 12))
+        self.assertEqual((len(reply["disks"]), reply["more"]), (500, True))
+
+    def test_listing_the_disks_of_a_stopped_history_leaves_no_file(self) -> None:
+        fleet = self.fleet()
+        folder = Path(fleet.path).parent
+        before = sorted(folder.iterdir())
+        self.assertEqual(len(list_failed_disks(fleet.store)[0]), 1)
+        self.assertEqual(sorted(folder.iterdir()), before)
 
     def test_the_page_says_how_many_disks_failed_and_how_old_that_is(self) -> None:
         old = {"last_smart_failure_unread_disks": 1, "last_smart_failure_unread_at": "2030-01-01T00:05:00+00:00"}
