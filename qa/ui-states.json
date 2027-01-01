@@ -528,6 +528,11 @@
       "covers": ["[data-runtime-action]", "button\"button\"@admin_service/static/admin.js"]
     },
     {
+      "id": "admin.interrupted-restore", "page": "admin", "safety": "forbidden",
+      "reason": "Finishes or undoes an interrupted restore: replaces or deletes settings and History files.",
+      "covers": ["button\"button\"@admin_service/static/admin_restore.js"]
+    },
+    {
       "id": "admin.history-maintenance", "page": "admin", "safety": "forbidden",
       "reason": "Purges or adopts history.",
       "covers": ["#history-purge-orphaned-button", "#history-adopt-source-select", "#history-adopt-target-select", "#history-adopt-button"]
