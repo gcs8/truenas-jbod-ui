@@ -44,12 +44,16 @@ class HistoryBackupError(ValueError):
     """History, or the copy of it in the new archive, cannot be used."""
 
 
+class HistoryUnusableError(HistoryBackupError):
+    """The live History is missing, empty or damaged, so only a restore helps."""
+
+
 class HistoryCheckError(ValueError):
     """The check of a History copy failed, which says nothing about the data (#2102)."""
 
 
 def unusable(store: HistoryStore) -> HistoryBackupError:
-    return HistoryBackupError(HISTORY_UNUSABLE if store.segment_catalog_path is None else SEGMENTED_HISTORY_UNUSABLE)
+    return HistoryUnusableError(HISTORY_UNUSABLE if store.segment_catalog_path is None else SEGMENTED_HISTORY_UNUSABLE)
 
 
 def require_no_pending_recovery(store: HistoryStore) -> None:

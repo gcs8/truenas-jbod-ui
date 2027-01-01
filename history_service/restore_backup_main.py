@@ -7,17 +7,22 @@ pod, stopping the main UI and History stops Admin too, so Admin can't do this th
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 from history_service import restore_marker
 from history_service.backup_archive.errors import describe_error
+from history_service.backup_capacity import require_space
 from history_service.config import get_history_settings, load_scheduled_backup_settings
+from history_service.restore_damaged_history import _present
 from history_service.scheduled_backup import ScheduledBackupRunner, ScheduledBackupSettings
 from history_service.store import HistoryStore
-from history_service.store_backup import HISTORY_UNUSABLE, HistoryBackupError
+from history_service.store_backup import HistoryUnusableError
 from history_service.system_backup import HISTORY_DB_KEY, SystemBackupService, default_backup_included_paths
 
+DAMAGED = "damaged-before-restore-"
 HOW_TO_STOP = """\
 Before you restore, stop everything that uses these folders: the main UI, History,
 Admin, the backup scheduler and scheduled backup jobs. On Kubernetes:
@@ -30,25 +35,61 @@ Then run it again with --apply."""
 START_AGAIN = "Start the app again (--replicas=1), then turn the backup job and GitOps on again."
 
 
-def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupSettings) -> Path | None:
-    """Back up what the restore replaces. Keys and certificates that exist are never replaced."""
+def _keep_damaged_history(store: HistoryStore) -> None:
+    """Copy all of a segmented History that can't be backed up: the restore would delete its segments."""
+    history, segments = store.file_path, Path(str(store.segment_catalog_path)).parent
+    for unfinished in history.parent.glob(f".{DAMAGED}*.tmp"):
+        shutil.rmtree(unfinished, ignore_errors=True)
+    kept = history.parent / f"{DAMAGED}{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
+    unfinished = kept.with_name(f".{kept.name}.tmp")
+    files = _present(history)
+    try:
+        needed = sum(path.lstat().st_size for path in (*files, *segments.rglob("*")))
+        require_space(history.parent, needed, "The copy of the damaged History")
+        unfinished.mkdir(mode=0o700)
+        for path in files:
+            shutil.copy2(path, unfinished, follow_symlinks=False)
+        if segments.is_dir():
+            shutil.copytree(segments, unfinished / segments.name, symlinks=True)
+        os.sync()
+        unfinished.rename(kept)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"History here is damaged, and its files could not be copied ({describe_error(exc)}). Nothing was changed. "
+            f"Copy {history}* and {segments} to a safe place, move them away from here, then restore again."
+        ) from exc
+    print(f"History here is empty or damaged, so it can't be backed up. Its files are kept in {kept}")
+
+
+def _keep_current_state(service: SystemBackupService, settings: ScheduledBackupSettings, interrupted: bool) -> None:
+    """Keep what the restore replaces. Keys and certificates that exist are never replaced."""
+    store, folder = service.store, Path(str(settings.destination_dir))
+    for unfinished in folder.glob(".before-restore-*.tmp"):  # Of a killed restore. No other one runs now.
+        unfinished.unlink(missing_ok=True)
+    if interrupted:
+        print("An earlier restore was interrupted, so the files here can be a mix and are not backed up again.")
+        return
     groups = default_backup_included_paths()
-    if not any(path and path.exists() for path in (service.store.file_path, service.store.segment_catalog_path)):
+    segments = Path(store.segment_catalog_path).parent if store.segment_catalog_path else None
+    if not _present(store.file_path) and not (segments and segments.is_dir() and any(segments.iterdir())):
         groups.remove(HISTORY_DB_KEY)
     name = f"before-restore-{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
     while True:
         runner = ScheduledBackupRunner(
-            service, destination_dir=str(settings.destination_dir), status_file=str(settings.status_file),
+            service, destination_dir=str(folder), status_file=str(settings.status_file),
             passphrase_file=str(settings.passphrase_file), included_groups=groups, retention_count=1,
             app_gid=int(settings.app_gid or 0), archive_format=settings.archive_format, apply_retention=False,
         )
         try:
-            return runner.save_copy(name)
-        except HistoryBackupError as exc:
-            if str(exc) != HISTORY_UNUSABLE or HISTORY_DB_KEY not in groups:
-                raise
-            print("History here is empty or damaged, so it can't be backed up. The restore keeps its files beside the new ones.")
+            saved = runner.save_copy(name)
+            break
+        except HistoryUnusableError:
+            if segments:
+                _keep_damaged_history(store)
+            else:
+                print("History here is empty or damaged, so it can't be backed up. The restore keeps its files beside the new ones.")
             groups.remove(HISTORY_DB_KEY)
+    print(f"The state before this restore is kept in {saved}" if saved else "There are no earlier settings or History to back up.", flush=True)
 
 
 def restore(backup: str | None, *, apply: bool) -> None:
@@ -75,14 +116,12 @@ def restore(backup: str | None, *, apply: bool) -> None:
         print(f"Made {found['exported_at']} by v{found['app_version']}. Contains: {', '.join(found['present_groups'])}.")
         print(f"Nothing was changed.\n\n{HOW_TO_STOP}")
         return
+    restore_marker.require_none_running(*folders)
     digest = service.preflight_import_bundle_file(archive, passphrase=passphrase)
-    if restore_marker.has_marker(*folders):
-        print("An earlier restore was interrupted, so the files here can be a mix and are not backed up again.")
-    elif saved := _keep_current_state(service, settings):
-        print(f"The state before this restore is kept in {saved}", flush=True)
-    else:
-        print("There is no earlier state to keep.")
-    result = service.import_bundle_from_file(archive, passphrase=passphrase, preflighted_archive_sha256=digest)
+    result = service.import_bundle_from_file(
+        archive, passphrase=passphrase, preflighted_archive_sha256=digest,
+        keep_earlier_state=lambda interrupted: _keep_current_state(service, settings, interrupted),
+    )
     print(f"Restored {archive}")
     for label, lines in (("Kept damaged files: ", result["set_aside_history_files"]), ("", [result["key_notice"]])):
         for line in filter(None, lines):

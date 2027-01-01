@@ -507,14 +507,18 @@ To restore:
 5. Start the app, the CronJob and GitOps again.
 
 Delete the finished Job before you run the next one (`kubectl delete job jbod-restore`).
+Keep this one name: then Kubernetes can't run two restores at once. The command
+also refuses a second restore while one runs, but that needs file locks between
+the pods. Some network storage has none, for example NFS mounted with `nolock`.
 
 **The state from before is kept.** Before it replaces anything, the command backs
 up the current settings and History as `before-restore-<time>` in the backup
 folder, with the same passphrase. No clean-up deletes this file, so remove it
 yourself when you no longer need it. To go back, restore it the same way. If that
-backup can't be made, nothing is restored. One exception: a damaged single-file
-History is left out of it, and the restore keeps the damaged files beside the new
-ones. Existing keys and certificates are never replaced, as in Admin.
+backup can't be made, nothing is restored. One exception: a damaged History can't be
+backed up. Its files stay in the history folder instead, under a name with
+`damaged-before-restore-<time>`, and the log names it. For segmented History this
+is a full copy and needs that much free space. Existing keys and certificates are never replaced, as in Admin.
 
 **If the Job is killed halfway,** run it again with the same arguments. With
 segmented History it can answer with a recovery command instead. Run that in
@@ -525,6 +529,9 @@ files that changed. Restore into new volumes then.
 
 **Good to know**
 
+- The restore can't replace a `config.yaml` that comes from a mounted ConfigMap, and it
+  can't run while `config.yaml` can't be read as YAML. Put the file on the volume, or
+  repair or move it away first.
 - All pods that use a `ReadWriteOnce` volume must run on the same node. With
   `ReadWriteOncePod` a CronJob can't run beside the app, so use **Full Backup** in
   Admin.

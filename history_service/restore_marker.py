@@ -388,6 +388,15 @@ def _drop_claim(folder: Path, descriptor: int) -> None:
     os.close(descriptor)
 
 
+def require_none_running(*folders: Path) -> None:
+    """Stop at once. The restore itself takes the lock only after it has read the whole backup."""
+    for folder in folders:
+        _examine(folder)
+        if path_entry_exists(folder / f"{NAME}.new"):
+            with suppress(OSError):
+                _drop_claim(folder, _claim(folder))
+
+
 def _write(folder: Path, descriptor: int, attempts: Sequence[Attempt]) -> None:
     """Fill the claimed file and give it the marker's name."""
     try:

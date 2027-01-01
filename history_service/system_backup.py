@@ -3396,8 +3396,12 @@ class SystemBackupService:
         expected_encrypted: bool | None = None,
         preflighted_archive_sha256: str | None = None,
         starting_callback: Callable[[], None] | None = None,
+        keep_earlier_state: Callable[[bool], None] = lambda interrupted: None,
     ) -> dict[str, Any]:
         """Import an archive file.
+
+        ``keep_earlier_state`` runs when no other restore can start any more and before
+        the first change. It is told whether an earlier restore was interrupted.
 
         ``preflighted_archive_sha256`` is the digest returned by
         ``preflight_import_bundle_file`` for the same staged file. When the bytes
@@ -3410,6 +3414,7 @@ class SystemBackupService:
             expected_encrypted=expected_encrypted,
             preflighted_archive_sha256=preflighted_archive_sha256,
             starting_callback=starting_callback,
+            keep_earlier_state=keep_earlier_state,
         ))
 
     def _import_parsed_bundle(
@@ -3419,6 +3424,7 @@ class SystemBackupService:
         expected_encrypted: bool | None = None,
         preflighted_archive_sha256: str | None = None,
         starting_callback: Callable[[], None] | None = None,
+        keep_earlier_state: Callable[[bool], None] = lambda interrupted: None,
     ) -> dict[str, Any]:
         manifest, extracted, detected_packaging, archive_meta = parsed
         cleanup_root = archive_meta.pop("_cleanup_root", None)
@@ -3460,7 +3466,11 @@ class SystemBackupService:
             lock_context = patient_history_write_lock(self.store.file_path) if segmented_restore else nullcontext()
             marker: tuple[Path, dict[str, Any]] | None = None
             try:
-                with self._restore_marker(manifest, group_entries, restore_destinations) as notice, lock_context:
+                with (
+                    self._restore_marker(manifest, group_entries, restore_destinations) as notice,
+                    nullcontext(keep_earlier_state(notice.interrupted)),  # A backup takes the History lock itself.
+                    lock_context,
+                ):
                     if restoring_history and not segmented_restore and self.store.file_path.parent.exists():
                         with patient_history_write_lock(self.store.file_path):
                             pass

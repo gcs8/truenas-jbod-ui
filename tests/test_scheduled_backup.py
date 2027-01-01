@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import sys
@@ -1421,7 +1422,7 @@ class KubernetesBackupTests(unittest.TestCase):
             os.chown(path, -1, self.GROUP)
             path.chmod(stat.S_IMODE(path.stat().st_mode) | (0o2770 if path.is_dir() else 0o660))
 
-    def run_job(self, root: Path, main, *arguments: str) -> str:
+    def run_job(self, root: Path, main, *arguments: str, code: int = 0) -> str:
         from history_service.config import get_history_settings
         from history_service.system_backup import default_backup_included_paths
 
@@ -1442,6 +1443,8 @@ class KubernetesBackupTests(unittest.TestCase):
             "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(root / "secret/passphrase"),
             "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": json.dumps(default_backup_included_paths()),
         }
+        if (root / "history/segments").exists():
+            environment["HISTORY_SEGMENT_CATALOG_PATH"] = str(root / "history/segments/catalog.json")
         output = io.StringIO()
         get_history_settings.cache_clear()
         self.addCleanup(get_history_settings.cache_clear)
@@ -1450,7 +1453,7 @@ class KubernetesBackupTests(unittest.TestCase):
             patch("os.stat", volumes_belong_to_root), patch.object(sys, "argv", ["job", *arguments]),
             patch("history_service.scheduled_backup_main.configure_service_logging"), contextlib.redirect_stdout(output),
         ):
-            self.assertEqual(main(), 0, output.getvalue())
+            self.assertEqual(main(), code, output.getvalue())
         self.mount(root)  # The next pod.
         return output.getvalue()
 
@@ -1490,6 +1493,130 @@ class KubernetesBackupTests(unittest.TestCase):
         kept = next((used / "backups").glob("before-restore-*.enc"))
         self.run_job(used, restore_backup_main.main, kept.name, "--apply")
         self.assertEqual(self.content(used), beta)
+
+    def stopped_at(self, root: Path, target: str, backup: str, before=lambda: None) -> int:
+        """A restore in another process that stands still where it would call ``target``."""
+        from history_service import restore_backup_main
+
+        reached, tell = os.pipe()
+        self.addCleanup(os.close, reached)
+        process = os.fork()
+        if not process:
+            def stop(*_args, **_kwargs):
+                before()
+                os.write(tell, b"x")
+                signal.pause()
+
+            try:
+                with patch(target, stop):
+                    self.run_job(root, restore_backup_main.main, backup, "--apply")
+            finally:
+                os._exit(1)
+        os.close(tell)
+        self.assertEqual(os.read(reached, 1), b"x")
+        return process
+
+    def kill(self, process: int, root: Path) -> None:
+        os.kill(process, signal.SIGKILL)
+        os.waitpid(process, 0)
+        self.mount(root)
+
+    def test_damaged_history_is_kept_and_replaced_also_after_a_kill(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source = self.pod("source")
+        self.fill(source, "alpha")
+        self.run_job(source, scheduled_backup_main.main)
+        backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), self.content(source)
+        for lost_database in (False, True):
+            with self.subTest(lost_database=lost_database):
+                used = self.pod("used")
+                self.fill(used, "beta")
+                database = used / "history/history.db"
+                damaged = Path(f"{database}-wal") if lost_database else database
+                if lost_database:
+                    database.unlink()
+                damaged.write_bytes(b"damaged" * 100)
+                self.mount(used)
+                self.kill(self.stopped_at(used, "history_service.store.HistoryStore._publish_replacement", backup), used)
+                self.run_job(used, restore_backup_main.main, backup, "--apply")
+                self.assertEqual(self.content(used), alpha)
+                kept = [path.read_bytes() for path in (used / "history").glob("history.db.damaged-before-restore-*")]
+                self.assertEqual(kept, [b"damaged" * 100])
+
+    def test_damaged_segmented_history_is_kept_and_replaced(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+        from history_service.segment_migration import migrate_segmented_history
+
+        def segmented(name: str) -> Path:
+            root = self.pod(name)
+            self.fill(root, name)
+            with closing(sqlite3.connect(root / "history/history.db")) as connection:
+                connection.execute(
+                    "INSERT INTO metric_samples (observed_at, system_id, enclosure_key, slot, slot_label, metric_name, value_integer) "
+                    "VALUES ('2026-01-01T00:00:00+00:00', ?, 'shelf', 1, '1', 'temperature_c', 30)", (name,))
+                connection.commit()
+                connection.execute("PRAGMA journal_mode=DELETE")
+            migrate_segmented_history(
+                source=root / "history/history.db", segments_directory=root / "history/segments",
+                cutoff="2026-06-01T00:00:00+00:00", key_id="synthetic", apply=True,
+            )
+            self.mount(root)
+            return root
+
+        def files(folder: Path) -> dict[str, bytes]:
+            return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*")
+                    if path.is_file() and path.parts[len(folder.parts)] in ("history.db", "segments")}
+
+        source = segmented("alpha")
+        self.run_job(source, scheduled_backup_main.main)
+        backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), files(source / "history/segments")
+        for damage in ("database", "segment", "catalog", "only a segment left"):
+            with self.subTest(damage=damage):
+                used = segmented("beta")
+                database, catalog = used / "history/history.db", used / "history/segments/catalog.json"
+                if damage == "database":
+                    database.write_bytes(b"damaged")
+                elif damage == "segment":
+                    next((used / "history/segments").glob("segment-*")).unlink()
+                elif damage == "catalog":
+                    catalog.write_bytes(b"{damaged")
+                else:
+                    database.unlink()
+                    catalog.unlink()
+                self.mount(used)
+                before = files(used / "history")
+                said = self.run_job(used, restore_backup_main.main, backup, "--apply")
+                self.assertEqual(files(used / "history/segments"), alpha)
+                kept, = (used / "history").glob("damaged-before-restore-*")
+                self.assertEqual(files(kept), before)
+                self.assertIn(str(kept), said)
+
+    def test_a_second_restore_stops_while_one_runs_and_works_after_a_kill(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source, used = self.pod("source"), self.pod("used")
+        self.fill(source, "alpha")
+        self.fill(used, "beta")
+        self.run_job(source, scheduled_backup_main.main)
+        backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), self.content(source)
+        unfinished = used / "backups/.before-restore-20260101T000000.000000Z.tar.zst.enc.synthetic.tmp"
+        for target, keeps_copy in (
+            ("history_service.scheduled_backup.ScheduledBackupRunner._publish", False),
+            ("history_service.system_backup._ImportActivationTransaction.activate_history", True),
+        ):
+            with self.subTest(target=target):
+                process = self.stopped_at(used, target, backup, lambda: unfinished.write_bytes(b"synthetic"))
+                said = self.run_job(used, restore_backup_main.main, backup, "--apply", code=1)
+                self.assertIn("Another restore is still running", said)
+                self.assertNotIn("interrupted", said)
+                self.assertEqual(len(list((used / "backups").glob("before-restore-*"))), int(keeps_copy))
+                self.kill(process, used)
+                self.run_job(used, restore_backup_main.main, backup, "--apply")
+                self.assertEqual(self.content(used), alpha)
+                self.assertFalse(unfinished.exists())
+                for copy in (used / "backups").glob("before-restore-*"):
+                    copy.unlink()
 
 
 class ScheduledBackupDeploymentContractTests(unittest.TestCase):

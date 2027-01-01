@@ -59,6 +59,7 @@ from history_service.diagnostics import (
     classify_retention_failure,
     collection_failure_log_fields,
 )
+from app.compose_profiles import mode_without_fs_group
 from app.models.domain import slot_occupancy
 from app.request_context import request_id_headers
 from app.services.file_lock import HeldFileLock
@@ -1476,7 +1477,7 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
             return
         if not stat.S_ISREG(metadata.st_mode):
             return
-        mode = stat.S_IMODE(metadata.st_mode)
+        mode = mode_without_fs_group(metadata)
         if not mode & 0o022:
             if self.last_retention_error_kind == "backup_status_mode":
                 self.last_retention_error_kind = None
