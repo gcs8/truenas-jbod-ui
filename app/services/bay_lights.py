@@ -498,7 +498,7 @@ class BayLights:
                 disks.append(self._by_sas.get(normalize_hex_identifier(bay.sas_address) or ""))
         for shelf in self._api_shelves:
             rows, _meta = extract_enclosure_slot_candidates([shelf], None, 1 << 16, 0)
-            disks += (self._named(row.get("device_hint")) for row in rows.values())
+            disks += (self._named(name.get("device_hint")) for row in rows.values() for name in row.get("disputed", [row]))
         return {id(disk) for disk in disks if disk is not None}
 
     def finish(self, views: list[SlotView], *, bmc_available: bool) -> None:

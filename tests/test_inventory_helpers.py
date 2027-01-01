@@ -58,7 +58,6 @@ from app.services.profile_registry import (
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
 from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
-from app.services.truenas_ws import TrueNASRawData
 from app.services.storage_views import resolve_system_storage_views
 from app.services.storage_view_templates import get_storage_view_template, list_storage_view_templates
 from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
@@ -2639,7 +2638,7 @@ class InventoryHelpersTests(unittest.TestCase):
             self.assertEqual([slot.slot_label for slot in aoc_view.slots], ["M2-1", "M2-2"])
             self.assertEqual([slot.snapshot_slot for slot in aoc_view.slots], [0, 1])
 
-    def test_conflicting_rows_give_the_same_bays_in_either_order_and_no_bay_looks_empty(self) -> None:
+    def test_only_two_different_disks_dispute_a_bay_in_either_order_and_it_never_looks_empty(self) -> None:
         def bays(platform: str, raw: TrueNASRawData, ssh: ParsedSSHData, profile: str | None = None) -> list[tuple]:
             system = SystemConfig(id="synthetic", default_profile_id=profile, truenas=TrueNASConfig(platform=platform))
             with tempfile.TemporaryDirectory() as directory:
@@ -2656,6 +2655,9 @@ class InventoryHelpersTests(unittest.TestCase):
         rows = [{"slot": 1, "dev": "da0", "status": "OK"}, {"slot": 1, "dev": "da1", "status": "OK"}]
         blocks = [{"name": "sdy", "type": "disk", "serial": "SER-A"}, {"name": "sdz", "type": "disk", "serial": "SER-B"}]
         vendor = [{"node": "sdy", "slot": 1, "state": "normal"}, {"node": "sdz", "slot": 1, "state": "normal"}]
+        paths = [{**disk, "serial": "SER-A"} for disk in disks]
+        repeated = [{"node": "sdy", "slot": 1, "state": "normal", "temp": 30}, {"node": "sdy", "slot": 1, "state": "normal", "temp": 31},
+                    {"node": "sdy", "slot": -1}]
         for step in (1, -1):
             with self.subTest(step=step):
                 # TrueNAS lists two disks for one bay, then two disks under the name that the bay has.
@@ -2666,3 +2668,8 @@ class InventoryHelpersTests(unittest.TestCase):
                 # The UniFi storage service lists two disks for one bay.
                 ssh = ParsedSSHData(linux_blockdevices=blocks, ubntstorage_disks=vendor[::step])
                 self.assertEqual(bays("linux", raw([], []), ssh, UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID)[0], (None, SlotState.unknown))
+                # One disk over two paths, with a second record of only its name, or in a repeated row keeps its bay.
+                for given in (raw(paths[::step], rows[::step]), raw([disks[0], {"name": "da0"}][::step], rows[:1])):
+                    self.assertEqual(bays("core", given, ParsedSSHData())[0][0], "SER-A")
+                ssh = ParsedSSHData(linux_blockdevices=blocks, ubntstorage_disks=repeated[::step])
+                self.assertEqual(bays("linux", raw([], []), ssh, UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID)[0][0], "SER-A")

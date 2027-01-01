@@ -189,7 +189,10 @@ from app.services.sas_fabric import (
     storage_node_legacy_alias_ids,
 )
 from app.services.disk_health import assess_disk, health_is_bad, without_denied_faults
-from app.services.disk_placement import index_disks_by_key, index_disks_by_sas
+from app.services.disk_placement import (
+    index_disks_by_key, index_disks_by_sas, same_drive, settle_disputed_rows, settle_vendor_rows,
+    vendor_row_of_each_disk,
+)
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
     CAPABILITY_GRANTED,  # noqa: F401
@@ -216,7 +219,7 @@ from app.services.quantastor_cli import build_quantastor_cli_invocation
 from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
-from app.services.placement_index import AMBIGUOUS, AliasClaims, PlacementIndex
+from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
 from app.services.quantastor_smart import (
     UNPROVEN_DISK, canonical_lun, is_placeholder_lun, quantastor_lun, reply_names_disk, reported_lun, smart_map_lookup,
@@ -8981,8 +8984,6 @@ class InventoryService(
         api_selected_enclosure_id = normalize_text(api_selected_meta.get("id"))
         if api_selected_enclosure_id:
             api_enclosure_ids.add(api_selected_enclosure_id)
-        slot_candidates = merge_slot_candidate_maps(ses_candidates, api_candidates)
-
         disks_by_key, disks_by_slot, disks_by_sas = _index_disk_records(
             disk_records,
             self.system.truenas.platform,
@@ -8990,6 +8991,8 @@ class InventoryService(
                 resolve_physical_mapping_scope(option.id) for option in available_enclosures
             }) == 1,
         )
+        settle_disputed_rows(api_candidates, disks_by_key)
+        slot_candidates = merge_slot_candidate_maps(ses_candidates, api_candidates)
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, frame.actual_slot_ids(), slot_candidates, selected_meta.get("id"),
@@ -9500,13 +9503,15 @@ class InventoryService(
         # Only saved manual mappings do, as on a generic chassis.
         layout_only = _profile_is_manual_only(selected_profile)
         disks_by_key = index_disks_by_key(disk_records)
-        vendor_bays: PlacementIndex[DiskRecord] = PlacementIndex()
-        for disk in disk_records:
+        vendor_bays: dict[int, list[DiskRecord]] = defaultdict(list)
+        for disk in sorted(disk_records, key=lambda disk: disk.device_name or ""):
             vendor_slot = disk.raw.get("vendor_slot")
             if isinstance(vendor_slot, int) and not layout_only:
-                for scope in (selected_option.id, None):
-                    vendor_bays.add("bay", (scope, vendor_slot), id(disk), disk)
-        disks_by_slot = vendor_bays.unique("bay")
+                vendor_bays[vendor_slot].append(disk)
+        disks_by_slot = {
+            (scope, slot): disks[0] for slot, disks in vendor_bays.items() for scope in (selected_option.id, None)
+            if all(same_drive(disks[0], disk) for disk in disks)
+        }
 
         linux_topology_members = self._build_linux_topology_members(disk_records)
         loaded_mappings = frame.loaded_mappings
@@ -9514,7 +9519,11 @@ class InventoryService(
         bays = {}
         selected_meta = frame.selected_meta
         vendor_slot_candidates = (
-            {} if layout_only else self._build_linux_vendor_slot_candidates(ssh_data, selected_option)
+            {} if layout_only else self._build_linux_vendor_slot_candidates(ssh_data, selected_option, disks_by_key, {
+                slot: mapping for slot in frame.actual_slot_ids() if (mapping := self.mapping_store.get_mapping(
+                    self.system.id, selected_option.id, slot,
+                    allow_legacy_fallback=allow_legacy_mapping_fallback, loaded_entries=loaded_mappings))
+            })
         )
         slot_hints = {} if layout_only else (selected_profile.slot_hints or {})
         if not slot_hints and not vendor_slot_candidates:
@@ -10056,7 +10065,6 @@ class InventoryService(
         selected_meta = merge_enclosure_meta(frame.selected_meta, api_selected_meta)
         selected_meta = merge_enclosure_meta(selected_meta, ssh_meta)
         selected_meta.update(self._enclosure_option_meta(selected_option))
-        slot_candidates = merge_slot_candidate_maps(ssh_candidates, api_candidates)
         api_topology_members = parse_pool_query_topology(raw_data.pools)
         api_enclosure_ids: set[str] = set()
         disk_records = self._build_disk_records(
@@ -10073,6 +10081,8 @@ class InventoryService(
                 resolve_physical_mapping_scope(option.id) for option in available_enclosures
             }) == 1,
         )
+        settle_disputed_rows(api_candidates, disks_by_key)
+        slot_candidates = merge_slot_candidate_maps(ssh_candidates, api_candidates)
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
 
         mapping_enclosure_id = resolve_physical_mapping_scope(selected_option.id)
@@ -11025,6 +11035,7 @@ class InventoryService(
                 ),
                 "hw_raw": preferred_row,
                 "source": row_source,
+                "own_node": normalize_value_text(preferred_row.get("storageSystemId")) == selected_system_id,
                 "order": row_order(preferred_row),
             }
             names: set[str] = set()
@@ -14649,20 +14660,16 @@ class InventoryService(
         self,
         ssh_data: ParsedSSHData,
         selected_option: EnclosureOption,
+        disks_by_key: Mapping[str, DiskRecord] | None = None,
+        saved: Mapping[int, ManualMapping] | None = None,
     ) -> dict[int, dict[str, Any]]:
         candidates: dict[int, dict[str, Any]] = {}
-        entries = [entry for index, entry in enumerate(ssh_data.ubntstorage_disks) if entry not in ssh_data.ubntstorage_disks[:index]]
-        bays = Counter(self._extract_linux_vendor_slot(entry.get("slot")) for entry in entries)
-        nodes = Counter(normalize_device_name(entry.get("node")) for entry in entries)
-        for entry in entries:
-            slot = self._extract_linux_vendor_slot(entry.get("slot"))
-            if slot is None:
-                continue
-            node = normalize_device_name(entry.get("node"))
-            if bays[slot] > 1 or (node and nodes[node] > 1):
-                # Two disks in one bay, or one disk in two: the bay is unread, neither empty nor either disk's.
+        rows = settle_vendor_rows(ssh_data.ubntstorage_disks, self._extract_linux_vendor_slot, disks_by_key or {}, saved or {})
+        for slot, entry in rows.items():
+            if entry is None:  # Two disks in one bay: it is unread, neither empty nor either disk's.
                 candidates[slot] = {"vendor_slot": slot, "vendor_slot_number": slot + 1, "present": None}
                 continue
+            node = normalize_device_name(entry.get("node"))
             present = self._linux_vendor_slot_present(entry)
             status = normalize_text(entry.get("healthy") or entry.get("state"))
             size_value = entry.get("size")
@@ -14973,7 +14980,7 @@ class InventoryService(
                 normalize_hex_identifier(getattr(device, "transport_address", None)),
             ):
                 for key in normalize_lookup_keys(str(value) if value is not None else None):
-                    indexed.add(key, id(device), device)
+                    indexed.add(key, getattr(device, "hctl", None) or id(device), device)
         return indexed.unique()
 
     @staticmethod
@@ -14991,13 +14998,8 @@ class InventoryService(
         warnings: list[str] | None = None,
     ) -> list[DiskRecord]:
         controllers: dict[str, dict[str, Any]] = {}
-        vendor_claims: AliasClaims[dict[str, Any]] = AliasClaims()
         supports_boot_media = self._supports_linux_boot_media_inventory()
-        for entry in ssh_data.ubntstorage_disks:
-            node = normalize_device_name(entry.get("node"))
-            if node:
-                vendor_claims.add(node.lower(), row_order(entry), entry)
-        ubntstorage_by_node = vendor_claims.unique()
+        ubntstorage_by_node = vendor_row_of_each_disk(ssh_data.ubntstorage_disks, self._extract_linux_vendor_slot)
         for blockdevice in ssh_data.linux_blockdevices:
             device_name = normalize_text(blockdevice.get("name"))
             controller_name = extract_nvme_controller_name(device_name)

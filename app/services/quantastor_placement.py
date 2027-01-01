@@ -103,13 +103,14 @@ def row_order(row: dict[str, Any]) -> str:
 def agreed_hint(found: Iterable[list[dict[str, Any]]]) -> dict[str, Any] | None:
     """The bay that the rows found under a disk's names agree on, or None.
 
-    A name whose rows are in several bays belongs to several disks, so it does not count.
+    A name whose rows are in several bays belongs to several disks, so it does not count. Each node can have its
+    own ID for one shelf, so one bay number under two shelf IDs is one bay. The selected node's ID goes first.
     """
-    def bays(hints: Iterable[dict[str, Any]]) -> set[tuple[str | None, int]]:
-        return {(hint.get("enclosure_id"), hint["slot"]) for hint in hints}
-
-    settled = [hint for hints in found if len(bays(hints)) == 1 for hint in hints]
-    return min(settled, key=lambda hint: hint["order"]) if len(bays(settled)) == 1 else None
+    settled = [hints for hints in found if len({hint["slot"] for hint in hints}) == 1]
+    if len({hints[0]["slot"] for hints in settled}) != 1:
+        return None
+    one_shelf = [hints for hints in settled if len({hint.get("enclosure_id") for hint in hints}) == 1]
+    return min((hint for hints in one_shelf or settled for hint in hints), key=lambda hint: (not hint["own_node"], hint["order"]))
 
 
 def merge_ses_candidate(target: dict[str, Any], ses_candidate: Any) -> None:

@@ -3272,7 +3272,6 @@ def extract_enclosure_slot_candidates(
 
     selected_meta: dict[str, str | None] = {"id": None, "label": None, "name": None}
     scored: dict[int, tuple[int, dict[str, Any]]] = {}
-    disputed: set[int] = set()
     filter_text = enclosure_filter.lower() if enclosure_filter else None
     selected_ids = {
         item
@@ -3349,16 +3348,9 @@ def extract_enclosure_slot_candidates(
                     break
 
             if existing and existing[0] == score:
-                if device_hint is None or device_hint == existing[1]["device_hint"]:
+                if device_hint is None or device_hint in {row["device_hint"] for row in existing[1].get("disputed", [existing[1]])}:
                     continue
-                if existing[1]["device_hint"] or slot in disputed:
-                    # Two rows name different disks for one bay: it holds neither for sure, and is not empty.
-                    disputed.add(slot)
-                    agreed = {key: candidate.get(key) for key in ("status", "value", "value_raw") if candidate.get(key) == existing[1][key]}
-                    existing[1].update({"status": None, "value": None, "value_raw": None, "device_hint": None} | agreed)
-                    continue
-            disputed.discard(slot)
-            scored[slot] = (
+            new = (
                 score,
                 {
                     "status": candidate.get("status"),
@@ -3370,6 +3362,13 @@ def extract_enclosure_slot_candidates(
                     "enclosure_id": enclosure_id,
                 },
             )
+            if existing and existing[0] == score and ("disputed" in existing[1] or existing[1]["device_hint"]):
+                # Two names for one bay. Until they prove to be one disk, it holds neither for sure, and is not empty.
+                held = existing[1]
+                rows = [*held.get("disputed", [dict(held)]), new[1]]
+                held.update({key: None for key in ("status", "value", "value_raw", "device_hint") if held[key] != new[1][key]}, disputed=rows)
+                continue
+            scored[slot] = new
 
     return {slot: payload for slot, (_, payload) in scored.items()}, selected_meta
 
