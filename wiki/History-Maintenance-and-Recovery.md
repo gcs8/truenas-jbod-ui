@@ -151,6 +151,14 @@ and `Failed disks` says `not read` until the next collection.
 A failure that an earlier version recorded only in memory is not known after
 the upgrade until the disk is read again.
 
+Admin lists the remembered disks under **Failed disks**, newest first and at most
+500, with serial number, last bay, system and the time each was read as failed.
+The list only shows them. A failed disk that only a storage view shows, without
+any identifier, counts but can't be listed. The line under the list says how many
+are saved, or that older entries are not shown, and, if it differs, how many the
+last collection counted. After a restore the two can differ until the next
+collection.
+
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
 storage-view reads wait on the appliance itself and get their own deadline,
