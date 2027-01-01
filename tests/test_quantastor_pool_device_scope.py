@@ -411,6 +411,17 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                     self.assertEqual((slots[0].raw_status.get("disk_raw") or {}).get("id"), placed)
                     self.assertEqual(slots[0].state.value, "healthy" if placed else "unknown")
 
+    def test_a_failure_that_only_a_path_reports_marks_the_bay(self) -> None:
+        common = dict(DISK_A, scsiId="scsi-a", multipathParentDiskId="mp")
+        other = dict(common, id="disk-b", devicePath="/dev/sdb")
+        mp = dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId=None)
+        for reading, state in (({"smartHealthTest": "FAILED"}, "fault"), ({"errCountPredictive": 1}, "fault"),
+                               ({"smartHealthTest": "PASSED"}, "healthy"), ({"healthStatus": None}, "healthy")):
+            for order in itertools.permutations([common, dict(other, **reading), mp]):
+                with self.subTest(reading=reading, order=[row["id"] for row in order]):
+                    slots, *_ = _service()._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
+                    self.assertEqual((slots[0].raw_status["disk_raw"]["id"], slots[0].state.value), ("mp", state))
+
     def test_a_disk_whose_paths_name_different_bays_is_shown_in_none_of_them(self) -> None:
         common = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a", multipathParentDiskId="mp")
         sda, sdb = common, dict(common, id="disk-b", devicePath="/dev/sdb")
