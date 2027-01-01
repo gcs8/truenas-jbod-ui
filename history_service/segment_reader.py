@@ -25,7 +25,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
-from history_service.disk_history import add_previous
+from history_service.disk_history import add_previous, followed_key
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
@@ -1486,7 +1486,7 @@ class SegmentedHistoryReader:
             "prior_home_count": 0,
             "window_limited": bool(since),
         }
-        disk_identity_key = current.get("disk_identity_key") if current else None
+        disk_identity_key = followed_key(hot_connection, current)
         for metric_name, limit in metric_limits.items():
             samples = (
                 self.list_followed_metric_samples(
@@ -1545,9 +1545,10 @@ class SegmentedHistoryReader:
             "latest_values": latest_values,
             "disk_history": disk_history,
         }
-        if current and disk_identity_key and len(self.segment_paths) <= self.max_segments_per_query:
+        if current and current.get("disk_identity_key") and len(self.segment_paths) <= self.max_segments_per_query:
             for field in ("present", "identify_active"):
                 current[field] = current[field] == 1
+            current["disk_identity_key"] = disk_identity_key or ""
             paths = (self.hot_path, *self._selected_segment_paths(since=None))
             sources = (self._query_connection(path, hot_connection) for path in paths)
             add_previous(bundle, current, metric_limits, since, sources)

@@ -27,7 +27,7 @@ from history_service.hot_summary_counts import (
     HotSystemSummaryCounts,
     sqlite_order,
 )
-from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous
+from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous, followed_key
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -4134,6 +4134,7 @@ class HistoryStore:
         since: str | None,
     ) -> dict[str, Any]:
         current = self.get_slot_state(system_id, enclosure_id, slot, connection=connection)
+        disk_identity_key = followed_key(connection, asdict(current)) if current else None
         events = self.list_slot_events(
             system_id,
             enclosure_id,
@@ -4161,12 +4162,12 @@ class HistoryStore:
         current_home_key = (system_id, current_enclosure_key, slot)
 
         for metric_name, limit in metric_limits.items():
-            if current and current.disk_identity_key:
+            if disk_identity_key:
                 samples = self.list_followed_metric_samples(
                     system_id,
                     enclosure_id,
                     slot,
-                    current.disk_identity_key,
+                    disk_identity_key,
                     metric_name=metric_name,
                     limit=limit,
                     since=since,
@@ -4186,9 +4187,9 @@ class HistoryStore:
             latest_values[metric_name] = samples[0].get("value") if samples else None
             sample_counts[metric_name] = len(samples)
 
-        if current and current.disk_identity_key:
+        if disk_identity_key:
             homes = self.list_disk_metric_homes(
-                current.disk_identity_key,
+                disk_identity_key,
                 since=since,
                 connection=connection,
             )
@@ -4222,7 +4223,8 @@ class HistoryStore:
             "disk_history": disk_history,
         }
         if current and current.disk_identity_key:
-            add_previous(bundle, asdict(current), metric_limits, since, (nullcontext(connection),))
+            disk = {**asdict(current), "disk_identity_key": disk_identity_key or ""}
+            add_previous(bundle, disk, metric_limits, since, (nullcontext(connection),))
         return apply_observations(bundle, current.metric_observations_json if current else None)
 
     @staticmethod

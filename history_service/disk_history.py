@@ -16,8 +16,51 @@ logger = logging.getLogger(__name__)
 _LOOKUPS = threading.BoundedSemaphore(2)
 
 
+_NAA = re.compile(r"(?:3|naa\.|(?:wwn-)?(?:0x)?)([25][0-9a-f]{15}|6[0-9a-f]{31})")  # scsi_id puts a 3 in front.
+# TrueNAS gives an NVMe disk's EUI or NGUID without "eui.". A bare 3 is a number that the host made up.
+_EUI = re.compile(r"(?:eui\.|(?!3))([0-9a-f]{16}|[0-9a-f]{32})")
+
+
 class _Uncertain(Exception):
     pass
+
+
+def _device(text: str) -> tuple[str, bool] | None:
+    """The digits of a WWN, LUN ID or EUI, and whether they name a disk. None for any other text."""
+    if found := _NAA.fullmatch(text):
+        maker_at = 4 if found[1][0] == "2" else 1
+    elif found := _EUI.fullmatch(text):
+        maker_at = len(found[1]) - 16
+    else:
+        return None
+    # Cheap disks and USB bridges leave the maker's or the disk's own number blank, all with the same ID.
+    maker, number = found[1][maker_at:maker_at + 6], found[1][maker_at + 6:]
+    return found[1], all(part.strip(blank) for part in (maker, number) for blank in "0f")
+
+
+def _was_read(row) -> bool:
+    return row.get("present") == 1 and row.get("state") not in ("unknown", "unmapped")
+
+
+def followed_key(db, row) -> str | None:
+    """The stored key, unless two disks can have it. Then only the bay's own readings belong to the disk."""
+    key = row["disk_identity_key"] if row else None
+    if not key:
+        return None
+    serial, label, value = (str(row[name] or "").lower() for name in ("serial", "persistent_id_label", "gptid"))
+    if serial and (value.removeprefix("{serial}").strip() == serial or label == "disk id" and serial in value):
+        return None  # It only repeats the serial number (#987).
+    if label in ("wwn", "eui64", "lun", "serial/lun id"):
+        device = _device(value.rpartition("_")[2])
+        if device and not device[1]:
+            return None
+    if _was_read(row) and db.execute(
+        "SELECT 1 FROM slot_state_current WHERE disk_identity_key = ? AND system_id = ? AND enclosure_key = ? "
+        "AND slot <> ? AND last_seen_at = ? AND present = 1 AND COALESCE(state, '') NOT IN ('unknown', 'unmapped') LIMIT 1",
+        (key, *_home(row), row["last_seen_at"]),
+    ).fetchone():
+        return None  # Two bays of one enclosure hold it at the same time.
+    return key
 
 
 def _drive(row) -> str | None:
@@ -30,8 +73,8 @@ def _drive(row) -> str | None:
             raise _Uncertain
         candidates.append(value)
     elif not label and value and re.fullmatch(r"(?:naa\.|wwn-|0x|eui\.)?[0-9a-f]{16,32}", str(value), re.I):
-        # A bare string could be a partition. Check contradictions, never use it alone.
-        if not any(candidates):
+        # A bare string could be a partition. Check contradictions, never use it alone. lsblk writes a WWN with 0x.
+        if not any(candidates) and not str(value).lower().startswith(("0x", "naa.")):
             raise _Uncertain
         candidates.append(value)
     elif label == "Serial/LUN ID" and value:
@@ -45,17 +88,10 @@ def _drive(row) -> str | None:
             continue
         if not isinstance(candidate, str) or not candidate.isascii():
             raise _Uncertain
-        text = candidate.lower()
-        if re.fullmatch(r"eui\.[0-9a-f]{16}", text):
-            device = text
-        elif re.fullmatch(r"(?:naa\.|(?:wwn-)?(?:0x)?)(?:[25][0-9a-f]{15}|6[0-9a-f]{31})", text):
-            device = text.removeprefix("naa.").removeprefix("wwn-").removeprefix("0x")
-        else:
+        device = _device(candidate.lower())
+        if not device or not device[1] or device[0] in row["serial"].lower():
             raise _Uncertain
-        digits = device.removeprefix("eui.")
-        if not digits.strip("0") or not digits.strip("f") or digits in row["serial"].lower():
-            raise _Uncertain
-        ids.add(device)
+        ids.add(device[0])
     if len(ids) > 1:
         raise _Uncertain
     return next(iter(ids), None)
@@ -199,10 +235,14 @@ def _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budge
             raise _Uncertain
         return bool(found)
 
-    points, places = [], set()
+    points, places, last_rows, bays = [], set(), [], set()
     for db in dbs:
         for row in _veto_rows(db, serial, bounds, budget):
-            matches(row)
+            if matches(row) and _was_read(row):
+                bay = row["system_id"], row["enclosure_key"], row["last_seen_at"]
+                if bay in bays:
+                    raise _Uncertain  # Two disks in one enclosure have this serial number and this drive ID.
+                bays.add(bay)
         for row in _events(db, serial, bounds, db in indexed, budget):
             k = row["disk_identity_key"]
             if matches(row) and isinstance(k, str) and k != key and bounds[0] < k < bounds[1]:
@@ -221,6 +261,7 @@ def _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budge
                 matched = True
                 if k != key:
                     places.add((_home(edge), k))
+        last_rows.append(edge)
         if not matched or k == key:
             continue
         for name, limit in limits.items():
@@ -233,6 +274,18 @@ def _proven_points(dbs, indexed, keys, serial, key, drive, bounds, limits, budge
                 if matches(row):
                     places.add((_home(row), k))
                     points.append(dict(row))
+
+    # The same while both were there: one pass read them in two bays of one enclosure. Whichever
+    # left first has its last reading at a time when the other one was read as well.
+    for last in last_rows:
+        for db, k in keys:
+            budget.visit()
+            if db.execute(
+                "SELECT 1 FROM metric_samples INDEXED BY idx_metric_samples_disk_chronological WHERE disk_identity_key = ? "
+                "AND julianday(observed_at) = julianday(?) AND system_id = ? AND enclosure_key = ? AND slot <> ? LIMIT 1",
+                (k, last["observed_at"], *_home(last)),
+            ).fetchone():
+                raise _Uncertain
 
     # Prove each fragment before combining a bucket split across files. Only
     # the resulting whole bucket competes with existing points for overlap.
