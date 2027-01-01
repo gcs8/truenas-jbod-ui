@@ -17157,7 +17157,11 @@ class InventoryService(
 
         pending = unseen(initial_list)
         while pending:
-            results.extend(await self._run_ssh_commands(pending, host))
+            results.extend(
+                await self._run_ssh_commands(pending)
+                if host is None
+                else await self._run_ssh_commands(pending, host)
+            )
             pending = unseen(planner(list(results)))
         return results
 
