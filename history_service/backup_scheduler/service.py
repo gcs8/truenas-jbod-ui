@@ -1114,7 +1114,8 @@ class BackupScheduler:
             return contents
         self._check_claimed_history(runner)
         earlier = [(record.created_at, meta.get("history_started_at")) for record, meta in self._fulls_with_history()]
-        return contents - {HISTORY_GROUP} if is_another_history(started_at, earlier) else contents
+        # History's own copies count too: a FULL with History lets the older ones be deleted.
+        return contents - {HISTORY_GROUP} if is_another_history(started_at, earlier) or self._lost_history() else contents
 
     def _check_claimed_history(self, runner: Any) -> None:
         """Read older FULLs that claim History, newest first, until one really has it.
@@ -1185,8 +1186,8 @@ class BackupScheduler:
             live = live_history(store)
             if live.kind == "unknown":
                 return self._published_loss  # Not being able to look settles nothing.
-            return find_loss(store, live, self._history_backups(), lambda before: newest_own_copy(
-                paths.history_backup_dir, paths.history_long_term_backup_dir, paths.history_database_stem, before,
+            return find_loss(store, live, self._history_backups(), lambda started_at: newest_own_copy(
+                paths.history_backup_dir, paths.history_long_term_backup_dir, paths.history_database_stem, started_at,
             ))
         except Exception as exc:  # noqa: BLE001 - never fail a backup or the list of backups on this
             logger.warning("Could not check whether an earlier History is missing (%s).", type(exc).__name__)
