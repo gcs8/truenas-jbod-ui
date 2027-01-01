@@ -1474,6 +1474,9 @@ class KubernetesBackupTests(unittest.TestCase):
 
     def test_backup_and_restore_work_in_every_new_pod_and_keep_the_earlier_state(self) -> None:
         from history_service import restore_backup_main, scheduled_backup_main
+        from history_service.config import HistorySettings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
 
         source, fresh, used = self.pod("source"), self.pod("fresh"), self.pod("used")
         self.fill(source, "alpha")
@@ -1496,6 +1499,18 @@ class KubernetesBackupTests(unittest.TestCase):
         kept = next((used / "backups").glob("before-restore-*.enc"))
         self.run_job(used, restore_backup_main.main, kept.name, "--apply")
         self.assertEqual(self.content(used), beta)
+
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(source / "config/config.yaml")}):
+            artifact = SystemBackupService(
+                HistorySettings(sqlite_path=str(source / "history/history.db")), HistoryStore(str(source / "history/history.db")),
+            ).export_bundle_to_file(included_paths=["config_file", "history_db"])
+        self.addCleanup(artifact.cleanup)
+        planted = used / "backups/jbod-scheduled-backup-planted.tar.zst.enc"
+        shutil.copy(artifact.path, planted)
+        before = {path: path.is_file() and path.read_bytes() for path in used.rglob("*")}
+        for arguments in ((planted.name,), (planted.name, "--apply")):
+            self.assertIn("not encrypted", self.run_job(used, restore_backup_main.main, *arguments, code=1))
+            self.assertEqual({path: path.is_file() and path.read_bytes() for path in used.rglob("*")}, before)
 
     def stopped_at(self, root: Path, target: str, backup: str, before=lambda: None) -> int:
         """A restore in another process that stands still where it would call ``target``."""

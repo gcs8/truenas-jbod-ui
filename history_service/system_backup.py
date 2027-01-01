@@ -2354,6 +2354,10 @@ def seven_zip_timeout_seconds(input_bytes: int) -> int:
 seven_zip_create_timeout_seconds = seven_zip_timeout_seconds
 
 
+class UnexpectedEncryptionError(ValueError):
+    """The archive is encrypted and should not be, or the other way round."""
+
+
 class SystemBackupService:
     def __init__(
         self,
@@ -2921,7 +2925,7 @@ class SystemBackupService:
             return
         expected_label = "encrypted" if expected_encrypted else "plaintext"
         observed_label = "encrypted" if observed_encrypted else "plaintext"
-        raise ValueError(
+        raise UnexpectedEncryptionError(
             f"Backup import expected {expected_label} content but inspected {observed_label} content."
         )
 

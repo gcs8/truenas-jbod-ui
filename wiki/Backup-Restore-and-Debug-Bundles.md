@@ -539,6 +539,10 @@ To restore:
 4. Run it with the name and `--apply`.
 5. Start the app, the CronJob and GitOps again.
 
+The command restores only encrypted backups, as the backup job makes them: anyone who can
+write to the backup folder could put an unencrypted one there. If you know where such a
+backup comes from, restore it in Admin.
+
 Delete the finished Job before you run the next one (`kubectl delete job jbod-restore`).
 Keep this one name: then Kubernetes can't run two restores at once. The command
 also refuses a second restore while one runs, but that needs file locks between

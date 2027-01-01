@@ -22,7 +22,12 @@ from history_service.migration_lock import HistoryWriteLockBusy, history_write_l
 from history_service.restore_damaged_history import _present
 from history_service.scheduled_backup import ScheduledBackupRunner, ScheduledBackupSettings
 from history_service.store import HistoryStore
-from history_service.system_backup import HISTORY_DB_KEY, SystemBackupService, default_backup_included_paths
+from history_service.system_backup import (
+    HISTORY_DB_KEY,
+    SystemBackupService,
+    UnexpectedEncryptionError,
+    default_backup_included_paths,
+)
 
 KEPT = "history-before-restore-"
 IN_USE = "History is still in use. Stop everything that uses it, then try again. Nothing was changed."
@@ -175,7 +180,7 @@ def restore(backup: str | None, *, apply: bool) -> None:
         raise ValueError(blocked)
     passphrase = ScheduledBackupRunner.read_passphrase(Path(str(settings.passphrase_file)))
     if not apply:
-        found = service.inspect_bundle_file(archive, passphrase=passphrase)
+        found = service.inspect_bundle_file(archive, passphrase=passphrase, expected_encrypted=True)
         print(f"This backup {'is good, but cannot be restored yet' if blocked else 'can be restored'}: {archive}")
         print(f"Made {found['exported_at']} by v{found['app_version']}. Contains: {', '.join(found['present_groups'])}.")
         print(blocked or f"Nothing was changed.\n\n{HOW_TO_STOP}")
@@ -186,9 +191,9 @@ def restore(backup: str | None, *, apply: bool) -> None:
         _keep_current_state(service, settings, interrupted)
 
     restore_marker.require_none_running(*folders)
-    digest = service.preflight_import_bundle_file(archive, passphrase=passphrase)
+    digest = service.preflight_import_bundle_file(archive, passphrase=passphrase, expected_encrypted=True)
     result = service.import_bundle_from_file(
-        archive, passphrase=passphrase, preflighted_archive_sha256=digest,
+        archive, passphrase=passphrase, expected_encrypted=True, preflighted_archive_sha256=digest,
         keep_earlier_state=keep_earlier_state,
     )
     print(f"Restored {archive}")
@@ -207,6 +212,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         restore(args.backup, apply=args.apply)
+    except UnexpectedEncryptionError:  # Anyone who can write to the folder can make one without the passphrase.
+        print("The backup was not restored, because it is not encrypted: if you know where it comes from, restore it in Admin.")
+        return 1
     except Exception as exc:  # noqa: BLE001 - a job needs one plain line and a failed exit code
         print(f"The backup was not restored. {describe_error(exc, limit=2000)}")
         return 1
