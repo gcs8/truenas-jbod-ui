@@ -205,6 +205,16 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             await self.commands(0, api_fails=True, actions=[LedAction.clear])  # No fallback left to verify.
             self.assertNotIn("warning", self.replies[0])
 
+    async def test_clear_reaches_both_places_in_a_bmc_list_without_bay_numbers(self):
+        self.bays("core")
+        view = self.snapshot.slots[0]
+        for bay, cleared in ((None, [7, 8]), (5, [8])):  # With a bay number, the BMC service finds the drive again.
+            old, new = (view.model_copy(update={"raw_status": view.raw_status | {"bmc_physical_index": index, "bmc_slot_number": bay}})
+                        for index in (7, 8))
+            self.service._lit_lights.clear()
+            self.service._remember_lit_light(old)
+            self.assertEqual([light.raw_status["bmc_physical_index"] for light in self.service._lights_to_clear(new)], cleared)
+
     async def test_off_is_not_confirmed_after_a_restart_while_the_bmc_light_may_be_on(self):
         for actions, confirmed in (([LedAction.identify], True), ([], False)):  # Without Identify, as after a restart.
             self.bays("core", ses=" B", letters="BC")  # The BMC lists drives, but none for this bay.
