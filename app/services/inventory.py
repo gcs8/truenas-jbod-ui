@@ -114,6 +114,7 @@ from app.services.bay_lights import (
     note_other_disk,
     point_light_at,
     shelf_ids,
+    shelf_key,
     slot_has_live_empty_evidence,
     withhold_light_off,
 )
@@ -6143,6 +6144,11 @@ class InventoryService(
                 or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
 
+        if slot_view.lights_other_bay and action != LedAction.clear:
+            raise self._led_pre_dispatch_error(
+                f"Bay {slot_view.slot_label} couldn't be read, and another bay or shelf reports its disk, so no light was turned on."
+            )
+
         # Compared now: a newer reading can arrive while the command runs.
         disk_notice = self.changed_disk_notice(slot_view, shown_serial)
 
@@ -10220,6 +10226,14 @@ class InventoryService(
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, bay_hints, bay_hints, selected_option.id,
             disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures,
+            # SES names a shelf in another way. A shelf of the other node can be this one, reached through its own expander.
+            other_shelves={
+                shelf_key(normalize_value_text(row.get(key)))
+                for row in self._quantastor_hw_enclosure_rows(raw_data)
+                if selected_hw_enclosure_id and normalize_value_text(row.get("storageSystemId")) == selected_system_id
+                and self._quantastor_hw_enclosure_id(row) != selected_hw_enclosure_id
+                for key in ("logicalId", "logical_id", "id", "enclosureId", "enclosure_id", "sasAddress", "sas_address", "wwn", "wwid")
+            } - {""},
         )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
