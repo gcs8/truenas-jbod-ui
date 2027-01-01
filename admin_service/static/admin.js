@@ -3858,9 +3858,7 @@
   }
 
   function applyAllStorageViewCandidates() {
-    if (!storageViewCandidatesReady()) {
-      return;
-    }
+    if (!storageViewCandidatesReady()) return;
     const selectedStorageView = getSelectedStorageView();
     if (!selectedStorageView) {
       setBanner("Select a storage view first so the candidate bindings know where to land.", "error");
@@ -3871,12 +3869,17 @@
       setBanner("No unmapped inventory candidates are loaded yet.", "error");
       return;
     }
+    let addedCount = 0;
     availableCandidates.forEach((candidate) => {
       if (!candidateBindingAlreadyAttached(candidate, selectedStorageView)) {
         applyStorageViewCandidate(candidate);
+        addedCount += 1;
       }
     });
-    setBanner(`Added ${availableCandidates.length} unmapped inventory candidates to ${selectedStorageView.label}.`, "success");
+    const suffix = addedCount === 1 ? "candidate" : "candidates";
+    setBanner(addedCount
+      ? `Added ${addedCount} unmapped inventory ${suffix} to ${selectedStorageView.label}.`
+      : `All unmapped inventory candidates are already attached to ${selectedStorageView.label}.`, addedCount ? "success" : "info");
   }
 
   function candidateBusLabel(bus) {
