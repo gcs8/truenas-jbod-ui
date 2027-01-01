@@ -19,8 +19,8 @@ the caller removes the object, then ``record_deletion`` tombstones it or
 ``release_deletion`` drops the claim. A claim left by a crash stays visible in
 ``claimed_deletions()`` and keeps the artifact out of later plans.
 
-"Newest" always means added last (``rowid``), never the latest date: after the
-clock was wrong, a copy's date says nothing about its place in the series.
+The newest copy is the one added last (``rowid``), whatever its date says: the
+clock may have been wrong when a copy was made.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ import stat
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -146,6 +146,8 @@ class ArtifactRecord:
     preserve_reason: str = ""
     preserved_by: str = ""
     contents: frozenset[str] | None = None
+    # The place in the order of adding. Only ``ArtifactCatalog.list`` fills it in.
+    added: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,7 +393,7 @@ class ArtifactCatalog:
     )
 
     @staticmethod
-    def _record_from_row(row: tuple) -> ArtifactRecord:
+    def _record_from_row(row: tuple, added: int = 0) -> ArtifactRecord:
         return ArtifactRecord(
             artifact_id=row[0],
             backup_class=row[1],
@@ -406,6 +408,7 @@ class ArtifactCatalog:
             preserve_reason=row[10],
             preserved_by=row[11],
             contents=None if row[12] is None else frozenset(json.loads(row[12])),
+            added=added,
         )
 
     def add(self, record: ArtifactRecord, *, now: datetime | None = None) -> ArtifactRecord:
@@ -481,10 +484,10 @@ class ArtifactCatalog:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._connection.execute(
-                f"SELECT {self._COLUMNS} FROM artifacts {where} ORDER BY rowid",
+                f"SELECT {self._COLUMNS}, rowid FROM artifacts {where} ORDER BY rowid",
                 params,
             ).fetchall()
-        return [self._record_from_row(row) for row in rows]
+        return [self._record_from_row(row[:-1], row[-1]) for row in rows]
 
     def locations(self) -> list[str]:
         with self._lock:

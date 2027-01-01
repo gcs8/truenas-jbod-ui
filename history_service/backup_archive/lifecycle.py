@@ -2,7 +2,8 @@
 
 One rule decides every deletion, per backup class and location (#1964, #1965):
 a copy may go only when enough newer copies that stay there contain every
-group it contains. :func:`deletion_plan` is that rule. It does no I/O, so a
+group it contains. Newer means added later, and a copy of one History never
+stands in for a copy of another. :func:`deletion_plan` is that rule. It does no I/O, so a
 preview, a clean-up and any later caller all get the same answer.
 
 ``LifecycleManager.apply`` then does the reading and deleting. Before it
@@ -204,6 +205,11 @@ def _describe(delta: timedelta) -> str:
     return f"{seconds}s"
 
 
+def _age_key(record: ArtifactRecord) -> tuple[int, datetime, str]:
+    """Copies in the order they were added. Dates count only without a catalogue."""
+    return record.added, record.created_at, record.artifact_id
+
+
 def deletion_plan(
     records: Iterable[ArtifactRecord],
     contents: Mapping[str, frozenset[str]],
@@ -213,11 +219,10 @@ def deletion_plan(
     claimed: Collection[str] = frozenset(),
     unreadable: Collection[str] = frozenset(),
     grace: timedelta = DEFAULT_UNVERIFIED_GRACE,
+    histories: Mapping[str, str] | None = None,
 ) -> GroomingPlan:
     """Decide which copies of ``rule``'s class and location may go. Pure: no I/O.
 
-    ``records`` come in the order they were made, oldest first. Only that order
-    says which copy is newer: dates are wrong after the clock was.
     ``contents`` maps an artifact id to the groups known to be in it. ``claimed``
     ids are already being deleted; ``unreadable`` ids failed a read just now.
 
@@ -230,15 +235,27 @@ def deletion_plan(
     unknown contents. An unknown copy is itself taken to hold every group seen
     here, and at least the core ones.
 
+    ``histories`` has the start mark of the History in a copy. Copies with the
+    same mark, and settings backups, replace each other in the order they were
+    added. Copies with different marks never do. Without a mark (an older version
+    made the copy, or someone started over) nobody can tell whose History it is:
+    such a copy replaces another only if its date isn't older either, and a marked
+    one replaces it only if it has no History.
+
     An unverified copy past ``grace`` is listed as ``"unverified"``. It must be
     read again, and only a copy found missing or damaged may go.
     """
-    group = [
-        record
-        for record in records
-        if (record.backup_class, record.location) == (rule.backup_class, rule.location)
-        and record.artifact_id not in claimed
-    ][::-1]
+    group = sorted(
+        (
+            record
+            for record in records
+            if (record.backup_class, record.location) == (rule.backup_class, rule.location)
+            and record.artifact_id not in claimed
+        ),
+        key=_age_key,
+        reverse=True,
+    )
+    marks = histories or {}
     everything = _CORE_GROUPS[rule.backup_class].union(*(contents.get(r.artifact_id, ()) for r in group))
     staying: list[ArtifactRecord] = []
     items: list[PlanItem] = []
@@ -248,8 +265,14 @@ def deletion_plan(
             continue
         age = now - record.created_at
         held = contents.get(record.artifact_id, everything)
+        began = marks.get(record.artifact_id)
+        replaced_by_any = began is None and HISTORY_GROUP not in held
         covers = tuple(
-            newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id]
+            newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id] and (
+                rule.backup_class == "config"
+                or (mark := marks.get(newer.artifact_id)) == began is not None
+                or ((mark is None or replaced_by_any) and newer.created_at >= record.created_at)
+            )
         )
         if not record.verified:
             if age > grace:
@@ -330,6 +353,8 @@ class LifecycleManager:
     payload_digest: PayloadDigest | None = None
     # Contents of copies catalogued before the catalogue recorded them.
     legacy_contents: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # When the History in each copy began, if the copy says so.
+    histories: Mapping[str, str] = field(default_factory=dict)
     # False after a settings backup: a FULL that already failed is not downloaded again for it.
     retry_fulls: bool = True
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)
@@ -361,20 +386,16 @@ class LifecycleManager:
             claimed={record.artifact_id for record, _, _ in self.catalog.claimed_deletions()},
             unreadable=unreadable,
             grace=self.unverified_grace,
+            histories=self.histories,
         )
         kept = self.catalog.kept_elsewhere()
         return replace(plan, items=tuple(item for item in plan.items if item.record.artifact_id not in kept))
-
-    def _order(self) -> dict[str, int]:
-        """Each copy's place in the catalogue: the only answer to which one is newer."""
-        return {record.artifact_id: place for place, record in enumerate(self.catalog.list())}
 
     def plan(self, now: datetime) -> GroomingPlan:
         """A dry run that reads only the catalogue, oldest copy first."""
         now = utc(now)
         plans = [self._decide(rule, now) for rule in self.rules]
-        order = self._order()
-        items = sorted((item for plan in plans for item in plan.items), key=lambda item: order.get(item.record.artifact_id, 0))
+        items = sorted((item for plan in plans for item in plan.items), key=lambda item: _age_key(item.record))
         return GroomingPlan(now, tuple(items), tuple(item for plan in plans for item in plan.guarded))
 
     # -- applying ------------------------------------------------------------
@@ -445,8 +466,8 @@ class LifecycleManager:
             for item in self._decide(rule, run.now).unverified_items
             if item.record in run.preview
         ]
-        order, tried = self._order(), self.catalog.probe_order()
-        due.sort(key=lambda record: (tried.get(record.artifact_id, 0), order.get(record.artifact_id, 0)))
+        order = self.catalog.probe_order()
+        due.sort(key=lambda record: (order.get(record.artifact_id, 0), _age_key(record)))
         if not self.retry_fulls:
             fulls = [record for record in due if record.backup_class == "full"]
             # Still reported, so a settings backup does not hide a failure it did not check.
@@ -454,7 +475,7 @@ class LifecycleManager:
             run.reads.update(
                 (r.artifact_id, _STILL_BAD if r.artifact_id in bad else _STILL_UNREAD)
                 for r in fulls
-                if r.artifact_id in tried
+                if r.artifact_id in order
             )
             due = [record for record in due if record not in fulls]
         for record in due[:UNVERIFIED_READS_PER_LOCATION]:
@@ -505,25 +526,25 @@ class LifecycleManager:
         return ready, waiting
 
     def _next_keeper(self, rule: RetentionRule, waiting: Iterable[PlanItem], run: _Run) -> ArtifactRecord | None:
-        group = self._group(rule)
-        needed = {r.artifact_id for item in waiting for r in item.witnesses}
-        keeper = self._newest_keeper([r for r in group if r.artifact_id in needed], run.reads.keys())
+        keeper = self._newest_keeper({r for item in waiting for r in item.witnesses}, run.reads.keys())
         if keeper is None:
+            group = self._group(rule)
             reads = {run.reads.get(r.artifact_id) for r in group if r.verified}
             if _MISSING in reads and _MATCH not in reads:
                 # Any copy that matches tells a lost file from an empty mount.
                 keeper = self._newest_keeper(group, run.reads.keys())
         return keeper
 
-    def _newest_keeper(self, records: list[ArtifactRecord], tried: Collection[str]) -> ArtifactRecord | None:
-        """The last untried one of ``records`` with the catalogue flag, which is not yet proof of a match."""
-        return next(
+    def _newest_keeper(self, records: Iterable[ArtifactRecord], tried: Collection[str]) -> ArtifactRecord | None:
+        """The newest untried copy with the catalogue flag, which is not yet proof of a match."""
+        return max(
             (
                 r
-                for r in reversed(records)
+                for r in records
                 if r.verified and r.artifact_id not in tried and not self.catalog.is_deletion_claimed(r.artifact_id)
             ),
-            None,
+            key=_age_key,
+            default=None,
         )
 
     def _read(self, record: ArtifactRecord, run: _Run) -> None:

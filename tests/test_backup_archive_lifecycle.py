@@ -439,7 +439,7 @@ class LifecyclePlanTests(CatalogCase):
     def test_an_unverified_copy_needs_a_newer_replacement(self) -> None:
         old = [make_record(index, verified=index in (0, 4)) for index in range(2, 6)]
         contents = {record.artifact_id: record.contents for record in old}
-        plan = deletion_plan(old[::-1], contents, RetentionRule("config", "local", 1), NOW)
+        plan = deletion_plan(old, contents, RetentionRule("config", "local", 1), NOW)
         self.assertEqual({i.record: i.witnesses for i in plan.unverified_items},
                          {old[0]: (), old[1]: (), old[3]: (old[2],)})
 
@@ -461,6 +461,7 @@ class LifecyclePlanTests(CatalogCase):
                         marked.add(new.artifact_id)
                 if rng.random() < .9:
                     contents[new.artifact_id] = frozenset(g for g in (*core, "mapping_file") if rng.random() < .7)
+                rng.shuffle(live)
                 now = new.created_at
                 plan = deletion_plan(live, contents, rule, now, claimed=claimed, unreadable=unreadable)
                 victims = {item.record for item in plan.retention_items}

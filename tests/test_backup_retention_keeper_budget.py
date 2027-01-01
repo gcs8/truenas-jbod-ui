@@ -1693,39 +1693,36 @@ class CoverageSchedulerTests(SchedulerTestBase):
         back = self.night(scheduler)
         self.survivors(scheduler, names[-2:] + [future, back], locations=("nas",))
 
-    def test_the_newest_backups_stay_while_and_after_the_clock_is_wrong(self):
+    def test_a_wrong_clock_or_another_history_never_costs_the_newest_backups(self):
         first = "2026-09-01T00:00:00+00:00"
+        rule = {"enabled": True, "local_keep": 3, "remote_keep": 3}
         for wrong in (timedelta(days=365), timedelta(days=-1825)):
             with self.subTest(wrong), patch.object(FakeRunner, "last_history_started_at", first, create=True):
                 if wrong < timedelta(0):
                     self.setUp()
-                scheduler = self.make(self.policy(3))
+                scheduler = self.make({"full": rule, "config": rule, "targets": [TARGET]})
                 names = [self.night(scheduler) for _ in range(5)]
-                self.now += wrong
-                for back in (timedelta(0), wrong):
-                    self.now -= back
+                settings = [self.night(scheduler, kind="config") for _ in range(5)]
+                for jump in (wrong, -wrong):
+                    self.now += jump
                     for _ in range(4):
                         names.append(self.night(scheduler))
                         self.survivors(scheduler, names[-3:])
+                        settings.append(self.night(scheduler, kind="config"))
+                        self.survivors(scheduler, settings[-3:], kind="config")
                         self.assertTrue(scheduler.library()["grooming"]["ok"])
-                # The clock is wrong again and the History is lost: a new one does not push out its backups.
-                self.now += wrong
-                FakeRunner.last_history_started_at = self.now.isoformat()
-                new = [self.night(scheduler) for _ in range(4)]
-                self.now -= wrong
-                new += [self.night(scheduler) for _ in range(4)]
-                self.survivors(scheduler, names[-3:] + new[-3:])
-                # Once it is restored, the usual limit applies again.
-                FakeRunner.last_history_started_at = first
-                self.now += wrong
-                right = [self.night(scheduler) for _ in range(3)]
-                self.survivors(scheduler, right)
-                # Restoring another one by mistake decides nothing: the right one keeps its backups.
-                self.now -= wrong
-                FakeRunner.last_history_started_at = self.now.isoformat()
-                with patch.object(FakeRunner, "last_history_restored", True, create=True):
-                    other = [self.night(scheduler) for _ in range(8)]
-                self.survivors(scheduler, right + other[-3:])
+                # Another History, from a loss or a mistaken restore, has a line of its own, whatever the dates say.
+                others = []
+                for began in (self.now + wrong, self.now - timedelta(days=40)):
+                    FakeRunner.last_history_started_at = began.isoformat()
+                    self.now += wrong
+                    others += [self.night(scheduler) for _ in range(5)][-3:]
+                    self.now -= wrong
+                    self.survivors(scheduler, names[-3:] + others)
+                # Someone starts over: now the usual limit holds for all of them.
+                FakeRunner.last_history_started_at = None
+                self.now += timedelta(days=400)
+                self.survivors(scheduler, [self.night(scheduler) for _ in range(5)][-3:])
 
     def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
         from history_service.backup_archive.policy import policy_from_section

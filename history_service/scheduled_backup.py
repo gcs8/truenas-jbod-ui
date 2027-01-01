@@ -281,7 +281,6 @@ class ScheduledBackupRunner:
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
         self.last_history_started_at: str | None = None
-        self.last_history_restored = False
         self.before_write = before_write
         self.before_publish = before_publish
         self._count_contents = count_contents
@@ -593,7 +592,6 @@ class ScheduledBackupRunner:
             contents = preflight.get("contents") if isinstance(preflight, dict) else None
             self.last_contents = frozenset(contents) if isinstance(contents, list) else None
             self.last_history_started_at = preflight.get("history_started_at") if isinstance(preflight, dict) else None
-            self.last_history_restored = isinstance(preflight, dict) and preflight.get("history_restored") is True
             source_metadata = temporary.lstat()
             # Scheduler ownership must be durable before the final name exists.
             # The standalone runner keeps its existing retention/status contract.

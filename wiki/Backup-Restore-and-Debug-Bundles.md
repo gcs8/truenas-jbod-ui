@@ -721,6 +721,16 @@ that each hold half of the old one do not replace it.
   different set of contents.
 - **Newer means made later,** not dated later. So the newest backups stay, also
   while the clock is wrong and after it is put right.
+- **Each History counts for itself.** After a loss, or after you restored the
+  wrong backup, N copies of every History stay in each place. To let the usual
+  limits remove the others, first make sure that the right History is in use and
+  choose **Keep** on any copy you want for good. Then run
+  `docker compose exec enclosure-history python -m history_service.recovery acknowledge`,
+  or choose **Start over** if the Backups page offers it. The next full backups
+  then replace the others.
+- **Full backups that don't say which History they hold,** because an older version made
+  them or you started over, go only if the newer ones aren't dated earlier. After
+  a clock error up to N of them can stay longer, until the date has passed them.
 - **What a copy contains** is recorded when its archive is checked, not taken
   from the selection. History counts only if the copy inside the archive did
   not need recovery and has at least one reading or event. A new History that

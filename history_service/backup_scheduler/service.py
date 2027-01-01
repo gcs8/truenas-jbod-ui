@@ -101,9 +101,9 @@ from history_service.lost_history import (
     UNCHECKED,
     Backup,
     find_loss,
+    is_another_history,
     live_history,
     newest_own_copy,
-    other_histories,
 )
 from history_service import work_folders
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
@@ -1065,8 +1065,10 @@ class BackupScheduler:
             can_replace_history = backup_class == "full" and HISTORY_GROUP in groups
             artifact_meta = _manifest_meta(runner.last_manifest or {}, groups)
             artifact_meta["history_replacement"] = can_replace_history
+            # Also when its History does not count: it still is a copy of that one.
+            artifact_meta["history_started_at"] = history_started_at
             if can_replace_history:
-                artifact_meta |= {"history_checked": True, "history_started_at": history_started_at}
+                artifact_meta["history_checked"] = True
             with self._state_lock:
                 self._save_meta({**self._meta, record.artifact_id: artifact_meta})
             if can_replace_history:
@@ -1113,11 +1115,9 @@ class BackupScheduler:
         if contents is None or (HISTORY_GROUP in contents and started_at is None):
             return contents
         self._check_claimed_history(runner)
-        earlier = [Backup(record.created_at, meta.get("history_started_at")) for record, meta in self._fulls_with_history()]
+        earlier = [(record.created_at, meta.get("history_started_at")) for record, meta in self._fulls_with_history()]
         # History's own copies count too: a FULL with History lets the older ones be deleted.
-        restored = getattr(runner, "last_history_restored", False)
-        other = other_histories(started_at, earlier, now=self._clock(), restored=restored)
-        return contents - {HISTORY_GROUP} if other or self._lost_history() else contents
+        return contents - {HISTORY_GROUP} if is_another_history(started_at, earlier) or self._lost_history() else contents
 
     def _check_claimed_history(self, runner: Any) -> None:
         """Read older FULLs that claim History, newest first, until one really has it.
@@ -1190,7 +1190,7 @@ class BackupScheduler:
                 return self._published_loss  # Not being able to look settles nothing.
             return find_loss(store, live, self._history_backups(), lambda started_at: newest_own_copy(
                 paths.history_backup_dir, paths.history_long_term_backup_dir, paths.history_database_stem, started_at,
-            ), now=self._clock())
+            ))
         except Exception as exc:  # noqa: BLE001 - never fail a backup or the list of backups on this
             logger.warning("Could not check whether an earlier History is missing (%s).", type(exc).__name__)
             return self._published_loss
@@ -1208,7 +1208,12 @@ class BackupScheduler:
             logger.warning("Backup grooming failed after %s backup (%s).", record.backup_class, type(exc).__name__)
         if can_replace_history and grooming_succeeded:
             try:
-                verified_fulls = self._verify_local_full_candidates(local_digests)
+                # FULLs of another History stay as well now. They don't replace this one's own copies.
+                began = self._histories()
+                verified_fulls = [
+                    full for full in self._verify_local_full_candidates(local_digests)
+                    if began.get(full.artifact_id) == began.get(record.artifact_id)
+                ]
                 with self.catalog.unclaimed_verified_fence(verified_fulls) as full_copy_count:
                     sidecar_keep = max(0, HISTORY_REPLACEMENT_COPIES - full_copy_count)
                     removed = self._remove_replaced_history_snapshots(
@@ -1629,6 +1634,11 @@ class BackupScheduler:
             }
         return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
 
+    def _histories(self) -> dict[str, str]:
+        """When the History in each copy began. None is recorded once someone started over."""
+        with self._state_lock:
+            return {key: began for key, meta in self._meta.items() if (began := meta.get("history_started_at"))}
+
     def _notices(self, history_lost: bool = False) -> list[str]:
         """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
@@ -1683,7 +1693,7 @@ class BackupScheduler:
     def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
         return LifecycleManager(
             self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
-            legacy_contents=self._legacy_contents(), retry_fulls=retry_fulls,
+            legacy_contents=self._legacy_contents(), histories=self._histories(), retry_fulls=retry_fulls,
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:

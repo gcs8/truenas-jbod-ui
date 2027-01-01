@@ -26,8 +26,6 @@ HISTORY_GROUP = "history_db"
 # When this database was created. "claimed" means that an earlier History was missing then.
 START_STATE_NAME = "history_start"
 STARTED, STARTED_AFTER_LOSS = "ready", "claimed"
-# This database came from a backup, so it can be older than the backups in the catalogue.
-_RESTORED_STATE_NAME = "history_restored"
 # Same names and values as in store.py, which this module must not need to load.
 _RECOVERY_STATE_NAME, _PENDING, _DECIDED = "quarantine_recovery", "ready", "consumed"
 _INSERT = "INSERT INTO history_maintenance_state (name, backup_at, state) VALUES (?, ?, ?)"
@@ -58,7 +56,6 @@ class LiveHistory:
     since: datetime | None = None
     # Only while nobody has decided about this database.
     started_at: str | None = None
-    restored: bool = False
 
 
 def describe(found: Mapping[str, Any]) -> str:
@@ -126,8 +123,8 @@ def _marks(connection: sqlite3.Connection) -> dict[str, tuple[str, str]]:
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'history_maintenance_state'").fetchone():
         return {}  # Older than v0.22.2, or emptied while History was running.
     rows = connection.execute(
-        "SELECT name, backup_at, state FROM history_maintenance_state WHERE name IN (?, ?, ?)",
-        (START_STATE_NAME, _RECOVERY_STATE_NAME, _RESTORED_STATE_NAME),
+        "SELECT name, backup_at, state FROM history_maintenance_state WHERE name IN (?, ?)",
+        (START_STATE_NAME, _RECOVERY_STATE_NAME),
     )
     return {str(name): (str(at), str(state)) for name, at, state in map(tuple, rows)}
 
@@ -135,18 +132,6 @@ def _marks(connection: sqlite3.Connection) -> dict[str, tuple[str, str]]:
 def decided(connection: sqlite3.Connection) -> bool:
     """True once someone chose to go on with this database."""
     return _marks(connection).get(_RECOVERY_STATE_NAME, ("", ""))[1] == _DECIDED
-
-
-def restored(connection: sqlite3.Connection) -> bool:
-    return _RESTORED_STATE_NAME in _marks(connection)
-
-
-def note_restored(store: HistoryStore) -> None:
-    """Note that this database came from a backup. That decides nothing about an earlier History."""
-    with store._locked_write_connection() as connection, connection:
-        marks = _marks(connection)
-        if START_STATE_NAME in marks and _RESTORED_STATE_NAME not in marks:
-            connection.execute(_INSERT, (_RESTORED_STATE_NAME, datetime.now(timezone.utc).isoformat(), STARTED))
 
 
 def undecided_start(connection: sqlite3.Connection) -> str | None:
@@ -163,23 +148,6 @@ def is_another_history(started_at: str | None, earlier: Iterable[tuple[datetime,
     """
     start = parse_time(started_at)
     return start is not None and any(made < start and began != started_at for made, began in earlier)
-
-
-def other_histories(
-    started_at: str | None, backups: list[Backup], *, now: datetime | None = None, restored: bool = False
-) -> list[Backup]:
-    """The backups that hold another History than the one that began at ``started_at``.
-
-    ``now`` is for a catalogue, whose copies were all added before: a new History
-    differs from every one in it, whatever the dates say. For a restored one the dates
-    count, as they do without a catalogue. A date still to come is wrong and proves nothing.
-    """
-    if now and not restored and parse_time(started_at) and all(backup.began != started_at for backup in backups):
-        return backups
-    return [
-        backup for backup in backups if is_another_history(started_at, [(backup.made, backup.began)])
-        or (restored and now and started_at and backup.made > now and backup.began != started_at)
-    ]
 
 
 def _has_segments(store: HistoryStore) -> bool:
@@ -214,11 +182,11 @@ def live_history(store: HistoryStore, *, own: bool = False, probe: bool = False)
             started_at, start = marks.get(START_STATE_NAME, (None, None))
             if recovery == _PENDING:
                 kind = "lost" if start == STARTED_AFTER_LOSS else "set aside"
-                return LiveHistory(kind, parse_time(recovery_at), started_at, _RESTORED_STATE_NAME in marks)
+                return LiveHistory(kind, parse_time(recovery_at), started_at)
             if recovery == _DECIDED:
                 return LiveHistory("fine")
             unused = not _has_segments(store) and never_used(connection)
-            return LiveHistory("empty" if unused else "fine", None, started_at, _RESTORED_STATE_NAME in marks)
+            return LiveHistory("empty" if unused else "fine", started_at=started_at)
     except FileNotFoundError:
         return LiveHistory("missing")
     except (OSError, sqlite3.Error):
@@ -302,12 +270,12 @@ def recorded_backups(settings: HistorySettings) -> list[Backup]:
 
 def find_loss(
     store: HistoryStore, live: LiveHistory, backups: Iterable[Backup],
-    newest_copy: Callable[[str | None], tuple[bool, datetime | None]], *, leftovers: bool = False, now: datetime | None = None,
+    newest_copy: Callable[[str | None], tuple[bool, datetime | None]], *, leftovers: bool = False,
 ) -> dict[str, Any] | None:
     """What is left of a History that is gone, or None. The one rule for History, both backup jobs and Admin.
 
     A record that does not name its database is no proof: it may be about another
-    History. It counts only beside another sign. ``now``: ``backups`` is a catalogue, newest first.
+    History. It counts only beside another sign.
     """
     if live.kind == "set aside" or (live.kind == "fine" and live.started_at is None):
         return None
@@ -315,14 +283,13 @@ def find_loss(
     if live.kind == "unknown":
         return {"unreadable": True} if any(backup.ours for backup in known) else None
     if live.started_at is not None:
-        known = other_histories(live.started_at, known, now=now, restored=live.restored)
+        known = [backup for backup in known if is_another_history(live.started_at, [(backup.made, backup.began)])]
     has_copy, copy_at = newest_copy(live.started_at)
     if live.kind == "fine" and not known and copy_at is None:
         return None  # A copy that nobody can read does not cast doubt on a History that works.
     if not (live.kind == "lost" or leftovers or has_copy or any(backup.ours for backup in known)):
         return None
-    dates = [backup.made for backup in known if backup.state == GOOD]
-    good = (dates[0] if now else max(dates)) if dates else None
+    good = max((backup.made for backup in known if backup.state == GOOD), default=None)
     return {
         "backup_at": good.isoformat() if good else None,
         "copy_at": copy_at.isoformat() if copy_at else None,

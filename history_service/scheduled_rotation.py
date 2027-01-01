@@ -401,8 +401,7 @@ class OneShotRotation:
         return RetentionRule("full", LOCAL_LOCATION, keep)
 
     def _decide(self, records: list[ArtifactRecord], keep: int, now: datetime, **options: Any) -> GroomingPlan:
-        contents = {r.name: r.contents or frozenset() for r in records}
-        return deletion_plan(reversed(records), contents, self._rule(keep), now, **options)
+        return deletion_plan(records, {r.name: r.contents or frozenset() for r in records}, self._rule(keep), now, **options)
 
     def _good(self, record: ArtifactRecord) -> bool:
         """Read one archive back. One that does not match is not known any more."""
