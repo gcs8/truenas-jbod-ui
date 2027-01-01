@@ -245,6 +245,15 @@ def _mpr_target_sort_key(value: Any) -> tuple[int, int, str]:
     return (1, 0, text)
 
 
+def _count_name(counts: Counter, name: str) -> None:
+    """Count a name from the log. Each bay's answer repeats the map, so a made-up
+    log must not fill it: names after the first 64 count together as "other".
+    A real log has a handful.
+    """
+    full = name not in counts and len(counts) >= MAX_DIAGNOSTIC_COLLECTION_ITEMS
+    counts["other" if full else name] += 1
+
+
 def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], record: dict[str, Any]) -> None:
     summary["event_count"] += 1
     if record.get("severity") == "error":
@@ -258,13 +267,13 @@ def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], rec
         summary["sense_count"] += 1
         if event.get("reason"):
             # Kernel free text is bounded like row text before it becomes a key.
-            summary["sense_counts"][bound_diagnostic_value(str(event["reason"]))] += 1
+            _count_name(summary["sense_counts"], bound_diagnostic_value(str(event["reason"])))
     if event_type == "ioc_terminated":
         summary["ioc_terminated_count"] += 1
     if event_type == "cam_status":
         cam_status = str(event.get("message") or "").split(":", 1)[-1].strip()
         if cam_status:
-            summary["cam_status_counts"][bound_diagnostic_value(cam_status)] += 1
+            _count_name(summary["cam_status_counts"], bound_diagnostic_value(cam_status))
     if event.get("device"):
         summary["devices"].add(event["device"])
     if event.get("target"):
@@ -277,14 +286,14 @@ def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], rec
         if loginfo_is_rejected(event["loginfo"]):
             summary["loginfo_rejected_count"] += 1
         else:
-            summary["loginfo_counts"][event["loginfo"]] += 1
+            _count_name(summary["loginfo_counts"], event["loginfo"])
     family = str(record.get("family") or "")
     if family:
         summary["fault_family_counts"][family] += 1
         _record_finding(summary, record)
     operation = str(record.get("operation") or "")
     if operation:
-        summary["operation_counts"][operation] += 1
+        _count_name(summary["operation_counts"], operation)
     compact_event = {
         key: bound_diagnostic_value(value)
         for key, value in event.items()

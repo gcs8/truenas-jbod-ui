@@ -551,6 +551,11 @@ class MprEventLineWorkTests(BoundedWorkAssertions):
         ) as record:
             targets = sas_fabric_parsers.parse_mpr_dmesg_events("\n".join(lines))["by_controller_target"]
         self.assertLessEqual(record.call_count, 3 * len(lines))
+        # The answer repeats this map for every bay.
+        many = "\n".join(f"mpr0: NAME{index}. CDB: ff tgt 5 SMID 1 loginfo {index:x}" for index in range(200))
+        summary = sas_fabric_parsers.parse_mpr_dmesg_events(many)["by_controller_target"]["mpr0:5"]
+        for key in ("operation_counts", "loginfo_counts"):
+            self.assertEqual((len(summary[key]), summary[key]["other"], sum(summary[key].values())), (65, 136, 200))
         # Nor does a disk's summary get its own copy of the controller's names.
         controller = targets["mpr0:5"]
         merged = merge_mpr_event_summaries(controller, targets["mpr0:5:da0"])
