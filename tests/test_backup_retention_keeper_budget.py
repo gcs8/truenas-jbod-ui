@@ -1554,10 +1554,13 @@ class CoverageSchedulerTests(SchedulerTestBase):
             db.execute("ALTER TABLE artifacts DROP COLUMN check_failed")
             db.execute("ALTER TABLE tombstones DROP COLUMN contents")
         scheduler = self.make(self.policy(3))
+        scheduler.backup_service = Mock()
+        scheduler.backup_service.preflight_scheduled_bundle_file.return_value = {
+            "contents": ["config_file", "mapping_file", "history_db"], "history_started_at": None,
+        }
         without_history = [self.night(scheduler, "history_db") for _ in range(3)]
         without_config = [self.night(scheduler, "config_file") for _ in range(3)]
         self.survivors(scheduler, old + without_history + without_config)
-        # The old ones may hold Mappings too: they list them, and newer copies here have some.
         recovered = [self.night(scheduler, "mapping_file") for _ in range(3)]
         self.survivors(scheduler, old + recovered + without_history + without_config)
         whole = [self.night(scheduler) for _ in range(3)]
@@ -1573,11 +1576,22 @@ class CoverageSchedulerTests(SchedulerTestBase):
             db.execute("UPDATE artifacts SET contents = NULL")
         (self._paths.state_dir / "artifact-meta.json").unlink()
         scheduler = self.make(self.policy(3))
-        # Nothing here says what the old FULLs hold, and no new one has History.
+        # Nothing here says what the old FULLs hold, and these can't be opened.
         reset = [self.night(scheduler, "history_db") for _ in range(6)]
         self.survivors(scheduler, old + reset[-3:])
         whole = [self.night(scheduler) for _ in range(3)]
-        self.survivors(scheduler, whole)
+        self.survivors(scheduler, old + whole)
+        for name in old:
+            self.assertIn(Path(name).name, " ".join(scheduler.library()["notices"]))
+        # Once someone checked them and they open, clean-up goes on.
+        scheduler.backup_service = Mock()
+        scheduler.backup_service.preflight_scheduled_bundle_file.return_value = {
+            "contents": ["config_file", "history_db"], "history_started_at": None,
+        }
+        for record in scheduler.catalog.list(location="local")[:3]:
+            scheduler.verify(record.artifact_id)
+        self.survivors(scheduler, whole[1:] + [self.night(scheduler)])
+        self.assertEqual(scheduler.library()["notices"], [])
 
     def test_the_newest_three_hidden_for_a_night_or_damaged_after_a_gap(self):
         scheduler = self.make({"full": {"enabled": True, "local_keep": 3, "remote_max_age_days": 90},
@@ -1726,13 +1740,19 @@ class CoverageSchedulerTests(SchedulerTestBase):
         scheduler, _, config = self.real_archives(keep=2)
         mapping = self.root / "slot_mappings.json"
         mapping.write_text('{"version": 1, "mappings": []}')
-        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config), "PATH_MAPPING_FILE": str(mapping)}):
-            old = [self.night(scheduler) for _ in range(2)]
+        with (
+            patch.dict(os.environ, {"APP_CONFIG_PATH": str(config), "PATH_MAPPING_FILE": str(mapping)}),
+            patch.object(scheduler_service, "HISTORY_CHECK_BYTES", 1),  # every archive is larger
+        ):
+            old = [self.night(scheduler)]
+            mapping.unlink()
+            old.append(self.night(scheduler))
             with contextlib.closing(sqlite3.connect(self._paths.state_dir / "catalog.sqlite3")) as db, db:
                 db.execute("UPDATE artifacts SET contents = NULL")  # as an older version leaves them
-            mapping.unlink()
-            new = [self.night(scheduler) for _ in range(4)]
-            self.survivors(scheduler, old + new[-2:])
+            first = self.night(scheduler)  # Only one of the two was looked into.
+            self.survivors(scheduler, [*old, first])
+            new = [self.night(scheduler) for _ in range(2)]
+            self.survivors(scheduler, old[:1] + new)
             mapping.write_text('{"version": 1, "mappings": []}')
             self.survivors(scheduler, [self.night(scheduler) for _ in range(2)])
 

@@ -22,7 +22,6 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
 from .catalog import (
@@ -35,7 +34,6 @@ from .catalog import (
     validate_location,
     validate_object_name,
 )
-from .contents import CONFIG_GROUP, HISTORY_GROUP
 from .errors import describe_error
 from .transport import ArchiveTransportError, LocalDirectoryTarget
 
@@ -50,8 +48,6 @@ KEEPER_READS_PER_GROUP = 3
 UNVERIFIED_READS_PER_LOCATION = 3
 KEEPER_BUDGET_EXHAUSTED = "keeper-check-budget-exhausted"
 KEEPER_ALL_MISSING = "keeper-all-missing"
-# What a copy whose contents were never recorded is assumed to hold at least.
-_CORE_GROUPS = {"config": frozenset({CONFIG_GROUP}), "full": frozenset({CONFIG_GROUP, HISTORY_GROUP})}
 _MATCH, _MISMATCH, _MISSING = "match", "mismatch", "missing"
 # What an earlier run found. It is reported again but never justifies a deletion.
 _STILL_BAD, _STILL_UNREAD = "still damaged or missing", "still unverified"
@@ -215,15 +211,13 @@ def deletion_plan(
     rule: RetentionRule,
     now: datetime,
     *,
-    possible: Mapping[str, frozenset[str]] = MappingProxyType({}),
     claimed: Collection[str] = frozenset(),
     unreadable: Collection[str] = frozenset(),
     grace: timedelta = DEFAULT_UNVERIFIED_GRACE,
 ) -> GroomingPlan:
     """Decide which copies of ``rule``'s class and location may go. Pure: no I/O.
 
-    ``contents`` maps an artifact id to the groups known to be in it, ``possible``
-    to those an older copy may hold as well, which count if seen here. ``claimed``
+    ``contents`` maps an artifact id to the groups known to be in it. ``claimed``
     ids are already being deleted; ``unreadable`` ids failed a read just now.
 
     A verified copy may go when ``keep_count`` newer copies cover it, or when it
@@ -232,8 +226,7 @@ def deletion_plan(
     that stay count: walking from newest to oldest, a counted copy has already
     been decided, so the plan stays safe when all of it is carried out. Pinned,
     unverified, claimed and unreadable copies never count, nor do copies with
-    unknown contents. An unknown copy is itself taken to hold every group seen
-    here, and at least the core ones.
+    unknown contents. An unknown copy itself never goes: nobody looked inside yet.
 
     An unverified copy past ``grace`` is listed as ``"unverified"``. It must be
     read again, and only a copy found missing or damaged may go.
@@ -248,7 +241,6 @@ def deletion_plan(
         key=_age_key,
         reverse=True,
     )
-    everything = _CORE_GROUPS[rule.backup_class].union(*(contents.get(r.artifact_id, ()) for r in group))
     staying: list[ArtifactRecord] = []
     items: list[PlanItem] = []
     guarded: list[PlanItem] = []
@@ -256,8 +248,8 @@ def deletion_plan(
         if record.preserved:
             continue
         age = now - record.created_at
-        held = contents.get(record.artifact_id, everything) | (possible.get(record.artifact_id, frozenset()) & everything)
-        covers = tuple(
+        held = contents.get(record.artifact_id)
+        covers = () if held is None else tuple(
             newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id]
         )
         if not record.verified:
@@ -337,9 +329,6 @@ class LifecycleManager:
     # How apply() reads a kept copy back; None means local_payload_digest,
     # which checks the local backup directory and refuses every other target.
     payload_digest: PayloadDigest | None = None
-    # Contents of copies catalogued before the catalogue recorded them.
-    legacy_contents: Mapping[str, frozenset[str]] = field(default_factory=dict)
-    legacy_possible: Mapping[str, frozenset[str]] = field(default_factory=dict)
     # False after a settings backup: a FULL that already failed is not downloaded again for it.
     retry_fulls: bool = True
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)
@@ -362,13 +351,11 @@ class LifecycleManager:
 
     def _decide(self, rule: RetentionRule, now: datetime, unreadable: Collection[str] = frozenset()) -> GroomingPlan:
         records = self._group(rule)
-        recorded = {r.artifact_id: r.contents for r in records if r.contents is not None}
         plan = deletion_plan(
             records,
-            {**self.legacy_contents, **recorded},
+            {r.artifact_id: r.contents for r in records if r.contents is not None},
             rule,
             now,
-            possible=self.legacy_possible,
             claimed={record.artifact_id for record, _, _ in self.catalog.claimed_deletions()},
             unreadable=unreadable,
             grace=self.unverified_grace,

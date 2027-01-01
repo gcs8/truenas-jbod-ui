@@ -716,13 +716,14 @@ that each hold half of the old one do not replace it.
   [[start over|History-Maintenance-and-Recovery#the-earlier-history-is-gone]].
   Only such a FULL can replace History's own daily and
   weekly copies.
-- **Unknown contents never replace anything.** To remove a copy with unknown
-  contents, each replacement must hold every group seen in that class and
-  place, and at least Config, plus History for a FULL. After an update, the next
-  backups look once inside the older local copies and record what they contain.
-  Until then, or if one can't be read, an older backup counts as a replacement
-  only for Config, and for History if its details say so. It is also kept for
-  any other group it lists that a backup in the same place is known to have.
+- **Unknown contents:** a backup nobody has looked into yet is never deleted and
+  never replaces another one. That applies to backups from before this rule and
+  to one recovered after a crash, in every place. Each backup run looks into
+  some of them, at most 256 MB or one larger archive, local ones and the oldest
+  first. A copy that exists only on a remote target is downloaded for this. More
+  old copies than usual can stay until all are known, and then clean-up goes on.
+  If one can't be opened in two runs, it stays and the Backups page names it. Run
+  **Verify** on it to have the next backup try again.
 - **When older copies stay because of what they contain,** the Backups page says
   so. If the newest backup in a place lacks something an older one there has, it
   names the place and what is missing. If no older copy with it passed its last

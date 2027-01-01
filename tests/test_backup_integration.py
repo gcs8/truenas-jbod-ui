@@ -452,6 +452,9 @@ class FakeRunner:
         self.last_contents = frozenset(self.groups) - set(FakeRunner.absent_groups)
         FakeRunner.calls.append({"groups": self.groups, **kwargs})
 
+    def _read_passphrase(self) -> str:
+        return "synthetic"
+
     def run_once(self) -> dict[str, Any]:
         if FakeRunner.fail:
             raise RuntimeError("export failed")
@@ -555,7 +558,7 @@ class SchedulerPreservationTests(SchedulerTestBase):
                                       {"schema_version": 1}, workspace)
 
         producer.export_scheduled_bundle_to_file.side_effect = export
-        producer.preflight_scheduled_bundle_file.return_value = {"absent_groups": [], "contents": ["config_file", "history_db"]}
+        producer.preflight_scheduled_bundle_file.return_value = {"absent_groups": [], "contents": ["config_file", "history_db"], "history_started_at": None}
         policy = policy_from_section({"full": {"enabled": True, "local_keep": 1, "remote_keep": 1},
                                       "targets": list(targets)}, source="synthetic", environ={})
         scheduler = self._BackupScheduler(

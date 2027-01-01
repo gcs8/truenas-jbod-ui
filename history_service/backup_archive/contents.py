@@ -94,12 +94,3 @@ def known_contents(record: ArtifactRecord, meta: Mapping[str, Any]) -> frozenset
     if meta.get("history_replacement") is True:
         proven.add(HISTORY_GROUP)
     return frozenset(proven) or None
-
-
-def possible_contents(record: ArtifactRecord, meta: Mapping[str, Any]) -> frozenset[str]:
-    """Everything the copy may hold: an older one lists what was selected, whether it was there or not."""
-    if record.contents is not None:
-        return record.contents
-    groups = meta.get("groups")
-    listed = frozenset(groups if isinstance(groups, list) else ())
-    return listed - {HISTORY_GROUP} if meta.get("history_replacement") is False else listed

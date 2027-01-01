@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -58,7 +59,7 @@ from history_service.backup_archive.catalog import (
 from history_service.backup_archive.cron import CronSchedule
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES, open_document, read_document
 from history_service.backup_archive.errors import describe_error as _describe_error
-from history_service.backup_archive.contents import GROUP_LABELS, HISTORY_GROUP, known_contents, possible_contents
+from history_service.backup_archive.contents import GROUP_LABELS, HISTORY_GROUP, known_contents
 from history_service.backup_archive.journal import (
     SNAPSHOT_ERROR_PREFIX,
     ChangeJournal,
@@ -108,6 +109,7 @@ from history_service.lost_history import (
 from history_service import work_folders
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
+from history_service.scheduled_rotation import _out_of_space
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,8 @@ KEEPER_SCRATCH_HEADROOM_BYTES = 64 * 1024 * 1024
 # last one may go over it. Archives without History are small.
 HISTORY_CHECK_BYTES = 256 * 1024 * 1024
 HISTORY_CHECK_FAILURES = 3
+# After this many failures an older archive is not opened again until someone verifies it.
+CONTENTS_TRIES = 2
 LOST_HISTORY_CHECK_SECONDS = 60.0
 # Verify and download read a remote copy into a ``backup-fetch-*`` directory
 # under the state directory (#1290). One whose clean-up failed is reclaimed by
@@ -283,6 +287,8 @@ class BackupScheduler:
         self._state_lock = threading.RLock()
         self._running: dict[str, str] | None = None
         self._plans: dict[str, _PlanEntry] = {}
+        # Older copies whose target or file was away when they should have been looked into: others go first.
+        self._not_reached: Counter[str] = Counter()
         self._active_fetch_reservations: dict[str, int] = {}
         self._status: dict[str, Any] = {"classes": {}, "targets": {}}
         self._published_loss: dict[str, Any] | None = None
@@ -1117,25 +1123,23 @@ class BackupScheduler:
             if (record.name, record.sha256) in seen:
                 continue
             read += record.size
-            contents = self._record_older_contents(runner, record)
-            if contents is None:
+            try:
+                with self.materialize(record.artifact_id) as (_, handle):
+                    contents = self._record_older_contents(runner, record, handle)
+            except Exception as exc:  # noqa: BLE001 - the next copy may be readable
                 failed += 1
+                logger.warning("An older FULL could not be checked for History (%s).", type(exc).__name__)
                 continue
             seen.add((record.name, record.sha256))
             if HISTORY_GROUP in contents:
                 return
 
-    def _record_older_contents(self, runner: Any, record: ArtifactRecord) -> frozenset[str] | None:
-        """Look inside an older archive and record what it contains. None if it can't be read."""
-        try:
-            with self.materialize(record.artifact_id) as (_, handle):
-                found = self.backup_service.preflight_scheduled_bundle_file(
-                    Path(f"/proc/self/fd/{handle.fileno()}").resolve(), passphrase=runner._read_passphrase(),
-                    expected_groups=None, archived_at=record.created_at,
-                )
-        except Exception as exc:  # noqa: BLE001 - the next copy may be readable
-            logger.warning("An older backup could not be checked for its contents (%s).", type(exc).__name__)
-            return None
+    def _record_older_contents(self, runner: Any, record: ArtifactRecord, handle: BinaryIO) -> frozenset[str]:
+        """Look inside an older archive and record what every copy of it contains."""
+        found = self.backup_service.preflight_scheduled_bundle_file(
+            Path(f"/proc/self/fd/{handle.fileno()}").resolve(), passphrase=runner._read_passphrase(),
+            expected_groups=None, archived_at=record.created_at,
+        )
         contents = frozenset(found["contents"])
         self.catalog.record_contents(record.name, record.sha256, contents)
         if HISTORY_GROUP in contents:
@@ -1150,16 +1154,57 @@ class BackupScheduler:
                 self._save_meta(staged)
         return contents
 
-    def _check_unrecorded_contents(self, runner: Any, backup_class: str) -> None:
-        """Look once inside each local copy from before contents were recorded, newest first (#2076)."""
-        read, failed = 0, 0
-        for record in reversed(self.catalog.list(backup_class=backup_class, location=LOCAL_LOCATION)):
-            if record.contents is not None or not record.verified:
+    def _look_into_older_copies(self, runner: Any, backup_class: str) -> None:
+        """Record what copies from before contents were recorded hold. Clean-up keeps them until then (#2076).
+
+        Each run reads up to ``HISTORY_CHECK_BYTES``, or one larger archive. The oldest
+        local one comes first, and one that failed comes last.
+        """
+        def save_tries(artifact_id: str, tries: int) -> None:
+            with self._state_lock:
+                self._save_meta({**self._meta, artifact_id: {**self._meta.get(artifact_id, {}), "contents_tries": tries}})
+
+        meta = self._metadata_snapshot()
+        waiting = [
+            (meta.get(r.artifact_id, {}).get("contents_tries", 0), r)
+            for r in self.catalog.list(backup_class=backup_class) if r.contents is None
+        ]
+        waiting = [(tries, r) for tries, r in waiting if tries < CONTENTS_TRIES]
+        waiting.sort(key=lambda item: (
+            item[0], self._not_reached[item[1].artifact_id], item[1].location != LOCAL_LOCATION, item[1].created_at
+        ))
+        read = 0
+        done: set[tuple[str, str]] = set()
+        away: set[str] = set()
+        for tries, record in waiting:
+            if (record.name, record.sha256) in done or record.location in away:
                 continue
-            if read > HISTORY_CHECK_BYTES or failed >= HISTORY_CHECK_FAILURES:
+            if read and read + record.size > HISTORY_CHECK_BYTES:
                 return
-            read += record.size
-            failed += self._record_older_contents(runner, record) is None
+            # Saved first: a run that is killed while reading must not try the same archive for ever.
+            save_tries(record.artifact_id, tries + 1)
+            opened = False
+            try:
+                with self.materialize(record.artifact_id) as (_, handle):
+                    opened = True
+                    read += record.size
+                    self._record_older_contents(runner, record, handle)
+            except Exception as exc:  # noqa: BLE001 - a copy that can't be read stays
+                logger.warning("Older backup %s could not be looked into (%s).", record.name, type(exc).__name__)
+                no_space = _out_of_space(exc)
+                if no_space or not (opened or isinstance(exc, ArchiveIntegrityError)):
+                    save_tries(record.artifact_id, tries)  # This says nothing about the archive.
+                    if no_space:
+                        return
+                    self._not_reached[record.artifact_id] += 1
+                    if record.location != LOCAL_LOCATION:
+                        away.add(record.location)
+                elif opened:  # The same archive in another place is no better.
+                    for _, same in waiting:
+                        if (same.name, same.sha256) == (record.name, record.sha256):
+                            save_tries(same.artifact_id, tries + 1)
+            if opened:
+                done.add((record.name, record.sha256))
 
     def _history_backups(self) -> list[Backup]:
         found = []
@@ -1205,7 +1250,7 @@ class BackupScheduler:
         # reuses them and counts them against its own 14-read allowance.
         local_digests: _LocalReads = {}
         try:
-            self._check_unrecorded_contents(runner, record.backup_class)
+            self._look_into_older_copies(runner, record.backup_class)
             grooming = self._groom_locked(local_digests, retry_fulls=record.backup_class == "full")
             grooming_succeeded = grooming is None or grooming.location_complete(LOCAL_LOCATION)
         except Exception as exc:  # noqa: BLE001 - grooming failure never fails the backup
@@ -1623,13 +1668,6 @@ class BackupScheduler:
                 )
         return rules
 
-    def _legacy_contents(self) -> tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]]:
-        """What the details prove about copies catalogued before contents were recorded, and what those may hold."""
-        with self._state_lock:
-            legacy = [(r, self._meta.get(r.artifact_id, {})) for r in self.catalog.list() if r.contents is None]
-        proven = {r.artifact_id: groups for r, meta in legacy if (groups := known_contents(r, meta)) is not None}
-        return proven, {r.artifact_id: possible_contents(r, meta) for r, meta in legacy}
-
     def _notices(self, history_lost: bool = False) -> list[str]:
         """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
@@ -1645,12 +1683,19 @@ class BackupScheduler:
                         for record in self.catalog.list(backup_class=backup_class, location=location)
                         if record.artifact_id not in claimed
                     ]
-                    contents = [known_contents(r, self._meta.get(r.artifact_id, {})) for r in records]
+                    contents = [r.contents for r in records]
+                    unread = [
+                        r.name.rsplit("/", 1)[-1] for r in records if r.contents is None
+                        and self._meta.get(r.artifact_id, {}).get("contents_tries", 0) >= CONTENTS_TRIES
+                    ]
+                    if unread:
+                        notices.append(
+                            f"{label}: clean-up keeps {', '.join(unread)}. What is inside is unknown, because opening it "
+                            "failed. It may be damaged or need another passphrase. Run Verify on it to have the next backup try again."
+                        )
                     if not records or contents[-1] is None:
                         continue
                     missing = frozenset().union(*(groups for groups in contents if groups)) - contents[-1]
-                    # After a return to an older version it may be there, only not recorded.
-                    missing -= possible_contents(records[-1], self._meta.get(records[-1].artifact_id, {}))
                     # The page already says that History is gone, and what to do.
                     missing -= {HISTORY_GROUP} if history_lost else set()
                     if missing:
@@ -1680,10 +1725,9 @@ class BackupScheduler:
         return notices
 
     def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
-        proven, possible = self._legacy_contents()
         return LifecycleManager(
             self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
-            legacy_contents=proven, legacy_possible=possible, retry_fulls=retry_fulls,
+            retry_fulls=retry_fulls,
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:
@@ -2265,6 +2309,8 @@ class BackupScheduler:
             meta = self._meta.get(artifact_id, {}).copy()
             # The result names the copy it read, so it never counts for another (#1202).
             meta["last_verify"] = {"at": at, "ok": ok, "detail": detail, "artifact_id": artifact_id}
+            if ok:
+                meta.pop("contents_tries", None)
             if outcome is not None:
                 meta["last_verify"]["outcome"] = outcome
             self._save_meta({**self._meta, artifact_id: meta})
