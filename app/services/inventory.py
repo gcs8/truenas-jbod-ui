@@ -190,7 +190,7 @@ from app.services.sas_fabric import (
 )
 from app.services.disk_health import assess_disk, health_is_bad, without_denied_faults
 from app.services.disk_placement import (
-    index_disks_by_key, index_disks_by_sas, same_drive, settle_disputed_rows, settle_vendor_rows,
+    index_disks_by_key, index_disks_by_sas, index_disks_by_vendor_slot, settle_disputed_rows, settle_vendor_rows,
     vendor_row_of_each_disk,
 )
 from app.services.core_expander_counters import (
@@ -226,11 +226,7 @@ from app.services.quantastor_smart import (
     smartctl_serial,
 )
 from app.services.quantastor_placement import (
-    agreed_hint,
-    merge_ses_candidate,
-    quantastor_bay_claims,
-    row_order,
-    stack_representatives,
+    agreed_hint, merge_ses_candidate, quantastor_bay_claims, row_order, stack_representatives,
 )
 from app.services.quantastor_reads import (
     NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, hosts_to_prove, note_unread_bays,
@@ -9503,28 +9499,18 @@ class InventoryService(
         # Only saved manual mappings do, as on a generic chassis.
         layout_only = _profile_is_manual_only(selected_profile)
         disks_by_key = index_disks_by_key(disk_records)
-        vendor_bays: dict[int, list[DiskRecord]] = defaultdict(list)
-        for disk in sorted(disk_records, key=lambda disk: disk.device_name or ""):
-            vendor_slot = disk.raw.get("vendor_slot")
-            if isinstance(vendor_slot, int) and not layout_only:
-                vendor_bays[vendor_slot].append(disk)
-        disks_by_slot = {
-            (scope, slot): disks[0] for slot, disks in vendor_bays.items() for scope in (selected_option.id, None)
-            if all(same_drive(disks[0], disk) for disk in disks)
-        }
+        disks_by_slot = {} if layout_only else index_disks_by_vendor_slot(disk_records, selected_option.id)
 
         linux_topology_members = self._build_linux_topology_members(disk_records)
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
         bays = {}
         selected_meta = frame.selected_meta
+        saved = {slot: mapping for slot in frame.actual_slot_ids() if (mapping := self.mapping_store.get_mapping(
+            self.system.id, selected_option.id, slot,
+            allow_legacy_fallback=allow_legacy_mapping_fallback, loaded_entries=loaded_mappings))}
         vendor_slot_candidates = (
-            {} if layout_only else self._build_linux_vendor_slot_candidates(ssh_data, selected_option, disks_by_key, {
-                slot: mapping for slot in frame.actual_slot_ids() if (mapping := self.mapping_store.get_mapping(
-                    self.system.id, selected_option.id, slot,
-                    allow_legacy_fallback=allow_legacy_mapping_fallback, loaded_entries=loaded_mappings))
-            })
-        )
+            {} if layout_only else self._build_linux_vendor_slot_candidates(ssh_data, selected_option, disks_by_key, saved))
         slot_hints = {} if layout_only else (selected_profile.slot_hints or {})
         if not slot_hints and not vendor_slot_candidates:
             warnings.append(
@@ -9570,13 +9556,7 @@ class InventoryService(
                         if key not in {"device_names", "device_hint"} and value is not None
                     }
                 )
-            mapping = self.mapping_store.get_mapping(
-                self.system.id,
-                selected_option.id,
-                slot,
-                allow_legacy_fallback=allow_legacy_mapping_fallback,
-                loaded_entries=loaded_mappings,
-            )
+            mapping = saved.get(slot)
             resolution = self._resolve_disk_for_slot(
                 slot,
                 selected_option.id,
@@ -11304,8 +11284,7 @@ class InventoryService(
                 "slot": slot,
                 "own_node": bool(selected_system_id and owner_id == selected_system_id),
                 "pool_device_raw": row,
-                # Of the rows for one bay, the spare's goes first.
-                "order": (not self._quantastor_bool(row.get("isSpare")), row_order(row)),
+                "order": (not self._quantastor_bool(row.get("isSpare")), row_order(row)),  # A spare's row goes first.
             }
             for field_name in ("physicalDiskId", "physicalDiskSerialNumber", "physicalDiskScsiId", "devicePath", "id"):
                 value = row.get(field_name)

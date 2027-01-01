@@ -65,6 +65,18 @@ def index_disks_by_key(disks: Iterable[DiskRecord], preferred: Collection[int] =
     }
 
 
+def index_disks_by_vendor_slot(disks: Iterable[DiskRecord], enclosure_id: str) -> dict[tuple[str | None, int], DiskRecord]:
+    """The disk of each bay number that the UniFi storage service gives, unless two drives have that number."""
+    bays: dict[int, list[DiskRecord]] = {}
+    for disk in sorted(disks, key=lambda disk: disk.device_name or ""):
+        if isinstance(slot := disk.raw.get("vendor_slot"), int):
+            bays.setdefault(slot, []).append(disk)
+    return {
+        (scope, slot): found[0] for slot, found in bays.items() for scope in (enclosure_id, None)
+        if all(same_drive(found[0], disk) for disk in found)
+    }
+
+
 def settle_disputed_rows(bays: Mapping[int, dict[str, Any]], disks_by_key: Mapping[str, DiskRecord]) -> None:
     """Rows that name two disks for one bay dispute it only if these are two drives, not two paths to one."""
     for bay in bays.values():
