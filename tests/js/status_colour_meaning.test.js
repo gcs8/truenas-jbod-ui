@@ -9,6 +9,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
+const { loadTopology } = require("./helpers/fabric_topology");
 
 const ROOT = path.resolve(__dirname, "../..");
 const FILES = {
@@ -295,4 +297,50 @@ test("Admin non-restorable row styling does not mask backup-state colours", () =
     rowRule.selectors.every((s) => s.includes(":not(.backup-state)")),
     "is-not-restorable td must exclude .backup-state so fault/warning/grey state colours show",
   );
+});
+
+// The words are those of app/services/disk_health.py, as the page gets them;
+// tests/test_disk_health.py keeps the fixture equal to them.
+function statusRule() {
+  const healthWords = JSON.parse(fs.readFileSync(path.join(ROOT, "tests/fixtures/health_words.json"), "utf8"));
+  const view = fs.readFileSync(path.join(ROOT, "app/static/sas_fabric_view.js"), "utf8");
+  const sandbox = vm.createContext({ window: { SasFabricTopology: loadTopology(), SAS_FABRIC_BOOTSTRAP: { healthWords } } });
+  vm.runInContext(view.slice(view.indexOf("  function wordStatus"), view.indexOf("  function renderBayPathMembers")), sandbox);
+  return sandbox;
+}
+
+test("the worst of a path member's word and health grade decides its colour, and every colour has a style", () => {
+  const rule = statusRule();
+  const seen = new Set();
+  for (const [state, grade, expected] of [
+    ["unknown", "critical", "fail"], ["unknown", "warning", "warning"], ["unknown", "good", "active"],
+    ["unknown", "not_read", "unknown"], ["rebuild", "unknown", "unknown"], ["new word", undefined, "unknown"], [null, undefined, "unknown"],
+    ["unmapped", "not_read", "unmapped"], ["mapped", "not_read", "mapped"], ["empty", "not_read", "empty"],
+    ["healthy", "good", "active"], ["ugood", "good", "active"], ["healthy", "not_read", "active"], ["read", undefined, "active"],
+    ["online", "critical", "fail"], ["online", "warning", "warning"], ["degraded", "warning", "fail"],
+    ["passive", undefined, "standby"], ["lost", undefined, "missing"],
+    ["noncritical", "not_read", "unknown"], ["ok (0x02 0x00 0x00 0x00)", "unknown", "unknown"],
+  ]) {
+    assert.equal(rule.pathMemberStatus({ state, health_grade: grade }), expected, `${state} with grade ${grade}`);
+    seen.add(expected);
+  }
+  assert.equal(seen.size, 9, "every status of the rule is seen here");
+  for (const status of seen) {
+    for (const base of [".fabric-path-member-card", ".fabric-state-row", ".fabric-selected-bay-hero"]) {
+      assert.ok(declaredValue("main", `${base}.status-${status}`, "border-left-color"), `${base} has no style for ${status}`);
+    }
+  }
+});
+
+test("a bay with its light on and no state below it takes the colour of its health, then of its paths", () => {
+  const rule = statusRule();
+  const lit = (health, states, grade) => rule.bayHeroStatus("identify", { health }, states.map((state) => ({ state, health_grade: grade })), "identify");
+  for (const word of ["ONLINE", "HEALTHY", "OK", "PASSED", "UGood", "Onln"]) assert.equal(lit(word, ["mapped"]), "active", word);
+  for (const word of ["FAULTED", "CRITICAL", "SMART FAILED", "UBad", "Offln"]) assert.equal(lit(word, ["active"]), "fail", word);
+  assert.equal(lit("Unknown", ["unknown"], "critical"), "fail");
+  assert.equal(lit("ONLINE", ["online"], "warning"), "warning");
+  assert.equal(lit(null, ["passive", "active"]), "active");
+  assert.equal(lit(null, ["active", "fail"]), "fail");
+  assert.equal(lit(null, []), "identify", "only the light is known");
+  assert.equal(rule.bayHeroStatus("healthy", { health: "HEALTHY" }, [{ state: "fail" }], ""), "healthy", "the bay's own state comes first");
 });

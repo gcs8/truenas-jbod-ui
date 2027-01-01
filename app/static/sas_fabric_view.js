@@ -3361,21 +3361,37 @@
     `;
   }
 
-  // The colour of a path member. A disk's own health has the server's grade; a
-  // path has the word list of Topology. A word neither one knows is unknown.
-  function pathMemberStatus(pathState) {
-    const word = String(pathState?.state || "unknown").toLowerCase();
-    const tone = window.SasFabricTopology?.pathTone?.(word);
-    const status = { active: "active", standby: "standby", fault: "fail", missing: "missing", mapped: "mapped", unmapped: "unmapped" }[tone] || "unknown";
-    const grade = pathState?.health_grade;
-    if (!grade || word === "unknown") return status;
-    return { good: "active", critical: "fail", warning: status === "fail" ? "fail" : "warning" }[grade] || "unknown";
+  // What one word says: a path word of Topology, a bay state, or a health word of
+  // disk_health.py, which the page gets from the server. "" when it says nothing.
+  function wordStatus(text) {
+    const word = String(text || "").trim().toLowerCase();
+    const known = { active: "active", standby: "standby", fault: "fail", missing: "missing", mapped: "mapped", unmapped: "unmapped" }[window.SasFabricTopology?.pathTone?.(word)]
+      || { healthy: "active", empty: "empty" }[word];
+    const words = window.SAS_FABRIC_BOOTSTRAP?.healthWords;
+    if (known || !words || new RegExp(words.coded).test(word)) return known || "";
+    const said = word.replace(new RegExp(words.denied, "g"), " ");
+    if (new RegExp(words.failed).test(said)) return "fail";
+    if (new RegExp(words.warning).test(said)) return "warning";
+    return words.good.includes(word) ? "active" : "";
   }
 
-  // An older snapshot can say only that the light is on. Then the disk's health decides.
+  // The one colour rule: each word and each health grade is judged alone, and the
+  // worst that says something decides. "unknown" only when none of them does.
+  function worstStatus(words, grades) {
+    const said = [...words.map(wordStatus), ...grades.map((grade) => ({ critical: "fail", warning: "warning", good: "active" })[grade])];
+    return ["fail", "missing", "warning", "active", "standby", "unmapped", "mapped", "empty"].find((status) => said.includes(status)) || "unknown";
+  }
+
+  function pathMemberStatus(pathState) {
+    return worstStatus([pathState?.state], [pathState?.health_grade]);
+  }
+
+  // An older snapshot can say only that the light is on. Then the same rule reads
+  // the disk's health, and the paths when there is none. The light's own colour stays when nothing is known.
   function bayHeroStatus(bayState, slot, pathStates, fallback) {
     if (bayState && bayState !== "identify") return bayState;
-    const status = pathMemberStatus({ state: slot?.health || pathStates[0]?.state || fallback, health_grade: pathStates[0]?.health_grade });
+    let status = worstStatus([slot?.health], pathStates.map((item) => item.health_grade));
+    if (status === "unknown") status = worstStatus([...pathStates.map((item) => item.state), fallback], []);
     return bayState && status === "unknown" ? bayState : status;
   }
 

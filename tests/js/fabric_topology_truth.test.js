@@ -2914,19 +2914,3 @@ test("a redraw reads the box's rectangle only when the page has slack to give ba
     "page at its bottom": [none, none],
   });
 });
-
-test("a path member's colour follows its health grade or its path word; an unknown word is never good", () => {
-  const view = require("node:fs").readFileSync(path.join(H.ROOT, "app/static/sas_fabric_view.js"), "utf8");
-  const vm = require("node:vm");
-  const sandbox = vm.createContext({ window: { SasFabricTopology: H.loadTopology() } });
-  vm.runInContext(view.slice(view.indexOf("  function pathMemberStatus"), view.indexOf("  function bayHeroStatus")), sandbox);
-  const status = (state, health_grade) => sandbox.pathMemberStatus({ state, health_grade });
-  for (const word of ["healthy", "ok", "optimal", "ugood"]) assert.equal(status(word, "good"), "active", word);
-  assert.equal(status("online", "critical"), "fail");
-  assert.equal(status("degraded", "warning"), "fail");
-  assert.equal(status("online", "warning"), "warning");
-  assert.equal(status("rebuild", "unknown"), "unknown");
-  assert.equal(status("unknown", "good"), "unknown", "a transport state that was not read");
-  assert.deepEqual(["active", "read", "passive", "lost", "mapped", "unmapped", "new word"].map((word) => status(word)),
-    ["active", "active", "standby", "missing", "mapped", "unmapped", "unknown"]);
-});

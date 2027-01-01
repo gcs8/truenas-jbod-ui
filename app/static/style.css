@@ -3189,6 +3189,14 @@ button.fabric-trace-crumb:hover {
   border-left-color: var(--unmapped);
 }
 
+.fabric-selected-bay-hero.status-standby {
+  border-left-color: var(--history-write);
+}
+
+:is(.fabric-selected-bay-hero, .fabric-path-member-card, .fabric-state-row):is(.status-mapped, .status-empty) {
+  border-left-color: rgba(177, 190, 205, 0.55);
+}
+
 .fabric-selected-bay-hero:is(.status-identify, .status-warning) {
   border-left-color: var(--identify);
 }
@@ -3237,7 +3245,7 @@ button.fabric-trace-crumb:hover {
   color: #9be7bc;
 }
 
-.fabric-selected-bay-hero.status-unknown .fabric-selected-bay-state {
+.fabric-selected-bay-hero:is(.status-unknown, .status-standby) .fabric-selected-bay-state {
   color: #9fc4ff;
 }
 
