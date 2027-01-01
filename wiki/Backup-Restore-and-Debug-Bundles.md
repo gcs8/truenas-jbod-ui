@@ -106,6 +106,13 @@ Admin pause its own parts before a restore.
   restore fails for another reason and can't be undone, the Admin log names the
   folder too. From then on it counts as an interrupted restore, see below.
 
+**If a restored file changes while it is being put in place** (segmented
+History), the restore stops and the earlier settings and history are back. What
+did not match is kept next to them as `.<name>.mismatch-<id>`. The Backups page
+hides the path; the Admin log shows it. This can be a sign of a bad disk or of
+another program writing there. The app never deletes that copy and it can be as
+large as your history, so delete it yourself when you no longer need it.
+
 Check the backup again before you retry. After a refused restore the page reads
 the container state again and offers what works now.
 

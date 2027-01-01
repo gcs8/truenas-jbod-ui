@@ -10,11 +10,13 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import yaml
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
+from jinja2 import pass_context
 
 from admin_service.config import AdminSettings, get_admin_settings
 from admin_service.services.backup_receipts import BackupInspectionReceiptStore
@@ -90,6 +92,15 @@ from history_service.system_backup import (
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 register_script_json_filters(templates.env)
+
+
+@pass_context
+def _url_path(context: Any, name: str, **path_params: Any) -> str:
+    # Behind an HTTPS proxy Admin sees HTTP, and browsers block http:// scripts on an HTTPS page (#1972).
+    return urlsplit(str(context["request"].url_for(name, **path_params))).path
+
+
+templates.env.globals["url_for"] = _url_path
 
 
 class TemporaryFileResponse(FileResponse):
@@ -723,6 +734,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,
             "public_origin": resolve_public_origin(admin_settings, request),
+            "accepted_origin": _accepted_origin(request, admin_settings),
             "write_origin_notice": write_origin_notice(request, admin_settings),
             "offline_recovery": build_offline_recovery_state(
                 kubernetes=runtime_payload.get("mode") == "kubernetes",

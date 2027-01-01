@@ -23,10 +23,11 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Iterator, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
-from websockets.asyncio.client import ClientConnection, connect
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.client import connect as websocket_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
 from prometheus_client import REGISTRY
@@ -43,6 +44,7 @@ from app.metrics import METRICS_NAMESPACE
 from app.services.tls_context import (
     TlsTrustConfigurationError,
     build_tls_client_context,
+    redirect_keeps_origin,
     resolve_tls_server_name,
 )
 
@@ -1110,6 +1112,24 @@ SMART_BATCH_PHASE_DEADLINE_MULTIPLIER = 2
 # large shelf. LED and single-disk SMART calls keep the plain timeout.
 INVENTORY_DEADLINE_MULTIPLIER = 4
 CORE_NVD = re.compile(r"nvd[0-9]{1,10}")
+
+
+class connect(websocket_connect):
+    """Follow a redirect only on the same scheme, host and port (#737).
+
+    The library also follows one to another server, and the login would then
+    send the API key there.
+    """
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        if isinstance(exc, InvalidStatus) and 300 <= exc.response.status_code < 400:
+            location = exc.response.headers.get("Location")
+            if location is not None and not redirect_keeps_origin(self.uri, urljoin(self.uri, location)):
+                return LocalServiceError(
+                    "The Host address redirects to another address, so the API key was not sent. "
+                    "Set Host to the final address, with https:// and the port if it needs one."
+                )
+        return super().process_redirect(exc)
 
 
 class TrueNASWebsocketClient:
