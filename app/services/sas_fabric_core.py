@@ -577,6 +577,15 @@ def _cam_member_target_rejected(cam_devices: Any, controller_name: str, device_n
     )
 
 
+def _cam_disk_names(cam_devices: Any) -> dict[str, str]:
+    """The one disk CAM lists at each controller target, as ``{"mpr0:11": "da3"}``."""
+    names: dict[str, set[str]] = defaultdict(set)
+    for device, target in cam_devices.targets.items():
+        if re.fullmatch(r"da[0-9]+", device):
+            names[f"{cam_devices.controllers.get(device)}:{target}"].add(device)
+    return {key: devices.pop() for key, devices in names.items() if len(devices) == 1}
+
+
 def _cam_member_target(cam_devices: Any, controller_name: str, device_name: str | None) -> int | None:
     """The member's CAM target, only when CAM places it on this controller."""
     targets: set[int] = set()

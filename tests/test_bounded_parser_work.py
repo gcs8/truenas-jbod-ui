@@ -92,7 +92,7 @@ MAX_GROWTH_PER_DOUBLING = 2.5
 # (see the module docstring). They are charged by region, not region squared.
 LINEAR_MPR_LINE_PATTERNS = frozenset(
     {
-        r"^\((?P<device>da\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
+        r"^\((?P<device>(?:da|pass|probe)\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
         r"(?P<target>\d+):(?P<lun>\d+)\):\s+(?P<message>.+)$",
         r"^\[(?P<timestamp>\s*\d+(?:\.\d+)?)\]\s+(?P<rest>.+)$",
         r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?P<rest>.+)$",

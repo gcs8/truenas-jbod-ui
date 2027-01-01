@@ -46,6 +46,14 @@ SCSI_STATUS_SEVERITIES = {
 # A host changed a setting of the disk: mode or log parameters, or its clock.
 HARMLESS_UNIT_ATTENTIONS = frozenset({(0x2A, 0x01), (0x2A, 0x02), (0x2A, 0x10)})
 
+# Codes that name a condition of the disk even when it sends them without a
+# sense key, as worded in the T10 list (T10_ASC_ASCQ_SOURCE). Codes with a rule
+# in _sense_fault_family have their severity from there.
+ATTENTION_SENSE_CODES = frozenset({
+    (0x00, 0x17), (0x01, 0x00), (0x02, 0x00), (0x06, 0x00), (0x12, 0x00), (0x13, 0x00), (0x30, 0x07),
+    (0x38, 0x07), (0x38, 0x08), (0x38, 0x09), (0x51, 0x00), (0x51, 0x01), (0x65, 0x00),
+})
+
 FREEBSD_ERRNO_SOURCE = {
     "name": "FreeBSD intro(2) errno list",
     "url": "https://man.freebsd.org/cgi/man.cgi?apropos=0&manpath=freebsd&query=intro&sektion=2",
@@ -193,6 +201,8 @@ def make_decoded_event_record(event: dict[str, Any], *, event_id: str, sequence:
     if record.get("event_type") == "scsi_sense" and record.get("family") in FAULT_FAMILY_SEVERITIES:
         harmless = event.get("sense_key") == "UNIT ATTENTION" and parse_asc_ascq(event.get("asc")) in HARMLESS_UNIT_ATTENTIONS
         record["severity"] = "info" if harmless else fault_family_severity(str(record["family"]))
+    elif record["severity"] == "info" and parse_asc_ascq(event.get("asc")) in ATTENTION_SENSE_CODES:
+        record["severity"] = "warning"
     if record.get("event_type") == "scsi_status":
         status = str(decoded.get("scsi_status") or "").upper()
         record["severity"] = SCSI_STATUS_SEVERITIES.get(status, record["severity"])
@@ -525,7 +535,9 @@ def _mpr_operator_summary(summary: dict[str, Any], primary_fault: dict[str, Any]
         if len(targets) > 4:
             scope += f" +{len(targets) - 4}"
     if primary_fault:
-        return f"{primary_fault['label']}{scope}: {summary['error_count']} errors, {summary['retry_count']} retries"
+        warnings = summary["warning_count"]
+        warned = f", {warnings} warning{'' if warnings == 1 else 's'}" if warnings else ""
+        return f"{primary_fault['label']}{scope}: {summary['error_count']} errors, {summary['retry_count']} retries{warned}"
     # Without an error the warnings are what there is to look at.
     kind = "error" if summary["error_count"] else "warning"
     count = summary[f"{kind}_count"]

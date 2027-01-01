@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from typing import Any
 
 from app.services.parsers import canonicalize_ssh_command, normalize_text
@@ -650,10 +651,16 @@ def parse_mpr_sysctl_locations(text: str) -> dict[str, dict[str, str]]:
 _HEX_DIGITS = "0123456789abcdefABCDEF"
 
 
-def parse_mpr_dmesg_events(text: str) -> dict[str, Any]:
+def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Read controller and disk lines. ``disk_names`` gives the disk at ``mpr0:11``.
+
+    The kernel prints a disk's lines as ``da3``, or as ``pass3`` or ``probe0``
+    when a program or the bus scan sent the command. Those two numbers are not
+    the disk's, so such a line gets the disk's name from its target.
+    """
     controller_pattern = re.compile(r"^(?P<controller>mpr\d+):\s+(?P<body>.+)$")
     disk_pattern = re.compile(
-        r"^\((?P<device>da\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
+        r"^\((?P<device>(?:da|pass|probe)\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
         r"(?P<target>\d+):(?P<lun>\d+)\):\s+(?P<message>.+)$"
     )
     summaries = {
@@ -672,10 +679,13 @@ def parse_mpr_dmesg_events(text: str) -> dict[str, Any]:
         if disk_match:
             message = disk_match.group("message").strip()
             target = _bounded_numeric_token(disk_match.group("target"))
+            controller, device = disk_match.group("controller", "device")
+            if not device.startswith("da"):
+                device = (disk_names or {}).get(f"{controller}:{target}", device)
             event = {
                 "source": "cam",
-                "controller": disk_match.group("controller"),
-                "device": disk_match.group("device"),
+                "controller": controller,
+                "device": device,
                 "bus": disk_match.group("bus"),
                 "target": target,
                 "lun": disk_match.group("lun"),
@@ -716,6 +726,9 @@ def parse_mpr_dmesg_events(text: str) -> dict[str, Any]:
         event_id = f"mpr-dmesg-{len(recent_events) + 1:04d}"
         event["event_id"] = event_id
         decoded_record = make_decoded_event_record(event, event_id=event_id, sequence=len(recent_events))
+        if disk_match and _is_normal_scan_line(disk_match.group("device"), event["message"]):
+            decoded_record["severity"] = "info"
+            decoded_record.pop("family", None)  # Nothing to report as a finding.
         event["severity"] = decoded_record["severity"]
         recent_events.append(bound_diagnostic_value(event))
         record_mpr_event_summary(summaries["by_controller"][event["controller"]], event, decoded_record)
@@ -806,7 +819,7 @@ def _strip_syslog_kernel_prefix(line: str) -> str:
     if kernel_match:
         return kernel_match.group("rest").strip()
     host_prefixed_match = re.match(
-        r"^\S+\s+(?P<rest>(?:mpr\d+:|\(da\d+:mpr\d+:).+)$",
+        r"^\S+\s+(?P<rest>(?:mpr\d+:|\((?:da|pass|probe)\d+:mpr\d+:).+)$",
         line,
     )
     return host_prefixed_match.group("rest").strip() if host_prefixed_match else line
@@ -861,6 +874,29 @@ _DISK_NORMAL_MESSAGE = re.compile(
     r"|Block Command Sense Data: ILI",
     re.IGNORECASE,
 )
+# The bus scan meets the power-on notice of every disk that was just switched
+# on, and asks for optional commands a healthy disk may refuse (20,0 and 24,0,
+# which the kernel ends with error 22). The status and retry lines around them
+# name no fault of their own: a real one has its own sense or status line.
+_PROBE_NORMAL_MESSAGE = re.compile(
+    r"CAM status: SCSI Status Error|SCSI status: Check Condition|Retrying command \(per sense data\)"
+    r"|SCSI sense: UNIT ATTENTION asc:29,[01] \(.*\)|SCSI sense: ILLEGAL REQUEST asc:2[04],0 \(.*\)"
+    r"|Error 22, Unretryable error",
+    re.IGNORECASE,
+)
+# What pass(4) prints about the program that called it, not about the disk.
+_PASS_CALLER_MESSAGE = re.compile(
+    r"(?:passmem\w*|passcopysglist): |Copy (?:of|to) user CCB |Unable to copy |CCB function code "
+    r"|can't do nonblocking access"
+)
+
+
+def _is_normal_scan_line(device: str, message: str) -> bool:
+    if device.startswith("probe"):
+        return bool(_PROBE_NORMAL_MESSAGE.fullmatch(message))
+    return device.startswith("pass") and bool(_PASS_CALLER_MESSAGE.match(message))
+
+
 # What FreeBSD's mpr(4) driver and the bus print when a controller attaches, its
 # disks are found, and it shuts down (sys/dev/mpr, releases 11.3 to 14.1). A line
 # is normal only when the whole line has this form, link rate included.

@@ -1412,6 +1412,8 @@ function expanderRows(model, entry) {
     const measured = readings.filter((reading) => reading.read).length;
     const unreadPhys = readings.length - measured;
     const log = record.log;
+    const logSource = log?.source ? ` · ${log.source}` : "";
+    const partlyRead = record.phys.some((row) => Object.values(row.counters).some((value) => value !== null));
     // A chip two HBAs reach has a PHY table from each: the same chip, so the
     // same counters; a PHY one table lacks, or where they differ, is said.
     const observed = context.list(entry.rows).map((row) => row.id);
@@ -1466,7 +1468,7 @@ function expanderRows(model, entry) {
           unreadPhys ? `${context.plural(unreadPhys, "PHY")} ${context.NOT_READ}` : ""].filter(Boolean).join("; ") || context.NOT_READ,
         warn: context.worse(...bad.map((reading) => reading.tier)),
       },
-      { label: "Error log", value: log && log.state === "available" ? `read ${log.readAt ? (model.formatTimestamp?.(log.readAt) ?? log.readAt) : "at a time not reported"}${log.source ? ` · ${log.source}` : ""}` : `${context.NOT_READ}${log?.reason ? ` (${log.reason})` : ""}` },
+      { label: "Error log", value: log?.state === "available" ? `read ${log.readAt ? (model.formatTimestamp?.(log.readAt) ?? log.readAt) : "at a time not reported"}${logSource}` : partlyRead ? `read in part${logSource}` : `${context.NOT_READ}${log?.reason ? ` (${log.reason})` : ""}` },
       ...(others.length ? [{ label: "Also read via", value: others.join("; "), warn: others.some((line) => /differ/.test(line)) }] : []),
     ];
   }

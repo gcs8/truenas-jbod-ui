@@ -93,6 +93,7 @@ from app.services.sas_fabric_core import (
     _add_mpr_member_trace_context,
     _attach_expander_phy_error_counters,
     _build_mpr_trace_index,
+    _cam_disk_names,
     _cam_member_target,
     _cam_member_target_rejected,
     _counter_read_stop as _counter_read_stop,
@@ -484,7 +485,6 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
     nodes: dict[str, SasFabricNode] = {}
     links: dict[str, SasFabricLink] = {}
     traces: dict[str, SasFabricTrace] = {}
-    mpr_kernel_diagnostics = parse_mpr_dmesg_events(normalized_outputs.get("dmesg mpr events", ""))
     _add_host_node(
         nodes,
         system=system,
@@ -502,6 +502,9 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
         mpr_sysctl_locations,
     )
     cam_devices = parse_camcontrol_devlist(normalized_outputs.get("camcontrol devlist -v", ""))
+    mpr_kernel_diagnostics = parse_mpr_dmesg_events(
+        normalized_outputs.get("dmesg mpr events", ""), _cam_disk_names(cam_devices),
+    )
     # Only the summary's admitted units, inside the unit bound, and inside the
     # build's controller limit: units past it are left out everywhere below.
     unit_controller_names, omitted_units = _budget_unit_controllers(
