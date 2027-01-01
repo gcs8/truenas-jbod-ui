@@ -876,6 +876,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=admission.status_code or 409,
             headers=headers,
         )
+    refused = False
     try:
         await collector.run_once(
             force_fast=True,
@@ -884,6 +885,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             cached_root_only=normalized_mode == "fast",
         )
     except HistoryCollectionAlreadyRunning:
+        refused = True
         return JSONResponse(
             {
                 "ok": False,
@@ -893,6 +895,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=409,
         )
     except HistoryCollectionPaused:
+        refused = True
         return JSONResponse(
             {
                 "ok": False,
@@ -932,7 +935,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=500,
         )
     finally:
-        await refresh_admission.release()
+        await refresh_admission.release(refused=refused)
     payload = await overview(exact_counts=False)
     return {
         "ok": True,

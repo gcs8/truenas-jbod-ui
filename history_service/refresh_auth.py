@@ -36,6 +36,7 @@ class ManualRefreshAdmission:
         self._state_lock = asyncio.Lock()
         self._running = False
         self._last_full_started_at: float | None = None
+        self._earlier_full_started_at: float | None = None
 
     async def try_acquire(self, mode: str) -> RefreshAdmissionResult:
         async with self._state_lock:
@@ -51,13 +52,17 @@ class ManualRefreshAdmission:
                         retry_after=max(1, math.ceil(remaining)),
                     )
             self._running = True
+            self._earlier_full_started_at = self._last_full_started_at
             if mode == "full":
                 self._last_full_started_at = now
             return RefreshAdmissionResult(True)
 
-    async def release(self) -> None:
+    async def release(self, *, refused: bool = False) -> None:
+        """End the refresh. One the collector refused read nothing, so it starts no wait."""
         async with self._state_lock:
             self._running = False
+            if refused:
+                self._last_full_started_at = self._earlier_full_started_at
 
     def cooldown_state(self) -> dict[str, object]:
         """Report the full-refresh cooldown without consuming or moving it.

@@ -1547,8 +1547,15 @@ def build_router(admin_settings: Any) -> APIRouter:
     async def delete_profile(profile_id: str) -> JSONResponse:
         settings = reload_app_settings()
         profile_service = ProfileBuilderService(settings.config_file, settings.paths.profile_file)
+
+        def delete_unused() -> str:
+            # A system saved meanwhile may use the profile, so look again while no other save can run.
+            # delete_profile takes the profile lock: config then profiles, as everywhere.
+            with _CONFIG_WRITE_LOCK:
+                return profile_service.delete_profile(profile_id, reload_app_settings())
+
         try:
-            deleted_label = await asyncio.to_thread(profile_service.delete_profile, profile_id, settings)
+            deleted_label = await asyncio.to_thread(delete_unused)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -5151,7 +5151,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         runtime_service = MagicMock()
         runtime_service.status_payload.return_value = {"available": True, "detail": None, "containers": []}
 
-        with patch("admin_service.routes.reload_app_settings", side_effect=[initial_settings, refreshed_settings]):
+        with patch("admin_service.routes.reload_app_settings", side_effect=[initial_settings, initial_settings, refreshed_settings]):
             with patch("admin_service.routes.ProfileBuilderService", return_value=profile_service):
                 with patch("admin_service.routes.get_runtime_service", return_value=runtime_service):
                     response = asyncio.run(route.endpoint(profile_id="custom-front-24"))
