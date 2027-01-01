@@ -135,7 +135,7 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             request_context("c" * 32),
-            patch("app.services.history_backend.urllib.request.urlopen", return_value=response) as urlopen,
+            patch("urllib.request.OpenerDirector.open", return_value=response) as urlopen,
         ):
             client._request_bytes_sync("/healthz")
 
@@ -160,7 +160,7 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
             def read(self) -> bytes:
                 return b"{}"
 
-        with patch("app.services.history_backend.urllib.request.urlopen", return_value=FakeResponse()) as urlopen:
+        with patch("urllib.request.OpenerDirector.open", return_value=FakeResponse()) as urlopen:
             payload, headers = client._request_bytes_sync(
                 "/api/history/scopes/slots",
                 params={
@@ -396,7 +396,7 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
         ):
             client = HistoryBackendClient(HistoryConfig(service_url=f"http://{host}:8001"))
             with self.subTest(profiles=profiles, host=host, reason=reason), patch.dict(os.environ, {"COMPOSE_PROFILES": profiles}), patch(
-                "urllib.request.urlopen", side_effect=urllib.error.URLError(reason)
+                "urllib.request.OpenerDirector.open", side_effect=urllib.error.URLError(reason)
             ):
                 status = await client.get_status()
                 self.assertFalse(status["available"])
@@ -682,18 +682,18 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch(
-            "app.services.history_backend.urllib.request.urlopen",
+            "urllib.request.OpenerDirector.open",
             side_effect=urllib.error.URLError("connection refused"),
         ):
             with self.assertRaises(HistoryBackendUnavailableError):
                 client._request_bytes_sync("/healthz")
 
-        with patch("app.services.history_backend.urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+        with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError("timed out")):
             with self.assertRaises(HistoryBackendUnavailableError):
                 client._request_bytes_sync("/healthz")
 
         http_error = urllib.error.HTTPError("http://history-backend:8001/healthz", 503, "busy", {}, io.BytesIO(b"busy"))
-        with patch("app.services.history_backend.urllib.request.urlopen", side_effect=http_error):
+        with patch("urllib.request.OpenerDirector.open", side_effect=http_error):
             with self.assertRaises(HistoryBackendResponseError) as raised:
                 client._request_bytes_sync("/healthz")
         self.assertIn("HTTP 503", str(raised.exception))
@@ -703,7 +703,7 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
         for failure in (http.client.IncompleteRead(b'{"partial":'), http.client.BadStatusLine("SECRET-BANNER"),
                         http.client.RemoteDisconnected("SECRET-BANNER"), ConnectionResetError("SECRET-BANNER")):
             with self.subTest(failure=type(failure).__name__):
-                with patch("app.services.history_backend.urllib.request.urlopen", side_effect=failure):
+                with patch("urllib.request.OpenerDirector.open", side_effect=failure):
                     with self.assertRaises(HistoryBackendUnavailableError) as caught:
                         client._request_bytes_sync("/healthz")
                     answer = await client.get_scopes_history(
