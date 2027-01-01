@@ -57,7 +57,10 @@ curl http://your-docker-host:8080/healthz
 `/healthz` does not force a full inventory refresh. It reports three levels in
 `status`, with a one-line `summary` and a `problems` list:
 
-- `ok` (HTTP 200): nothing to act on.
+- `ok` (HTTP 200): nothing to act on. Before the first read has finished, the
+  summary is `Waiting for the first inventory`. `/healthz` shows the last read
+  and never starts one: if no page is open and History doesn't run, look at
+  `last_updated` to see how old that read is.
 - `degraded` (HTTP 200): the TrueNAS API is unreachable or partial, SSH or BMC
   collection failed, the history service is unavailable or degraded, configured
   backup status files are missing or unreadable (`Backup status unavailable`),
@@ -148,7 +151,7 @@ When a refresh fails, the main page keeps the last known bays. The status line s
 - Red: a source could not be read, for example `TrueNAS API and SSH couldn't be read.`
 - Yellow: the last refresh was incomplete, or no newer inventory has reached the page for three refresh intervals (at least 5 minutes; at the standard settings at most 15).
 
-The same failure makes `/healthz` report `degraded` with HTTP 200, with times in UTC. A refresh that only takes longer than usual adds a warning to the page's warnings list and does not change health.
+The same failure makes `/healthz` report `degraded` with HTTP 200, with times in UTC. A host that has not answered since the app started is `degraded` too, with `last_updated` empty. A refresh that only takes longer than usual adds a warning to the page's warnings list and does not change health.
 
 Check `truenas_jbod_ui_inventory_background_snapshot_refreshes_total` alongside the main UI log:
 

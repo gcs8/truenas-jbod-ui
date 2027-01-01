@@ -434,7 +434,8 @@ async def _load_snapshot_export_source(
                 note = (api.message if api and api.enabled and not api.ok else None) or "Inventory discovery was incomplete."
         if note and note not in preview.inventory_notes:
             preview.inventory_notes.append(note)
-        preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
+        if snapshot.last_updated:
+            preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
         summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
         preview.unread_smart_bays += len(snapshot.slots) - len(summaries)
         return snapshot, summaries
@@ -1461,10 +1462,10 @@ def build_health_payload(
     else:
         api_status = snapshot.sources.get("api")
         dependency_status = "ok" if api_status and api_status.ok else "degraded"
-        last_updated = snapshot.last_updated.isoformat()
+        last_updated = snapshot.last_updated.isoformat() if snapshot.last_updated else None
         sources = {name: status.model_dump(mode="json") for name, status in snapshot.sources.items()}
         warnings = list(snapshot.warnings)
-        cache_state = "cached"
+        cache_state = "cached" if last_updated else "empty"
         if dependency_status == "degraded":
             # ok=False covers both a failed API and one that answers with degraded
             # enclosure data, so name the state neutrally and keep the recorded cause.

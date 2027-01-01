@@ -349,6 +349,27 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(reply.stale_notice)
             self.assertNotIn("synthetic detail", reply.model_dump_json())
 
+    async def test_health_reports_a_failed_first_read_and_the_page_keeps_the_read_time(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = build_service(temp_dir, "scale")
+            service.truenas_client = AsyncMock()
+            service.truenas_client.fetch_all.side_effect = OSError("synthetic")
+            with self.assertRaises(InventoryDiscoveryUnavailable):
+                await service.get_snapshot(require_discovery=True)
+            health = build_health_payload(health_snapshot(service))
+            self.assertEqual((health["status"], health["last_updated"]), ("degraded", None))
+
+            shelf = {"id": SHELF, "name": "Synthetic", "elements": {"Array Device Slot": {1: {"status": "Not Installed"}}}}
+            service.truenas_client.fetch_all.side_effect = None
+            service.truenas_client.fetch_all.return_value = TrueNASRawData([shelf], [], [], {}, [])
+            first = await service.get_snapshot(force_refresh=True)
+            self.assertEqual(build_health_payload(health_snapshot(service))["status"], "ok")
+            # A page built again from the same host read is not a newer read.
+            service._cache_until[SHELF] = READ_AT
+            again = await service.get_snapshot(force_refresh=True, force_source_refresh=False)
+            self.assertGreater(again.generated_at, first.generated_at)
+            self.assertEqual(again.last_updated, first.last_updated)
+
     async def test_good_build_clears_a_failed_build_but_not_a_failed_source_read(self) -> None:
         def bundle():
             return InventorySourceBundle(TrueNASRawData([], [], [], {}, []), {}, False, [], {}, ParsedSSHData(), ParsedSSHData())
