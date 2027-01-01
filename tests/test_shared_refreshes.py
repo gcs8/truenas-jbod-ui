@@ -51,6 +51,7 @@ class TwoShelfAppliance(FakeAppliance):
             ("ses1", "ExampleCo Shelf 0200", OTHER_SHELF, 12, {0: "da90"}),
         )}
         if failing:
+            bundle.sources["api"] = SourceStatus(enabled=True, ok=False, message="API unreachable")
             bundle.sources["ssh"] = SourceStatus(enabled=True, ok=False, message="SSH timed out")
         return bundle
 

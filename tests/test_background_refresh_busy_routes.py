@@ -60,7 +60,7 @@ class FakeAppliance:
                     ssh_collected=True,
                     warnings=[],
                     sources={
-                        "api": SourceStatus(enabled=True, ok=False, message="API unreachable"),
+                        "api": SourceStatus(enabled=True, ok=True),
                         "ssh": SourceStatus(enabled=True, ok=True),
                     },
                     scale_ses_data=ParsedSSHData(),
@@ -223,6 +223,76 @@ class UserActionsDuringBackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bay["serial"], "SYNTH-SN-0001")
         # Setup and the page refresh; the readback reuses its sources.
         self.assert_budget_respected(reads=2)
+
+    async def test_save_rereads_when_running_refresh_had_a_failed_source(self) -> None:
+        other = "500cccc00000220"
+        real_collect = self.appliance.collect
+        fail_next = True
+
+        async def collect_with_transient_ssh_failure():
+            nonlocal fail_next
+            bundle = await real_collect()
+            if fail_next:
+                fail_next = False
+                bundle.ssh_outputs = {"sesutil map": fx.sesutil_map(("ses1", "ExampleCo Shelf 0200", other, 12, {0: "da1"}))}
+                bundle.sources["ssh"] = SourceStatus(enabled=True, ok=False, required_ok=True, message="SSH partial")
+            return bundle
+
+        self.service._collect_inventory_source_bundle = collect_with_transient_ssh_failure
+        release = asyncio.Event()
+        self.appliance.hold = release
+        self.service._schedule_background_source_bundle_refresh()
+        await asyncio.wait_for(self.appliance.holding.wait(), timeout=wait_bounds.HANG_TIMEOUT_SECONDS)
+        bg = self.service._source_bundle_refresh_task
+        orig_pre_write = self.service._get_pre_write_snapshot
+
+        async def finish_bg_during_pre_write(enc_id):
+            snap = await orig_pre_write(enc_id)
+            release.set()
+            await asyncio.wait_for(asyncio.shield(bg), timeout=wait_bounds.HANG_TIMEOUT_SECONDS)
+            return snap
+
+        self.service._get_pre_write_snapshot = finish_bg_during_pre_write
+        status, _headers, content = await asyncio.wait_for(call_app(
+            self.application, "POST", "/api/slots/0/mapping",
+            query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}",
+            body={"expected_revision": editor_revision(self.service, 0), "serial": "SYNTH-SN-0003", "clear_identify_after_save": False},
+        ), timeout=wait_bounds.HANG_TIMEOUT_SECONDS)
+        self.assertEqual(status, 200, content)
+        self.assertEqual(self.service.mapping_store.get_mapping(SYSTEM_ID, SHELF, 0).serial, "SYNTH-SN-0003")
+        self.assert_budget_respected(reads=3)
+
+    async def test_save_rereads_when_running_refresh_started_before_source_ttl(self) -> None:
+        real_collect = self.appliance.collect
+        disk = "da0"
+
+        async def collect_current_disk():
+            seen = disk
+            bundle = await real_collect()
+            bundle.ssh_outputs = {"sesutil map": fx.sesutil_map(("ses0", "ExampleCo Shelf 0100", SHELF, 12, {0: seen}))}
+            return bundle
+
+        self.service._collect_inventory_source_bundle = collect_current_disk
+        self.expire_snapshot()
+        release = asyncio.Event()
+        self.appliance.hold = release
+        await self.service.get_snapshot(selected_enclosure_id=SHELF, allow_stale_cache=True)
+        await asyncio.wait_for(self.appliance.holding.wait(), timeout=wait_bounds.HANG_TIMEOUT_SECONDS)
+        source_task = self.service._source_bundle_refresh_task
+        self.service._background_refresh_workers[source_task].started -= self.service.settings.app.source_bundle_cache_ttl_seconds + 1
+        disk = "da9"
+        save = asyncio.create_task(call_app(
+            self.application, "POST", "/api/slots/0/mapping",
+            query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}",
+            body={"expected_revision": editor_revision(self.service, 0), "notes": "stale-start", "clear_identify_after_save": False},
+        ))
+        await wait_until(lambda: self.service._snapshot_activity.get(SHELF))
+        release.set()
+        status, _headers, content = await asyncio.wait_for(save, timeout=wait_bounds.HANG_TIMEOUT_SECONDS)
+        self.assertEqual(status, 200, content)
+        bay = next(slot for slot in json.loads(content)["snapshot"]["slots"] if slot["slot"] == 0)
+        self.assertEqual(bay["device_name"], "da9")
+        self.assert_budget_respected(reads=3)
 
     async def test_bay_assignment_save_while_the_page_refresh_rebuilds_the_snapshot(self) -> None:
         release = asyncio.Event()

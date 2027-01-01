@@ -1,6 +1,7 @@
 """Let refreshes that arrive during a running appliance read share it (#1987)."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
@@ -67,14 +68,24 @@ class SharedRefreshMixin:
         return bundle if self._source_publication_meets(bundle.publication, required) else None
 
     def track_running_source_refresh(self) -> Callable[[], bool]:
-        """Check later whether the refresh already in flight supplied newer, still-current sources."""
+        """Check later whether a recently started refresh already in flight supplied healthy, still-current sources."""
         task = self._source_bundle_refresh_task
         sequence = self._source_bundle_published_sequence
+        ticket = self._background_refresh_workers.get(task) if task is not None else None
 
         def published_since_request() -> bool:
-            return (task is not None and task.done() and not task.cancelled() and task.exception() is None
-                    and self._source_bundle_published_sequence > sequence
-                    and self._source_bundle is not None and task.result() is self._source_bundle)
+            if (task is None or ticket is None or ticket.abandoned or not task.done()
+                    or task.cancelled() or task.exception() is not None
+                    or self._source_bundle_published_sequence <= sequence):
+                return False
+            bundle = self._source_bundle
+            if bundle is None or task.result() is not bundle:
+                return False
+            ttl = max(0, int(self.settings.app.source_bundle_cache_ttl_seconds))
+            if asyncio.get_running_loop().time() - ticket.started >= ttl:
+                return False
+            enabled = [status for status in bundle.sources.values() if status.enabled]
+            return bool(enabled) and all(status.ok for status in enabled)
 
         return published_since_request
 
