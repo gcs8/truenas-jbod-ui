@@ -406,6 +406,8 @@ class CamcontrolInfo:
     # number is controller-local: the same target on another HBA is another
     # device.
     targets: dict[str, str] = field(default_factory=dict)
+    # Every address per device, as the kernel log prints it: controller:bus:target:lun.
+    addresses: dict[str, set[str]] = field(default_factory=dict)
 
 
 
@@ -608,9 +610,10 @@ def parse_camcontrol_devlist(output: str) -> CamcontrolInfo:
     conflicting_targets: set[str] = set()
 
     for line in output.splitlines():
-        bus_match = re.match(r"^(?:scbus|umass-sim)\d+\s+on\s+(?P<controller>\S+)\s+bus\s+\d+:", line.strip(), re.IGNORECASE)
+        bus_match = re.match(r"^(?:scbus|umass-sim)\d+\s+on\s+(?P<controller>\S+)\s+bus\s+(?P<bus>\d+):", line.strip(), re.IGNORECASE)
         if bus_match:
             current_controller = normalize_text(bus_match.group("controller"))
+            bus = bus_match.group("bus")
             continue
 
         match = _match_camcontrol_device_line(line)
@@ -630,6 +633,7 @@ def parse_camcontrol_devlist(output: str) -> CamcontrolInfo:
                     info.controllers[normalized.lower()] = current_controller
                     target = match.group("target")
                     key = normalized.lower()
+                    info.addresses.setdefault(key, set()).add(f"{current_controller}:{bus}:{target}:{match.group('lun')}")
                     # A device listed with two targets has no usable identity.
                     if key not in conflicting_targets:
                         if target.isdigit() and info.targets.get(key, target) == target:

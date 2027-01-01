@@ -46,6 +46,14 @@ SCSI_STATUS_SEVERITIES = {
 # A host changed a setting of the disk: mode or log parameters, or its clock.
 HARMLESS_UNIT_ATTENTIONS = frozenset({(0x2A, 0x01), (0x2A, 0x02), (0x2A, 0x10)})
 
+# Codes that name a condition of the disk even when it sends them without a
+# sense key, as worded in the T10 list (T10_ASC_ASCQ_SOURCE). Codes with a rule
+# in _sense_fault_family have their severity from there.
+ATTENTION_SENSE_CODES = frozenset({
+    (0x00, 0x17), (0x01, 0x00), (0x02, 0x00), (0x06, 0x00), (0x12, 0x00), (0x13, 0x00), (0x30, 0x07),
+    (0x38, 0x07), (0x38, 0x08), (0x38, 0x09), (0x51, 0x00), (0x51, 0x01), (0x65, 0x00),
+})
+
 FREEBSD_ERRNO_SOURCE = {
     "name": "FreeBSD intro(2) errno list",
     "url": "https://man.freebsd.org/cgi/man.cgi?apropos=0&manpath=freebsd&query=intro&sektion=2",
@@ -193,6 +201,8 @@ def make_decoded_event_record(event: dict[str, Any], *, event_id: str, sequence:
     if record.get("event_type") == "scsi_sense" and record.get("family") in FAULT_FAMILY_SEVERITIES:
         harmless = event.get("sense_key") == "UNIT ATTENTION" and parse_asc_ascq(event.get("asc")) in HARMLESS_UNIT_ATTENTIONS
         record["severity"] = "info" if harmless else fault_family_severity(str(record["family"]))
+    elif record["severity"] == "info" and parse_asc_ascq(event.get("asc")) in ATTENTION_SENSE_CODES:
+        record["severity"] = "warning"
     if record.get("event_type") == "scsi_status":
         status = str(decoded.get("scsi_status") or "").upper()
         record["severity"] = SCSI_STATUS_SEVERITIES.get(status, record["severity"])
@@ -235,6 +245,15 @@ def _mpr_target_sort_key(value: Any) -> tuple[int, int, str]:
     return (1, 0, text)
 
 
+def _count_name(counts: Counter, name: str) -> None:
+    """Count a name from the log. Each bay's answer repeats the map, so a made-up
+    log must not fill it: names after the first 64 count together as "other".
+    A real log has a handful.
+    """
+    full = name not in counts and len(counts) >= MAX_DIAGNOSTIC_COLLECTION_ITEMS
+    counts["other" if full else name] += 1
+
+
 def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], record: dict[str, Any]) -> None:
     summary["event_count"] += 1
     if record.get("severity") == "error":
@@ -248,13 +267,13 @@ def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], rec
         summary["sense_count"] += 1
         if event.get("reason"):
             # Kernel free text is bounded like row text before it becomes a key.
-            summary["sense_counts"][bound_diagnostic_value(str(event["reason"]))] += 1
+            _count_name(summary["sense_counts"], bound_diagnostic_value(str(event["reason"])))
     if event_type == "ioc_terminated":
         summary["ioc_terminated_count"] += 1
     if event_type == "cam_status":
         cam_status = str(event.get("message") or "").split(":", 1)[-1].strip()
         if cam_status:
-            summary["cam_status_counts"][bound_diagnostic_value(cam_status)] += 1
+            _count_name(summary["cam_status_counts"], bound_diagnostic_value(cam_status))
     if event.get("device"):
         summary["devices"].add(event["device"])
     if event.get("target"):
@@ -267,14 +286,14 @@ def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], rec
         if loginfo_is_rejected(event["loginfo"]):
             summary["loginfo_rejected_count"] += 1
         else:
-            summary["loginfo_counts"][event["loginfo"]] += 1
+            _count_name(summary["loginfo_counts"], event["loginfo"])
     family = str(record.get("family") or "")
     if family:
         summary["fault_family_counts"][family] += 1
         _record_finding(summary, record)
     operation = str(record.get("operation") or "")
     if operation:
-        summary["operation_counts"][operation] += 1
+        _count_name(summary["operation_counts"], operation)
     compact_event = {
         key: bound_diagnostic_value(value)
         for key, value in event.items()
@@ -335,6 +354,32 @@ def finalize_mpr_event_summary(summary: dict[str, Any]) -> dict[str, Any]:
             "rows": sampled_records,
         },
     }
+
+
+def merge_mpr_event_summaries(controller: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
+    """Join the finalized summaries of a target's controller lines and of one disk there.
+
+    No line is read again, and the count maps are short (see ``_count_name``).
+    """
+    if not controller or not disk:
+        return dict(controller or disk)
+    merged: dict[str, Any] = {"devices": disk["devices"], "targets": disk["targets"]}
+    for key, value in disk.items():
+        if key.endswith("_counts"):
+            merged[key] = dict(Counter(controller[key]) + Counter(value))
+        elif key.endswith("_count"):
+            merged[key] = controller[key] + value
+    # Each side has its own top findings; a finding names its disk, so none is on both.
+    merged["top_findings"] = sorted(controller["top_findings"] + disk["top_findings"], key=_finding_rank)[:6]
+    merged["primary_fault"] = next(iter(merged["top_findings"]), None)
+    merged["operator_summary"] = _mpr_operator_summary(merged, merged["primary_fault"])
+    tables = controller["event_table"], disk["event_table"]
+    rows = sorted(tables[0]["rows"] + tables[1]["rows"], key=lambda row: row["sequence"])[-DEFAULT_EVENT_TABLE_PAGE_SIZE:]
+    total = tables[0]["total_count"] + tables[1]["total_count"]
+    merged["event_table"] = {
+        **tables[1], "total_count": total, "sample_count": len(rows), "truncated": len(rows) < total, "rows": rows,
+    }
+    return merged
 
 
 def _record_finding(summary: dict[str, Any], record: dict[str, Any]) -> None:
@@ -499,15 +544,17 @@ def _top_mpr_findings(summary: dict[str, Any]) -> list[dict[str, Any]]:
                 "last_event_id": finding.get("last_event_id"),
             }
         )
-    rows.sort(
-        key=lambda item: (
-            severity_rank(item.get("severity")),
-            -int(item.get("count") or 0),
-            fault_family_priority(str(item.get("family") or "")),
-            str(item.get("label") or ""),
-        )
-    )
+    rows.sort(key=_finding_rank)
     return rows[:6]
+
+
+def _finding_rank(item: dict[str, Any]) -> tuple[int, int, int, str]:
+    return (
+        severity_rank(item.get("severity")),
+        -int(item.get("count") or 0),
+        fault_family_priority(str(item.get("family") or "")),
+        str(item.get("label") or ""),
+    )
 
 
 def _mpr_operator_summary(summary: dict[str, Any], primary_fault: dict[str, Any] | None) -> str | None:
@@ -525,7 +572,9 @@ def _mpr_operator_summary(summary: dict[str, Any], primary_fault: dict[str, Any]
         if len(targets) > 4:
             scope += f" +{len(targets) - 4}"
     if primary_fault:
-        return f"{primary_fault['label']}{scope}: {summary['error_count']} errors, {summary['retry_count']} retries"
+        warnings = summary["warning_count"]
+        warned = f", {warnings} warning{'' if warnings == 1 else 's'}" if warnings else ""
+        return f"{primary_fault['label']}{scope}: {summary['error_count']} errors, {summary['retry_count']} retries{warned}"
     # Without an error the warnings are what there is to look at.
     kind = "error" if summary["error_count"] else "warning"
     count = summary[f"{kind}_count"]

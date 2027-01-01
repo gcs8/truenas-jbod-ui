@@ -9899,6 +9899,8 @@ class InventoryService(
             undrawn = undrawn_disks_text(disk for disk in disk_records if disk.slot not in bmc_slot_hints.values())
             warnings.extend([undrawn] if undrawn else [])
             listed = [disk for disk in disk_records if disk.slot is None or disk.slot in bmc_slot_hints.values()]
+        if bmc_slot_hints:
+            discovered_slot_numbers = []  # The order of the list can't place a disk beside bays that the layout numbers.
         bay_numbers = {
             slot: bmc_slot_hints.get(slot, discovered_slot_numbers[ordinal] if ordinal < len(discovered_slot_numbers) else None)
             for ordinal, slot in enumerate(bays)
@@ -9924,6 +9926,8 @@ class InventoryService(
                 "enclosure_name": selected_option.name,
                 "present": drive_list.occupancy(slot),
             }
+            if bmc_slot_hints and mapped_bmc_slot is None and not gap:
+                raw_slot_status[UNPLACED_DISKS_KEY] = True  # The list was read, so the bay can be assigned or cleared by hand.
             if ambiguous_rows:
                 record_ambiguous_bmc_bay(raw_slot_status, warnings, mapped_bmc_slot, ambiguous_rows)
             disk = disks_by_slot.get(mapped_bmc_slot) if isinstance(mapped_bmc_slot, int) else None

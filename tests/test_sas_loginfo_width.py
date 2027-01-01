@@ -354,7 +354,7 @@ class ControllerTailOwnershipTests(unittest.TestCase):
 class KernelTextSummaryKeyTests(unittest.TestCase):
     """Free kernel text is bounded like row text before it becomes a summary key."""
 
-    SCOPES = (("by_controller", "mpr0"), ("by_device", "da0"), ("by_controller_target", "mpr0:1"))
+    SCOPES = (("by_controller", "mpr0"), ("by_device", "da0"), ("by_controller_target", "mpr0:1:da0"))
 
     def test_long_kernel_text_is_bounded_before_it_becomes_a_summary_key(self) -> None:
         reason = "r" * 5000
