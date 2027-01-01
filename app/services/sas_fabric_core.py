@@ -49,6 +49,7 @@ from app.services.core_expander_counters import (
     parse_chunk_output,
 )
 from app.services.parsers import normalize_text
+from app.services.sas_diagnostics.decoder import merge_mpr_event_summaries
 from app.services.sas_fabric_parsers import MPR_DEVICE_TYPES
 
 
@@ -461,9 +462,9 @@ def _diagnostics_for_mpr_device(
         return _diagnostics_for_member_device(diagnostics, member_device_name)
     summaries = diagnostics.get("by_controller_target") or {}
     key = f"{controller_name}:{target}"
-    # The disk's own lines, else only what the controller says about its target.
+    # The disk's own lines and what the controller says about its target.
     own = (summaries.get(f"{key}:{name}") for name in _device_name_candidates(member_device_name))
-    return dict(next(filter(None, own), None) or summaries.get(key) or {})
+    return merge_mpr_event_summaries(summaries.get(key) or {}, next(filter(None, own), {}))
 
 
 def _diagnostics_for_member_device(diagnostics: dict[str, Any], member_device_name: str | None) -> dict[str, Any]:

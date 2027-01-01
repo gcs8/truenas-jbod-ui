@@ -347,6 +347,33 @@ def finalize_mpr_event_summary(summary: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def merge_mpr_event_summaries(controller: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
+    """Join the finalized summaries of a target's controller lines and of one disk there.
+
+    No line is read again, and a count table only one side has is not copied.
+    """
+    if not controller or not disk:
+        return dict(controller or disk)
+    merged: dict[str, Any] = {"devices": disk["devices"], "targets": disk["targets"]}
+    for key, value in disk.items():
+        if key.endswith("_counts"):
+            both = controller[key] and value
+            merged[key] = dict(Counter(controller[key]) + Counter(value)) if both else controller[key] or value
+        elif key.endswith("_count"):
+            merged[key] = controller[key] + value
+    # Each side has its own top findings; a finding names its disk, so none is on both.
+    merged["top_findings"] = sorted(controller["top_findings"] + disk["top_findings"], key=_finding_rank)[:6]
+    merged["primary_fault"] = next(iter(merged["top_findings"]), None)
+    merged["operator_summary"] = _mpr_operator_summary(merged, merged["primary_fault"])
+    tables = controller["event_table"], disk["event_table"]
+    rows = sorted(tables[0]["rows"] + tables[1]["rows"], key=lambda row: row["sequence"])[-DEFAULT_EVENT_TABLE_PAGE_SIZE:]
+    total = tables[0]["total_count"] + tables[1]["total_count"]
+    merged["event_table"] = {
+        **tables[1], "total_count": total, "sample_count": len(rows), "truncated": len(rows) < total, "rows": rows,
+    }
+    return merged
+
+
 def _record_finding(summary: dict[str, Any], record: dict[str, Any]) -> None:
     fingerprint = record.get("fingerprint")
     if not fingerprint:
@@ -509,15 +536,17 @@ def _top_mpr_findings(summary: dict[str, Any]) -> list[dict[str, Any]]:
                 "last_event_id": finding.get("last_event_id"),
             }
         )
-    rows.sort(
-        key=lambda item: (
-            severity_rank(item.get("severity")),
-            -int(item.get("count") or 0),
-            fault_family_priority(str(item.get("family") or "")),
-            str(item.get("label") or ""),
-        )
-    )
+    rows.sort(key=_finding_rank)
     return rows[:6]
+
+
+def _finding_rank(item: dict[str, Any]) -> tuple[int, int, int, str]:
+    return (
+        severity_rank(item.get("severity")),
+        -int(item.get("count") or 0),
+        fault_family_priority(str(item.get("family") or "")),
+        str(item.get("label") or ""),
+    )
 
 
 def _mpr_operator_summary(summary: dict[str, Any], primary_fault: dict[str, Any] | None) -> str | None:

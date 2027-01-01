@@ -38,7 +38,7 @@ from app.services.sas_diagnostics.decoder import (
 from app.services.sas_diagnostics import lsi_loginfo as lsi_loginfo_module
 from app.services.sas_diagnostics import scsi as scsi_module
 from app.services.sas_diagnostics.common import FAULT_FAMILY_LABELS, fault_family_likely_layer
-from app.services.sas_diagnostics.decoder import decode_mpr_dmesg_event
+from app.services.sas_diagnostics.decoder import decode_mpr_dmesg_event, merge_mpr_event_summaries
 from app.services.sas_diagnostics.scsi import (
     _sense_likely_layer,
     decode_scsi_cdb_message,
@@ -1388,7 +1388,8 @@ Adapter     Chip           Board Name        Firmware
 
         controller = events["by_controller"]["mpr0"]
         device = events["by_device"]["da60"]
-        target = events["by_controller_target"]["mpr0:180:da60"]
+        target_lines = events["by_controller_target"]
+        target = merge_mpr_event_summaries(target_lines["mpr0:180"], target_lines["mpr0:180:da60"])
 
         self.assertEqual(events["event_count"], 5)
         self.assertEqual(controller["ioc_terminated_count"], 1)
@@ -1402,7 +1403,7 @@ Adapter     Chip           Board Name        Firmware
         self.assertEqual(target["operation_counts"]["WRITE(16)"], 1)
         self.assertEqual(target["primary_fault"]["family"], "sas_protocol")
         self.assertIn("NAK received", target["operator_summary"])
-        ioc_event = next(event for event in target["recent_events"] if event["event_type"] == "ioc_terminated")
+        ioc_event = next(event for event in target_lines["mpr0:180"]["recent_events"] if event["event_type"] == "ioc_terminated")
         self.assertNotIn("decoded", ioc_event)
         records = target["event_table"]["rows"]
         ioc_record = next(record for record in records if record["event_type"] == "ioc_terminated")

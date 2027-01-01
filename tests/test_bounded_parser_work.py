@@ -537,6 +537,21 @@ def _sense_event(text: str):  # noqa: ANN202
 
 
 class MprEventLineWorkTests(BoundedWorkAssertions):
+    def test_disks_behind_one_target_do_not_repeat_its_controller_lines(self) -> None:
+        lines = [
+            line
+            for index in range(50)
+            for line in (
+                f"(da{index}:mpr0:0:5:0): Retrying command",
+                f"mpr0: Controller reported scsi ioc terminated tgt 5 SMID {index} loginfo 31120302",
+            )
+        ]
+        with mock.patch.object(
+            sas_fabric_parsers, "record_mpr_event_summary", wraps=sas_fabric_parsers.record_mpr_event_summary
+        ) as record:
+            sas_fabric_parsers.parse_mpr_dmesg_events("\n".join(lines))
+        self.assertLessEqual(record.call_count, 3 * len(lines))
+
     def assert_fabric_bounded(self, build, parse, expected) -> None:  # noqa: ANN001
         self.assert_bounded_rejection(
             sas_fabric_parsers, build, parse, expected, linear_patterns=LINEAR_MPR_LINE_PATTERNS

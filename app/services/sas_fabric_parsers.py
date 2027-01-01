@@ -658,10 +658,11 @@ def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = Non
     when a program or the bus scan sent the command. Those two numbers are not
     the disk's, so such a line gets the disk's name from its bus, target and
     LUN. ``by_controller_target`` has the controller's lines about a target at
-    ``mpr0:11``, and with the lines of one disk there at ``mpr0:11:da3``. A line
-    of no known disk is in neither.
+    ``mpr0:11`` and the lines of one disk there at ``mpr0:11:da3``. A line of no
+    known disk is in neither.
     """
     disk_names = disk_names or {}
+    known_disks = set(disk_names.values())
     controller_pattern = re.compile(r"^(?P<controller>mpr\d+):\s+(?P<body>.+)$")
     disk_pattern = re.compile(
         r"^\((?P<device>(?:da|pass|probe)\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
@@ -673,7 +674,6 @@ def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = Non
         "by_controller_target": defaultdict(new_mpr_event_summary),
     }
     recent_events: list[dict[str, Any]] = []
-    target_events: dict[str, list[tuple[str | None, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -689,7 +689,7 @@ def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = Non
             disk = disk_names.get(":".join(disk_match.group("controller", "bus", "target", "lun")))
             if not device.startswith("da"):
                 device = disk or device
-            elif device not in disk_names.values():
+            elif device not in known_disks:
                 disk = disk or device
             event = {
                 "source": "cam",
@@ -744,14 +744,8 @@ def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = Non
         if event.get("device"):
             record_mpr_event_summary(summaries["by_device"][event["device"]], event, decoded_record)
         if event.get("target") and (disk or not disk_match):
-            target_events[f"{event['controller']}:{event['target']}"].append((disk, event, decoded_record))
-
-    for target_key, rows in target_events.items():
-        for name in {row[0] for row in rows}:
-            key = f"{target_key}:{name}" if name else target_key
-            for disk, event, decoded_record in rows:
-                if disk in (None, name):
-                    record_mpr_event_summary(summaries["by_controller_target"][key], event, decoded_record)
+            key = f"{event['controller']}:{event['target']}" + (f":{disk}" if disk else "")
+            record_mpr_event_summary(summaries["by_controller_target"][key], event, decoded_record)
 
     return {
         "event_count": len(recent_events),
