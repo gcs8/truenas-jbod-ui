@@ -957,9 +957,16 @@
     return devices;
   }
 
+  // How bad the disk's own kernel events are; null without any.
+  function diskDiagnosticScore(trace) {
+    const own = list(trace?.metrics?.mpr_devices).map((row) => row.diagnostics).filter((item) => Number(item?.event_count || 0));
+    return own.length ? Math.max(...own.map(diagnosticScore)) : null;
+  }
+
   function diagnosticDiskNames(diagnostics, fabric) {
-    const names = list(diagnostics?.devices).map((device) => {
+    const names = list(diagnostics?.devices).flatMap((device) => {
       const bay = list(fabric?.traces).find((trace) => trace.kind === "bay" && traceTouchesDevice(trace, new Set([device])));
+      if (bay && diskDiagnosticScore(bay) === 0) return [];
       return bay ? `${diskLocation(sortedSlots(bay.slots)[0], bay).label} (${device})` : device;
     });
     const more = names.length > 12 ? `, +${names.length - 12}` : "";
@@ -1125,7 +1132,8 @@
     const tracesById = traceMap(fabric);
     const diagnosticNode = bestDiagnosticNode(fabric);
     const diagnosticDevices = devicesFromDiagnostics(kernelDiagnostics(diagnosticNode));
-    const deviceTrace = traces.find((trace) => trace.kind === "bay" && traceTouchesDevice(trace, diagnosticDevices));
+    const deviceTrace = traces.filter((trace) => trace.kind === "bay" && traceTouchesDevice(trace, diagnosticDevices))
+      .sort((left, right) => (diskDiagnosticScore(right) || 0) - (diskDiagnosticScore(left) || 0))[0];
     if (deviceTrace) {
       return deviceTrace.id;
     }
@@ -2887,7 +2895,7 @@
       mprDevice?.member_device_name || seed.device_name,
     ].filter(Boolean).join(" ");
     const panelIdentity = seed.expanderNode?.id || "";
-    if (Number(mprDevice?.diagnostics?.event_count || 0)) {
+    if (diagnosticScore(mprDevice?.diagnostics)) {
       return renderDiagnosticEvidencePanel(mprDevice.diagnostics, scopeLabel, panelIdentity);
     }
     if (!diagnosticScore(controllerDiagnostics)) return "";
