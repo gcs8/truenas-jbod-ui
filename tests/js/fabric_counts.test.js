@@ -184,6 +184,16 @@ test("a disk without errors says so, and its controller's errors stay in a neutr
   assert.doesNotMatch(faulty.evidence, /Controller events|da2/);
 });
 
+test("a disk with only normal kernel lines has no fault box and is not opened before a disk with errors", () => {
+  const first = { ...diagnostics(["da0"], ["1"]), error_count: 0, event_count: 2, operator_summary: "Kernel reported 2 MPR/CAM events on da0" };
+  const ui = shelf({ controller: diagnostics(["da0", "da1", "da2"], ["1", "2", "10"]), first });
+  const { evidence } = diskPath(ui, 0);
+  assert.doesNotMatch(evidence, /Fault Evidence/);
+  assert.match(evidence, /Affected disks: Bay 02 \(da1\), Bay 03 \(da2\)</);
+  Object.assign(ui.state, { mode: "lanes", selectedTraceId: null, selectedNodeId: null });
+  assert.match(ui.strip(), /Disk path<\/span>\s*<strong>Bay 02</);
+});
+
 test("a disk whose port row is missing says not read, never none", () => {
   const { evidence, facts } = diskPath(shelf({ first: null }), 0);
   assert.match(evidence, /Kernel events for this disk on mpr0 active da0: not read\./);

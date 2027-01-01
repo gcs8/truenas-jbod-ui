@@ -49,6 +49,7 @@ from app.services.core_expander_counters import (
     parse_chunk_output,
 )
 from app.services.parsers import normalize_text
+from app.services.sas_diagnostics.decoder import merge_mpr_event_summaries
 from app.services.sas_fabric_parsers import MPR_DEVICE_TYPES
 
 
@@ -101,7 +102,6 @@ def _build_mpr_trace_index(
     *,
     unit_data: dict[int, dict[str, Any]],
     controllers: list[dict[str, Any]],
-    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     controller_ids_by_unit = _mpr_controller_ids_by_unit(controllers)
     devices: dict[tuple[str, str], dict[str, Any] | None] = {}
@@ -139,11 +139,6 @@ def _build_mpr_trace_index(
                 "unit": unit,
                 **device,
             }
-            context["diagnostics"] = _diagnostics_for_mpr_device(
-                diagnostics or {},
-                controller_name,
-                context,
-            )
             enc_handle = str(device.get("enclosure_handle") or "")
             enclosure_key = enclosure_keys_by_handle.get((controller_id, enc_handle))
             context["enclosure_key"] = enclosure_key
@@ -224,11 +219,7 @@ def _add_mpr_member_trace_context(
         unit = -1
     evidence = _mpr_evidence(unit, "devices")
     diagnostic_summary = _diagnostic_metric_summary(
-        device_context.get("diagnostics")
-        or _diagnostics_for_member_device(
-            diagnostics or {},
-            member_device_name,
-        )
+        _diagnostics_for_mpr_device(diagnostics or {}, controller_name, device_context, member_device_name)
     )
     enc_handle = str(device_context.get("enclosure_handle") or "")
     enclosure_id = trace_index.get("enclosures", {}).get((controller_id, enc_handle))
@@ -464,11 +455,16 @@ def _diagnostics_for_mpr_device(
     diagnostics: dict[str, Any],
     controller_name: str,
     device_context: dict[str, Any],
+    member_device_name: str | None,
 ) -> dict[str, Any]:
     target = normalize_text(device_context.get("target"))
     if not target:
-        return {}
-    return dict((diagnostics.get("by_controller_target") or {}).get(f"{controller_name}:{target}") or {})
+        return _diagnostics_for_member_device(diagnostics, member_device_name)
+    summaries = diagnostics.get("by_controller_target") or {}
+    key = f"{controller_name}:{target}"
+    # The disk's own lines and what the controller says about its target.
+    own = (summaries.get(f"{key}:{name}") for name in _device_name_candidates(member_device_name))
+    return merge_mpr_event_summaries(summaries.get(key) or {}, next(filter(None, own), {}))
 
 
 def _diagnostics_for_member_device(diagnostics: dict[str, Any], member_device_name: str | None) -> dict[str, Any]:
@@ -575,6 +571,15 @@ def _cam_member_target_rejected(cam_devices: Any, controller_name: str, device_n
         and _mpr_target_rejected(cam_devices.targets.get(candidate.lower()))
         for candidate in _device_name_candidates(device_name)
     )
+
+
+def _cam_disk_names(cam_devices: Any) -> dict[str, str]:
+    """The one disk CAM lists at each address, as ``{"mpr0:0:11:0": "da3"}``."""
+    names: dict[str, set[str]] = defaultdict(set)
+    for device, addresses in cam_devices.addresses.items():
+        if re.fullmatch(r"da[0-9]+", device) and len(addresses) == 1:
+            names[next(iter(addresses))].add(device)
+    return {key: devices.pop() for key, devices in names.items() if len(devices) == 1}
 
 
 def _cam_member_target(cam_devices: Any, controller_name: str, device_name: str | None) -> int | None:

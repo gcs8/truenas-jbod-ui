@@ -68,7 +68,7 @@ from app.services.parsers import (
 from app.services import sas_fabric_parsers
 from app.services.sas_diagnostics import scsi
 from app.services.sas_diagnostics.scsi import MAX_CDB_TEXT_CHARS, decode_scsi_cdb_message
-from app.services.sas_diagnostics.decoder import MAX_DIAGNOSTIC_TEXT_LENGTH
+from app.services.sas_diagnostics.decoder import MAX_DIAGNOSTIC_TEXT_LENGTH, merge_mpr_event_summaries
 from app.services.sas_fabric_parsers import (
     parse_mpr_dmesg_events,
     parse_mpr_expanders,
@@ -92,7 +92,7 @@ MAX_GROWTH_PER_DOUBLING = 2.5
 # (see the module docstring). They are charged by region, not region squared.
 LINEAR_MPR_LINE_PATTERNS = frozenset(
     {
-        r"^\((?P<device>da\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
+        r"^\((?P<device>(?:da|pass|probe)\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
         r"(?P<target>\d+):(?P<lun>\d+)\):\s+(?P<message>.+)$",
         r"^\[(?P<timestamp>\s*\d+(?:\.\d+)?)\]\s+(?P<rest>.+)$",
         r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?P<rest>.+)$",
@@ -537,6 +537,29 @@ def _sense_event(text: str):  # noqa: ANN202
 
 
 class MprEventLineWorkTests(BoundedWorkAssertions):
+    def test_disks_behind_one_target_do_not_repeat_its_controller_lines(self) -> None:
+        lines = [
+            line
+            for index in range(50)
+            for line in (
+                f"(da{index}:mpr0:0:5:0): OWN. CDB: ff",
+                f"mpr0: NAME{index}. CDB: ff tgt 5 SMID {index} loginfo 31120302",
+            )
+        ]
+        with mock.patch.object(
+            sas_fabric_parsers, "record_mpr_event_summary", wraps=sas_fabric_parsers.record_mpr_event_summary
+        ) as record:
+            targets = sas_fabric_parsers.parse_mpr_dmesg_events("\n".join(lines))["by_controller_target"]
+        self.assertLessEqual(record.call_count, 3 * len(lines))
+        # The answer repeats this map for every bay.
+        many = "\n".join(f"mpr0: NAME{index}. CDB: ff tgt 5 SMID 1 loginfo {index:x}" for index in range(200))
+        summary = sas_fabric_parsers.parse_mpr_dmesg_events(many)["by_controller_target"]["mpr0:5"]
+        for key in ("operation_counts", "loginfo_counts"):
+            self.assertEqual((len(summary[key]), summary[key]["other"], sum(summary[key].values())), (65, 136, 200))
+        # A disk's own names are added to the controller's.
+        merged = merge_mpr_event_summaries(summary, targets["mpr0:5:da0"])["operation_counts"]
+        self.assertEqual((len(merged), merged["OWN"], sum(merged.values())), (66, 1, 201))
+
     def assert_fabric_bounded(self, build, parse, expected) -> None:  # noqa: ANN001
         self.assert_bounded_rejection(
             sas_fabric_parsers, build, parse, expected, linear_patterns=LINEAR_MPR_LINE_PATTERNS
