@@ -338,6 +338,50 @@ test("an x4 port beside an x8 port to another backplane is not a finding; SATA d
   assert.doesNotMatch(row, /Not read for 2 bays/);
 });
 
+test("a SATA disk is noted only when it is slower than its drive, its PHY and another SATA disk on the expander", () => {
+  // Per bay: [rate, drive maximum, PHY maximum], and what the second HBA reads where it differs (null: no row).
+  const statuses = (id, disks, change = () => {}) => build(byId[id], 1150, (fabric) => {
+    const [first, second] = fabric.nodes.filter((node) => node.kind === "expander").map((node) => node.raw);
+    for (const [bay, [rate, drive, phy, other]] of Object.entries(disks)) {
+      const { metrics } = fabric.traces.find((trace) => trace.id === `bay:${bay}`);
+      metrics.drive_maximum_link_rate = drive && `${drive}.0 Gb/s`;
+      for (const path of [...metrics.path_states, ...metrics.sas_transport_ports]) Object.assign(path, { transport_protocol: "SATA", target_port_protocol: "STP" });
+      for (const [raw, value] of id === "wide-x4-sata" ? [[first, rate]] : [[first, rate], [second, other === undefined ? rate : other]]) {
+        if (value === null) raw.phys = raw.phys.filter((row) => row.phy !== Number(bay));
+        else Object.assign(raw.phys.find((row) => row.phy === Number(bay)), { negotiated_rate_gbps: value, maximum_rate_gbps: phy });
+      }
+    }
+    change(fabric);
+    return fabric;
+  }).checks.filter((check) => check.id.startsWith("port-rates")).map((check) => check.status);
+  const one = (disks) => statuses("wide-x4-sata", disks);
+  same(one({ 2: [3, 6, 12], 3: [6, 6, 12] }), ["warning"]);
+  same(one({ 2: [3, 6, 12], 3: [6, null, 12] }), ["warning", "not_read"], "the neighbour's own maximum is not needed");
+  same(one({ 2: [6, 6, 12], 3: [6, 6, 12] }), ["pass"], "6 Gb/s disks behind a 12 Gb/s expander");
+  same(one({ 2: [3, 3, 12], 3: [6, 6, 12] }), ["pass"], "an older drive");
+  same(one({ 2: [3, 6, 3], 3: [6, 6, 12] }), ["pass"], "a PHY limited to 3 Gb/s");
+  same(one({ 2: [3, 6, 12], 3: [3, 6, 12] }), ["pass"], "every SATA disk at the same rate");
+  same(one({ 2: [3, null, 12], 3: [6, 6, 12] }), ["not_read"], "a drive maximum not read");
+  same(one({ 2: [6, 6, null], 3: [6, 6, 12] }), ["pass"], "a disk at its own maximum needs no PHY maximum");
+  same(one({ 2: [3, 6, null], 3: [6, 6, 12] }), ["not_read"], "a slower disk does");
+  same(one({ 2: [3, null, 12], 3: [6, null, 12] }), [], "nothing to compare: no check at all");
+  // Two HBAs read the same expander.
+  const two = (disks, change) => statuses("dual-domain-linux", disks, change);
+  same(two({ 0: [3, 6, 12], 1: [6, 6, 12] }), ["warning"]);
+  same(two({ 0: [3, 6, 12], 1: [3, 6, 12, 6] }), ["not_read"], "a neighbour whose readings disagree proves nothing");
+  same(two({ 0: [3, 6, 12], 1: [3, 6, 12, 6], 2: [6, 6, 12] }), ["warning", "not_read"], "nor does it hide a slow disk");
+  same(two({ 0: [3, 6, 12, null], 1: [6, 6, 12] }), ["not_read"], "a disk one HBA has no reading for");
+  same(two({ 0: [3, 6, 12] }), ["not_read"], "no SATA disk beside it");
+  const secondPath = (fabric) => {
+    const { metrics } = fabric.traces.find((trace) => trace.id === "bay:0");
+    const path = { ...metrics.sas_transport_ports[0], controller: "host7", member_device_name: "zda0b" };
+    metrics.sas_transport_ports.push(path);
+    metrics.path_states.push(path);
+  };
+  same(two({ 0: [3, 6, 12], 1: [6, 6, 12] }, secondPath), ["pass"], "a SATA disk with two paths is not compared");
+  same(two({ 0: [3, 6, 12], 1: [3, 6, 12], 2: [3, 6, 12] }, secondPath), ["pass"], "nor does it stand in the way of the others");
+});
+
 for (const mode of ["unread", "warning"]) {
   test(`a single expected SATA path is a muted note beside ${mode} evidence`, () => {
     const model = build(byId["wide-x4-sata"], 1150, (fabric) => {
