@@ -1289,6 +1289,7 @@ class SegmentedHistoryReader:
         parameters.append(normalized_identity_key)
         if since:
             parameters.append(since)
+        parameters.append(normalized_identity_key)
         query = f"""
             SELECT
                 system_id,
@@ -1333,15 +1334,12 @@ class SegmentedHistoryReader:
                 WHERE disk_identity_key = ?
                   AND bucket_seconds = 86400
                   {rollup_since_clause}
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM metric_rollups hourly
-                      WHERE hourly.disk_identity_key = daily.disk_identity_key
-                        AND hourly.system_id = daily.system_id
-                        AND hourly.enclosure_key = daily.enclosure_key
-                        AND hourly.slot = daily.slot
-                        AND hourly.bucket_seconds = 3600
-                        AND substr(hourly.bucket_start, 1, 10) = substr(daily.bucket_start, 1, 10)
+                  -- Not correlated, so the hourly rows are read once, not once per day (#864).
+                  AND (system_id, enclosure_key, slot, substr(bucket_start, 1, 10)) NOT IN (
+                      SELECT system_id, enclosure_key, slot, substr(bucket_start, 1, 10)
+                      FROM metric_rollups
+                      WHERE disk_identity_key = ?
+                        AND bucket_seconds = 3600
                   )
             ) history
             GROUP BY system_id, enclosure_key, slot
@@ -1645,11 +1643,16 @@ class SegmentedHistoryReader:
                         continue
                     quota_values = ", ".join("(?, ?)" for _ in raw_quotas)
                     quota_parameters = [value for quota in raw_quotas for value in quota]
-                    metric_where = [*where_clauses, "metric_name = ?"]
-                    metric_parameters = [*quota_parameters, *parameters, metric_name]
+                    metric_where = [
+                        "system_id = ?", "enclosure_key = ?", "slot = quotas.slot_number", "metric_name = ?",
+                    ]
+                    metric_parameters = [*quota_parameters, system_id, enclosure_key, metric_name]
                     if since:
                         metric_where.append("julianday(observed_at) >= julianday(?)")
                         metric_parameters.append(since)
+                    metric_parameters.append(newest_raw[metric_name].limit)
+                    # Pick each bay's newest rows by index first: the window
+                    # alone reads every matching row once per bay (#864).
                     rows = connection.execute(
                         f"""
                         WITH quotas(slot_number, remaining) AS (
@@ -1661,9 +1664,13 @@ class SegmentedHistoryReader:
                                        PARTITION BY slot, metric_name
                                        ORDER BY julianday(observed_at) DESC, id DESC
                                    ) AS row_number
-                            FROM metric_samples
-                            JOIN quotas ON quotas.slot_number = metric_samples.slot
-                            WHERE {' AND '.join(metric_where)}
+                            FROM quotas CROSS JOIN metric_samples
+                            WHERE metric_samples.id IN (
+                                SELECT id FROM metric_samples
+                                WHERE {' AND '.join(metric_where)}
+                                ORDER BY julianday(observed_at) DESC, id DESC
+                                LIMIT ?
+                            )
                         ) WHERE row_number <= remaining
                         """,
                         metric_parameters,
@@ -1754,16 +1761,19 @@ class SegmentedHistoryReader:
                     quota_values = ", ".join("(?, ?, ?, ?)" for _ in quotas)
                     quota_parameters = [value for quota in quotas for value in quota]
                     rollup_where = [
-                        *where_clauses,
+                        "system_id = ?",
+                        "enclosure_key = ?",
+                        "slot = quotas.slot_number",
                         "metric_name = ?",
                         "bucket_seconds = ?",
                     ]
-                    rollup_parameters: list[Any] = [*parameters, metric_name, bucket_seconds]
+                    rollup_parameters: list[Any] = [system_id, enclosure_key, metric_name, bucket_seconds]
                     if since:
                         rollup_where.append("julianday(bucket_start) >= julianday(?)")
                         rollup_parameters.append(since)
                     retained_expression = "0"
                     retained_key_set = set(retained_keys)
+                    most_retained = max(map(len, current_rollups.values()), default=0)
                     if retained_keys:
                         retained_expression = """
                             _history_retained_rollup_key(
@@ -1789,8 +1799,20 @@ class SegmentedHistoryReader:
                             )
                         rows = connection.execute(
                             f"""
-                            WITH quotas(slot_number, remaining, boundary, oldest_kept) AS (
+                            WITH bays(slot_number, remaining, boundary, oldest_kept) AS (
                                 VALUES {quota_values}
+                            ),
+                            -- A bucket before the floor has enough newer ones here to miss the limit.
+                            -- Without it, the window carries a bay's whole history (#864).
+                            quotas AS MATERIALIZED (
+                                SELECT quotas.*, (
+                                    SELECT julianday(bucket_start) FROM metric_rollups
+                                    WHERE {' AND '.join(rollup_where)}
+                                      AND (boundary IS NULL OR julianday(bucket_start) < julianday(boundary))
+                                    ORDER BY julianday(bucket_start) DESC
+                                    LIMIT 1 OFFSET {limit + most_retained - 1}
+                                ) AS floor
+                                FROM bays AS quotas
                             ),
                             candidates AS (
                                 SELECT
@@ -1818,9 +1840,9 @@ class SegmentedHistoryReader:
                                     quotas.boundary AS boundary,
                                     quotas.oldest_kept AS oldest_kept,
                                     {retained_expression} AS retained
-                                FROM metric_rollups
-                                JOIN quotas ON quotas.slot_number = metric_rollups.slot
+                                FROM quotas CROSS JOIN metric_rollups
                                 WHERE {' AND '.join(rollup_where)}
+                                  AND (floor IS NULL OR julianday(bucket_start) >= floor)
                             ),
                             ranked AS (
                                 SELECT candidates.*,
@@ -1844,6 +1866,7 @@ class SegmentedHistoryReader:
                             """,
                             [
                                 *quota_parameters,
+                                *rollup_parameters,
                                 *rollup_parameters,
                             ],
                         ).fetchall()
