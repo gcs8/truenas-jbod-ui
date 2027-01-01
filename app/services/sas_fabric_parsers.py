@@ -652,12 +652,16 @@ _HEX_DIGITS = "0123456789abcdefABCDEF"
 
 
 def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Read controller and disk lines. ``disk_names`` gives the disk at ``mpr0:11``.
+    """Read controller and disk lines. ``disk_names`` gives the disk at ``mpr0:0:11:0``.
 
     The kernel prints a disk's lines as ``da3``, or as ``pass3`` or ``probe0``
     when a program or the bus scan sent the command. Those two numbers are not
-    the disk's, so such a line gets the disk's name from its target.
+    the disk's, so such a line gets the disk's name from its bus, target and
+    LUN. ``by_controller_target`` has the controller's lines about a target at
+    ``mpr0:11``, and with the lines of one disk there at ``mpr0:11:da3``. A line
+    of no known disk is in neither.
     """
+    disk_names = disk_names or {}
     controller_pattern = re.compile(r"^(?P<controller>mpr\d+):\s+(?P<body>.+)$")
     disk_pattern = re.compile(
         r"^\((?P<device>(?:da|pass|probe)\d+):(?P<controller>mpr\d+):(?P<bus>\d+):"
@@ -669,19 +673,24 @@ def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = Non
         "by_controller_target": defaultdict(new_mpr_event_summary),
     }
     recent_events: list[dict[str, Any]] = []
+    target_events: dict[str, list[tuple[str | None, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         source_timestamp, source_line = _split_mpr_dmesg_timestamp(stripped)
         event: dict[str, Any] | None = None
+        disk: str | None = None
         disk_match = disk_pattern.match(source_line)
         if disk_match:
             message = disk_match.group("message").strip()
             target = _bounded_numeric_token(disk_match.group("target"))
             controller, device = disk_match.group("controller", "device")
+            disk = disk_names.get(":".join(disk_match.group("controller", "bus", "target", "lun")))
             if not device.startswith("da"):
-                device = (disk_names or {}).get(f"{controller}:{target}", device)
+                device = disk or device
+            elif device not in disk_names.values():
+                disk = disk or device
             event = {
                 "source": "cam",
                 "controller": controller,
@@ -734,9 +743,15 @@ def parse_mpr_dmesg_events(text: str, disk_names: Mapping[str, str] | None = Non
         record_mpr_event_summary(summaries["by_controller"][event["controller"]], event, decoded_record)
         if event.get("device"):
             record_mpr_event_summary(summaries["by_device"][event["device"]], event, decoded_record)
-        if event.get("target"):
-            key = f"{event['controller']}:{event['target']}"
-            record_mpr_event_summary(summaries["by_controller_target"][key], event, decoded_record)
+        if event.get("target") and (disk or not disk_match):
+            target_events[f"{event['controller']}:{event['target']}"].append((disk, event, decoded_record))
+
+    for target_key, rows in target_events.items():
+        for name in {row[0] for row in rows}:
+            key = f"{target_key}:{name}" if name else target_key
+            for disk, event, decoded_record in rows:
+                if disk in (None, name):
+                    record_mpr_event_summary(summaries["by_controller_target"][key], event, decoded_record)
 
     return {
         "event_count": len(recent_events),
@@ -875,11 +890,12 @@ _DISK_NORMAL_MESSAGE = re.compile(
     re.IGNORECASE,
 )
 # The bus scan meets the power-on notice of every disk that was just switched
-# on, and asks for optional commands a healthy disk may refuse (20,0 and 24,0,
+# on, finds disks that still spin up (4,1), and asks for optional commands a healthy disk may refuse (20,0 and 24,0,
 # which the kernel ends with error 22). The status and retry lines around them
 # name no fault of their own: a real one has its own sense or status line.
 _PROBE_NORMAL_MESSAGE = re.compile(
-    r"CAM status: SCSI Status Error|SCSI status: Check Condition|Retrying command \(per sense data\)"
+    r"CAM status: SCSI Status Error|SCSI status: Check Condition|Retrying command(?: \(per sense data\)|, \d+ more tries remain)"
+    r"|SCSI sense: NOT READY asc:4,1 \(.*\)"
     r"|SCSI sense: UNIT ATTENTION asc:29,[01] \(.*\)|SCSI sense: ILLEGAL REQUEST asc:2[04],0 \(.*\)"
     r"|Error 22, Unretryable error",
     re.IGNORECASE,

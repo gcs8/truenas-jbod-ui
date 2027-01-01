@@ -1269,7 +1269,7 @@ Adapter     Chip           Board Name        Firmware
         self.assertEqual(sysctl_locations["mpr10"]["pci_location"], "pci0:132:0:0")
         self.assertEqual(sysctl_locations["mpr10"]["pci_parent"], "pci17")
         self.assertIn("mpr10", events["by_controller"])
-        self.assertIn("mpr10:180", events["by_controller_target"])
+        self.assertIn("mpr10:180:da600", events["by_controller_target"])
         self.assertIn("da600", events["by_device"])
 
     def test_parse_mpr_adapter_and_expander_rows(self) -> None:
@@ -1388,7 +1388,7 @@ Adapter     Chip           Board Name        Firmware
 
         controller = events["by_controller"]["mpr0"]
         device = events["by_device"]["da60"]
-        target = events["by_controller_target"]["mpr0:180"]
+        target = events["by_controller_target"]["mpr0:180:da60"]
 
         self.assertEqual(events["event_count"], 5)
         self.assertEqual(controller["ioc_terminated_count"], 1)
@@ -1468,7 +1468,7 @@ Adapter     Chip           Board Name        Firmware
         for summary in (
             events["by_controller"]["mpr0"],
             events["by_device"]["da1"],
-            events["by_controller_target"]["mpr0:180"],
+            events["by_controller_target"]["mpr0:180:da1"],
         ):
             table = summary["event_table"]
             self.assertEqual(table["total_count"], 40)
@@ -1772,7 +1772,7 @@ May 19 21:16:03 The-Archive (da44:mpr0:0:180:0): CAM status: CCB request complet
             for form in (text, f"0x{code:02x}", f"{code:02x}", f"{code:02x}h"):
                 events = parse_mpr_dmesg_events(f"(da60:mpr0:0:180:0): SCSI status: {form}")
                 for scope, key in (("by_controller", "mpr0"), ("by_device", "da60"),
-                                   ("by_controller_target", "mpr0:180")):
+                                   ("by_controller_target", "mpr0:180:da60")):
                     with self.subTest(status=text, form=form, scope=scope):
                         summary = events[scope][key]
                         self.assertEqual(summary["event_count"], 1)
@@ -1860,7 +1860,7 @@ May 19 21:16:03 The-Archive (da44:mpr0:0:180:0): CAM status: CCB request complet
                 self.assertIn("not in the current local status-code table", row["decoder_note"])
                 self.assertNotIn("scsi_status_code", row)
                 for scope, key in (("by_controller", "mpr0"), ("by_device", "da60"),
-                                   ("by_controller_target", "mpr0:180")):
+                                   ("by_controller_target", "mpr0:180:da60")):
                     self.assertEqual(events[scope][key]["error_count"], int(severity == "error"))
                     self.assertEqual(events[scope][key]["primary_fault"]["severity"], severity)
 
@@ -1951,7 +1951,7 @@ Jun  7 10:39:05 truenas mpr0: Controller reported scsi ioc terminated tgt 12 SMI
 
                 self.assertEqual(controller["targets"], [bounded_target])
                 self.assertEqual(record["target"], bounded_target)
-                self.assertIn(f"mpr0:{bounded_target}", events["by_controller_target"])
+                self.assertIn(f"mpr0:{bounded_target}{':da1' if line[0] == '(' else ''}", events["by_controller_target"])
 
     def test_mpr_summary_orders_mixed_bounded_targets_without_losing_scope(self) -> None:
         bounded_target = f"{'9' * (MAX_DIAGNOSTIC_NUMERIC_TOKEN_LENGTH - 3)}..."
@@ -2033,7 +2033,7 @@ Jun  7 10:39:05 truenas mpr0: Controller reported scsi ioc terminated tgt 12 SMI
 
         controller = events["by_controller"]["mpr0"]
         da44 = events["by_device"]["da44"]
-        target_181 = events["by_controller_target"]["mpr0:181"]
+        target_181 = events["by_controller_target"]["mpr0:181:da45"]
         rows = controller["event_table"]["rows"]
 
         self.assertEqual(events["event_count"], 19)

@@ -682,7 +682,6 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
     mpr_trace_index = _build_mpr_trace_index(
         unit_data=graph_unit_data,
         controllers=controllers,
-        diagnostics=mpr_kernel_diagnostics,
     )
     # CAM's per-device target on its own controller is the identity that ties a
     # member disk to its `mprutil show devices` row (#936).

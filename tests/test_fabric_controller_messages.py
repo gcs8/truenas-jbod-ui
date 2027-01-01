@@ -151,6 +151,9 @@ class ControllerMessageTests(unittest.TestCase):
             "REPORT LUNS. CDB: a0 00 00 00 00 00 00 00 00 10 00 00", "CAM status: SCSI Status Error",
             "SCSI status: Check Condition", "SCSI sense: UNIT ATTENTION asc:29,0 (Power on, reset, or bus device reset occurred)",
             "Retrying command (per sense data)",
+            # A healthy disk that still spins up.
+            "SCSI sense: NOT READY asc:4,1 (Logical unit is in process of becoming ready)",
+            "Retrying command, 3 more tries remain",
             # A healthy disk that does not know an optional command.
             "SCSI sense: ILLEGAL REQUEST asc:20,0 (Invalid command operation code)", "Error 22, Unretryable error",
         )
@@ -159,10 +162,15 @@ class ControllerMessageTests(unittest.TestCase):
             "(pass4:mpr0:0:12:0): INQUIRY. CDB: 12 00 00 00 24 00 length 36 SMID 9 Command timeout on target 12(0x000c)",
             "(probe1:mpr0:0:13:0): SCSI sense: HARDWARE FAILURE asc:44,0 (Internal target failure)",
         ]
-        by_device = parse_mpr_dmesg_events("\n".join(lines), {"mpr0:11": "da3", "mpr0:12": "da4"})["by_device"]
+        # The enclosure behind the same target is not the disk.
+        lines.append("(pass7:mpr0:0:11:1): SCSI sense: HARDWARE FAILURE asc:44,0 (Internal target failure)")
+        parsed = parse_mpr_dmesg_events("\n".join(lines), {"mpr0:0:11:0": "da3", "mpr0:0:12:0": "da4"})
+        by_device = parsed["by_device"]
         counts = {name: (item["error_count"], item["warning_count"]) for name, item in by_device.items()}
         # No disk is known at target 13: the kernel's own name stays.
-        self.assertEqual(counts, {"da3": (0, 0), "da4": (1, 0), "probe1": (1, 0)})
+        self.assertEqual(counts, {"da3": (0, 0), "da4": (1, 0), "probe1": (1, 0), "pass7": (1, 0)})
+        targets = {key: item["error_count"] for key, item in parsed["by_controller_target"].items()}
+        self.assertEqual(targets, {"mpr0:11:da3": 0, "mpr0:12:da4": 1})
 
     def test_a_sense_event_has_its_decoded_severity_everywhere(self) -> None:
         cases = {
