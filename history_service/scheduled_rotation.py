@@ -16,7 +16,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +65,11 @@ REASONS = {
         False,
     ),
     "waiting": ("not read yet. Each run reads up to {reads}.", "Nothing. The next runs read them.", True),
+    "retry": (
+        "could not be read this time, or the run was cut short.",
+        "Check the disk that holds the backups. A later run tries once more.",
+        False,
+    ),
     "no_space": (
         "not read, because there is too little room for temporary files.",
         "Make room on that drive, but keep these files: nobody has checked what is in them.",
@@ -173,6 +178,29 @@ def read_history_backups(status_file: str | Path, database: str) -> list[Backup]
     ]
 
 
+def _problem(payload: dict[str, Any]) -> dict[str, str] | None:
+    found = payload.get("problem")
+    if isinstance(found, dict) and all(isinstance(found.get(key), str) for key in ("error", "what_to_do")):
+        return found
+    return None
+
+
+def cleanup_problem(status_file: str | Path, status: dict[str, Any] | None) -> str | None:
+    """Why the one-shot job's last clean-up failed, "" if it did not, or None if that is not known.
+
+    The backup scheduler writes the same status file but not this one. After a switch
+    to it, the newest backup is not listed here and the old answer no longer counts.
+    """
+    payload = _read_json_object(files_path(status_file), _MAX_FILES_BYTES) or {}
+    archives = payload.get("archives")
+    if payload.get("schema_version") != SCHEMA_VERSION or not isinstance(archives, dict):
+        return None
+    if (status or {}).get("last_artifact_name") not in archives:
+        return None
+    found = _problem(payload)
+    return f"{found['error'].rstrip('.')}. {found['what_to_do']}" if found else ""
+
+
 def _since(kept: object) -> str | None:
     try:
         since = kept["since"]  # type: ignore[index]
@@ -211,6 +239,8 @@ class OneShotRotation:
     kept: dict[str, Any] | None = field(init=False)
     # The first step of this run that failed after the new backup was in place.
     problem: dict[str, str] | None = field(init=False, default=None)
+    # The same from the run before. It stays on record until this run has its own answer.
+    last_problem: dict[str, str] | None = field(init=False, default=None)
     no_space: bool = field(init=False, default=False)
     learned: bool = field(init=False, default=False)
     # Size and SHA-256 read back in this run, and the archives where that failed.
@@ -230,6 +260,7 @@ class OneShotRotation:
         # Another version may mean something else by the same words. The archives are then read again.
         if type(payload.get("schema_version")) is not int or payload["schema_version"] != SCHEMA_VERSION:
             payload = {}
+        self.last_problem = _problem(payload)
         archives = payload.get("archives")
         self.archives = {k: v for k, v in archives.items() if _valid(k, v)} if isinstance(archives, dict) else {}
         since = _since(payload.get("kept"))
@@ -272,9 +303,12 @@ class OneShotRotation:
                     "Make room on the drives for backups, status and temporary files. Keep the backups."
                     if _out_of_space(exc) else "See the log. The next run tries again."
                 )
-                self.problem = self.problem or {"error": f"{step}: {describe_error(exc)}", "what_to_do": advice}
-                logger.error("The new backup is fine, but %s failed: %s. %s", step, describe_error(exc), advice)
+                self._failed(step, describe_error(exc), advice)
         return self.removed
+
+    def _failed(self, step: str, error: str, advice: str) -> None:
+        self.problem = self.problem or {"error": f"{step}: {error}", "what_to_do": advice}
+        logger.error("The new backup is fine, but %s failed: %s. %s", step, error, advice)
 
     def _files(self) -> dict[str, dict[str, Any]]:
         """This job's archives and what is known about each, newest first. Links and other files are left out."""
@@ -292,16 +326,20 @@ class OneShotRotation:
     def _records(self, files: dict[str, dict[str, Any]], published: str) -> list[ArtifactRecord]:
         """The archives that count, newest first: known contents, and not dated after the new one.
 
-        So the new archive is always the newest here, also after the clock was set back.
+        So the new archive is always the newest here, also after the clock was set back
+        or when another one was made in the same second.
         """
-        return [
+        newest = _created_at(published)
+        records = [
             ArtifactRecord(
                 artifact_id=name, backup_class="full", location=LOCAL_LOCATION, name=name,
-                created_at=_created_at(name), size=entry["size"], sha256=entry["sha256"],
+                created_at=_created_at(name) + timedelta(microseconds=name == published),
+                size=entry["size"], sha256=entry["sha256"],
                 verified=True, contents=frozenset(entry["contents"]),
             )
-            for name, entry in files.items() if "contents" in entry and name <= published
+            for name, entry in files.items() if "contents" in entry and _created_at(name) <= newest
         ]
+        return sorted(records, key=lambda record: record.created_at, reverse=True)
 
     def _learn(self, passphrase: str) -> None:
         stop = time.monotonic() + READ_SECONDS
@@ -367,7 +405,10 @@ class OneShotRotation:
                 for record in result.downgraded:
                     self._give_up(record.name)
                 if result.error:
-                    logger.warning("Older backups were not deleted: %s", result.error)
+                    self._failed(
+                        "deleting older backups", result.error,
+                        "Check the backup folder and its disk. The next run tries again.",
+                    )
 
     @staticmethod
     def _rule(keep: int) -> RetentionRule:
@@ -406,9 +447,11 @@ class OneShotRotation:
         missing: set[str] = set()
         for name, entry in files.items():
             if "contents" not in entry:
-                unread = "no_space" if self.no_space else "waiting" if self.learned else "not_read"
+                # A try that is on record for an archive that is still unread did not finish.
+                waiting = "retry" if entry["tries"] else "waiting"
+                unread = "no_space" if self.no_space else waiting if self.learned else "not_read"
                 reason = unread if entry["tries"] < MAX_TRIES else "unreadable"
-            elif name > published:
+            elif _created_at(name) > _created_at(published):
                 reason = "later"
             elif name in due:
                 blocked = any(record.name in self.unconfirmed for record in due[name].witnesses)
@@ -433,7 +476,7 @@ class OneShotRotation:
                 }
                 for key, (why, what, _settles) in REASONS.items() if key in found
             ]
-            can_delete = [name for name in (*due, *guarded) if name in spare]
+            can_delete = [name for name in files if name in spare and (name in due or name in guarded)]
             keep = [r.name for r in records if r.name not in spare] + found.get("later", [])
             self.kept = {
                 "count": sum(len(names) for names in found.values()), "since": since,
@@ -449,6 +492,7 @@ class OneShotRotation:
                 "Backup files kept besides the newest %d readable ones: %d, since %s. %s",
                 self.keep, self.kept["count"], since, " ".join(text),
             )
+        self.last_problem = None
         self._save()
 
     def _save(self) -> None:
@@ -456,6 +500,7 @@ class OneShotRotation:
         for name in sorted(self.archives.keys() - there)[:-ABSENT_ENTRIES]:
             del self.archives[name]
         self.save({
-            "schema_version": SCHEMA_VERSION, "problem": self.problem, "kept": self.kept, "archives": self.archives,
+            "schema_version": SCHEMA_VERSION, "problem": self.problem or self.last_problem,
+            "kept": self.kept, "archives": self.archives,
             "absent": sorted(self.archives.keys() - there),
         })
