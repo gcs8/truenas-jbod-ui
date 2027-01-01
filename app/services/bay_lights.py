@@ -316,6 +316,10 @@ def _api_row_says_empty(row: Mapping[str, Any]) -> bool:
     return not row.get("device_hint") and any(word in text for word in ("not installed", "empty", "absent"))
 
 
+def _shelf_key(enclosure_id: str | None) -> str:
+    return (resolve_physical_mapping_scope(enclosure_id) or "").casefold().removeprefix("0x")
+
+
 class BayLights:
     """The lights of one shelf, and the disk the page shows in each of its bays."""
 
@@ -393,12 +397,9 @@ class BayLights:
 
     def _placed_elsewhere(self, disk: DiskRecord) -> bool:
         """The disk's own record names a slot, which is not in the unread bay, or another shelf."""
-        def shelf(value: str | None) -> str:
-            return (resolve_physical_mapping_scope(value) or "").casefold().removeprefix("0x")
-
         # QuantaStor files a disk without a shelf under its system.
         unshelved = disk.enclosure_id in {None, normalize_text(str(disk.raw.get("storageSystemId") or ""))}
-        return disk.slot is not None or (not unshelved and shelf(disk.enclosure_id) != shelf(self._enclosure_id))
+        return disk.slot is not None or (not unshelved and _shelf_key(disk.enclosure_id) != _shelf_key(self._enclosure_id))
 
     def _read_elsewhere(self, platform: str, bays: Iterable[Mapping[str, Any]], other_shelves: Collection[str | None]) -> set[int]:
         """The bays that have their disk only from a slot number, while an enclosure reads it in another bay.
@@ -409,12 +410,18 @@ class BayLights:
         numbered = {slot for slot in self.placed if {reading.mapping_source for reading in self.readings[slot]} <= SLOT_NUMBERS}
         if not numbered:
             return set()
-        # QuantaStor can't always say which shelf an enclosure is. Then the same number can be this very bay.
-        unmatched = platform == "quantastor" and not any(bay.get("ses_targets") for bay in bays)
+        shelves = _merge_ses_enclosures(list(self._ses_shelves))
+        # If no enclosure could be matched to this shelf, one without an ID can be it, or one whose ID is only written
+        # differently. QuantaStor can also use another ID. Then the same number can be this very bay.
+        unmatched = not any(bay.get("ses_targets") for bay in bays)
+        same_id = {"", _shelf_key(self._enclosure_id)}
+        if unmatched and len(list(self._api_shelves)) == 1 and all(_shelf_key(shelf.enclosure_id) in same_id for shelf in shelves):
+            return set()  # Nothing says that there is a second shelf.
         read: dict[int, set[int | None]] = {}
-        for shelf in _merge_ses_enclosures(list(self._ses_shelves)):
+        for shelf in shelves:
             rows, _meta = build_slot_candidates_from_ses_enclosures([shelf], 1 << 16, None, enclosures_are_merged=True)
-            possibly_here = unmatched and shelf.enclosure_id not in other_shelves
+            possibly_here = unmatched and shelf.enclosure_id not in other_shelves and (
+                platform == "quantastor" or _shelf_key(shelf.enclosure_id) in same_id)
             for number, bay in rows.items():
                 if slot_has_live_empty_evidence(bay):
                     continue

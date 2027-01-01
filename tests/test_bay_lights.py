@@ -719,6 +719,14 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 if platform != "scale":  # No enclosure of this shelf answers. On SCALE there is no such shelf to show then.
                     self.assertNotEqual(self.bays(platform, ses="", api="A")[0].led_backend, "supermicro_bmc")
 
+        def without_id(service, raw, data, *args, **kwargs):
+            data.ses_enclosures[0].enclosure_id = None
+            return correlate(service, raw, data, *args, **kwargs)
+
+        with patch.object(InventoryService, "_correlate", without_id):  # The only shelf is no other shelf.
+            self.bays("core", api="AB", listed=True)
+            self.assertEqual((await self.commands(0))[0], (2, BMC_INDEX, True))
+
     def test_the_page_shows_the_light_of_the_bay_not_of_the_assigned_disk(self) -> None:
         for platform in ("core", "scale", "quantastor"):
             for lit, expected in (("A", [True, False]), ("B", [False, True])):
