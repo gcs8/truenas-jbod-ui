@@ -103,10 +103,13 @@ def _reports_damage(connection: sqlite3.Connection, *, snapshot: bool = True) ->
 
 
 def opens_alone(main: Path) -> bool:
-    """Whether the file holds a sound History without its log. Nothing is written, also not beside it.
+    """Whether the file holds a sound History without a log. Nothing is written, also not beside it.
 
-    For a copy that a segmented restore set aside: its log was folded in before.
+    For a copy that a segmented restore set aside: its log was folded in before,
+    so one with content beside it means that the file may not be all of it.
     """
+    if _has_open_log(main):
+        return False
     try:
         with closing(sqlite3.connect(main.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             # SQLite takes an empty file for a sound database without tables.
