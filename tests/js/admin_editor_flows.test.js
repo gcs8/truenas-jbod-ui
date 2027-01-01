@@ -678,6 +678,7 @@ test("ESXi host prep uses canonical preserved secrets and configured timeout", (
     "\n  async function readJsonResponse"
   );
   let collectOptions;
+  const state = { loadedSystemId: null };
   const setupPayload = {
     system_id: "saved-esxi",
     platform: "esxi",
@@ -700,13 +701,22 @@ test("ESXi host prep uses canonical preserved secrets and configured timeout", (
       },
       getSelectedEsxiHostPrepPackage: () => ({ token: "package-token" }),
       platformSupportsEsxiHostPrep: () => true,
+      state,
+      getSystemById: (id) => id && { platform: "esxi", ssh_host: "", truenas_host: "192.0.2.25", ssh_port: 22 },
+      sameConnectionHost: (left, right) => left === right,
     }
   );
 
+  // Nothing is installed on a host that is not saved yet (#1973).
+  assert.throws(collectEsxiHostPrepInstallPayload, /Save this system first/);
+  state.loadedSystemId = "saved-esxi";
   // A typed ID that is already in use is not the saved system.
   const draft = collectEsxiHostPrepInstallPayload();
   assert.deepEqual([draft.system_id, draft.new_system], [null, true]);
 
+  setupPayload.ssh_host = "192.0.2.26";
+  assert.throws(collectEsxiHostPrepInstallPayload, /Save this system first/);
+  setupPayload.ssh_host = "192.0.2.25";
   setupPayload.replace_existing = true;
   const payload = collectEsxiHostPrepInstallPayload();
 
