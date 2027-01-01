@@ -437,9 +437,31 @@ class SharedFolderCoordinationTests(unittest.TestCase):
         history._follow_collecting_copy()
         self.assertIsNone(history.last_success_at)
 
-        other.write_note(json.dumps({"last_success_at": "2026-01-02T00:00:00+00:00"}))
-        history._follow_collecting_copy()
-        self.assertEqual(history.last_success_at, "2026-01-02T00:00:00+00:00")
+        fault = "History cleanup has failed twice in a row."
+        for reason in (fault, None):  # a lasting fault of that copy, until it is over
+            other.write_note(json.dumps({"last_success_at": "2026-01-02T00:00:00+00:00", "shared_degraded_reason": reason}))
+            history._follow_collecting_copy()
+            self.assertEqual((history.last_success_at, history.degraded_reason()), ("2026-01-02T00:00:00+00:00", reason))
+
+    def test_a_waiting_history_does_not_collect_on_a_manual_refresh(self) -> None:
+        from history_service import main
+
+        history, other = self.waiting_history()
+        other.acquire()
+        with (
+            patch.multiple(
+                main, collector=history, authorize_refresh_request=lambda *_: None,
+                read_refresh_document=AsyncMock(return_value="full"), overview=AsyncMock(return_value={}),
+                refresh_admission=main.ManualRefreshAdmission(cooldown_seconds=900),
+            ),
+            patch.object(history, "run_once", AsyncMock()) as run_once,
+        ):
+            self.assertEqual(asyncio.run(main.refresh_history(None)).status_code, 409)
+            run_once.assert_not_awaited()
+            # Nothing ran, so no cooldown holds back the refresh once this copy may collect.
+            other.release()
+            self.assertTrue(asyncio.run(main.refresh_history(None))["ok"])
+            run_once.assert_awaited_once()
 
     def run_loop(self, history: HistoryCollector, on_wait) -> list[float]:
         """Run the collection loop without waiting; ``on_wait`` returns True to end it."""

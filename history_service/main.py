@@ -32,6 +32,7 @@ from app.services.release_status import ReleaseStatusService
 from history_service import lost_history
 from history_service.collector import (
     COLLECTION_PAUSED_REASON,
+    HISTORY_COLLECTOR_STANDBY_NOTICE,
     SCOPE_SKIP_REASONS,
     HistoryCollectionAlreadyRunning,
     HistoryCollectionPaused,
@@ -855,8 +856,14 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             {"ok": False, "mode": normalized_mode, "detail": COLLECTION_PAUSED_REASON},
             status_code=409,
         )
+    if not await asyncio.to_thread(collector.begin_manual_turn):
+        return JSONResponse(
+            {"ok": False, "mode": normalized_mode, "detail": HISTORY_COLLECTOR_STANDBY_NOTICE},
+            status_code=409,
+        )
     admission = await refresh_admission.try_acquire(normalized_mode)
     if not admission.accepted:
+        collector.end_manual_turn()
         detail = (
             "History full refresh is cooling down."
             if admission.status_code == 429
@@ -932,6 +939,7 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
             status_code=500,
         )
     finally:
+        collector.end_manual_turn()
         await refresh_admission.release()
     payload = await overview(exact_counts=False)
     return {

@@ -718,9 +718,11 @@ that each hold half of the old one do not replace it.
   weekly copies.
 - **Unknown contents never replace anything.** To remove a copy with unknown
   contents, each replacement must hold every group seen in that class and
-  place, and at least Config, plus History for a FULL. Backups from before this
-  rule count for Config, and for History if their details say so. Their
-  optional files are not counted.
+  place, and at least Config, plus History for a FULL. After an update, the next
+  backups look once inside the older local copies and record what they contain.
+  Until then, or if one can't be read, an older backup counts as a replacement
+  only for Config, and for History if its details say so. It is also kept for
+  any other group it lists that a backup in the same place is known to have.
 - **When older copies stay because of what they contain,** the Backups page says
   so. If the newest backup in a place lacks something an older one there has, it
   names the place and what is missing. If no older copy with it passed its last

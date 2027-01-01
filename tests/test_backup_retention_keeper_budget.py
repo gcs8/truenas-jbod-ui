@@ -1557,8 +1557,11 @@ class CoverageSchedulerTests(SchedulerTestBase):
         without_history = [self.night(scheduler, "history_db") for _ in range(3)]
         without_config = [self.night(scheduler, "config_file") for _ in range(3)]
         self.survivors(scheduler, old + without_history + without_config)
+        # The old ones may hold Mappings too: they list them, and newer copies here have some.
         recovered = [self.night(scheduler, "mapping_file") for _ in range(3)]
-        self.survivors(scheduler, recovered + without_history + without_config)
+        self.survivors(scheduler, old + recovered + without_history + without_config)
+        whole = [self.night(scheduler) for _ in range(3)]
+        self.survivors(scheduler, whole)
 
     def test_upgrade_with_lost_details_never_trades_history_for_config(self):
         import sqlite3
@@ -1693,7 +1696,8 @@ class CoverageSchedulerTests(SchedulerTestBase):
         back = self.night(scheduler)
         self.survivors(scheduler, names[-2:] + [future, back], locations=("nas",))
 
-    def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
+    def real_archives(self, keep=1):
+        """A scheduler that makes real archives of a History with one event."""
         from history_service.backup_archive.policy import policy_from_section
         from history_service.config import HistorySettings
         from history_service.store import HistoryStore
@@ -1711,11 +1715,29 @@ class CoverageSchedulerTests(SchedulerTestBase):
         config.write_text("systems: []\n")
         self._paths.passphrase_file.write_text("synthetic-capture-test")
         self._paths.passphrase_file.chmod(0o600)
-        scheduler = self._BackupScheduler(policy_from_section(self.policy(), source="synthetic", environ={}),
+        scheduler = self._BackupScheduler(policy_from_section(self.policy(keep), source="synthetic", environ={}),
             service, self._paths, app_gid=os.getegid(), config_groups=["config_file"],
             full_groups=["config_file", "mapping_file", "history_db"], snapshot_config=lambda: {},
             open_target_fn=self.open_target, clock=lambda: self.now)
         self.addCleanup(scheduler.close)
+        return scheduler, store, config
+
+    def test_mappings_lost_during_an_upgrade_stay_in_the_older_fulls(self):
+        scheduler, _, config = self.real_archives(keep=2)
+        mapping = self.root / "slot_mappings.json"
+        mapping.write_text('{"version": 1, "mappings": []}')
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config), "PATH_MAPPING_FILE": str(mapping)}):
+            old = [self.night(scheduler) for _ in range(2)]
+            with contextlib.closing(sqlite3.connect(self._paths.state_dir / "catalog.sqlite3")) as db, db:
+                db.execute("UPDATE artifacts SET contents = NULL")  # as an older version leaves them
+            mapping.unlink()
+            new = [self.night(scheduler) for _ in range(4)]
+            self.survivors(scheduler, old + new[-2:])
+            mapping.write_text('{"version": 1, "mappings": []}')
+            self.survivors(scheduler, [self.night(scheduler) for _ in range(2)])
+
+    def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
+        scheduler, store, config = self.real_archives()
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config)}):
             good = self.night(scheduler)
             store.record_quarantine_recovery(self.now)

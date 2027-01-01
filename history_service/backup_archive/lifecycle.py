@@ -22,6 +22,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
 from .catalog import (
@@ -214,13 +215,15 @@ def deletion_plan(
     rule: RetentionRule,
     now: datetime,
     *,
+    possible: Mapping[str, frozenset[str]] = MappingProxyType({}),
     claimed: Collection[str] = frozenset(),
     unreadable: Collection[str] = frozenset(),
     grace: timedelta = DEFAULT_UNVERIFIED_GRACE,
 ) -> GroomingPlan:
     """Decide which copies of ``rule``'s class and location may go. Pure: no I/O.
 
-    ``contents`` maps an artifact id to the groups known to be in it. ``claimed``
+    ``contents`` maps an artifact id to the groups known to be in it, ``possible``
+    to those an older copy may hold as well, which count if seen here. ``claimed``
     ids are already being deleted; ``unreadable`` ids failed a read just now.
 
     A verified copy may go when ``keep_count`` newer copies cover it, or when it
@@ -253,7 +256,7 @@ def deletion_plan(
         if record.preserved:
             continue
         age = now - record.created_at
-        held = contents.get(record.artifact_id, everything)
+        held = contents.get(record.artifact_id, everything) | (possible.get(record.artifact_id, frozenset()) & everything)
         covers = tuple(
             newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id]
         )
@@ -336,6 +339,7 @@ class LifecycleManager:
     payload_digest: PayloadDigest | None = None
     # Contents of copies catalogued before the catalogue recorded them.
     legacy_contents: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    legacy_possible: Mapping[str, frozenset[str]] = field(default_factory=dict)
     # False after a settings backup: a FULL that already failed is not downloaded again for it.
     retry_fulls: bool = True
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)
@@ -364,6 +368,7 @@ class LifecycleManager:
             {**self.legacy_contents, **recorded},
             rule,
             now,
+            possible=self.legacy_possible,
             claimed={record.artifact_id for record, _, _ in self.catalog.claimed_deletions()},
             unreadable=unreadable,
             grace=self.unverified_grace,
