@@ -522,9 +522,9 @@ is a full copy and needs that much free space. Existing keys and certificates ar
 
 **If the Job is killed halfway,** run it again with the same arguments. With
 segmented History it can answer with a recovery command instead. Run that in
-the same pod template with `APP_SERVICE_ROLE=admin`, then restore again. This needs
+the same pod template with `APP_SERVICE_ROLE=admin`, then restore again. Set
 `fsGroupChangePolicy: OnRootMismatch` on every pod that uses the volume. Without
-it, Kubernetes changes all file permissions at each start, and the recovery refuses
+it, Kubernetes changes file permissions at each start, and the recovery can refuse
 files that changed. Restore into new volumes then.
 
 **Good to know**
