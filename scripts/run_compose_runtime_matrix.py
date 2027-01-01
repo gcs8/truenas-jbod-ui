@@ -1613,11 +1613,16 @@ def _verify_runtime_contract(
 def _run_release_fixture_checks(root: Path, ports: Ports) -> None:
     # Reuse the restore drill's exact offline spec selection and private output
     # handling, not its backup, import, live-browser or appliance transports.
-    from scripts.run_private_qa_restore import _run_browser_and_perf
+    from scripts.run_private_qa_restore import QaRestoreError, _run_browser_and_perf
 
     with tempfile.TemporaryDirectory(dir=root, prefix="fixture-checks-") as directory:
-        _run_browser_and_perf(ROOT, ports, AUTH_USERNAME, AUTH_PASSWORD, Path(directory),
-                              live_read_only=False, fixture_app_perf=True)
+        try:
+            _run_browser_and_perf(ROOT, ports, AUTH_USERNAME, AUTH_PASSWORD, Path(directory),
+                                  live_read_only=False, fixture_app_perf=True)
+        except QaRestoreError as exc:
+            for failed in exc.failed_tests:
+                print(f"fixture_browser_failure: {failed}", file=sys.stderr, flush=True)
+            raise
 
 
 def _run_variant(

@@ -172,8 +172,13 @@ OFFLINE_NETWORK = {"internal": True}
 MAX_PASSPHRASE_BYTES = 4096
 
 
+MAX_PLAYWRIGHT_REPORT_BYTES = 16 * 1024 * 1024
+
+
 class QaRestoreError(RuntimeError):
-    pass
+    def __init__(self, *args: object, failed_tests: tuple[str, ...] = ()) -> None:
+        super().__init__(*args)
+        self.failed_tests = failed_tests
 
 
 def validate_private_file(path: Path, label: str) -> Path:
@@ -1679,6 +1684,134 @@ def _capture_compose_logs(
         raise QaRestoreError("compose log command label drifted")
 
 
+def _clean_playwright_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
+
+
+def _failed_playwright_tests(report_path: Path, repo_root: Path) -> tuple[str, ...]:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(report_path, flags)
+    except OSError:
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return ()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_PLAYWRIGHT_REPORT_BYTES:
+                return ()
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    try:
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+
+    repo_resolved = repo_root.resolve()
+    root_dir: Path | None = None
+    config = payload.get("config")
+    if isinstance(config, dict) and isinstance(config.get("rootDir"), str) and config["rootDir"]:
+        candidate_root = Path(config["rootDir"]).resolve(strict=False)
+        if candidate_root == repo_resolved or repo_resolved in candidate_root.parents:
+            root_dir = candidate_root
+
+    def normalize_file(raw_file: object) -> str:
+        cleaned = _clean_playwright_text(raw_file)
+        if not cleaned:
+            return "<unknown-spec>"
+        path = Path(cleaned)
+        if path.is_absolute():
+            candidate = path.resolve(strict=False)
+        else:
+            base = root_dir if root_dir is not None else repo_resolved
+            candidate = (base / path).resolve(strict=False)
+            if root_dir is None and not candidate.is_file():
+                qa_candidate = (repo_resolved / "qa" / path).resolve(strict=False)
+                if qa_candidate.is_file():
+                    candidate = qa_candidate
+        try:
+            return candidate.relative_to(repo_resolved).as_posix()
+        except ValueError:
+            return path.name or "<unknown-spec>"
+
+    raw_suites = payload.get("suites")
+    if not isinstance(raw_suites, list):
+        return ()
+
+    failed: list[str] = []
+    seen: set[str] = set()
+    stack: list[tuple[object, tuple[str, ...], str | None]] = [
+        (suite, (), None) for suite in reversed(raw_suites)
+    ]
+    while stack:
+        suite, ancestors, inherited_file = stack.pop()
+        if not isinstance(suite, dict):
+            continue
+        raw_suite_file = suite.get("file")
+        suite_file = (
+            raw_suite_file
+            if isinstance(raw_suite_file, str) and raw_suite_file.strip()
+            else inherited_file
+        )
+        suite_title = _clean_playwright_text(suite.get("title"))
+        next_ancestors = ancestors
+        cleaned_suite_file = _clean_playwright_text(suite_file) if suite_file else ""
+        if suite_title and not (
+            not ancestors
+            and cleaned_suite_file
+            and suite_title in {cleaned_suite_file, Path(cleaned_suite_file).name}
+        ):
+            next_ancestors = (*ancestors, suite_title)
+        specs = suite.get("specs")
+        if isinstance(specs, list):
+            for spec in specs:
+                if not isinstance(spec, dict):
+                    continue
+                tests = spec.get("tests")
+                has_unexpected = isinstance(tests, list) and any(
+                    isinstance(test, dict) and test.get("status") == "unexpected"
+                    for test in tests
+                )
+                if spec.get("ok") is not False and not has_unexpected:
+                    continue
+                spec_file = normalize_file(spec.get("file") or suite_file)
+                raw_line = spec.get("line")
+                line = (
+                    raw_line
+                    if isinstance(raw_line, int)
+                    and not isinstance(raw_line, bool)
+                    and raw_line > 0
+                    else 0
+                )
+                spec_title = _clean_playwright_text(spec.get("title"))
+                title = (
+                    " > ".join((*next_ancestors, spec_title))
+                    if spec_title
+                    else " > ".join(next_ancestors)
+                )
+                location = f"{spec_file}:{line}" if line > 0 else spec_file
+                entry = f"{location} {title}" if title else location
+                if entry not in seen:
+                    seen.add(entry)
+                    failed.append(entry)
+        child_suites = suite.get("suites")
+        if isinstance(child_suites, list):
+            for child in reversed(child_suites):
+                stack.append((child, next_ancestors, suite_file))
+    return tuple(failed)
+
+
 def _run_browser_and_perf(
     repo_root: Path,
     ports: tuple[int, int, int],
@@ -1739,19 +1872,38 @@ def _run_browser_and_perf(
             # A collector still owing its first full pass retries every 30 s with
             # forced inventory, which races every timed check on slow appliances.
             _run_full_history_pass(ports[1], username, password)
+        report_browser_failures = bool(fixture_app_perf and not live_read_only)
         offline_specs = ("qa/private-restore.spec.js", "qa/admin-operations.spec.js")
         # In fixture CI each spec must discover tests independently: Playwright
         # accepts a missing file filter when another filter still matches tests.
         selections = [(spec,) for spec in offline_specs] if fixture_app_perf else [offline_specs]
         for specs in selections:
-            _run(
-                ["npx", "playwright", "test", *specs],
-                cwd=repo_root,
-                log_path=raw_dir / "browser-offline.log",
-                timeout=900,
-                env=env,
-                umask=PLAYWRIGHT_UMASK,
-            )
+            command = ["npx", "playwright", "test", *specs]
+            spec_env = env
+            report_path: Path | None = None
+            if report_browser_failures:
+                report_path = raw_dir / "browser-offline-report.json"
+                report_path.unlink(missing_ok=True)
+                command = ["npx", "playwright", "test", "--reporter=list,json", *specs]
+                resolved_report = str(report_path.resolve())
+                spec_env = {
+                    **env,
+                    "PLAYWRIGHT_JSON_OUTPUT_NAME": resolved_report,
+                    "PLAYWRIGHT_JSON_OUTPUT_FILE": resolved_report,
+                }
+            try:
+                _run(
+                    command,
+                    cwd=repo_root,
+                    log_path=raw_dir / "browser-offline.log",
+                    timeout=900,
+                    env=spec_env,
+                    umask=PLAYWRIGHT_UMASK,
+                )
+            except QaRestoreError as exc:
+                if report_path is not None:
+                    exc.failed_tests = _failed_playwright_tests(report_path, repo_root)
+                raise
         _run(
             [
                 sys.executable,
