@@ -20,6 +20,31 @@ class _Uncertain(Exception):
     pass
 
 
+def not_luns(luns: tuple[str, ...]) -> str:
+    return f"COALESCE(logical_unit_id, '') NOT IN ({', '.join('?' * len(luns))})"
+
+
+def own_homes(current, read_homes) -> tuple[list[dict], tuple[str, ...]]:
+    """The bays stored under this disk's key, and the LUN IDs there that are another disk's.
+
+    The key connects the bays. If it is only the serial number or a device name, two disks can have it:
+    readings with the WWN of another disk are then left out. A missing or unclear WWN leaves nothing out.
+    """
+    def disk(lun):  # Ports of one disk differ in the last digit. With a blank number it names no disk.
+        found = re.fullmatch(r"(?:3|naa\.|(?:wwn-)?0x)?(5(?!.*0{8})[0-9a-f]{14})[0-9a-f]", (lun or "").strip().lower())
+        return found and found[1]
+
+    serial, name = re.escape((current["serial"] or "").lower()), (current["gptid"] or "").lower()
+    own = disk(current["logical_unit_id"]) if current["persistent_id_label"] in (None, "Disk ID") else None
+    # The serial number alone, as {serial}X, or at the end of a disk name such as ata-Model_X.
+    if not own or not serial or not re.fullmatch(rf"/dev/[^/]+|(?:\{{serial\}}\s*|[^{{]*_)?{serial}", name):
+        return read_homes(), ()
+    homes = read_homes(include_luns=True)
+    luns = {lun for home in homes for lun in (home.pop("luns") or "").split(",")}
+    others = tuple(lun for lun in luns if disk(lun) not in (None, own))
+    return (read_homes(other_luns=others), others) if others else (homes, ())
+
+
 def _drive(row) -> str | None:
     # The display ID can describe the partition, or repeat the serial (StorCLI).
     # Only explicit hardware forms qualify. A second, incompatible ID vetoes a join.
