@@ -19,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
+from hashlib import sha256
 from itertools import combinations
 from typing import Any
 
@@ -312,7 +313,8 @@ def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], int]:
         for key, disk in filter(None, (_to_list(*row) for row in rows)):
             listed.setdefault(key, (disk, {}))[1].update(dict.fromkeys(disk.places))
         saved = len(listed) if len(rows) < LIST_LIMIT else len(
-            {hash(found[0]) for row in connection.execute(query, _STATE_RANGE) if (found := _to_list(*row))})  # Keys are large.
+            {sha256(repr(found[0]).encode()).digest() for row in connection.execute(query, _STATE_RANGE)
+             if (found := _to_list(*row))})  # The keys themselves can take 1 GiB.
         place_names = lru_cache(None)(lambda bay: _place_names(connection, bay))
         return [{
             "serial": _short(disk.serial), "model": _short(disk.model), "read_at": disk.read_at,
