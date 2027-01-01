@@ -263,6 +263,8 @@ The 7z create deadline is 600 seconds or the staged input divided by 512 KiB/s, 
 
 On the main UI, when backup status files are expected (`SCHEDULED_BACKUP_STATUS_FILE`, a nondefault `BACKUP_ARCHIVE_STATUS_FILE`, or `BACKUP_SCHEDULER_SOCKET`), `truenas_jbod_ui_backup_status_available` reports `1` while all expected status files are readable and valid (requiring boolean `ok` on archive class, target, and grooming records) and `0` when one is missing, unreadable, or invalid. It is omitted when neither file is expected. `/healthz` names which report is missing or unreadable (without exposing file paths) and notes that the first backup may still be due on a new setup.
 
+`truenas_jbod_ui_scheduled_backup_cleanup_error` is `1` when the [[one-shot backup job|Backup-Restore-and-Debug-Bundles#which-old-archives-the-one-shot-runner-removes]] made its latest backup but could not finish cleaning up older ones, and `0` when that worked. `truenas_jbod_ui_scheduled_backup_last_error` stays `0` then, because the backup itself is fine. The metric is omitted when the result is not known, for example when the backup scheduler makes the full backups.
+
 Request IDs never become metric labels. Metric labels also omit paths, archive names, system identifiers, credentials, request content, and exception messages.
 
 ### TrueNAS middleware call metrics
