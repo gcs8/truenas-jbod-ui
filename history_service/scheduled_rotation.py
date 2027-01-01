@@ -383,7 +383,7 @@ class OneShotRotation:
         folder = LocalBackupDirectory(self.folder)
         with tempfile.TemporaryDirectory(prefix="scheduled-backup-rotation-") as scratch:
             with ArtifactCatalog(Path(scratch) / "catalog.sqlite3") as catalog:
-                for record in records:
+                for record in reversed(records):
                     catalog.add(record)
                 manager = LifecycleManager(catalog, (self._rule(self.keep),), payload_digest=self._digest)
                 result = manager.apply(manager.plan(now), lambda _location: folder, actor="one-shot", now=lambda: now)

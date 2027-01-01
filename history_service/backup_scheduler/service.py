@@ -396,7 +396,7 @@ class BackupScheduler:
 
     def _remember_publication(
         self, artifact_id: str, backup_class: str, created_at: datetime,
-        change_ids: tuple[str, ...], temporary: Path, target: Path,
+        change_ids: tuple[str, ...], temporary: Path, target: Path, history_started_at: str | None,
     ) -> None:
         """Reuse private artifact metadata as a pre-publication ownership intent."""
         metadata = temporary.lstat()
@@ -417,6 +417,7 @@ class BackupScheduler:
                 "temporary_name": temporary.name,
             },
             "history_replacement": False,
+            "history_started_at": history_started_at,
         }
         with self._state_lock:
             # Stage the new intent without exposing it to later unrelated saves
@@ -1039,7 +1040,8 @@ class BackupScheduler:
                 backup_class,
                 snapshot,
                 before_publish=lambda temporary, target: self._remember_publication(
-                    artifact_id, backup_class, started, change_ids, temporary, target
+                    artifact_id, backup_class, started, change_ids, temporary, target,
+                    getattr(runner, "last_history_started_at", None),
                 ),
                 count_contents=count_contents if backup_class == "full" else None,
             )
@@ -1065,8 +1067,10 @@ class BackupScheduler:
             can_replace_history = backup_class == "full" and HISTORY_GROUP in groups
             artifact_meta = _manifest_meta(runner.last_manifest or {}, groups)
             artifact_meta["history_replacement"] = can_replace_history
+            # Also when its History does not count: it still is a copy of that one.
+            artifact_meta["history_started_at"] = history_started_at
             if can_replace_history:
-                artifact_meta |= {"history_checked": True, "history_started_at": history_started_at}
+                artifact_meta["history_checked"] = True
             with self._state_lock:
                 self._save_meta({**self._meta, record.artifact_id: artifact_meta})
             if can_replace_history:
@@ -1206,7 +1210,12 @@ class BackupScheduler:
             logger.warning("Backup grooming failed after %s backup (%s).", record.backup_class, type(exc).__name__)
         if can_replace_history and grooming_succeeded:
             try:
-                verified_fulls = self._verify_local_full_candidates(local_digests)
+                # FULLs of another History stay as well now. They don't replace this one's own copies.
+                began = self._histories()
+                verified_fulls = [
+                    full for full in self._verify_local_full_candidates(local_digests)
+                    if began.get(full.artifact_id) == began.get(record.artifact_id)
+                ]
                 with self.catalog.unclaimed_verified_fence(verified_fulls) as full_copy_count:
                     sidecar_keep = max(0, HISTORY_REPLACEMENT_COPIES - full_copy_count)
                     removed = self._remove_replaced_history_snapshots(
@@ -1627,6 +1636,11 @@ class BackupScheduler:
             }
         return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
 
+    def _histories(self) -> dict[str, str | None]:
+        """When the History in each copy began. None once someone started over; left out if never recorded."""
+        with self._state_lock:
+            return {key: meta["history_started_at"] for key, meta in self._meta.items() if "history_started_at" in meta}
+
     def _notices(self, history_lost: bool = False) -> list[str]:
         """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
@@ -1681,7 +1695,7 @@ class BackupScheduler:
     def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
         return LifecycleManager(
             self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
-            legacy_contents=self._legacy_contents(), retry_fulls=retry_fulls,
+            legacy_contents=self._legacy_contents(), histories=self._histories(), retry_fulls=retry_fulls,
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:

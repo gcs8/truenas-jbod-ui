@@ -78,21 +78,13 @@
     return artifact?.state === "ok" ? label : `${label}, can't restore`;
   }
 
-  function timeValue(value) {
-    const parsed = Date.parse(String(value || ""));
-    return Number.isNaN(parsed) ? 0 : parsed;
-  }
-
+  // History sends the copy made last first, also when its date is wrong.
   function groupArtifacts(artifacts) {
     const groups = { config: [], full: [] };
     (Array.isArray(artifacts) ? artifacts : []).forEach((artifact) => {
       if (artifact && groups[artifact.backup_class]) {
         groups[artifact.backup_class].push(artifact);
       }
-    });
-    CLASSES.forEach((backupClass) => {
-      groups[backupClass].sort((a, b) => timeValue(b.created_at) - timeValue(a.created_at)
-        || String(b.id).localeCompare(String(a.id)));
     });
     return groups;
   }
