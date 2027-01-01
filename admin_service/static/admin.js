@@ -7215,6 +7215,7 @@
       // The scan can take minutes on large history; the history section shows its
       // own progress, so the refresh reports done without waiting on it.
       void loadOrphanedHistory({ quiet: true });
+      void state.loadFailedDisks?.();
       if (!quiet && ownsBanner()) {
         setBanner("Refreshed.", "success");
       }
@@ -9699,6 +9700,8 @@
     elements, state, isEditingLoadedSystem, getSystemById, currentPinnedProfile,
     collectSetupPayload, captureAdminEditorOperation, fetchJson,
   });
+  state.loadFailedDisks = window.setupFailedDisks?.({ fetchJson, formatLocalTimestamp });
+  void state.loadFailedDisks?.();
   bindEvents();
   window.addEventListener("beforeunload", handleBeforeUnload);
   document.addEventListener("input", () => { state.adminStopped = false; });
