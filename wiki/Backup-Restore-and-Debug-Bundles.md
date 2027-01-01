@@ -719,6 +719,8 @@ that each hold half of the old one do not replace it.
   three once a copy is older than `remote_max_age_days`. With both set, either
   is enough. With a count limit, at most N ordinary copies stay for each
   different set of contents.
+- **Newer means made later,** not dated later. So the newest backups stay, also
+  while the clock is wrong and after it is put right.
 - **What a copy contains** is recorded when its archive is checked, not taken
   from the selection. History counts only if the copy inside the archive did
   not need recovery and has at least one reading or event. A new History that

@@ -220,6 +220,8 @@ def deletion_plan(
 ) -> GroomingPlan:
     """Decide which copies of ``rule``'s class and location may go. Pure: no I/O.
 
+    ``records`` come in the order they were made, oldest first. Only that order
+    says which copy is newer: dates are wrong after the clock was.
     ``contents`` maps an artifact id to the groups known to be in it. ``claimed``
     ids are already being deleted; ``unreadable`` ids failed a read just now.
 
@@ -235,16 +237,12 @@ def deletion_plan(
     An unverified copy past ``grace`` is listed as ``"unverified"``. It must be
     read again, and only a copy found missing or damaged may go.
     """
-    group = sorted(
-        (
-            record
-            for record in records
-            if (record.backup_class, record.location) == (rule.backup_class, rule.location)
-            and record.artifact_id not in claimed
-        ),
-        key=_age_key,
-        reverse=True,
-    )
+    group = [
+        record
+        for record in records
+        if (record.backup_class, record.location) == (rule.backup_class, rule.location)
+        and record.artifact_id not in claimed
+    ][::-1]
     everything = _CORE_GROUPS[rule.backup_class].union(*(contents.get(r.artifact_id, ()) for r in group))
     staying: list[ArtifactRecord] = []
     items: list[PlanItem] = []

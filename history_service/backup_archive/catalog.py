@@ -18,6 +18,9 @@ and marks it as being deleted (``set_preserve``, ``clear_preserve``,
 the caller removes the object, then ``record_deletion`` tombstones it or
 ``release_deletion`` drops the claim. A claim left by a crash stays visible in
 ``claimed_deletions()`` and keeps the artifact out of later plans.
+
+"Newest" always means added last (``rowid``), never the latest date: after the
+clock was wrong, a copy's date says nothing about its place in the series.
 """
 
 from __future__ import annotations
@@ -122,7 +125,7 @@ class CatalogError(ValueError):
 def _newest_verified_id(connection: sqlite3.Connection, backup_class: str, location: str) -> str | None:
     row = connection.execute(
         "SELECT artifact_id FROM artifacts WHERE backup_class = ? AND location = ? AND verified = 1 "
-        "ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
+        "ORDER BY rowid DESC LIMIT 1",
         (backup_class, location),
     ).fetchone()
     return None if row is None else row[0]
@@ -346,11 +349,11 @@ class ArtifactCatalog:
                 connection.execute("ALTER TABLE artifacts ADD COLUMN payload_mismatch INTEGER")
 
     def damaged_full_dates(self, locations: Iterable[str]) -> list[str]:
-        """One index seek per location. A missing copy sets check_failed but isn't a mismatch."""
+        """The newest FULL per location, if damaged. A missing copy sets check_failed but isn't a mismatch."""
         with self._lock:
             return [date for location in locations for date, failed, mismatch in self._connection.execute(
                 "SELECT created_at, check_failed, payload_mismatch FROM artifacts WHERE backup_class = 'full' "
-                "AND location = ? AND deletion_claimed_at IS NULL ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
+                "AND location = ? AND deletion_claimed_at IS NULL ORDER BY rowid DESC LIMIT 1",
                 (location,),
             ) if failed and mismatch]
 
@@ -465,7 +468,7 @@ class ArtifactCatalog:
     def list(
         self, *, backup_class: str | None = None, location: str | None = None
     ) -> list[ArtifactRecord]:
-        """Live records, oldest first (ties broken by id), optionally filtered."""
+        """Live records in the order they were added, optionally filtered."""
 
         clauses: list[str] = []
         params: list[str] = []
@@ -478,7 +481,7 @@ class ArtifactCatalog:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._connection.execute(
-                f"SELECT {self._COLUMNS} FROM artifacts {where} ORDER BY created_at, artifact_id",
+                f"SELECT {self._COLUMNS} FROM artifacts {where} ORDER BY rowid",
                 params,
             ).fetchall()
         return [self._record_from_row(row) for row in rows]
