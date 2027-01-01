@@ -13982,7 +13982,6 @@ class InventoryService(
             "uid_active": bmc_inventory.uid_active,
             "controller_count": len(bmc_inventory.controllers),
             "drive_count": len(bmc_inventory.drives),
-            **({"web_list_failed": True} if bmc_inventory.web_list_failed else {}),
             # A redacted export masks the serials it finds here, also in the warning that names these disks.
             **({"listed_drives": [{"slot_number": drive.slot_number, "serial": drive.serial} for drive in bmc_inventory.drives]}
                if self.system.first_bmc_bay_number is not None or bmc_inventory.controller_read_failed else {}),

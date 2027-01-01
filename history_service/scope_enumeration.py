@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
-from history_service.domain import SlotStateRecord, normalize_text, slot_occupancy
+from history_service.domain import normalize_text, slot_occupancy
 
 STORAGE_VIEW_SCOPE_PREFIX = "storage-view:"
 
@@ -87,29 +87,6 @@ def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
         if snapshot.get("storage_view_id") or any(str(name).startswith("bmc-slot:") for name in names or []):
             return True
     return False
-
-
-def bmc_page_failed(snapshot: dict[str, Any]) -> bool:
-    """The BMC's web page gave no full disk list, so bays can be unknown or come from Redfish (#1979)."""
-    context = snapshot.get("platform_context")
-    if isinstance(context, dict) and normalize_text(snapshot.get("selected_system_platform")) == "esxi":
-        context = context.get("bmc")
-    return isinstance(context, dict) and context.get("web_list_failed") is True
-
-
-def keep_identity(slot: dict[str, Any], record: SlotStateRecord, old: SlotStateRecord | None) -> SlotStateRecord:
-    """Redfish reports a disk's presence and health, but not which disk it is: keep the one recorded in the bay."""
-    raw = slot.get("raw_status")
-    if raw is None:  # A saved view.
-        only_redfish = not slot.get("serial") and slot.get("snapshot_slot") is None
-    else:
-        # ``serial`` can come from a saved assignment; ``serial_hint`` is what the hardware said.
-        only_redfish = (raw.get("bmc_slot_number") is not None and raw.get("bmc_enclosure_id") is None
-                        and not raw.get("serial_hint") and not raw.get("storcli_physical_drive"))
-    if not only_redfish or not old or not old.serial or {slot_occupancy(record), slot_occupancy(old)} != {"present"}:
-        return record
-    # No health, or another word for the same state ("OK", "ONLINE"), is no change.
-    return replace(old, state=record.state, health=record.health) if record.health and record.state != old.state else old
 
 
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
@@ -222,7 +199,6 @@ def build_storage_view_scopes(
             slot_payloads.append(
                 {
                     "slot": slot_index,
-                    "snapshot_slot": slot_payload.get("snapshot_slot"),
                     **({"temperature_c": slot_payload.get("temperature_c")} if platform == "core" else {}),
                     "slot_label": normalize_text(slot_payload.get("slot_label")) or f"{slot_index:02d}",
                     "enclosure_id": f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",

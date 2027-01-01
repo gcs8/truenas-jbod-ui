@@ -29,11 +29,9 @@ from history_service.scope_enumeration import (
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
-    bmc_page_failed,
     build_storage_view_scopes,
     can_reuse_root_snapshot,
     fresh_read_key,
-    keep_identity,
     scope_activity_label,
     scope_skip_reason,
     skip_entry,
@@ -570,15 +568,9 @@ class HistoryCollector(EventIndexMixin):
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
             ]
-            read_records = slot_records
-            if bmc_page_failed(scope.snapshot):
-                recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
-                slot_records = [keep_identity(slot, record, recorded.get(record.slot))
-                                for slot, record in zip(scope.snapshot.get("slots", []), slot_records, strict=True)]
-                read_records = [record for record in slot_records if slot_occupancy(record) != "unknown"]
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
-            self._record_slot_changes(read_records, observed_at)
+            self._record_slot_changes(slot_records, observed_at)
             reading.add_bays(slot_records)
             self._record_collection_stage(
                 "db.slot_state",

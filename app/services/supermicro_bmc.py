@@ -143,11 +143,6 @@ class BMCInventory:
         return bool(self.unread_controllers) and self.source_details.get("web_xml_ok") is False
 
     @property
-    def web_list_failed(self) -> bool:
-        """The web page's disk list failed part-way or at once. Disks that Redfish lists instead have no serial number."""
-        return self.source_details.get("web_xml_ok") is False and not self.redfish_alone
-
-    @property
     def drive_list_gap(self) -> str | None:
         """What is missing from the drive list, or None when all of it was read.
 
