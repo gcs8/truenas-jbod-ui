@@ -256,11 +256,20 @@ class UnreadBmcBayTests(BmcHost):
 
     @unittest.skipUnless(os.name == "posix", "persisting a mapping requires POSIX descriptor modes")
     async def test_a_disk_left_over_beside_numbered_bays_can_be_assigned_by_hand(self) -> None:
-        service = self.build("ipmi", FakeBMC([[0, 1, 7]]), profile="partly-numbered")
+        bmc = FakeBMC([[0, 1, 7]])
+        service = self.build("ipmi", bmc, profile="partly-numbered")
         self.assert_warns((await self.read(service))[1], "number 7", "assign the bay by hand")
         await service.save_mapping(1, {"serial": "SANITIZED-7"}, "partly-numbered")
         bays, snapshot = await self.read(service)
         self.assertEqual((bays, snapshot.slots[1].serial), ("?DDD", "SANITIZED-7"))
+
+        # The disk moves to a numbered bay. It is shown and counted once, and the old assignment can be cleared.
+        bmc.fail = {DRIVES: f"<IPMI><HDDInfo>{drive(0, serial='SANITIZED-7')}{drive(1)}</HDDInfo></IPMI>"}
+        bays, snapshot = await self.read(service)
+        self.assertEqual((bays, snapshot.slots[1].serial, snapshot.slots[2].serial), ("??DD", None, "SANITIZED-7"))
+        self.assertEqual((snapshot.summary.disk_count, snapshot.summary.mapped_slot_count), (2, 2))
+        self.assertIsNotNone(service.mapping_store.get_mapping("synthetic", "partly-numbered", 1))
+        self.assertTrue(await service.clear_mapping(1, "partly-numbered"))
 
     async def test_a_controller_that_answers_without_a_list_holds_back_no_disk_but_proves_no_bay_empty(self) -> None:
         for name, controllers, numbered, by_order in (
