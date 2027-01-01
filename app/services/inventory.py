@@ -219,7 +219,7 @@ from app.services.quantastor_smart import (
     UNPROVEN_DISK, canonical_lun, is_placeholder_lun, quantastor_lun, reply_names_disk, reported_lun, smart_map_lookup,
     smartctl_serial,
 )
-from app.services.quantastor_placement import merge_ses_candidate, quantastor_bay_claims
+from app.services.quantastor_placement import carry_path_failures, merge_ses_candidate, quantastor_bay_claims
 from app.services.quantastor_reads import (
     NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, hosts_to_prove, note_unread_bays,
 )
@@ -10161,7 +10161,8 @@ class InventoryService(
                 disks_by_key[key] = disk
         may_look_empty = bays_may_look_empty(raw_data, disk_records, selected_hw_enclosure_id)
         node_records = self._build_quantastor_disk_records(raw_data, selected_system_id) if selected_hw_enclosure_id else disk_records
-        bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None, node_records)
+        carry_path_failures(disk_records, node_records)
+        bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None)
         disks_by_slot = bay_claims.unique("bay")
         disks_by_sas = index_disks_by_sas(
             (disk, *self._disk_sas_alias_tiers(disk)) for disk in disk_records

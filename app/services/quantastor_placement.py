@@ -32,21 +32,18 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
         return None
     plain = [d for d, path in zip(group, paths) if path and not _DM_PATH.fullmatch(path)]
     # A row without a hardware ID does not confirm the ID that another row reports.
-    if not plain or len({_text(d.raw.get("hwDiskId")) for d in group}) > 1:
+    if len(plain) != 1 or len({_text(d.raw.get("hwDiskId")) for d in group}) > 1:
         return None
 
     # The passive node has no local pool member. Follow its own links from
-    # the raw paths to the top, consuming each layer exactly once. Several raw
-    # paths must lead to the same multipath device. A cycle, duplicate ID,
-    # dangling link or disconnected row invalidates the stack.
+    # the raw device to the top, consuming each layer exactly once. A cycle,
+    # duplicate ID, dangling link or disconnected row invalidates the stack.
     if any(_text(d.raw.get("multipathParentDiskId")) for d in group):
         remaining = {_text(d.raw.get("id")): d for d in group}
-        parents = {_text(d.raw.get("multipathParentDiskId")) for d in plain}
-        if None in remaining or len(remaining) != len(group) or len(parents) != 1:
+        if None in remaining or len(remaining) != len(group):
             return None
         current = plain[0]
-        for path in plain:
-            del remaining[_text(path.raw.get("id"))]
+        del remaining[_text(current.raw.get("id"))]
         while parent := _text(current.raw.get("multipathParentDiskId")):
             if parent not in remaining:
                 return None
@@ -55,7 +52,7 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
 
     # Older payloads without links need one corroborating local pool member.
     member = plain[0].raw.get("quantastor_pool_device")
-    if len(plain) != 1 or not isinstance(member, dict) or any(d.raw.get("quantastor_pool_device") is not member for d in group):
+    if not isinstance(member, dict) or any(d.raw.get("quantastor_pool_device") is not member for d in group):
         return None
     member_identity = _identity(member.get("storageSystemId"), member.get("physicalDiskSerialNumber"),
                                 member.get("physicalDiskScsiId"))
@@ -71,39 +68,41 @@ def _row_identity(row: dict[str, Any]) -> tuple[str, str, str] | None:
     return _identity(row.get("storageSystemId"), serial, row.get("scsiId"))
 
 
-def _split_bays(records: list[DiskRecord]) -> set[tuple[str | None, int]]:
-    """Bays named by a disk whose paths and layers disagree about the bay. None of them can be trusted."""
-    ids = {_text(disk.raw.get("id")) for disk in records} - {None}
+def carry_path_failures(records: list[DiskRecord], node_records: list[DiskRecord]) -> None:
+    """Put a failure that any row of a disk reports on all its rows, also from a row without a bay number.
+
+    Only for a disk with one raw path. How QuantaStor reports several is not confirmed (#1844).
+    ``node_records`` are the disks of all shelves of the node.
+    """
+    ids = {_text(disk.raw.get("id")) for disk in node_records}
     joined: dict[Any, Any] = {}
 
-    def stack(key: Any) -> Any:
-        while (parent := joined.setdefault(key, key)) != key:
-            joined[key] = key = joined[parent]
-        return key
-
-    for disk in records:
+    def stack(disk: DiskRecord) -> Any:
         links = {_text(disk.raw.get(name)) for name in ("id", "multipathParentDiskId")} & ids
-        for key in (*links, _row_identity(disk.raw)):
-            if key is not None:
-                joined[stack(id(disk))] = stack(key)
+        top = None
+        for key in filter(None, (*links, _row_identity(disk.raw))):
+            while (parent := joined.setdefault(key, key)) != key:
+                key = parent
+            top = joined[key] = top or key
+        return top
 
     stacks = defaultdict(list)
+    for disk in node_records:
+        stack(disk)
+    for disk in node_records:
+        stacks[stack(disk)].append(disk)
+    failures = {}
+    for top, rows in stacks.items():
+        paths = {path for d in rows if (path := _text(d.raw.get("devicePath"))) and not _DM_PATH.fullmatch(path)}
+        readings = [assess_disk(d.health, {"disk_raw": d.raw}) for d in rows]
+        if top and len(paths) <= 1:
+            failures[top] = [[grade, words] for state, grade, words in readings if state == SlotState.fault]
     for disk in records:
-        if disk.slot is not None:
-            stacks[stack(id(disk))].append(disk)
-    split = set()
-    for rows in stacks.values():
-        # A row without a shelf carries its node's ID instead, which contradicts no shelf.
-        shelves = {disk.enclosure_id for disk in rows if disk.enclosure_id != _text(disk.raw.get("storageSystemId"))}
-        if len({disk.slot for disk in rows}) > 1 or len(shelves) > 1:
-            split.update((disk.enclosure_id, disk.slot) for disk in rows)
-    return split
+        if found := failures.get(stack(disk)):
+            disk.raw = {**disk.raw, "stack_faults": found}
 
 
-def quantastor_bay_claims(
-    records: list[DiskRecord], selected: str, node_view: bool, node_records: list[DiskRecord],
-) -> PlacementIndex[DiskRecord]:
-    """``node_records`` are the disks of all shelves of the node, to find a disk that also names a bay elsewhere."""
+def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: bool) -> PlacementIndex[DiskRecord]:
     groups = defaultdict(list)
     for disk in records:
         identity = _row_identity(disk.raw)
@@ -114,22 +113,17 @@ def quantastor_bay_claims(
     for (identity, _, _), group in groups.items():
         if len(group) > 1 and (representative := _stack_claimant(group, identity)) is not None:
             aliases.update((id(d), representative) for d in group)
-            # A failure that one row reports is the disk's. A saved assignment can pick any of the rows, so all carry it.
-            readings = [assess_disk(d.health, {"disk_raw": d.raw}) for d in group]
-            if faults := [[grade, words] for state, grade, words in readings if state == SlotState.fault]:
-                for d in group:
-                    d.raw = {**d.raw, "stack_faults": faults}
 
-    split_bays = _split_bays(node_records)
     claims: PlacementIndex[DiskRecord] = PlacementIndex()
     for disk in records:
         if disk.slot is None:
             continue
         claimant = aliases.get(id(disk), disk)
-        for scope in {*([disk.enclosure_id] if disk.enclosure_id else []), *((selected, None) if node_view else ())}:
-            claims.add("bay", (scope, disk.slot), id(claimant), claimant)
-            if (disk.enclosure_id, disk.slot) in split_bays:
-                claims.add("bay", (scope, disk.slot), "split", disk)  # A second claim leaves the bay unknown.
+        if disk.enclosure_id:
+            claims.add("bay", (disk.enclosure_id, disk.slot), id(claimant), claimant)
+        if node_view:
+            for scope in (selected, None):
+                claims.add("bay", (scope, disk.slot), id(claimant), claimant)
     return claims
 
 

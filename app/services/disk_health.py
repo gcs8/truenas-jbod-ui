@@ -141,7 +141,7 @@ def assess_disk(
             _positive(source.get(k)) for k in ("predictive_errors", "predictiveErrors", "errCountPredictive")
         ):
             found.append(("warning", "predicted failure"))
-    found.extend((grade, words) for grade, words in disk.get("stack_faults") or [])  # QuantaStor paths of this disk
+    found.extend((grade, words) for grade, words in disk.get("stack_faults") or [])  # QuantaStor: other rows of this disk
     for grade in ("critical", "warning"):
         words = list(dict.fromkeys(text for item, text in found if item == grade))
         if words:

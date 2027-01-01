@@ -389,76 +389,29 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                 self.assertEqual(slots[0].state.value, "unknown")
                 self.assertIsNone(slots[0].serial)
 
-    def test_several_raw_paths_are_one_disk_only_below_the_same_multipath_device(self) -> None:
-        common = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a")
-        paths = [dict(common, multipathParentDiskId="mp"),
-                 dict(common, id="disk-a2", devicePath="/dev/sdb", multipathParentDiskId="mp")]
-        layers = [dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId="crypt"),
-                  dict(common, id="crypt", devicePath="/dev/dm-2")]
-        second = paths[1]
-        for name, rows, placed in (
-            ("two paths", [*paths, *layers], "crypt"),
-            ("no encrypted layer", [*paths, dict(layers[0], multipathParentDiskId=None)], "mp"),
-            ("second path without a link", [paths[0], dict(second, multipathParentDiskId=None), *layers], None),
-            ("second path skips the multipath device", [paths[0], dict(second, multipathParentDiskId="crypt"), *layers], None),
-            ("second path leads to another device", [paths[0], dict(second, multipathParentDiskId="mp-2"), *layers,
-                                                     dict(common, id="mp-2", devicePath="/dev/dm-3")], None),
-            ("second path is other hardware", [paths[0], dict(second, hwDiskId="hw-b"), *layers], None),
-            ("multipath device without a hardware ID", [paths[0], dict(layers[0], hwDiskId=" "), layers[1]], None),
-        ):
-            for order in (1, -1):
-                with self.subTest(name, order=order):
-                    slots, *_ = _service()._correlate_quantastor(_raw(disks=rows[::order]), [], "node-a", ParsedSSHData())
-                    self.assertEqual((slots[0].raw_status.get("disk_raw") or {}).get("id"), placed)
-                    self.assertEqual(slots[0].state.value, "healthy" if placed else "unknown")
-
-    def test_a_failure_that_only_a_path_reports_marks_the_bay(self) -> None:
-        common = dict(DISK_A, scsiId="scsi-a", multipathParentDiskId="mp")
-        other = dict(common, id="disk-b", devicePath="/dev/sdb")
-        mp = dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId=None)
-        for reading, state in (({"smartHealthTest": "FAILED"}, "fault"), ({"errCountPredictive": 1}, "fault"),
-                               ({"smartHealthTest": "PASSED"}, "healthy"), ({"healthStatus": None}, "healthy")):
-            for order in itertools.permutations([common, dict(other, **reading), mp]):
-                # A saved serial can pick any row, so without a reading on one row only the automatic placement is fixed.
-                for serial in (None,) if reading == {"healthStatus": None} else (None, DISK_A["serialNumber"]):
-                    with self.subTest(reading=reading, order=[row["id"] for row in order], saved=serial):
-                        service = _service()
-                        saved = ManualMapping(slot=0, serial=serial, notes="replace") if serial else None
-                        service.mapping_store.get_mapping = lambda _system, _shelf, slot, **_: saved if slot == 0 else None
-                        slots, *_ = service._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
-                        self.assertEqual((slots[0].serial, slots[0].state.value), (DISK_A["serialNumber"], state))
-                        if not saved:
-                            self.assertEqual(slots[0].raw_status["disk_raw"]["id"], "mp")
-
-    def test_a_disk_whose_paths_name_different_bays_is_shown_in_none_of_them(self) -> None:
-        common = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a", multipathParentDiskId="mp")
-        sda, sdb = common, dict(common, id="disk-b", devicePath="/dev/sdb")
-        sdc = dict(common, id="disk-c", devicePath="/dev/sdc", slot=1)
-        sdd = dict(common, id="disk-d", devicePath="/dev/sdd", slot=1)
-        mp = dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId=None)
-        for name, rows in (
-            ("one of three paths", [sda, sdb, sdc, mp]),
-            ("two of four paths", [sda, sdb, sdc, sdd, mp]),
-            ("one of two paths", [sda, sdc, mp]),
-            ("the other path has no serial", [sda, dict(sdc, serialNumber=None), mp]),
-            ("no links", [dict(sda, multipathParentDiskId=None), dict(sdc, multipathParentDiskId=None)]),
-        ):
-            for order in itertools.permutations(rows):
-                with self.subTest(name, order=[row["id"] for row in order]):
+    def test_a_row_without_a_hardware_id_does_not_confirm_another_rows_id(self) -> None:
+        path = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a", multipathParentDiskId="mp")
+        for hardware_id, state in (("hw-a", "healthy"), (" ", "unknown"), ("hw-b", "unknown")):
+            mp = dict(path, id="mp", devicePath="/dev/dm-1", multipathParentDiskId=None, hwDiskId=hardware_id)
+            for order in ([path, mp], [mp, path]):
+                with self.subTest(hardware_id=hardware_id, order=[row["id"] for row in order]):
                     slots, *_ = _service()._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
-                    self.assertEqual([(slot.state.value, slot.serial) for slot in slots], [("unknown", None)] * 2)
+                    self.assertEqual(slots[0].state.value, state)
 
-    def test_a_shelf_view_sees_that_a_path_names_a_bay_of_another_shelf(self) -> None:
-        common = dict(DISK_A, scsiId="scsi-a", multipathParentDiskId="mp")
-        rows = [common, dict(common, id="disk-b", devicePath="/dev/sdb", enclosureId="shelf-b", slot=1),
-                dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId=None)]
-        raw = _raw(disks=rows)
-        raw.hw_enclosures = [{"id": shelf, "storageSystemId": "node-a"} for shelf in ("shelf-a", "shelf-b")]
-        for shelf, bay in (("shelf-a", 0), ("shelf-b", 1)):
-            with self.subTest(shelf):
-                slots, _options, selected, *_ = _service()._correlate_quantastor(raw, [], shelf, ParsedSSHData())
-                self.assertEqual(selected["id"], shelf)
-                self.assertEqual((slots[bay].state.value, slots[bay].serial), ("unknown", None))
+    def test_a_failure_on_any_row_of_a_single_path_disk_never_shows_healthy(self) -> None:
+        path = dict(DISK_A, scsiId="scsi-a", multipathParentDiskId="mp")
+        mp = dict(path, id="mp", devicePath="/dev/dm-1", multipathParentDiskId="crypt")
+        rows = [path, mp, dict(mp, id="crypt", devicePath="/dev/dm-2", multipathParentDiskId=None)]
+        for failed, unplaced, serial in itertools.product(range(3), (None, 0, 1, 2), (None, DISK_A["serialNumber"])):
+            changed = [dict(row, **({"smartHealthTest": "FAILED"} if i == failed else {}), **({"slot": None} if i == unplaced else {}))
+                       for i, row in enumerate(rows)]
+            for order in itertools.permutations(changed):
+                with self.subTest(failed=failed, unplaced=unplaced, saved=serial, order=[row["id"] for row in order]):
+                    service = _service()
+                    saved = ManualMapping(slot=0, serial=serial) if serial else None
+                    service.mapping_store.get_mapping = lambda _system, _shelf, slot, **_: saved if slot == 0 else None
+                    slots, *_ = service._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
+                    self.assertIn(slots[0].state.value, ("fault", "unknown") if unplaced is not None else ("fault",))
 
     def test_member_row_cannot_unify_two_block_disks_with_copied_identifiers(self) -> None:
         disks, pools, rows = self._two_disks(disk_fields=lambda n: {"serialNumber": "SER-0", "scsiId": "scsi-0"})
