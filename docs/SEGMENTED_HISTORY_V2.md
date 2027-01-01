@@ -939,6 +939,13 @@ Use the admin service also for a history-only restore that Admin or the main
 page still calls interrupted: only it can remove the note next to `config.yaml`
 (#1967).
 
+In Admin, **Finish or undo** in the interrupted-restore notice runs this recovery
+with the same checks and lock (#2106). It can also undo a restore that is fully
+in place, which the command does not: every earlier copy must still match its
+record and the earlier history must open. The first folder's record is changed
+from `commit` to `rollback` before the first file moves, so a repeated recovery
+goes the same way.
+
 Clean up restore records left after an interrupted restore. A crash after the
 restore, or its recovery, removed the journal and before it removed the folder
 records leaves configuration and history in one generation and the records in

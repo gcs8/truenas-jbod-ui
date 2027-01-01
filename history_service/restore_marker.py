@@ -6,9 +6,9 @@ place or back. The main UI sees only the first folder, History only the
 second, and Admin both. The restoring process keeps a lock on the file, so a
 marker without one means that the restore never finished.
 
-A segmented restore also has its own journal and recovery command. While that
-journal exists, only the command can repair the mix; otherwise restoring the
-backup again does.
+A segmented restore also has its own journal. While that exists, the restore
+is finished or undone with it, in Admin or with the recovery command (#2106);
+otherwise restoring the backup again repairs the mix.
 
 On a file system without locks a running restore can't be told from an
 interrupted one: it is reported as interrupted until it ends, and a second
@@ -234,6 +234,18 @@ def earlier_files(attempts: Iterable[Attempt]) -> list[Path]:
     return [path for paths in kept.values() for path in paths]
 
 
+def journal_operation(history: Path) -> str | None:
+    """``rotate`` or ``segmented-restore``, "" for a journal that cannot be read, None without one."""
+    from history_service.segmented_restore import read_activation_journal
+
+    path = activation_pending_path(history)
+    if not path_entry_exists(path):
+        return None
+    with suppress(OSError, ValueError):
+        return str(read_activation_journal(path)[0]["operation"])
+    return ""
+
+
 def recovery_steps(history: Path, segments: Path | None) -> str | None:
     """What works while a segmented journal exists: a new restore would be refused."""
     if not path_entry_exists(activation_pending_path(history)):
@@ -243,8 +255,10 @@ def recovery_steps(history: Path, segments: Path | None) -> str | None:
         f"scripts/rotate_segmented_history.py --source {shlex.quote(str(history))} "
         f"--segments-dir {folder} --recover --apply", admin=True,
     )
-    return ("Admin can't repair this by itself. Stop the main UI and History, then finish or undo it on the server: "
-            f"{command}. Then start both again.")
+    # History may not be allowed to read a restore's journal. It can read its own rotation's.
+    rotation = journal_operation(history) == "rotate"
+    lead = "Admin can't repair this by itself. Stop" if rotation else "Choose Finish or undo at the top of the Admin page. Or stop"
+    return f"{lead} the main UI and History, then finish or undo it on the server: {command}. Then start both again."
 
 
 def describe(
@@ -290,6 +304,10 @@ def history_paths() -> tuple[Path, Path | None]:
 def notice(role: Literal["admin", "ui", "history"], *folders: Path) -> str | None:
     """What to tell a person, or None if no restore was interrupted."""
     found = [attempts for folder in folders if (attempts := read(folder)) is not None]
+    # Up to v0.24.7 the journal is the only trace. Without a marker no restore of this version runs.
+    if not found and role == "admin" and not has_marker(*folders):
+        if journal_operation(history_paths()[0]) == "segmented-restore":
+            found = [()]
     if not found:
         return None
     attempts = max(found, key=len)
@@ -591,19 +609,13 @@ class RestoreMarker:
             raise
         return self
 
-    def _unfinished_restore(self) -> bool:
-        """Whether the journal is of a restore, which can also put settings back. Up to v0.24.7 it's the only trace."""
-        from history_service.segmented_restore import read_activation_journal
-
-        with suppress(OSError, ValueError):
-            return read_activation_journal(activation_pending_path(self.history))[0].get("operation") == "segmented-restore"
-        return False  # As before, an unreadable journal alone does not block a settings-only restore.
-
     def _require_repairable(self) -> None:
         steps = recovery_steps(self.history, self.segments)
         if steps and self.interrupted:
             raise ValueError(describe(self.earlier, "admin", self.history, self.segments))
-        if steps and (self.history in self.targets or self._unfinished_restore()):
+        # A restore's journal can also put settings back. Up to v0.24.7 it's the only trace.
+        # As before, an unreadable journal alone does not block a settings-only restore.
+        if steps and (self.history in self.targets or journal_operation(self.history) == "segmented-restore"):
             raise ValueError(f"A segmented history rotation or restore was interrupted. {steps} Nothing was changed.")
         missing = {group for attempt in self.earlier for group in attempt.groups} - set(self.groups)
         if missing:

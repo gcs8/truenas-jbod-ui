@@ -58,7 +58,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
       return route.abort();
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: fixtureHtml });
-    if (["admin_elements.js", "admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin_bmc_bays.js", "admin_failed_disks.js", "admin_proxmox.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
+    if (["admin_elements.js", "admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin_bmc_bays.js", "admin_restore.js", "admin_failed_disks.js", "admin_proxmox.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
       // Optional exact predecessor bytes allow semantic RED replay without editing the candidate.
       const source = url.pathname === "/static/admin.js" && process.env.ADMIN_DRAFT_SCRIPT
         ? path.resolve(process.env.ADMIN_DRAFT_SCRIPT) : path.join(root, "admin_service", url.pathname);
