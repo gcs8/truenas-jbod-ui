@@ -227,6 +227,16 @@ const COLOUR_TABLE = [
   ["main", ".state-pill.state-unmapped", "color", "orange", 4.5, BG_MAIN],
   ["main", ".fabric-node-card.status-not-read", "border-left-color", "blue", 3.0, BG_CARD],
   ["main", ".sas-fabric-item.status-not-read", "border-left-color", "blue", 3.0, BG_CARD],
+  // Topology: a failed or missing path is red, and what was not read is blue.
+  ["topology", ".topo-path-mark.path-fault", "stroke", "red", 3.0, BG_CARD],
+  ["topology", ".topo-path-mark.path-missing", "stroke", "red", 3.0, BG_CARD],
+  ["topology", ".topo-path-mark.path-unknown", "fill", "blue", 3.0, BG_CARD],
+  ["topology", ".fabric-topology-check.is-not-read .fabric-topology-check-status", "color", "blue", 4.5, BG_CARD],
+  // The badge of the selected bay follows the bay.
+  ["main", ".fabric-selected-bay-hero.status-fault .fabric-selected-bay-state", "color", "red", 4.5, BG_CARD],
+  ["main", ".fabric-selected-bay-hero.status-unknown .fabric-selected-bay-state", "color", "blue", 4.5, BG_CARD],
+  ["main", ".fabric-selected-bay-hero.status-healthy .fabric-selected-bay-state", "color", "green", 4.5, BG_CARD],
+  ["admin", ".runtime-card-status.is-unknown", "color", "blue", 4.5, BG_ADMIN],
 ];
 
 test("shipped stylesheets follow one meaning per status colour with WCAG contrast", () => {

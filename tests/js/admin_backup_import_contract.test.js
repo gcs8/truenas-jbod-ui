@@ -149,7 +149,7 @@ for (const [name, imported] of [
     assert.equal(done, true, "restore owner settles even when decoding ignores abort");
     await pending;
     assert.equal(fixture.calls.length, 2, "exactly one inspection and one apply, no automatic retry");
-    assert.equal(fixture.banners.at(-1).tone, "error");
+    assert.equal(fixture.banners.at(-1).tone, "warning");
     assert.match(fixture.elements.backupImportResult.textContent, /unknown/i);
     assert.match(fixture.elements.backupImportResult.textContent, /check.*before.*restor/i);
     assert.doesNotMatch(fixture.elements.backupImportResult.textContent, /Import failed|private raw body/);

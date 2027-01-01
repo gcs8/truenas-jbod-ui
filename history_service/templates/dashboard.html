@@ -31,7 +31,7 @@
         <span class="action-status">Refresh from the main page, or with an API token.</span>
         {% endif %}
       </div>
-      <div id="collector-activity-banner" class="collector-banner" role="status" aria-live="polite"{% if not collector_banner_text %} hidden{% endif %}>{{ collector_banner_text | replace('History background collection is backed off for', 'History collection paused for') }}</div>
+      <div id="collector-activity-banner" class="collector-banner{% if status.get('collection_running') %} is-running{% elif collector_banner_text and collector_banner_text == status.get('collector_standby_notice') %} is-standby{% endif %}" role="status" aria-live="polite"{% if not collector_banner_text %} hidden{% endif %}>{{ collector_banner_text | replace('History background collection is backed off for', 'History collection paused for') }}</div>
       <div id="history-storage-degraded" class="collector-banner" role="status" aria-live="polite"{% if not degraded_reason %} hidden{% endif %}>{{ degraded_reason or '' }}</div>
 
       <div id="history-lost-notice" class="collector-banner" role="status" aria-live="polite"{% if not status.get('history_lost_notice') %} hidden{% endif %}>{{ status.get('history_lost_notice') or '' }}</div>
@@ -92,12 +92,12 @@
           <dt>Last full SMART collection attempt</dt><dd id="status-last-slow-metrics-at">{{ timestamp(status.get('last_slow_metrics_at'), 'never') }}</dd>
           <dt>Last backup</dt><dd id="status-last-backup-at">{{ timestamp(status.get('last_backup_at'), 'never') }}</dd>
           <dt>Backup copies on disk</dt><dd id="status-backup-footprint">{{ backup_footprint_label }}</dd>
-          <dt>Backup error</dt><dd id="status-last-backup-error">{{ status.get('last_backup_error') or 'none' }}</dd>
+          <dt>Backup error</dt><dd id="status-last-backup-error" class="{{ 'status-error' if status.get('last_backup_error') else '' }}">{{ status.get('last_backup_error') or 'none' }}</dd>
           <dt>Last cleanup</dt><dd id="status-last-retention-at">{{ timestamp(status.get('last_retention_at'), 'never') }}</dd>
           <dt>Cleanup took</dt><dd id="status-last-retention-duration">{{ last_retention_duration_label }}</dd>
           <dt>Rows removed</dt><dd id="status-last-retention-rows-removed">{{ count(status.get('last_retention_rows_removed')) }}</dd>
           <dt>More cleanup pending</dt><dd id="status-last-retention-has-more">{{ 'yes' if status.get('last_retention_has_more') else 'no' }}</dd>
-          <dt>Cleanup error</dt><dd id="status-last-retention-error">{{ status.get('last_retention_error') or 'none' }}</dd>
+          <dt>Cleanup error</dt><dd id="status-last-retention-error" class="{{ 'status-error' if status.get('last_retention_error') else '' }}">{{ status.get('last_retention_error') or 'none' }}</dd>
           <dt>Cleanup waiting</dt><dd id="status-last-retention-skip-reason">{{ status.get('last_retention_skip_reason') or 'no' }}</dd>
           <dt>{{ 'Health degrades at' if segmented_history else 'Cleanup resumes by' }}</dt><dd id="status-last-retention-skip-until">{{ timestamp(status.get('last_retention_skip_until'), 'not waiting') }}</dd>
           <dt>Last run took</dt><dd id="status-last-collection-duration">{{ last_collection_duration_label }}</dd>
@@ -107,7 +107,7 @@
           <dt>Consecutive collection failures</dt><dd id="status-background-failures">{{ count(status.get('background_consecutive_failures')) }}</dd>
           <dt>Retry wait after errors</dt><dd id="status-background-backoff">{{ backoff_label }}</dd>
           <dt>Retry after</dt><dd id="status-background-backoff-until">{{ timestamp(status.get('background_backoff_until'), 'not active') }}</dd>
-          <dt>Last error</dt><dd id="status-last-error">{{ status.get('last_error') or 'none' }}</dd>
+          <dt>Last error</dt><dd id="status-last-error" class="{{ 'status-error' if status.get('last_error') else '' }}">{{ status.get('last_error') or 'none' }}</dd>
           <dt>What went wrong</dt><dd id="status-last-error-summary">{{ status.get('last_error_summary') or 'nothing recorded' }}</dd>
           <dt>Full refresh available</dt><dd id="status-full-refresh-available">{{ timestamp(refresh.get('full_refresh_available_at'), 'now') }}</dd>
         </dl>

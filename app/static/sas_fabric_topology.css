@@ -179,7 +179,7 @@ body.fabric-topology-mode .fabric-page-shell {
 
 .fabric-topology-swatch:is(.mark-parent-unknown, .mark-not-read) {
   border-style: dashed;
-  border-color: var(--unmapped);
+  border-color: var(--history-write);
 }
 
 .fabric-topology-swatch.bay-yes {
@@ -310,13 +310,17 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .fabric-topology-svg .topo-tier-note:is(.tone-not-read, .tone-not-collected) {
-  fill: var(--unmapped);
+  fill: var(--history-write);
 }
 
 .fabric-topology-svg .topo-missing-tier > rect {
   fill: none;
-  stroke: var(--unmapped);
+  stroke: var(--history-write);
   stroke-dasharray: 6 4;
+}
+
+.fabric-topology-svg .topo-missing-tier.tone-none > rect {
+  stroke: var(--muted);
 }
 
 .fabric-topology-svg .topo-node > rect {
@@ -344,7 +348,7 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .fabric-topology-svg .topo-node.mark-parent-unknown > rect {
-  stroke: var(--unmapped);
+  stroke: var(--history-write);
   stroke-dasharray: 5 3;
 }
 
@@ -437,7 +441,7 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .fabric-topology-svg .topo-link-label.is-lanes-unreported .topo-label-box {
-  stroke: var(--unmapped);
+  stroke: var(--history-write);
   stroke-dasharray: 4 3;
 }
 
@@ -458,7 +462,7 @@ body.fabric-topology-mode .fabric-page-shell {
 
 .fabric-topology-svg .topo-bay.bay-unknown > rect {
   fill: none;
-  stroke: var(--muted);
+  stroke: var(--history-write);
   stroke-dasharray: 3 2;
 }
 
@@ -487,7 +491,8 @@ body.fabric-topology-mode .fabric-page-shell {
   font-weight: 600;
 }
 
-/* Path marks: open shapes carry fill="none" on the element, so these rules
+/* Path marks: a light red, because the page's fault red has too little contrast
+   on a bay cell. Open shapes carry fill="none" on the element, so these rules
    only paint what each shape draws. */
 .topo-path-mark {
   stroke-width: 1.5;
@@ -504,12 +509,12 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .topo-path-mark.path-fault {
-  stroke: var(--identify);
+  stroke: var(--fault-light);
   stroke-width: 2.25;
 }
 
 .topo-path-mark.path-missing {
-  stroke: var(--text);
+  stroke: var(--fault-light);
   stroke-width: 1.75;
 }
 
@@ -522,7 +527,7 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .topo-path-mark.path-unknown {
-  fill: var(--muted);
+  fill: var(--history-write);
 }
 
 .topo-path-mark.path-member {
@@ -570,8 +575,19 @@ body.fabric-topology-mode .fabric-page-shell {
   stroke-width: 5;
 }
 
-.fabric-topology-svg .is-dim {
+/* What steps back fades its shapes only: its labels stay readable. */
+.fabric-topology-svg :is(path, polyline).is-dim,
+.fabric-topology-svg .is-dim > :not(text, g, a, .topo-label-box) {
   opacity: 0.3;
+}
+
+/* A label's box still covers the line behind it. */
+.fabric-topology-svg .is-dim > .topo-label-box {
+  stroke-opacity: 0.3;
+}
+
+.fabric-topology-svg .is-dim > text {
+  fill: var(--muted);
 }
 
 /* Beside the inspector, up to 1480 px, the band is too narrow for a
@@ -766,9 +782,9 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .fabric-topology-check.is-not-read .fabric-topology-check-status {
-  border-color: var(--unmapped);
+  border-color: var(--history-write);
   border-style: dashed;
-  color: var(--unmapped);
+  color: var(--history-write);
 }
 
 .fabric-topology-check-body {
@@ -848,7 +864,7 @@ body.fabric-topology-mode .fabric-page-shell {
 
 :is(.topo-tip-label, .topo-tip-value).is-warn,
 .kv-row.topo-warn .kv-value {
-  color: var(--fault);
+  color: var(--fault-light);
   font-weight: 600;
 }
 

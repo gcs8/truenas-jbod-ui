@@ -1621,6 +1621,9 @@
     const slots = sortedSlots(path.slots || trace?.slots);
     const related = selected || selectionTouchesSlots(slots);
     const stateName = path.state || trace?.metrics?.state || "unknown";
+    const label = displayLabel(path) || stateName;
+    // A path with a name of its own still says its state.
+    const stateNote = label.toLowerCase().split(/[^a-z]+/).includes(stateName.toLowerCase()) ? "" : `${stateName} / `;
     const slotListOptions = { limit: compact ? 16 : 28, expandKey: `path:${path.id}` };
     const portFacts = list(path.sas_transport_port_ids).map((id) => window.SasFabricTransport?.resolveTransportPort?.(fabric, id));
     const phyNote = portFacts.map((port) => port?.state === "read" ? `${port.phys.length} reported PHY rows` : "PHY rows not read").join(" / ") || (fabric.raw?.sas_transport_available === true ? "PHY rows not read" : "");
@@ -1628,8 +1631,8 @@
       <div class="fabric-path-cell" data-fabric-slot-cell="${escapeHtml(slotListOptions.expandKey)}" data-fabric-slot-limit="${slotListOptions.limit}">
         <button type="button" class="fabric-path-card status-${classToken(stateName)}${selected ? " is-selected" : ""}${related ? " is-related" : ""}${compact ? " compact" : ""}" data-fabric-trace="${escapeHtml(path.id)}"${phyNote ? ` title="${escapeHtml(phyNote)}"` : ""}>
           <span>${escapeHtml(path.controller_label || path.controller || "path")}</span>
-          <strong>${escapeHtml(displayLabel(path) || stateName)}</strong>
-          <small>${escapeHtml(`${path.count || slots.length || 0} ${aggregateDiskNoun(slots, path.count || slots.length)}${(path.count || slots.length) === 1 ? "" : "s"}`)}</small>
+          <strong>${escapeHtml(label)}</strong>
+          <small>${escapeHtml(`${stateNote}${path.count || slots.length || 0} ${aggregateDiskNoun(slots, path.count || slots.length)}${(path.count || slots.length) === 1 ? "" : "s"}`)}</small>
           <em>${renderSlotList(slots, slotListOptions)}</em>
         </button>
         ${renderSlotOverflowToggle(slots, slotListOptions)}

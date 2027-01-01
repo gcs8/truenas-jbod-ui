@@ -9,6 +9,7 @@
   --empty: #5a6674;
   --identify: #d7b62b;
   --fault: #d24a4a;
+  --fault-light: #ff8b8b;
   --unknown: #2f6ebb;
   --unmapped: #c57d3a;
   --selected: #5bb7ff;
@@ -1500,6 +1501,7 @@ textarea {
 .sas-fabric-path-card.status-fail,
 .sas-fabric-path-card.status-failed,
 .sas-fabric-path-card.status-degraded,
+.sas-fabric-path-card.status-missing,
 .sas-fabric-item.status-degraded {
   border-left: 3px solid rgba(232, 92, 92, 0.9);
 }
@@ -1733,13 +1735,16 @@ textarea {
 }
 
 .sas-fabric-state-row.status-passive,
-.sas-fabric-state-row.status-standby {
+.sas-fabric-state-row.status-standby,
+.sas-fabric-state-row.status-unknown {
   border-left-color: var(--history-write);
 }
 
 .sas-fabric-state-row.status-fail,
 .sas-fabric-state-row.status-failed,
-.sas-fabric-state-row.status-degraded {
+.sas-fabric-state-row.status-degraded,
+.sas-fabric-state-row.status-missing,
+.sas-fabric-state-row.status-lost {
   border-left-color: rgba(232, 92, 92, 0.9);
 }
 
@@ -2366,7 +2371,8 @@ textarea {
 }
 
 .disk-path-branch.status-passive,
-.disk-path-branch.status-standby {
+.disk-path-branch.status-standby,
+.disk-path-branch.status-unknown {
   border-color: rgba(105, 195, 255, 0.55);
 }
 
@@ -3168,11 +3174,19 @@ button.fabric-trace-crumb:hover {
   min-width: 0;
   padding: 12px;
   border: 1px solid rgba(85, 214, 235, 0.24);
-  border-left: 4px solid rgba(76, 216, 164, 0.86);
+  border-left: 4px solid rgba(177, 190, 205, 0.22);
   border-radius: 8px;
   background:
     linear-gradient(180deg, rgba(85, 214, 235, 0.075), rgba(255, 255, 255, 0.018)),
     rgba(13, 19, 25, 0.94);
+}
+
+.fabric-selected-bay-hero:is(.status-healthy, .status-matched, .status-online) {
+  border-left-color: rgba(76, 216, 164, 0.86);
+}
+
+.fabric-selected-bay-hero.status-unmapped {
+  border-left-color: var(--unmapped);
 }
 
 .fabric-selected-bay-hero.status-fault,
@@ -3204,15 +3218,31 @@ button.fabric-trace-crumb:hover {
 .fabric-selected-bay-state {
   align-self: start;
   padding: 5px 8px;
-  border: 1px solid rgba(76, 216, 164, 0.34);
+  border: 1px solid currentColor;
   border-radius: 999px;
-  background: rgba(76, 216, 164, 0.1);
-  color: #bdf7db;
+  color: #c2ccd7;
   font-family: var(--mono);
   font-size: 0.75rem;
   font-weight: 800;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+/* The badge has the colour of its bay, never green for a fault or an unknown. */
+.fabric-selected-bay-hero:is(.status-healthy, .status-matched, .status-online) .fabric-selected-bay-state {
+  color: #9be7bc;
+}
+
+.fabric-selected-bay-hero.status-unknown .fabric-selected-bay-state {
+  color: #9fc4ff;
+}
+
+.fabric-selected-bay-hero.status-unmapped .fabric-selected-bay-state {
+  color: #f3b579;
+}
+
+.fabric-selected-bay-hero:is(.status-fault, .status-fail, .status-failed, .status-degraded, .status-missing, .status-offline) .fabric-selected-bay-state {
+  color: #ffadad;
 }
 
 .fabric-inspector-fact-grid {
@@ -3321,9 +3351,13 @@ button.fabric-trace-crumb:hover {
   min-width: 0;
   padding: 10px;
   border: 1px solid rgba(177, 190, 205, 0.14);
-  border-left: 3px solid rgba(76, 216, 164, 0.86);
+  border-left: 3px solid rgba(177, 190, 205, 0.22);
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.035);
+}
+
+.fabric-path-member-card:is(.status-active, .status-online) {
+  border-left-color: rgba(76, 216, 164, 0.86);
 }
 
 .fabric-path-member-card:is(.status-passive, .status-standby, .status-unknown) {
@@ -3334,11 +3368,11 @@ button.fabric-trace-crumb:hover {
   color: #9fc4ff;
 }
 
-.fabric-path-member-card:is(.status-fail, .status-failed, .status-degraded, .status-missing, .status-offline) {
+.fabric-path-member-card:is(.status-fail, .status-failed, .status-degraded, .status-missing, .status-lost, .status-offline) {
   border-left-color: rgba(232, 92, 92, 0.9);
 }
 
-.fabric-path-member-card:is(.status-fail, .status-failed, .status-degraded, .status-missing, .status-offline) > div span {
+.fabric-path-member-card:is(.status-fail, .status-failed, .status-degraded, .status-missing, .status-lost, .status-offline) > div span {
   color: #ffadad;
 }
 
@@ -3529,14 +3563,16 @@ button.fabric-trace-crumb:hover {
 }
 
 .fabric-state-row.status-passive,
-.fabric-state-row.status-standby {
+.fabric-state-row.status-standby,
+.fabric-state-row.status-unknown {
   border-left-color: var(--history-write);
 }
 
 .fabric-state-row.status-fail,
 .fabric-state-row.status-failed,
 .fabric-state-row.status-degraded,
-.fabric-state-row.status-missing {
+.fabric-state-row.status-missing,
+.fabric-state-row.status-lost {
   border-left-color: rgba(232, 92, 92, 0.9);
 }
 
@@ -7065,17 +7101,12 @@ button.fabric-trace-crumb:hover {
   box-shadow: 0 0 0 1px rgba(76, 216, 164, 0.16);
 }
 
-.topology-pill.path-state-passive {
-  border-color: rgba(91, 183, 255, 0.45);
+.topology-pill:is(.path-state-passive, .path-state-standby, .path-state-unknown) {
+  border-color: rgba(91, 183, 255, 0.55);
 }
 
-.topology-pill.path-state-fail,
-.topology-pill.path-state-degraded {
-  border-color: rgba(210, 74, 74, 0.48);
-}
-
-.topology-pill.path-state-unknown {
-  border-color: rgba(255, 255, 255, 0.08);
+.topology-pill:is(.path-state-fail, .path-state-failed, .path-state-degraded, .path-state-missing, .path-state-lost) {
+  border-color: rgba(232, 92, 92, 0.9);
 }
 
 .topology-mini-card {
@@ -7101,6 +7132,11 @@ button.fabric-trace-crumb:hover {
   background: rgba(215, 182, 43, 0.08);
   padding: 10px 12px;
   border-radius: 8px;
+}
+
+.warning-item.error {
+  border-left-color: rgba(232, 92, 92, 0.9);
+  background: rgba(210, 74, 74, 0.1);
 }
 
 .warning-item.muted {
@@ -7322,6 +7358,7 @@ button.fabric-trace-crumb:hover {
     --panel-border: #999;
     --text: #000;
     --muted: #333;
+    --fault-light: #b3261e;
     --surface: #fff;
     --shadow: none;
     background: #fff;
