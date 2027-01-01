@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from app.models.domain import SlotState, SlotView
@@ -19,9 +20,9 @@ from app.services.mapping_store import resolve_physical_mapping_scope
 from app.services.parsers import (
     ParsedSSHData,
     SESMapEnclosure,
-    _merge_ses_enclosures,
-    build_slot_candidates_from_ses_enclosures,
+    SESMapSlot,
     extract_enclosure_slot_candidates,
+    is_ahci_sgpio_enclosure,
     normalize_device_name,
     normalize_hex_identifier,
     normalize_lookup_keys,
@@ -339,7 +340,9 @@ class BayLights:
         api_shelves: Iterable[dict[str, Any]] = (),
         ses_shelves: Iterable[SESMapEnclosure] | None = None,
         other_shelves: Collection[str | None] = (),
+        lit: Mapping[tuple[str | None, int], Any] = MappingProxyType({}),
     ) -> None:
+        self._lit = lit
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
         self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
@@ -404,32 +407,37 @@ class BayLights:
     def _read_elsewhere(self, platform: str, bays: Iterable[Mapping[str, Any]], other_shelves: Collection[str | None]) -> set[int]:
         """The bays that have their disk only from a slot number, while an enclosure reads it in another bay.
 
-        That bay can be in a drawer or shelf that isn't shown. A bay whose own enclosure reads the disk keeps it:
-        two paths to one bay can look like two shelves.
+        Until an enclosure is matched to this shelf, only one that is certainly another shelf counts. One without an ID
+        is another shelf if TrueNAS lists several. The motherboard's SATA ports never are one.
+        A bay whose own enclosure reads the disk keeps it: two paths to one bay can look like two shelves.
         """
-        numbered = {slot for slot in self.placed if {reading.mapping_source for reading in self.readings[slot]} <= SLOT_NUMBERS}
-        if not numbered:
-            return set()
-        shelves = _merge_ses_enclosures(list(self._ses_shelves))
-        # If no enclosure could be matched to this shelf, one without an ID can be it, or one whose ID is only written
-        # differently. QuantaStor can also use another ID. Then the same number can be this very bay.
-        unmatched = not any(bay.get("ses_targets") for bay in bays)
-        same_id = {"", _shelf_key(self._enclosure_id)}
-        if unmatched and len(list(self._api_shelves)) == 1 and all(_shelf_key(shelf.enclosure_id) in same_id for shelf in shelves):
-            return set()  # Nothing says that there is a second shelf.
-        read: dict[int, set[int | None]] = {}
-        for shelf in shelves:
-            rows, _meta = build_slot_candidates_from_ses_enclosures([shelf], 1 << 16, None, enclosures_are_merged=True)
-            possibly_here = unmatched and shelf.enclosure_id not in other_shelves and (
-                platform == "quantastor" or _shelf_key(shelf.enclosure_id) in same_id)
-            for number, bay in rows.items():
-                if slot_has_live_empty_evidence(bay):
-                    continue
-                disks = [reading.disk for reading in bay_readings(
-                    number, None, bay, self._by_key, {}, self._by_sas, ParsedSSHData(), platform)]
-                for disk in (*disks, self._by_serial_text(bay.get("serial_hint"))):
-                    read.setdefault(id(disk), set()).add(number if possibly_here else None)
-        return {slot for slot in numbered if read.get(id(self.placed[slot]), set()) - {slot}}
+        matched = any(bay.get("ses_targets") for bay in bays)
+        own = _shelf_key(self._enclosure_id)
+        listed = [row for row in self._api_shelves if not is_ahci_sgpio_enclosure(
+            SESMapEnclosure(enclosure_name=row.get("name"), enclosure_label=row.get("label")))]
+
+        def is_other(shelf: SESMapEnclosure) -> bool:
+            if platform == "quantastor":
+                return shelf.enclosure_id in other_shelves
+            key = _shelf_key(shelf.enclosure_id)
+            return key != own if key else len(listed) > 1
+
+        read = {
+            id(disk) for shelf in self._ses_shelves
+            if not is_ahci_sgpio_enclosure(shelf) and (matched or is_other(shelf))
+            for disk in self._read_in(shelf.slots.values())
+        }
+        return {
+            slot for slot, disk in self.placed.items()
+            if id(disk) in read and {reading.mapping_source for reading in self.readings[slot]} <= SLOT_NUMBERS
+        }
+
+    def _read_in(self, bays: Iterable[SESMapSlot]) -> Iterator[DiskRecord | None]:
+        """The disks that an enclosure names in these bays, also by serial number alone."""
+        for bay in bays:
+            yield from map(self._named, bay.device_names)
+            yield self._by_sas.get(normalize_hex_identifier(bay.sas_address) or "")
+            yield self._by_serial_text(bay.serial)
 
     def _read_anywhere(self) -> set[int]:
         """Every disk that any API row or SES bay of this system places, on this shelf or another."""
@@ -437,9 +445,7 @@ class BayLights:
         disks += self._by_slot.values()
         disks += map(self._named, self._ses_slot_devices.values())
         for shelf in self._ses_shelves:
-            for bay in (*shelf.slots.values(), *shelf.unmapped_slots):
-                disks += map(self._named, bay.device_names)
-                disks.append(self._by_sas.get(normalize_hex_identifier(bay.sas_address) or ""))
+            disks += self._read_in((*shelf.slots.values(), *shelf.unmapped_slots))
         for shelf in self._api_shelves:
             rows, _meta = extract_enclosure_slot_candidates([shelf], None, 1 << 16, 0)
             disks += (self._named(row.get("device_hint")) for row in rows.values())
@@ -458,6 +464,9 @@ class BayLights:
                 view.led_reason = "Bay lights are unavailable: the BMC reports the same position for two disks."
             elif shown is not None and bmc_available and not self.readings.get(view.slot, True):
                 unlit.append((view, shown))
+            if not view.led_supported and self._lit.get((view.enclosure_id, view.slot)):
+                # Clear still reaches the light that Identify turned on. Another Identify is refused with the reason.
+                view.led_supported, view.led_backend = True, "supermicro_bmc"
         if not unlit:
             return
         read = self._read_anywhere()

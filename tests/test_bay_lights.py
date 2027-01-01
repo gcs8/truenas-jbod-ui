@@ -719,6 +719,19 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 if platform != "scale":  # No enclosure of this shelf answers. On SCALE there is no such shelf to show then.
                     self.assertNotEqual(self.bays(platform, ses="", api="A")[0].led_backend, "supermicro_bmc")
 
+            with self.subTest(platform=platform, case="Clear after another reading"):
+                for first, second in itertools.permutations((True, False)):  # Is the other shelf read?
+                    sent = []
+                    for other, action in ((first, LedAction.identify), (second, LedAction.clear)):
+                        lit = self.service._lit_lights
+                        with patch.object(InventoryService, "_correlate", with_second_shelf if other else correlate):
+                            self.bays(platform, ses=" B", api="A")
+                        self.service._lit_lights = lit
+                        sent += await self.commands(0, actions=[action])
+                    on, off = map(str, sent)
+                    self.assertEqual(off, on.replace("True", "False").replace("--set", "--clear").replace(" on", " off"))
+                    self.assertEqual("sudo" in on, first)
+
         def without_id(service, raw, data, *args, **kwargs):
             data.ses_enclosures[0].enclosure_id = None
             return correlate(service, raw, data, *args, **kwargs)
@@ -726,6 +739,16 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(InventoryService, "_correlate", without_id):  # The only shelf is no other shelf.
             self.bays("core", api="AB", listed=True)
             self.assertEqual((await self.commands(0))[0], (2, BMC_INDEX, True))
+
+        for serial, backend in ((None, "supermicro_bmc"), ("SER_A", None)):  # Bay 1 has only a saved assignment.
+            def serial_only(service, raw, data, *args, **kwargs):
+                del data.ses_enclosures[0].slots[1]
+                data.ses_enclosures.append(SESMapEnclosure(ses_device="/dev/ses1", enclosure_id="shelf-b", slots={
+                    0: SESMapSlot(slot_number=0, ses_device="/dev/ses1", present=True, serial=serial)}))
+                return correlate(service, raw, data, *args, **kwargs)
+
+            with patch.object(InventoryService, "_correlate", serial_only):
+                self.assertEqual(self.bays("core", {1: "SER-A"}, ses="B  ")[1].led_backend, backend)
 
     def test_the_page_shows_the_light_of_the_bay_not_of_the_assigned_disk(self) -> None:
         for platform in ("core", "scale", "quantastor"):

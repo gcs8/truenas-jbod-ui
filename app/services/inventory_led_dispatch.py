@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 
 from app.models.domain import InventorySnapshot, SlotView, slot_occupancy
-from app.services.bay_lights import _other_serial, _plain, _says_nothing, _short
+from app.services.bay_lights import BMC_POSITION_KEYS, _other_serial, _plain, _says_nothing, _short
 from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
 from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
@@ -189,12 +189,43 @@ class InventoryLedDispatchMixin:
         for target_key, target in tuple(self._led_slot_targets.items()):
             if target_key[0] in enclosure_ids or target.enclosure_id in enclosure_ids:
                 self._led_slot_targets.pop(target_key, None)
-        for key in tuple(self._core_light_fallbacks):
-            if key[0] in enclosure_ids:
-                del self._core_light_fallbacks[key]
+        for lit in (self._core_light_fallbacks, self._lit_lights):
+            for key in tuple(lit):
+                if key[0] in enclosure_ids:
+                    del lit[key]
         for enclosure_id in enclosure_ids:
             self._led_slot_target_sequences.pop(enclosure_id, None)
         self._led_targets_retired_at_sequence = max(self._led_targets_retired_at_sequence, request_sequence)
+
+    @staticmethod
+    def _light_key(view: SlotView) -> tuple[object, ...]:
+        """One light of a bay. Its own API or SES light stays its own, but the BMC's position follows a disk."""
+        if view.led_backend != "supermicro_bmc":
+            return (view.led_backend,)
+        controller, index, *bay = (view.raw_status.get(key) for key in BMC_POSITION_KEYS[:4])
+        return (view.led_backend, controller, index is not None, *bay)
+
+    def _remember_lit_light(self, view: SlotView) -> None:
+        self._lit_lights.setdefault((view.enclosure_id, view.slot), {})[self._light_key(view)] = view
+
+    def _forget_lit_light(self, view: SlotView) -> SlotView | None:
+        return self._lit_lights.get((view.enclosure_id, view.slot), {}).pop(self._light_key(view), None)
+
+    def _lights_to_clear(self, view: SlotView) -> list[SlotView]:
+        """The lights that Identify turned on for this bay.
+
+        If none is known, for example after a restart, that is the bay's present light. The bay's own light goes off
+        with it if the bay reports that one on.
+        """
+        present = self._light_key(view)
+        if lit := self._lit_lights.get((view.enclosure_id, view.slot)):
+            return [view if key == present else light for key, light in lit.items()]
+        status = view.raw_status
+        if view.led_backend == "supermicro_bmc" and status.get("identify_active") and not status.get("bmc_identify_active"):
+            own = "ssh" if view.ssh_ses_targets else "api" if self.system.truenas.platform in {"core", "scale"} else None
+            if own:
+                return [view, view.model_copy(update={"led_backend": own})]
+        return [view]
 
     def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
         request_scope = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
