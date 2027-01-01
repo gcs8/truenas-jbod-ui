@@ -55,7 +55,10 @@ def place_candidates(
     ``ordered`` follows every saved value. ``saved`` is ``used_values``: its first
     kind keeps its slots, in saved order. A pool keeps none. A saved serial that a
     bay holds keeps its slot like a missing one, and leaves it empty when no drive
-    takes it.
+    takes it. With several held slots a new drive takes one only when every open
+    slot fills anyway. Otherwise it does not fit, and all these slots stay held,
+    since it can be in any of them. Its address does not tell which: Admin can
+    save the addresses in another order than the serials.
     """
     matched: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in ordered:
@@ -75,16 +78,23 @@ def place_candidates(
     open_slots = [index for index, row in enumerate(slots) if not isinstance(row, dict)]
     # When every open slot fills anyway, keep slot order: a stale saved serial then moves no drive.
     fills_view = len(waiting) >= len(open_slots)
+    several_held = sum(isinstance(row, str) for row in slots) > 1
+    unplaced: list[Candidate] = []
     while waiting and open_slots:
         candidate = waiting.pop(0)
         # A drive that matches a saved value takes a held slot first, a pool-only match an empty one.
         pool_only = candidate["_placement_key"].startswith("pool match")
         index = open_slots[0] if fills_view else min(open_slots, key=lambda i: (slots[i] is None) != pool_only)
+        if several_held and not fills_view and isinstance(slots[index], str):
+            unplaced.append(candidate)
+            continue
         open_slots.remove(index)
         slots[index] = candidate
     in_bays = {row for row in rows if isinstance(row, str) and is_in_a_bay(row)}
     missing = [row for row in rows if isinstance(row, str) and row not in in_bays]
-    return [None if isinstance(row, str) and row in in_bays else row for row in slots], missing, waiting
+    if not unplaced:
+        slots = [None if isinstance(row, str) and row in in_bays else row for row in slots]
+    return slots, missing, unplaced + waiting
 
 
 def missing_drive_text(serial: str) -> str:
@@ -92,7 +102,9 @@ def missing_drive_text(serial: str) -> str:
     return f"No drive with the saved serial {serial} was found for this view."
 
 
-def placement_warnings(label: str, missing: list[str], unplaced: list[Candidate]) -> tuple[list[str], list[dict[str, str | None]]]:
+def placement_warnings(
+    label: str, missing: list[str], unplaced: list[Candidate], *, view_full: bool,
+) -> tuple[list[str], list[dict[str, str | None]]]:
     """What the page says about a view, and the unplaced drives as data that an export can mask."""
     warnings = [f"{label}: {missing_drive_text(serial)}" for serial in missing]
     drives = [
@@ -100,5 +112,6 @@ def placement_warnings(label: str, missing: list[str], unplaced: list[Candidate]
         for item in unplaced
     ]
     if drives:
-        warnings.append(f"{label}: no free slot for {', '.join(item['serial'] or item['device_name'] for item in drives)}.")
+        names = ", ".join(item["serial"] or item["device_name"] for item in drives)
+        warnings.append(f"{label}: no free slot for {names}." if view_full else f"{label}: {names} can be in more than one slot.")
     return warnings, drives

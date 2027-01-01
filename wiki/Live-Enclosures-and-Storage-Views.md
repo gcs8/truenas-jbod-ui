@@ -42,8 +42,11 @@ A `Virtual Storage View` binds real disks to a layout that does not represent a 
 
 In every mode, drives follow the saved order: serial numbers first, then PCIe
 addresses, device names and pools. If a drive with a saved serial number is missing,
-its slot stays reserved and a warning names it. Views in **Pool** mode that name a
-pool don't reserve slots: the next drives move up.
+its slot stays reserved and a warning names it. A new drive takes a single reserved slot.
+If several slots are reserved, they all stay reserved, a warning names the new drive and
+later views leave it out, unless the new drives fill every open slot: then they take the
+slots in order. Views in **Pool** mode that name a pool don't reserve slots: the next
+drives move up.
 
 On a Quantastor HA deployment, a virtual view can pin an HA node. Use this setting when an internal layout must resolve against a specific shared-SES member.
 
