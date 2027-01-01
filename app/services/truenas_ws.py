@@ -41,6 +41,7 @@ from app.config import (
     split_max_concurrent_calls,
 )
 from app.metrics import METRICS_NAMESPACE
+from app.services.placement_index import AliasClaims
 from app.services.tls_context import (
     TlsTrustConfigurationError,
     build_tls_client_context,
@@ -1645,10 +1646,12 @@ class TrueNASWebsocketClient:
         if not detail_disks:
             return query_disks
 
-        detail_index: dict[str, dict[str, Any]] = {}
-        for item in detail_disks:
+        claims: AliasClaims[dict[str, Any]] = AliasClaims()
+        for index, item in enumerate(detail_disks):
             for key in self._disk_lookup_keys(item):
-                detail_index[key] = item
+                claims.add(key, item.get("name") or index, item)
+        # Two disks can share a serial number. Then only their names tell whose details these are.
+        detail_index = claims.unique()
 
         merged: list[dict[str, Any]] = []
         for disk in query_disks:
@@ -1709,7 +1712,7 @@ class TrueNASWebsocketClient:
         return normalize_disk_inventory_rows(payload, source="disk.details")
 
     @staticmethod
-    def _disk_lookup_keys(disk: dict[str, Any]) -> set[str]:
+    def _disk_lookup_keys(disk: dict[str, Any]) -> list[str]:
         values = (
             disk.get("name"),
             disk.get("devname"),
@@ -1718,11 +1721,11 @@ class TrueNASWebsocketClient:
             disk.get("serial_lunid"),
             disk.get("lunid"),
         )
-        return {
+        return [
             str(value).strip().lower()
             for value in values
             if value is not None and str(value).strip()
-        }
+        ]
 
     @asynccontextmanager
     async def _session(self):

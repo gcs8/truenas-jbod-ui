@@ -381,9 +381,15 @@ class BayLights:
         api_shelves: Iterable[dict[str, Any]] = (),
         ses_shelves: Iterable[SESMapEnclosure] | None = None,
         other_shelves: Collection[str] | None = None,
+        disks: Iterable[DiskRecord] = (),
     ) -> None:
         self._matched, self._other_shelves = any(bay.get("ses_targets") for bay in bays.values()), other_shelves
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
+        # The index leaves out a name that two disks claim. The bay still has to say that it can hold either.
+        self._shared_names: dict[str, list[DiskRecord]] = {}
+        for disk in disks:
+            if disk.device_name and disk.device_name.lower() not in disks_by_key:
+                self._shared_names.setdefault(disk.device_name.lower(), []).append(disk)
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
         self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
         listed = [row for row in api_shelves if is_shelf(row.get("name"), row.get("label"))]
@@ -414,8 +420,11 @@ class BayLights:
         for slot, bay in (api_bays or {}).items():
             # The merged bay keeps the stronger SES name, or fills in the API's when SES has none.
             # The API's own light goes by the API's name, and the SES light doesn't.
-            if slot in self.readings and (disk := self._named(bay.get("device_hint"))):
-                from_ses = bool(bays.get(slot, {}).get("device_names_source"))
+            if slot not in self.readings:
+                continue
+            from_ses = bool(bays.get(slot, {}).get("device_names_source"))
+            self.readings[slot] += [BayReading(disk, API_ROW) for disk in self._sharing(bay.get("device_hint"))]
+            if disk := self._named(bay.get("device_hint")):
                 self.readings[slot] = [
                     reading for reading in self.readings[slot]
                     if from_ses or reading.disk is not disk or reading.mapping_source not in {"device-name", "device-hint"}
@@ -424,6 +433,10 @@ class BayLights:
     def _named(self, device: Any) -> DiskRecord | None:
         name = normalize_device_name(device) if isinstance(device, str) else None
         return self._by_key.get(name.lower()) if name else None
+
+    def _sharing(self, device: Any) -> list[DiskRecord]:
+        name = normalize_device_name(device) if isinstance(device, str) else None
+        return self._shared_names.get(name.lower(), []) if name else []
 
     def _by_serial_text(self, serial: str | None) -> DiskRecord | None:
         """The one known disk with these letters and digits. Good enough for a light, never for whose data it is (#987)."""

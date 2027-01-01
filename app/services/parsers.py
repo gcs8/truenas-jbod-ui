@@ -3272,6 +3272,7 @@ def extract_enclosure_slot_candidates(
 
     selected_meta: dict[str, str | None] = {"id": None, "label": None, "name": None}
     scored: dict[int, tuple[int, dict[str, Any]]] = {}
+    disputed: set[int] = set()
     filter_text = enclosure_filter.lower() if enclosure_filter else None
     selected_ids = {
         item
@@ -3323,7 +3324,7 @@ def extract_enclosure_slot_candidates(
                 score += 1
 
             existing = scored.get(slot)
-            if existing and existing[0] >= score:
+            if existing and existing[0] > score:
                 continue
 
             device_hint = None
@@ -3347,6 +3348,16 @@ def extract_enclosure_slot_candidates(
                     device_hint = normalize_device_name(matched.group(0))
                     break
 
+            if existing and existing[0] == score:
+                if device_hint is None or device_hint == existing[1]["device_hint"]:
+                    continue
+                if existing[1]["device_hint"] or slot in disputed:
+                    # Two rows name different disks for one bay: it holds neither for sure, and is not empty.
+                    disputed.add(slot)
+                    agreed = {key: candidate.get(key) for key in ("status", "value", "value_raw") if candidate.get(key) == existing[1][key]}
+                    existing[1].update({"status": None, "value": None, "value_raw": None, "device_hint": None} | agreed)
+                    continue
+            disputed.discard(slot)
             scored[slot] = (
                 score,
                 {

@@ -1,8 +1,10 @@
 """Physical-bay claims for a selected QuantaStor node or enclosure."""
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from app.services.placement_index import PlacementIndex
@@ -61,7 +63,8 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
     return named[0] if len(named) == 1 else None
 
 
-def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: bool) -> PlacementIndex[DiskRecord]:
+def stack_representatives(records: list[DiskRecord]) -> dict[int, DiskRecord]:
+    """For each record of a multipath stack, by ``id``, the one that stands for the drive."""
     groups = defaultdict(list)
     for disk in records:
         row = disk.raw
@@ -74,7 +77,11 @@ def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: b
     for (identity, _, _), group in groups.items():
         if len(group) > 1 and (representative := _stack_claimant(group, identity)) is not None:
             aliases.update((id(d), representative) for d in group)
+    return aliases
 
+
+def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: bool) -> PlacementIndex[DiskRecord]:
+    aliases = stack_representatives(records)
     claims: PlacementIndex[DiskRecord] = PlacementIndex()
     for disk in records:
         if disk.slot is None:
@@ -86,6 +93,23 @@ def quantastor_bay_claims(records: list[DiskRecord], selected: str, node_view: b
             for scope in (selected, None):
                 claims.add("bay", (scope, disk.slot), id(claimant), claimant)
     return claims
+
+
+def row_order(row: dict[str, Any]) -> str:
+    """The same for every order of the rows and of the fields in them."""
+    return json.dumps(row, sort_keys=True, default=str)
+
+
+def agreed_hint(found: Iterable[list[dict[str, Any]]]) -> dict[str, Any] | None:
+    """The bay that the rows found under a disk's names agree on, or None.
+
+    A name whose rows are in several bays belongs to several disks, so it does not count.
+    """
+    def bays(hints: Iterable[dict[str, Any]]) -> set[tuple[str | None, int]]:
+        return {(hint.get("enclosure_id"), hint["slot"]) for hint in hints}
+
+    settled = [hint for hints in found if len(bays(hints)) == 1 for hint in hints]
+    return min(settled, key=lambda hint: hint["order"]) if len(bays(settled)) == 1 else None
 
 
 def merge_ses_candidate(target: dict[str, Any], ses_candidate: Any) -> None:

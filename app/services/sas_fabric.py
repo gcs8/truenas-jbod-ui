@@ -2299,7 +2299,7 @@ def fabric_disk_ownership(
                 continue
             if name not in owners and len(owners) >= MAX_FABRIC_OWNERSHIP_DEVICE_KEYS:
                 return FabricDiskOwnership(owners=None, over_limit=True, path_evidence=path_evidence)
-            owners[name] = ordinal  # last writer wins, as in `_index_disk_records`
+            owners[name] = ordinal  # last writer wins
     return FabricDiskOwnership(owners=owners, path_evidence=path_evidence)
 
 

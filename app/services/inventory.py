@@ -17,7 +17,7 @@ import time
 import threading
 import weakref
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
@@ -189,7 +189,7 @@ from app.services.sas_fabric import (
     storage_node_legacy_alias_ids,
 )
 from app.services.disk_health import assess_disk, health_is_bad, without_denied_faults
-from app.services.disk_placement import index_disks_by_sas
+from app.services.disk_placement import index_disks_by_key, index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
     CAPABILITY_GRANTED,  # noqa: F401
@@ -216,13 +216,19 @@ from app.services.quantastor_cli import build_quantastor_cli_invocation
 from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
-from app.services.placement_index import AMBIGUOUS, AliasClaims
+from app.services.placement_index import AMBIGUOUS, AliasClaims, PlacementIndex
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
 from app.services.quantastor_smart import (
     UNPROVEN_DISK, canonical_lun, is_placeholder_lun, quantastor_lun, reply_names_disk, reported_lun, smart_map_lookup,
     smartctl_serial,
 )
-from app.services.quantastor_placement import merge_ses_candidate, quantastor_bay_claims
+from app.services.quantastor_placement import (
+    agreed_hint,
+    merge_ses_candidate,
+    quantastor_bay_claims,
+    row_order,
+    stack_representatives,
+)
 from app.services.quantastor_reads import (
     NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, hosts_to_prove, note_unread_bays,
 )
@@ -1017,12 +1023,9 @@ def _index_disk_records(
     dict[str, DiskRecord],
 ]:
     records = list(disk_records)
-    disks_by_key: dict[str, DiskRecord] = {}
     disks_by_slot: dict[tuple[str | None, int], DiskRecord] = {}
     ambiguous_slots: set[tuple[str | None, int]] = set()
     for disk in records:
-        for key in disk.lookup_keys:
-            disks_by_key[key] = disk
         if disk.slot is not None:
             for key in {(disk.enclosure_id, disk.slot), (None, disk.slot)}:
                 if key in ambiguous_slots:
@@ -1038,13 +1041,13 @@ def _index_disk_records(
         (disk, *lunid_alias_tier_sets(disk.lunid, platform))
         for disk in records
     )
-    return disks_by_key, disks_by_slot, disks_by_sas
+    return index_disks_by_key(records), disks_by_slot, disks_by_sas
 
 
 def _bay_peer_devices(
     raw_slot_status: dict[str, Any],
     disk: DiskRecord | None,
-    disks_by_key: dict[str, DiskRecord],
+    disks_by_key: Mapping[str, DiskRecord | None],
 ) -> list[str]:
     """Other paths the enclosure lists in this disk's own bay.
 
@@ -8979,12 +8982,14 @@ class InventoryService(
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, frame.actual_slot_ids(), slot_candidates, selected_meta.get("id"),
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures, disks=disk_records,
         )
         loaded_mappings = frame.loaded_mappings
 
         slot_views: list[SlotView] = []
         bays = {}
+        # A name that two disks claim is in no index, but it isn't free for a bay to use.
+        owners: dict[str, DiskRecord | None] = {**dict.fromkeys(chain.from_iterable(disk.lookup_keys for disk in disk_records)), **disks_by_key}
 
         for slot in frame.actual_slot_ids():
             row_index, column_index = _slot_grid_position(
@@ -9034,7 +9039,7 @@ class InventoryService(
                 api_topology_members=api_topology_members,
                 api_enclosure_ids=api_enclosure_ids,
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
-                bay_peer_devices=_bay_peer_devices(candidate, disk, disks_by_key),
+                bay_peer_devices=_bay_peer_devices(candidate, disk, owners),
             )
             _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk", slot_view)
             if slot_view.raw_status.get("pool_membership_conflict") is True:
@@ -9483,15 +9488,14 @@ class InventoryService(
         # UniFi storage service's slot numbers nor slot hints may place a disk.
         # Only saved manual mappings do, as on a generic chassis.
         layout_only = _profile_is_manual_only(selected_profile)
-        disks_by_key: dict[str, DiskRecord] = {}
-        disks_by_slot: dict[tuple[str | None, int], DiskRecord] = {}
+        disks_by_key = index_disks_by_key(disk_records)
+        vendor_bays: PlacementIndex[DiskRecord] = PlacementIndex()
         for disk in disk_records:
-            for key in disk.lookup_keys:
-                disks_by_key[key] = disk
             vendor_slot = disk.raw.get("vendor_slot")
             if isinstance(vendor_slot, int) and not layout_only:
-                disks_by_slot[(selected_option.id, vendor_slot)] = disk
-                disks_by_slot[(None, vendor_slot)] = disk
+                for scope in (selected_option.id, None):
+                    vendor_bays.add("bay", (scope, vendor_slot), id(disk), disk)
+        disks_by_slot = vendor_bays.unique("bay")
 
         linux_topology_members = self._build_linux_topology_members(disk_records)
         loaded_mappings = frame.loaded_mappings
@@ -10065,7 +10069,7 @@ class InventoryService(
         slots_to_render = frame.actual_slot_ids()
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, slots_to_render, slot_candidates, mapping_enclosure_id,
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures, disks=disk_records,
         )
         if is_sub_view:
             slot_count = len(slots_to_render)
@@ -10183,13 +10187,10 @@ class InventoryService(
             selected_system_id,
             selected_hw_enclosure_id,
         )
-        disks_by_key: dict[str, DiskRecord] = {}
-        for disk in disk_records:
-            for key in disk.lookup_keys:
-                disks_by_key[key] = disk
+        disks_by_key = index_disks_by_key(disk_records, preferred={id(disk) for disk in stack_representatives(disk_records).values()})
         # A disk in bay "00" is in one of these bays, so none is surely empty.
         may_look_empty = bays_may_look_empty(raw_data, disk_records, selected_hw_enclosure_id) or any(
-            disk.slot is None and disk.raw.get("slot") == "00"
+            disk.slot is None and (disk.raw.get("slot") == "00" or disk.raw.get("quantastor_bay_disputed"))
             and (selected_hw_enclosure_id is None or disk.enclosure_id in (None, selected_hw_enclosure_id))
             for disk in disk_records
         )
@@ -10688,7 +10689,7 @@ class InventoryService(
                 disk.get("storagePoolDeviceId"),
             ):
                 lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
-            hint = next((hw_slot_hints[key] for key in lookup_keys if key in hw_slot_hints), None)
+            hint = agreed_hint(hw_slot_hints[key] for key in lookup_keys if key in hw_slot_hints)
             disk_enclosure_value = (
                 hint.get("enclosure_id")
                 if hint and hint.get("enclosure_id") is not None
@@ -10736,6 +10737,8 @@ class InventoryService(
             slot = pool_hint.get("slot") if pool_hint else hint.get("slot") if hint else None
             if not isinstance(slot, int):
                 slot = self._extract_quantastor_slot(disk)
+            if slot is None and not (lookup_keys.isdisjoint(hw_slot_hints) and lookup_keys.isdisjoint(pool_slot_hints)):
+                merged_raw["quantastor_bay_disputed"] = True  # Its rows name several bays, so none of them is surely empty.
             smart_devices = self._build_quantastor_smart_devices(
                 disk, merged_raw, cli_hint, hint, pool_hint,
                 disk_node=disk_node, several_nodes=several_nodes,
@@ -10939,7 +10942,7 @@ class InventoryService(
         raw_data: TrueNASRawData,
         selected_system_id: str | None,
         selected_enclosure_id: str | None = None,
-    ) -> dict[str, dict[str, Any]]:
+    ) -> dict[str, list[dict[str, Any]]]:
         grouped_rows: dict[str, list[dict[str, Any]]] = {}
         row_source = "cli" if raw_data.cli_hw_disks else "api"
         for row in self._quantastor_hw_disk_rows(raw_data):
@@ -10964,8 +10967,9 @@ class InventoryService(
                 continue
             grouped_rows.setdefault(group_key, []).append(row)
 
-        hints: dict[str, dict[str, Any]] = {}
+        hints: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for rows in grouped_rows.values():
+            rows.sort(key=row_order)
             canonical_slot = self._select_quantastor_canonical_slot(rows)
             preferred_row = next(
                 (
@@ -11010,7 +11014,9 @@ class InventoryService(
                 ),
                 "hw_raw": preferred_row,
                 "source": row_source,
+                "order": row_order(preferred_row),
             }
+            names: set[str] = set()
             for row in rows:
                 for value in (
                     row.get("physicalDiskId"),
@@ -11019,8 +11025,9 @@ class InventoryService(
                     row.get("sasAddress"),
                     row.get("id"),
                 ):
-                    for key in normalize_lookup_keys(str(value) if value is not None else None):
-                        hints[key] = hint
+                    names.update(normalize_lookup_keys(str(value) if value is not None else None))
+            for key in names:
+                hints[key].append(hint)
         return hints
 
     @staticmethod
@@ -11261,26 +11268,22 @@ class InventoryService(
         self,
         raw_data: TrueNASRawData,
         selected_system_id: str | None,
-    ) -> dict[Any, tuple[int, int, dict[str, Any]]]:
-        # Values are (score, position, hint): the best score wins, then the earlier row.
-        hints: dict[Any, tuple[int, int, dict[str, Any]]] = {}
+    ) -> dict[Any, list[dict[str, Any]]]:
+        hints: dict[Any, list[dict[str, Any]]] = defaultdict(list)
         several_nodes = self._quantastor_has_several_nodes(raw_data)
-        for position, row in enumerate(raw_data.pool_devices):
+        for row in raw_data.pool_devices:
             slot = self._extract_quantastor_slot(row)
             if slot is None:
                 continue
             owner_id = normalize_text(
                 str(row.get("storageSystemId")) if row.get("storageSystemId") is not None else None
             )
-            score = 0
-            if selected_system_id and owner_id == selected_system_id:
-                score += 8
-            if self._quantastor_bool(row.get("isSpare")):
-                score += 4
             hint = {
                 "slot": slot,
-                "storage_system_id": owner_id,
+                "own_node": bool(selected_system_id and owner_id == selected_system_id),
                 "pool_device_raw": row,
+                # Of the rows for one bay, the spare's goes first.
+                "order": (not self._quantastor_bool(row.get("isSpare")), row_order(row)),
             }
             for field_name in ("physicalDiskId", "physicalDiskSerialNumber", "physicalDiskScsiId", "devicePath", "id"):
                 value = row.get(field_name)
@@ -11291,22 +11294,19 @@ class InventoryService(
                         if not owner_id:
                             continue
                         key = (owner_id, key)
-                    current = hints.get(key)
-                    if current is None or score > current[0]:
-                        hints[key] = (score, position, hint)
+                    hints[key].append(hint)
         return hints
 
     @staticmethod
     def _quantastor_pool_slot_hint(
-        hints: dict[Any, tuple[int, int, dict[str, Any]]],
+        hints: dict[Any, list[dict[str, Any]]],
         lookup_keys: set[str],
         node: str | None,
     ) -> dict[str, Any] | None:
-        for key in lookup_keys:
-            found = [entry for entry in (hints.get(key), hints.get((node, key))) if entry is not None]
-            if found:
-                return max(found, key=lambda entry: (entry[0], -entry[1]))[2]
-        return None
+        found = [hints[name] for key in lookup_keys for name in (key, (node, key)) if name in hints]
+        # The selected node's own rows decide. Another node's count only without them.
+        own = [rows for hints_of_name in found if (rows := [hint for hint in hints_of_name if hint["own_node"]])]
+        return agreed_hint(own or found)
 
     @staticmethod
     def _quantastor_has_several_nodes(raw_data: TrueNASRawData) -> bool:
@@ -14640,11 +14640,18 @@ class InventoryService(
         selected_option: EnclosureOption,
     ) -> dict[int, dict[str, Any]]:
         candidates: dict[int, dict[str, Any]] = {}
-        for entry in ssh_data.ubntstorage_disks:
+        entries = [entry for index, entry in enumerate(ssh_data.ubntstorage_disks) if entry not in ssh_data.ubntstorage_disks[:index]]
+        bays = Counter(self._extract_linux_vendor_slot(entry.get("slot")) for entry in entries)
+        nodes = Counter(normalize_device_name(entry.get("node")) for entry in entries)
+        for entry in entries:
             slot = self._extract_linux_vendor_slot(entry.get("slot"))
             if slot is None:
                 continue
             node = normalize_device_name(entry.get("node"))
+            if bays[slot] > 1 or (node and nodes[node] > 1):
+                # Two disks in one bay, or one disk in two: the bay is unread, neither empty nor either disk's.
+                candidates[slot] = {"vendor_slot": slot, "vendor_slot_number": slot + 1, "present": None}
+                continue
             present = self._linux_vendor_slot_present(entry)
             status = normalize_text(entry.get("healthy") or entry.get("state"))
             size_value = entry.get("size")
@@ -14925,7 +14932,9 @@ class InventoryService(
 
     @staticmethod
     def _index_linux_blockdevices(ssh_data: ParsedSSHData) -> dict[str, dict[str, Any]]:
-        indexed: dict[str, dict[str, Any]] = {}
+        # A partition repeats its disk's IDs, so the disk itself goes first.
+        disks = {id(blockdevice) for blockdevice in ssh_data.linux_blockdevices}
+        indexed: AliasClaims[dict[str, Any]] = AliasClaims()
         for blockdevice in InventoryService._iter_linux_blockdevices(ssh_data.linux_blockdevices):
             for value in (
                 blockdevice.get("name"),
@@ -14938,12 +14947,12 @@ class InventoryService(
                 blockdevice.get("partuuid"),
             ):
                 for key in normalize_lookup_keys(str(value) if value is not None else None):
-                    indexed.setdefault(key, blockdevice)
-        return indexed
+                    indexed.add(key, blockdevice.get("name") or id(blockdevice), blockdevice, rank=int(id(blockdevice) in disks))
+        return indexed.unique()
 
     @staticmethod
     def _index_linux_scsi_devices(ssh_data: ParsedSSHData) -> dict[str, Any]:
-        indexed: dict[str, Any] = {}
+        indexed: AliasClaims[Any] = AliasClaims()
         for device in ssh_data.linux_scsi_devices:
             for value in (
                 getattr(device, "hctl", None),
@@ -14953,8 +14962,8 @@ class InventoryService(
                 normalize_hex_identifier(getattr(device, "transport_address", None)),
             ):
                 for key in normalize_lookup_keys(str(value) if value is not None else None):
-                    indexed.setdefault(key, device)
-        return indexed
+                    indexed.add(key, id(device), device)
+        return indexed.unique()
 
     @staticmethod
     def _lookup_index_by_keys(indexed: dict[str, Any], keys: Iterable[str]) -> Any | None:
@@ -14971,12 +14980,13 @@ class InventoryService(
         warnings: list[str] | None = None,
     ) -> list[DiskRecord]:
         controllers: dict[str, dict[str, Any]] = {}
-        ubntstorage_by_node: dict[str, dict[str, Any]] = {}
+        vendor_claims: AliasClaims[dict[str, Any]] = AliasClaims()
         supports_boot_media = self._supports_linux_boot_media_inventory()
         for entry in ssh_data.ubntstorage_disks:
             node = normalize_device_name(entry.get("node"))
             if node:
-                ubntstorage_by_node[node.lower()] = entry
+                vendor_claims.add(node.lower(), row_order(entry), entry)
+        ubntstorage_by_node = vendor_claims.unique()
         for blockdevice in ssh_data.linux_blockdevices:
             device_name = normalize_text(blockdevice.get("name"))
             controller_name = extract_nvme_controller_name(device_name)
@@ -15536,7 +15546,9 @@ class InventoryService(
 
             lookup_keys.update(build_lunid_aliases(disk.get("lunid"), self.system.truenas.platform))
 
-            linux_blockdevice = self._lookup_index_by_keys(linux_block_index, lookup_keys)
+            # The disk's own name first: its other names can also be a neighbour's.
+            own_names = [key for name in (path_device_name, device_name) for key in sorted(normalize_lookup_keys(name))]
+            linux_blockdevice = self._lookup_index_by_keys(linux_block_index, [*own_names, *sorted(lookup_keys)])
             if linux_blockdevice is not None:
                 for value in (
                     linux_blockdevice.get("name"),
@@ -15548,7 +15560,7 @@ class InventoryService(
                 ):
                     lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
 
-            linux_scsi_device = self._lookup_index_by_keys(linux_scsi_index, lookup_keys)
+            linux_scsi_device = self._lookup_index_by_keys(linux_scsi_index, [*own_names, *sorted(lookup_keys)])
             if linux_scsi_device is None and linux_blockdevice is not None:
                 linux_scsi_device = self._lookup_index_by_keys(
                     linux_scsi_index,
@@ -15967,10 +15979,16 @@ class InventoryService(
         if not allow_slot_fallback:
             return DiskResolution(disk=None, source="unknown")
 
-        for reading in bay_readings(
+        readings = list(bay_readings(
             slot, enclosure_id, raw_slot_status, disks_by_key, disks_by_slot, disks_by_sas, ssh_data,
             self.system.truenas.platform,
-        ):
+        ))
+        if mapping and mapping.serial:
+            # Two disks can share the saved serial number. The one that this bay reads is meant.
+            for reading in readings:
+                if reading.disk.serial == mapping.serial:
+                    return DiskResolution(disk=reading.disk, source=mapping.source or "manual")
+        for reading in readings:
             return DiskResolution(disk=reading.disk, source=reading.mapping_source)
 
         return DiskResolution(disk=None, source="unknown")
