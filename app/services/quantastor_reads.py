@@ -1,7 +1,6 @@
 """What a QuantaStor read left unanswered, and which nodes may be asked for a disk."""
 from __future__ import annotations
 
-import ipaddress
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -105,151 +104,31 @@ def report_failed_requests(raw_data: TrueNASRawData, sources: dict[str, SourceSt
     )
 
 
-_SHARED_HOST_KEYS = (
-    "ipAddress", "ipAddr", "ip", "address", "addr", "hostAddress", "hostIpAddress", "hostIPAddress",
-    "virtualIp", "virtualIpAddress", "virtualIPAddress", "vip", "vipAddress", "floatingIp", "floatingIpAddress",
-    "hostname", "hostName", "fqdn", "dnsName",
-)
-_SHARED_NESTED_KEYS = (
-    "virtualInterfaceList", "virtualInterfaces", "virtualIpAddresses", "virtualIps", "vifs", "vifList",
-    "ipAddresses", "ipAddressList", "networkInterfaces", "interfaces", "networkPorts", "ports", "addresses",
-)
-
-
-def _qs_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value != 0
-    return isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _is_virtual_port(row: Mapping[str, Any]) -> bool:
-    """Whether a QuantaStor port row is a floating virtual interface rather than a node's own bond or VLAN."""
-    virtual_iface = row.get("isVirtualInterface")
-    if _qs_bool(virtual_iface):
-        return True
-    if virtual_iface is not None:
-        return False
-    return _qs_bool(row.get("isVirtualPort")) and not _qs_bool(row.get("isBond")) and not _qs_bool(row.get("isVlan"))
-
-
-def _shared_host_identity(
-    value: Any, normalize: Callable[[str], str | None], unusable: Callable[[str | None], bool],
-) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    identity = normalize(text)
-    if identity is None and "/" in text:
-        try:
-            identity = str(ipaddress.ip_interface(text).ip)
-        except ValueError:
-            return None
-    return None if not identity or unusable(identity) else identity
-
-
-def shared_hosts_from_raw(
-    raw_data: TrueNASRawData,
-    normalize: Callable[[str], str | None],
-    unusable: Callable[[str | None], bool],
-) -> set[str]:
-    """Addresses that may float between nodes: HA group addresses and virtual ports (#1434)."""
-    shared: set[str] = set()
-
-    def collect(value: Any, *, depth: int = 0) -> None:
-        if value is None or depth > 4:
-            return
-        if isinstance(value, Mapping):
-            for key in _SHARED_HOST_KEYS:
-                if key in value:
-                    collect(value.get(key), depth=depth + 1)
-            for key in _SHARED_NESTED_KEYS:
-                if key in value:
-                    collect(value.get(key), depth=depth + 1)
-            return
-        if isinstance(value, (list, tuple, set)):
-            for item in value:
-                collect(item, depth=depth + 1)
-            return
-        if identity := _shared_host_identity(value, normalize, unusable):
-            shared.add(identity)
-
-    for row in getattr(raw_data, "ha_groups", ()) or ():
-        if isinstance(row, Mapping):
-            collect(row)
-    for row in getattr(raw_data, "cli_network_ports", ()) or ():
-        if isinstance(row, Mapping) and _is_virtual_port(row):
-            collect(row)
-    for system_row in getattr(raw_data, "systems", ()) or ():
-        if not isinstance(system_row, Mapping):
-            continue
-        for key in ("networkInterfaces", "interfaces", "networkPorts", "ports"):
-            items = system_row.get(key)
-            if isinstance(items, (list, tuple)):
-                for row in items:
-                    if isinstance(row, Mapping) and _is_virtual_port(row):
-                        collect(row)
-    return shared
-
-
 class NodeNames:
     """Every name and address each node is known by, so that one node is never taken for two."""
 
-    def __init__(
-        self,
-        normalize: Callable[[str], str | None],
-        *sources: Mapping[str, Iterable[Any]],
-        shared: Iterable[Any] = (),
-    ) -> None:
+    def __init__(self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]]) -> None:
         self._normalize = normalize
         self.nodes: set[str] = set()
         self._nodes: dict[str, set[str]] = {}
         self._by_label: dict[str, set[str]] = {}
-        self._shared: set[str] = set()
-        self._shared_labels: set[str] = set()
         for source in sources:
             for node, names in source.items():
                 self.nodes.add(node)
                 for name in names:
-                    if isinstance(name, str) and (identity := self._key(name)):
+                    if isinstance(name, str) and (identity := normalize(name)):
                         self._nodes.setdefault(identity, set()).add(node)
-                        self._by_label.setdefault(self._label(identity), set()).add(node)
-        for name in shared:
-            if isinstance(name, str) and (identity := self._key(name)):
-                self._shared.add(identity)
-                if label := self._label(identity):
-                    self._shared_labels.add(label)
-
-    def _key(self, host: str) -> str:
-        return (self._normalize(host) or "").removesuffix(".")
+                        self._by_label.setdefault(self.label(identity), set()).add(node)
 
     @staticmethod
-    def _label(identity: str) -> str:
+    def label(identity: str) -> str:
         """The short form of a host name. An IP address has none."""
         return "" if ":" in identity or identity.rpartition(".")[2].isdigit() else identity.partition(".")[0]
 
-    def is_shared(self, host: str) -> bool:
-        """Whether this host floats between nodes, so a reply through it needs disk proof."""
-        identity = self._key(host)
-        if not identity:
-            return False
-        if identity in self._shared:
-            return True
-        label = self._label(identity)
-        if not label:
-            return False
-        # Same rule as `of`: two different full names are never the same host; one of the two has to be short.
-        return (identity == label and label in self._shared_labels) or label in self._shared
-
     def of(self, host: str) -> set[str]:
         """The nodes this host may be. More than one if it floats, or if a short name fits several."""
-        identity = self._key(host)
-        if self.is_shared(host):
-            return set(self.nodes)
-        label = self._label(identity)
+        identity = self._normalize(host) or ""
+        label = self.label(identity)
         if identity in self._nodes or not label:
             return self._nodes.get(identity, set())
         # Two different full names are never the same host; one of the two has to be short.
@@ -284,10 +163,10 @@ def add_node_failures(
 def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames) -> list[str] | None:
     """The hosts to ask for this disk, without those of nodes that did not report it (#1434).
 
-    Hosts that belong only to nodes that reported it come first. A shared or an
-    unknown address follows, and its reply has to name the disk; see
-    `hosts_to_prove`. None means that no host is left to ask. Nothing changes
-    where this read does not say who reported the disk, as in a saved drive view.
+    Hosts of the node that the device path comes from are first. Any other address
+    follows, and its reply has to name the disk; see `hosts_to_prove`. None means
+    that no host is left to ask. Nothing changes where this read does not say who
+    reported the disk, as in a saved drive view.
     """
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or not hosts:
@@ -298,11 +177,10 @@ def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: 
 
 
 def hosts_to_prove(hosts: Iterable[str | None], raw_status: Mapping[str, Any], names: NodeNames) -> set[str | None]:
-    """The hosts that may be a node without this disk, so their reply has to name the disk."""
+    """The hosts where this device path may be another disk, so their reply has to name the disk."""
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or len(names.nodes | reported) == 1:  # A single node: every address is its own.
         return set()
-    return {
-        host for host in hosts
-        if names.is_shared(host or "") or len(nodes := names.of(host or "")) != 1 or not nodes <= reported
-    }
+    path_node = raw_status.get("quantastor_presented_by_system_id")
+    own = {path_node} if path_node else reported
+    return {host for host in hosts if not (nodes := names.of(host or "")) or not nodes <= own}

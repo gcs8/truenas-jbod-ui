@@ -76,22 +76,13 @@ def _lun_text(value: str) -> str:
     return value.strip().lower().removeprefix("scsi-").removeprefix("wwn-").removeprefix("naa.")
 
 
-_PLACEHOLDER_IDENTIFIERS = frozenset({
-    "", "none", "null", "na", "n/a", "n.a.", "unknown", "unavailable", "empty", "default", "unset", "invalid",
-    "not available", "not specified", "not present", "not applicable", "not set",
-    "to be filled by o.e.m.", "to be filled by o.e.m", "to be filled by oem",
-    "default string", "no serial", "no serial number", "system serial number",
-    "123456789012",
-})
-
-
 def is_placeholder_lun(value: str) -> bool:
     """Only known sentinels mean absence; an opaque disk ID is still evidence."""
-    text = " ".join(_lun_text(value).split())
-    return (
-        text in _PLACEHOLDER_IDENTIFIERS
-        or re.fullmatch(r"[\W_]+|01234567(?:89abcdef)?|(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32}))", text) is not None
-    )
+    text = _lun_text(value)
+    return text in {
+        "", "none", "null", "na", "n/a", "n.a.", "unknown", "unavailable", "empty", "default", "unset", "invalid",
+        "not available", "to be filled by o.e.m.",
+    } or re.fullmatch(r"(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32}))", text) is not None
 
 
 def canonical_lun(value: object) -> str | None:

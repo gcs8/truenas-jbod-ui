@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -471,42 +472,52 @@ class OneNodeRuleTests(PairCase):
                 self.assertEqual(summary.power_on_hours, hours)
                 self.assertIn(message, summary.message or "")
 
-    async def test_a_floating_address_reported_on_one_node_still_needs_proof(self) -> None:
+    async def test_a_device_path_is_trusted_only_on_the_node_that_reported_it(self) -> None:
+        """On the partner, or behind an address that moves, the same path can be another disk."""
         shared = "192.0.2.40"
-        for source in ("settings", "ha_group", "virtual_port"):
-            for identity, hours in (({}, None), (None, 101)):
-                with self.subTest(source=source, proved=identity is None):
-                    pair = self.pair(extra_hosts=(shared,))
-                    ssh = pair.service.system.ssh
-                    if source == "settings":
-                        pair.service.system.truenas.host = f"https://{shared}"
-                        ssh.host, ssh.extra_hosts, ssh.ha_enabled, ssh.ha_nodes = shared, [], False, []
-                    else:
-                        pair.node_state[HOSTS["node-a"]] = "down"
-                        if source == "ha_group":
-                            pair.rows["haGroupEnum"] = [
-                                {"id": "hag-1", "virtualInterfaceList": [{"ipAddress": shared}]}
-                            ]
-                        else:
-                            pair.cli = {
-                                "cli_network_ports": [{
-                                    "name": "bond0.1337:hab0", "storageSystemId": "node-a",
-                                    "ipAddress": shared, "isVirtualInterface": True, "isVirtualPort": True,
-                                }]
-                            }
+        for case, hours in (
+            ("API address is node A's own", 101), ("pool active on node B", 101), ("node A down", None),
+            ("API address moved", None), ("virtual interface moved", None),
+        ):
+            with self.subTest(case):
+                moved = case.endswith("moved")
+                pair = self.pair(extra_hosts=(shared,) if moved else ())
+                system = pair.service.system
+                for row in pair.rows["physicalDiskEnum"]:
+                    if row["id"] == "node-b-disk-0":
+                        row["devicePath"] = "/dev/sdb"  # Node A has disk 1 there.
+                pair.smart_identity = {}
+                if case.startswith("API address"):
+                    system.truenas.host = f"https://{shared if moved else HOSTS['node-a']}"
+                if case == "API address moved":
+                    system.ssh.host, system.ssh.extra_hosts, system.ssh.ha_enabled, system.ssh.ha_nodes = shared, [], False, []
+                elif case == "virtual interface moved":
+                    pair.cli = {"cli_network_ports": [
+                        {"storageSystemId": "node-a", "ipAddress": shared, "isVirtualInterface": True},
+                    ]}
+                if case in ("node A down", "virtual interface moved"):
+                    pair.node_state[HOSTS["node-a"]] = "down"
+                if case == "pool active on node B":
+                    pair.rows["storagePoolEnum"][0]["activeStorageSystemId"] = "node-b"
+                if moved:
                     pair.rows["storageSystemEnum"][0]["ipAddresses"] = [shared]
-                    for request in ("physicalDiskEnum", "hwDiskEnum"):
+                    for request in ("physicalDiskEnum", "hwDiskEnum"):  # Only node A has disk 1.
                         pair.rows[request] = [
                             row for row in pair.rows[request]
                             if (row["storageSystemId"], row["serialNumber"]) != ("node-b", serial(1))
                         ]
-                    pair.reaches[shared], pair.smart_identity = "node-a", identity
-                    await self.read(pair, "node-a")
-                    pair.ssh_log.clear()
-                    summary = await pair.service.get_slot_smart_summary(1, selected_enclosure_id="node-a")
-                    self.assertEqual(summary.power_on_hours, hours)
-                    if hours is None:
-                        self.assertIn("SMART data not used", summary.message or "")
+                answer = pair._ssh
+
+                async def ssh(command: str, host: str | None = None, **kwargs):
+                    asked = command if host == HOSTS["node-a"] else command.replace("/dev/sdb", "/dev/sdx")
+                    return replace(await answer(asked, host, **kwargs), command=command)
+
+                pair.reaches[shared] = "node-b"
+                pair.service._run_ssh_command = ssh  # type: ignore[method-assign]
+                await self.read(pair, "node-a")
+                summary = await pair.service.get_slot_smart_summary(1, selected_enclosure_id="node-a")
+                self.assertEqual(summary.power_on_hours, hours)
+                self.assertEqual("SMART data not used" in (summary.message or ""), hours is None)
 
     async def test_nobody_is_asked_when_only_other_nodes_have_an_address(self) -> None:
         pair = self.pair()
