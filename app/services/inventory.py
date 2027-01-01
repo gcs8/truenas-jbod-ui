@@ -114,6 +114,7 @@ from app.services.bay_lights import (
     point_light_at,
     slot_has_live_empty_evidence,
     withhold_light_off,
+    without_shared_positions,
 )
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
@@ -13939,7 +13940,7 @@ class InventoryService(
         bmc_inventory: BMCInventory | None,
         platform_disks: Iterable[DiskRecord],
     ) -> dict[str, DiskRecord]:
-        bmc_disks = self._build_bmc_disk_records(bmc_inventory)
+        bmc_disks = without_shared_positions(self._build_bmc_disk_records(bmc_inventory))
         bmc_serial_counts: Counter[str] = Counter()
         platform_serial_counts: Counter[str] = Counter()
 

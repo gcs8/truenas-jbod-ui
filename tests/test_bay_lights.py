@@ -6,7 +6,7 @@ import itertools
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
@@ -694,6 +694,28 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(slots[bay].led_backend, backend)
                         element = f" {bay + 10} on" if platform == "core" else f"--dev-slot-num={bay} --set=ident"
                         self.assertIn(element, (await self.commands(bay))[0])
+
+    async def test_a_disk_that_another_shelf_reads_takes_the_bmc_light_from_an_unread_bay(self) -> None:
+        from app.services.inventory import InventoryService
+
+        correlate = InventoryService._correlate
+        for platform, own_light in (("core", "sesutil locate -u /dev/ses0 10 on"), ("scale", "--dev-slot-num=0 --set=ident /dev/sg0"),
+                                    ("quantastor", "--dev-slot-num=0 --set=ident /dev/sg0")):
+            def with_second_shelf(service, raw, data, *args, **kwargs):
+                shelves = (kwargs["quantastor_ses_data"] if platform == "quantastor" else data).ses_enclosures
+                device = "/dev/ses1" if platform == "core" else "/dev/sg1"
+                shelves.append(SESMapEnclosure(ses_device=device, enclosure_id="shelf-b", slots={0: SESMapSlot(
+                    slot_number=0, element_id=10, ses_device=device, present=True,
+                    **(dict(sas_address=sas("A")) if platform == "quantastor" else dict(device_names=["sda"])))}))
+                return correlate(service, raw, data, *args, **kwargs)
+
+            with self.subTest(platform=platform), patch.object(InventoryService, "_correlate", with_second_shelf):
+                # The API gives disk A the number of bay 0, where the shelf read nothing.
+                self.bays(platform, ses=" B", api="A")
+                self.assertIn(own_light, (await self.commands(0))[0])
+                # The shelf reads disk A itself. Two paths to one bay can look like this.
+                self.bays(platform, api="A")
+                self.assertEqual((await self.commands(0))[0], (2, BMC_INDEX, True))
 
     def test_the_page_shows_the_light_of_the_bay_not_of_the_assigned_disk(self) -> None:
         for platform in ("core", "scale", "quantastor"):

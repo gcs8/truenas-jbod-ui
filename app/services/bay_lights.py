@@ -19,6 +19,8 @@ from app.services.mapping_store import resolve_physical_mapping_scope
 from app.services.parsers import (
     ParsedSSHData,
     SESMapEnclosure,
+    _merge_ses_enclosures,
+    build_slot_candidates_from_ses_enclosures,
     extract_enclosure_slot_candidates,
     normalize_device_name,
     normalize_hex_identifier,
@@ -39,6 +41,8 @@ LED_READING_SOURCES = {
 }
 # Readings used only for lights and notices. A page never shows them as a mapping source.
 API_ROW, SERIAL_TEXT = "api-enclosure-row", "serial-text"
+# These only say that a disk has this bay's number. The bay's own enclosure didn't read it there.
+SLOT_NUMBERS = {"api-slot", "api-slot-fallback", "ses-slot-map", API_ROW}
 CHECK_SERIAL = "Check the serial number before you pull a drive."
 
 
@@ -366,6 +370,9 @@ class BayLights:
                     reading for reading in self.readings[slot]
                     if from_ses or reading.disk is not disk or reading.mapping_source not in {"device-name", "device-hint"}
                 ] + [BayReading(disk, API_ROW)]
+        self._misplaced = self._read_elsewhere(platform, bays.values()) if any(self.drives.values()) else set()
+        for slot in self._misplaced:
+            del self.placed[slot], self.drives[slot]
 
     def _named(self, device: Any) -> DiskRecord | None:
         name = normalize_device_name(device) if isinstance(device, str) else None
@@ -392,6 +399,26 @@ class BayLights:
         unshelved = disk.enclosure_id in {None, normalize_text(str(disk.raw.get("storageSystemId") or ""))}
         return disk.slot is not None or (not unshelved and shelf(disk.enclosure_id) != shelf(self._enclosure_id))
 
+    def _read_elsewhere(self, platform: str, bays: Iterable[Mapping[str, Any]]) -> set[int]:
+        """The bays that have their disk only from a slot number, while an enclosure reads it in another bay.
+
+        That bay can be in a drawer or shelf that isn't shown. A bay whose own enclosure reads the disk keeps it:
+        two paths to one bay can look like two shelves.
+        """
+        numbered = {slot for slot in self.placed if {reading.mapping_source for reading in self.readings[slot]} <= SLOT_NUMBERS}
+        if not numbered:
+            return set()
+        read: dict[int, set[int]] = {}
+        for shelf in _merge_ses_enclosures(list(self._ses_shelves)):
+            rows, _meta = build_slot_candidates_from_ses_enclosures([shelf], 1 << 16, None, enclosures_are_merged=True)
+            for number, bay in rows.items():
+                if not slot_has_live_empty_evidence(bay):
+                    for reading in bay_readings(number, None, bay, self._by_key, {}, self._by_sas, ParsedSSHData(), platform):
+                        read.setdefault(id(reading.disk), set()).add(number)
+        # QuantaStor can't always say which shelf an enclosure is. Then the same number can be this very bay.
+        unmatched = platform == "quantastor" and not any(bay.get("ses_targets") for bay in bays)
+        return {slot for slot in numbered if read.get(id(self.placed[slot]), set()) - ({slot} if unmatched else set())}
+
     def _read_anywhere(self) -> set[int]:
         """Every disk that any API row or SES bay of this system places, on this shelf or another."""
         disks = [reading.disk for bay in self.readings.values() for reading in bay]
@@ -413,22 +440,22 @@ class BayLights:
             shown = self.shown.get(view.slot)
             if view.led_supported:
                 self._note(view, shown)
+            elif view.slot in self._misplaced and view.slot in self.shown:
+                view.led_reason = "Bay lights are unavailable: this bay couldn't be read, and another bay or shelf reports its disk."
+            elif self.drives.get(view.slot) and view.slot in self.shown:
+                view.led_reason = "Bay lights are unavailable: the BMC reports the same position for two disks."
             elif shown is not None and bmc_available and not self.readings.get(view.slot, True):
                 unlit.append((view, shown))
         if not unlit:
             return
         read = self._read_anywhere()
         shown_in = Counter(id(disk) for disk in self.shown.values() if disk is not None)
-        drives = {id(drive): drive for drive in (
-            *self.drives.values(), *(self._bmc_drive_of(disk) for disk in self.shown.values()),
-        ) if drive is not None}
         shown_in.update(map(id, self.replaced))
-        positions = Counter(_position(drive) for drive in drives.values())
         for view, shown in unlit:
             drive, hint = self._bmc_drive_of(shown), self._serial_hints[view.slot]
             if (
                 view.slot in self._api_empty
-                or drive is None or None in _position(drive) or positions[_position(drive)] != 1
+                or drive is None or drive.raw.get("bmc_physical_index") is None
                 or id(shown) in read or shown_in[id(shown)] != 1 or self._placed_elsewhere(shown)
                 or _other_serial(hint, shown.serial)
             ):
@@ -467,8 +494,18 @@ class BayLights:
             break
 
 
-def _position(drive: DiskRecord) -> tuple[Any, Any]:
-    return drive.raw.get("bmc_controller_id"), drive.raw.get("bmc_physical_index")
+def without_shared_positions(drives: Iterable[DiskRecord]) -> list[DiskRecord]:
+    """All drives of a BMC. Those that it gives the same list place or the same bay have no position to light."""
+    def positions(drive: DiskRecord) -> list[tuple[Any, ...]]:
+        controller, index, bay, shelf = (drive.raw.get(key) for key in BMC_POSITION_KEYS[:4])
+        return [(controller, index), *([(controller, "bay", bay, shelf)] if bay is not None else [])]
+
+    drives = list(drives)
+    counts = Counter(position for drive in drives for position in positions(drive))
+    shared = [drive for drive in drives if any(counts[position] > 1 for position in positions(drive))]
+    for drive in shared:
+        drive.raw["bmc_physical_index"] = None
+    return drives
 
 
 def led_readback_result(
