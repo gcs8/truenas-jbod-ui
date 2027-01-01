@@ -1178,14 +1178,23 @@
   // the variables and secret files of the main UI (#2236). Names what the form uses and Admin can't see.
   function unseenCredentials(payload) {
     const saved = getSystemById(state.loadedSystemId);
-    if (saved?.in_systems_list !== false) return "";
-    // Left out, the save keeps the key that the platform provides under this ID.
-    const keepsKey = payload.ssh_key_path === undefined && saved.ssh_key_id;
+    if (saved?.in_systems_list !== false) return [];
+    const omitsKey = payload.ssh_key_path === undefined;
+    const keepsPlatformKey = Boolean(omitsKey && saved.ssh_key_id);
+    const seesPlatformKey = keepsPlatformKey && (state.sshKeys || []).some(
+      (key) => key.source === "external" && key.name === saved.ssh_key_id
+    );
+    // Omitting ssh_key_path keeps an explicit saved path; an unseen platform key still can't vouch for SSH_PASSWORD.
+    const keepsKeyPath = Boolean(omitsKey && !saved.ssh_key_id
+      && saved.ssh_key_path_explicit !== false && String(saved.ssh_key_path || "").trim());
+    const sshUnseen = payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path
+      ? (keepsKeyPath || seesPlatformKey ? "" : keepsPlatformKey ? "SSH password" : "SSH password or key")
+      : "";
     return [
       ["core", "scale"].includes(payload.platform) && !payload.api_key && "API key",
       payload.platform === "quantastor" && !payload.api_password && "API password",
-      payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path && !keepsKey && "SSH password or key",
-    ].filter(Boolean).join(" and no ");
+      sshUnseen,
+    ].filter(Boolean);
   }
 
   // #954: compare hosts the way the server's credential authority does: scheme
@@ -8475,10 +8484,11 @@
     ))) {
       return;
     }
-    const unseen = payload.replace_existing ? unseenCredentials(payload) : "";
-    if (unseen && !(await confirmActionDialog(
+    const unseen = payload.replace_existing ? unseenCredentials(payload) : [];
+    const [some, them] = unseen.length > 1 ? ["any of them", "them"] : ["one", "it"];
+    if (unseen.length && !(await confirmActionDialog(
       "Save without credentials?",
-      `Admin sees no ${unseen} for ${payload.label}.\n\nIf only the main UI gets one, from its own settings or secret files, it can't use it anymore after this save. Press Cancel to enter it here. Or start Admin with the same settings and secret files, then reload this page before you save.`,
+      `Admin sees no ${unseen.join(" and no ")} for ${payload.label}.\n\nIf only the main UI gets ${some}, from its own settings or secret files, it may lose ${them} after this save. Press Cancel to enter ${them} here. Or start Admin with the same settings and secret files, then reload this page before you save.`,
       "Save anyway",
       elements.setupCreateButton
     ))) {
