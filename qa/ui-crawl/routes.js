@@ -15,7 +15,9 @@
 //   - a browser script calls an /api/ path that no manifest route matches,
 //   - a route has a reading class although the app itself guards it as a write
 //     or a sign-in, or it is a POST, PUT, PATCH or DELETE that is not in
-//     READING_NON_GET.
+//     READING_NON_GET,
+//   - a reading class differs from the one reviewed in READING_NON_GET or
+//     NOT_PLAIN_GET, or a GET that is not a plain read is missing there.
 //
 // Classes, from harmless to never:
 //   read            GET that reads app state or app-cached appliance data
@@ -55,27 +57,50 @@ const READING_CLASSES = new Set(["read", "read-post", "read-heavy", "appliance-l
 const APP_GUARD_RE = /\brequire_read_ui_(?:mutation_authorization|basic_credentials)\b/;
 // Guarded like a write, but it only asks for the state of a running sync.
 const GUARDED_READS = new Set(["ui GET /api/systems/{system_id}/disk-inventory-sync"]);
-// The requests that only read although they are not GET. Any other one is a
-// change. Read the handler and what it calls before you add a route here.
-const READING_NON_GET = new Set([
-  "ui POST /api/slots/smart-batch",
-  "ui POST /api/storage-views/{view_id}/slots/smart-batch",
-  "ui POST /api/history/scopes/bundle",
-  "ui POST /api/export/enclosure-snapshot",
-  "ui POST /api/export/enclosure-snapshot/estimate",
-  "history POST /api/history/scopes/bundle",
-  "admin POST /api/admin/system-setup/sudoers-preview",
-  "admin POST /api/admin/system-setup/bmc-bays",
-  "admin POST /api/admin/system-setup/quantastor-nodes",
-  "admin POST /api/admin/tls/inspect",
+// The requests that only read although they are not GET, with their class. Any
+// other one is a change. Read the handler and what it calls before you add a
+// route here.
+const READING_NON_GET = new Map([
+  ["ui POST /api/slots/smart-batch", "read-post"],
+  ["ui POST /api/storage-views/{view_id}/slots/smart-batch", "read-post"],
+  ["ui POST /api/history/scopes/bundle", "read-post"],
+  ["ui POST /api/export/enclosure-snapshot", "read-heavy"],
+  ["ui POST /api/export/enclosure-snapshot/estimate", "read-post"],
+  ["history POST /api/history/scopes/bundle", "read-post"],
+  ["admin POST /api/admin/system-setup/sudoers-preview", "read-post"],
+  ["admin POST /api/admin/system-setup/bmc-bays", "appliance-load"],
+  ["admin POST /api/admin/system-setup/quantastor-nodes", "appliance-load"],
+  ["admin POST /api/admin/tls/inspect", "appliance-load"],
+]);
+// The GET routes that are not a plain `read`, with their class. Nothing in
+// their code says so, so a wrong label would pass unnoticed without this list.
+const NOT_PLAIN_GET = new Map([
+  ["ui GET /api/read-ui/auth/verify", "forbidden"],
+  ["ui GET /api/systems/{system_id}/disk-inventory-sync", "appliance-load"],
+  ["ui GET /api/system-locator", "appliance-load"],
+  ["ui GET <metrics_mount_path>", "internal"],
+  ["admin GET /api/admin/tls/saved-status", "appliance-load"],
+  ["admin GET /api/admin/storage-views/candidates", "appliance-load"],
+  ["admin GET /api/admin/storage-views/live-enclosures", "appliance-load"],
+  ["admin GET /api/admin/backups/lifecycle/plan", "forbidden"],
+  ["admin GET /api/admin/backups/{artifact_id}/download", "forbidden"],
+  ["scheduler GET /internal/healthz", "internal"],
+  ["scheduler GET /internal/backups", "internal"],
+  ["scheduler GET /internal/backups/lifecycle/plan", "internal"],
+  ["scheduler GET /internal/backups/{artifact_id}", "internal"],
+  ["scheduler GET /internal/backups/{artifact_id}/download", "internal"],
 ]);
 
 // Why `cls` cannot be right for a scanned route, or null.
 function classProblem(route, cls) {
   const key = routeKey(route);
-  if (!READING_CLASSES.has(cls)) return null;
-  if (route.appGuard && !GUARDED_READS.has(key)) return `route ${key} is classed ${cls}, but the app guards it as a write or a sign-in (${route.file}:${route.line})`;
-  if (route.method !== "GET" && !READING_NON_GET.has(key)) return `route ${key} is classed ${cls}, but a ${route.method} counts as a change unless READING_NON_GET in qa/ui-crawl/routes.js names it`;
+  const reading = READING_CLASSES.has(cls);
+  const isGet = route.method === "GET";
+  if (reading && route.appGuard && !GUARDED_READS.has(key)) return `route ${key} is classed ${cls}, but the app guards it as a write or a sign-in (${route.file}:${route.line})`;
+  if (reading && !isGet && !READING_NON_GET.has(key)) return `route ${key} is classed ${cls}, but a ${route.method} counts as a change unless READING_NON_GET in qa/ui-crawl/routes.js names it`;
+  const reviewed = isGet ? NOT_PLAIN_GET.get(key) || "read" : READING_NON_GET.get(key);
+  // A GET outside the list must be a plain read, so the list stays complete.
+  if (reading ? cls !== reviewed : isGet && reviewed === "read") return `route ${key} is classed ${cls}, but was reviewed as ${reviewed}; if ${cls} is right, change ${isGet ? "NOT_PLAIN_GET" : "READING_NON_GET"} in qa/ui-crawl/routes.js too`;
   return null;
 }
 
@@ -231,6 +256,9 @@ function checkManifest(scanned, manifest) {
     }
     const wrongClass = classProblem(route, entry.class);
     if (wrongClass) problems.push(wrongClass);
+    for (const [name, raised] of Object.entries(entry.query_classes || {})) {
+      if (READING_CLASSES.has(raised) && !(raised === "appliance-load" && READING_CLASSES.has(entry.class))) problems.push(`route ${key}: query_classes gives \`${name}\` the class ${raised}; a query flag may only make the class stricter`);
+    }
     // #1120: a forced-refresh flag must raise the class (no undeclared bypass).
     for (const name of (route.boolParams || []).filter((param) => FORCE_PARAMS.includes(param))) {
       if (!(entry.query_classes || {})[name]) problems.push(`route ${key} takes a \`${name}\` flag; declare it in query_classes (appliance-load)`);
