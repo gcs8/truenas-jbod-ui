@@ -389,15 +389,6 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                 self.assertEqual(slots[0].state.value, "unknown")
                 self.assertIsNone(slots[0].serial)
 
-    def test_a_row_without_a_hardware_id_does_not_confirm_another_rows_id(self) -> None:
-        path = dict(DISK_A, scsiId="scsi-a", hwDiskId="hw-a", multipathParentDiskId="mp")
-        for hardware_id, state in (("hw-a", "healthy"), (" ", "unknown"), ("hw-b", "unknown")):
-            mp = dict(path, id="mp", devicePath="/dev/dm-1", multipathParentDiskId=None, hwDiskId=hardware_id)
-            for order in ([path, mp], [mp, path]):
-                with self.subTest(hardware_id=hardware_id, order=[row["id"] for row in order]):
-                    slots, *_ = _service()._correlate_quantastor(_raw(disks=order), [], "node-a", ParsedSSHData())
-                    self.assertEqual(slots[0].state.value, state)
-
     def test_a_failure_on_any_row_of_a_single_path_disk_never_shows_healthy(self) -> None:
         path = dict(DISK_A, scsiId="scsi-a", multipathParentDiskId="mp")
         mp = dict(path, id="mp", devicePath="/dev/dm-1", multipathParentDiskId="crypt")

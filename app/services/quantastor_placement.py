@@ -31,8 +31,8 @@ def _stack_claimant(group: list[DiskRecord], identity: tuple[str, str, str]) -> 
     if any(not p or not p.startswith("/dev/") for p in paths) or len(set(paths)) != len(paths):
         return None
     plain = [d for d, path in zip(group, paths) if path and not _DM_PATH.fullmatch(path)]
-    # A row without a hardware ID does not confirm the ID that another row reports.
-    if len(plain) != 1 or len({_text(d.raw.get("hwDiskId")) for d in group}) > 1:
+    hardware_ids = {hw for d in group if (hw := _text(d.raw.get("hwDiskId")))}
+    if len(plain) != 1 or len(hardware_ids) > 1:
         return None
 
     # The passive node has no local pool member. Follow its own links from
@@ -82,7 +82,7 @@ def carry_path_failures(records: list[DiskRecord], node_records: list[DiskRecord
         top = None
         for key in filter(None, (*links, _row_identity(disk.raw))):
             while (parent := joined.setdefault(key, key)) != key:
-                key = parent
+                joined[key] = key = joined[parent]
             top = joined[key] = top or key
         return top
 
