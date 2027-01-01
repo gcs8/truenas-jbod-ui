@@ -974,8 +974,9 @@ for (const { name, system = {}, payload = {}, question = null } of [
   { name: "Linux without a password or key", payload: { platform: "linux", ssh_enabled: true, ssh_key_path: "" }, question: /no SSH password or key for/ },
   { name: "Linux with a key", payload: { platform: "linux", ssh_enabled: true, ssh_key_path: "/run/ssh/id" } },
   { name: "a platform key that Admin can't see", system: { ssh_key_id: "reader" }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined }, question: /no SSH password for/ },
-  { name: "a kept typed key path", system: { ssh_key_path: "/run/ssh/custom", ssh_key_path_explicit: true }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined } },
-  { name: "an implicit default key path", system: { ssh_key_path: "/run/ssh/id_truenas", ssh_key_path_explicit: false }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined }, question: /no SSH password or key for/ },
+  { name: "a platform key that Admin sees", system: { ssh_key_id: "shared" }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined } },
+  // The main UI may use its own SSH_PASSWORD or SSH_KEY_PATH instead of the path that Admin sees.
+  { name: "a typed key path left for an empty key list", system: { ssh_key_path: "/run/ssh/custom", ssh_key_path_explicit: true }, payload: { platform: "linux", ssh_enabled: true, ssh_key_path: undefined }, question: /no SSH password or key for/ },
   { name: "an API key that is kept or typed", payload: { api_key: "kept" } },
   { name: "a system in the list", system: { in_systems_list: true } },
   { name: "a system of an older reply", system: { in_systems_list: undefined } },
@@ -984,8 +985,8 @@ for (const { name, system = {}, payload = {}, question = null } of [
     const questions = [];
     let requests = 0;
     const saved = { id: "default", in_systems_list: false, ...system };
-    const { createSystem } = loadFunctions(["setupProblem", "setupValues", "unseenCredentials", "createSystem", "describeMutationFailure"], {
-      state: { sshKeys: [], loadedSystemId: "default", setupEditorGeneration: 1, setupDraftRevision: 1 },
+    const { createSystem } = loadFunctions(["setupProblem", "setupValues", "sshKeyOption", "getSshKeyByName", "unseenCredentials", "createSystem", "describeMutationFailure"], {
+      state: { sshKeys: [{ source: "external", name: "shared" }], loadedSystemId: "default", setupEditorGeneration: 1, setupDraftRevision: 1 },
       elements: sparseElements({
         setupSystemId: new FakeElement({ value: "default" }),
         setupSshKeyMode: new FakeElement({ value: "none" }),

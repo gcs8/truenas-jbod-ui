@@ -1179,21 +1179,15 @@
   function unseenCredentials(payload) {
     const saved = getSystemById(state.loadedSystemId);
     if (saved?.in_systems_list !== false) return [];
-    const omitsKey = payload.ssh_key_path === undefined;
-    const keepsPlatformKey = Boolean(omitsKey && saved.ssh_key_id);
-    const seesPlatformKey = keepsPlatformKey && (state.sshKeys || []).some(
-      (key) => key.source === "external" && key.name === saved.ssh_key_id
-    );
-    // Omitting ssh_key_path keeps an explicit saved path; an unseen platform key still can't vouch for SSH_PASSWORD.
-    const keepsKeyPath = Boolean(omitsKey && !saved.ssh_key_id
-      && saved.ssh_key_path_explicit !== false && String(saved.ssh_key_path || "").trim());
-    const sshUnseen = payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path
-      ? (keepsKeyPath || seesPlatformKey ? "" : keepsPlatformKey ? "SSH password" : "SSH password or key")
-      : "";
+    // Left out, the save keeps the key that the platform provides under this ID. An ID whose key Admin
+    // can't see means that Admin was started differently, so the main UI may have a password too (#2241).
+    const keyId = payload.ssh_key_path === undefined && saved.ssh_key_id;
+    const seesKey = keyId && getSshKeyByName(`external:${keyId}`);
     return [
       ["core", "scale"].includes(payload.platform) && !payload.api_key && "API key",
       payload.platform === "quantastor" && !payload.api_password && "API password",
-      sshUnseen,
+      payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path && !seesKey
+        && (keyId ? "SSH password" : "SSH password or key"),
     ].filter(Boolean);
   }
 
