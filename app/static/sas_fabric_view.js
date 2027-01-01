@@ -1294,7 +1294,19 @@
   }
 
   function selectedSmartSlotNumber() {
-    const trace = selectedDiskTrace(state.fabric);
+    if (!state.fabric || state.fabric.available === false || containerHidden()) {
+      return null;
+    }
+    let trace = null;
+    if (state.mode === "disk") {
+      trace = selectedDiskTrace(state.fabric);
+    } else {
+      const current = selectedTrace();
+      const topologyDetail = state.mode === "topology" ? window.SasFabricTopology?.inspectorDetail?.() : null;
+      if (current?.kind === "bay" && (!topologyDetail || topologyDetail.withPage)) {
+        trace = current;
+      }
+    }
     const slotNumber = sortedSlots(trace?.slots)[0];
     return Number.isInteger(slotNumber) ? slotNumber : null;
   }

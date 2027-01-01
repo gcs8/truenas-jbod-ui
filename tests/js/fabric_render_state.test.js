@@ -1005,8 +1005,11 @@ for (const kind of ["enclosure", "system"]) {
 
   test(`failed ${kind} switch keeps the selected bay, SMART, links and load error together`, async () => {
     const backLink = {};
-    const page = diskPage(3, { backLink, writePolicy: { enabled: true, mode: "basic" } });
+    const page = diskPage(0, { backLink, writePolicy: { enabled: true, mode: "basic" } });
     const late = page.requests.find((request) => request.url.includes("/slots/0/smart"));
+    page.state.snapshot.slots[3].health = "ONLINE";
+    page.state.selectedTraceId = "bay:3";
+    page.render();
     const oldSmart = page.requests.find((request) => request.url.includes("/slots/3/smart"));
     oldSmart.resolve({ available: true, smart_health_status: "FAILED", temperature_c: 61 });
     await drainFabricTasks();
