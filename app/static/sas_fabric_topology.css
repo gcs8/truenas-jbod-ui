@@ -857,10 +857,10 @@ body.fabric-topology-mode .fabric-page-shell {
   font-size: 0.8125rem;
 }
 
-/* r4: Clear selection is in the bar only while something is pinned or
-   searched for; the page's button rule would show it regardless. */
+/* r4: Clear selection shows only while something is pinned or searched for.
+   It keeps its place in the bar, so a pin never moves the drawing (#1361). */
 .fabric-topology .fabric-topology-clear[hidden] {
-  display: none;
+  visibility: hidden;
 }
 
 /* r6: two head ends on one backplane. The head end this page is on has a

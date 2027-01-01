@@ -279,6 +279,15 @@ DEFAULT_SSH_FAILURE_CONTEXT: dict[str, str] = {
     "criticality": "inventory",
 }
 SSH_COMMAND_FAILURE_REASON = "ssh_command_failed"
+# Why a read failed, in plain words. A reason not listed here says no more than that it failed.
+SSH_READ_FAILURE_WORDS: dict[str, str] = {
+    "device_busy": "the controller or device was busy and is read again at the next refresh",
+    "timeout": "no answer in time",
+    "channel_refused": "the SSH server refused another command",
+    "command_not_found": "the command was not found on the host",
+    "permission_denied": "permission was denied",
+    "sudo_password_required": "sudo asked for a password",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -743,13 +752,17 @@ class InventorySourceCollectionMixin:
         if outputs and enrichment_failures and len(enrichment_failures) == len(failures):
 
             def contexts_text(details: list[dict[str, Any]]) -> str:
-                affected_contexts = sorted(
-                    {str(detail.get("context_label") or "Storage Fabric enrichment") for detail in details}
-                )
-                text = ", ".join(affected_contexts[:3])
-                if len(affected_contexts) > 3:
-                    text = f"{text}, +{len(affected_contexts) - 3} more"
-                return text
+                by_words: dict[str, set[str]] = {}
+                for detail in details:
+                    words = SSH_READ_FAILURE_WORDS.get(str(detail.get("reason")), "")
+                    by_words.setdefault(words, set()).add(str(detail.get("context_label") or "Storage Fabric enrichment"))
+                texts: list[str] = []
+                for words, labels in sorted(by_words.items()):
+                    text = ", ".join(sorted(labels)[:3])
+                    if len(labels) > 3:
+                        text = f"{text}, +{len(labels) - 3} more"
+                    texts.append(f"{text}: {words}" if words else text)
+                return "; ".join(texts)
 
             internal_details = [
                 detail for detail in enrichment_failures if detail.get("reason") == SSH_INTERNAL_ERROR_REASON
@@ -804,6 +817,7 @@ class InventorySourceCollectionMixin:
                 continue
             warnings.append(
                 f"SSH command failed ({context_label}; {reason}; exit {exit_status}).{cls._local_failure_sentence(reason)}"
+                + (f" Reason: {words}." if (words := SSH_READ_FAILURE_WORDS.get(reason)) else "")
             )
         return (warnings, SSH_PARTIAL_INTERNAL_ERROR_STATUS if internal_error_seen else "Some SSH commands failed.")
 

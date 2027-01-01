@@ -1521,7 +1521,8 @@ class InventorySSHRequiredCommandTests(unittest.IsolatedAsyncioTestCase):
         # #1066: the status names the optional read that failed, for the SSH chip's tooltip.
         self.assertEqual(
             ssh.message,
-            "Some optional SSH reads failed (Linux SCSI transport detail). The bay map is complete.",
+            "Some optional SSH reads failed (Linux SCSI transport detail: the command was not found on the host). "
+            "The bay map is complete.",
         )
         self.assertTrue(any("The bay map still works" in warning for warning in bundle.warnings), bundle.warnings)
         self.assertIs(ssh.model_dump(mode="json")["required_ok"], True)

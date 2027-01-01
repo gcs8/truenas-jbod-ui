@@ -1353,13 +1353,15 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(
             warnings,
             [
-                "Some SSH commands failed (Linux NVMe subsystem detail). The bay map still works; "
+                "Some SSH commands failed (Linux NVMe subsystem detail: the command was not found on the host). "
+                "The bay map still works; "
                 "see Debug for failure context."
             ],
         )
         self.assertEqual(
             status_message,
-            "Some optional SSH reads failed (Linux NVMe subsystem detail). The bay map is complete.",
+            "Some optional SSH reads failed (Linux NVMe subsystem detail: the command was not found on the host). "
+            "The bay map is complete.",
         )
         self.assertEqual(details[0]["reason"], "command_not_found")
         self.assertEqual(details[0]["context"], "storage_fabric_linux_nvme_subsystems")
@@ -1383,7 +1385,7 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(status_message, "Some SSH commands failed.")
         self.assertEqual(
             warnings,
-            ["SSH command failed (SSH command 1; permission_denied; exit 27)."],
+            ["SSH command failed (SSH command 1; permission_denied; exit 27). Reason: permission was denied."],
         )
         self.assertEqual(
             details,
