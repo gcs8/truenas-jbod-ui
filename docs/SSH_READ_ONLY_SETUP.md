@@ -227,7 +227,7 @@ Restore any temporary SSH settings after setup.
 | `scale_group_sudo` | One of the account's local groups grants sudo commands. Use a dedicated local service account without group sudo grants. |
 | `scale_admin_group_missing` | TrueNAS SCALE middleware did not return `builtin_administrators`, so Admin could not verify admin membership. Nothing was changed on the host. |
 | `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
-| `scale_groups_unverified` | Admin could not verify the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
+| `scale_groups_unverified` | Admin could not verify `builtin_administrators` or the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
