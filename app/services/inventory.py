@@ -1749,13 +1749,7 @@ class InventoryService(
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
         # The layout last guessed from the BMC, kept while the BMC can't be read (#1979).
-        # After a restart, the saved details of its bays still name it.
         self._guessed_bmc_layout: str | None = None
-        if slot_detail_store is not None and system.bmc.enabled and not system.default_profile_id and any(
-            entry.enclosure_id == SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID and self._slot_detail_entry_is_bound_here(entry)
-            for entry in slot_detail_store.load_all().values()
-        ):
-            self._guessed_bmc_layout = SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID
         self._cache: dict[str, InventorySnapshot] = {}
         self._retained_reads: dict[str, InventoryReadOutcome] = {}
         self._cache_until: dict[str, datetime] = {}

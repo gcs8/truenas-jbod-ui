@@ -569,17 +569,21 @@ class HistoryCollector(EventIndexMixin):
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
             ]
+            held: set[int] = set()
             if unread := bays_unread_by_bmc(scope.snapshot):
                 recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
-                # A bay recorded empty or with a serial number was read before. Keep all of its row, also its state.
-                slot_records = [
-                    replace(old, presence_known=False)
-                    if record.slot in unread and (old := recorded.get(record.slot)) and (old.serial or slot_occupancy(old) == "empty")
-                    else record for record in slot_records
-                ]
+                # A bay recorded empty or with a serial number was read before, so its row stays untouched.
+                # Only a fault that Redfish reports is added to the disk recorded there.
+                for index, record in enumerate(slot_records):
+                    old = recorded.get(record.slot) if record.slot in unread else None
+                    if old and old.serial and record.state == "fault":
+                        slot_records[index] = replace(old, state=record.state, health=record.health)
+                    elif old and (old.serial or slot_occupancy(old) == "empty"):
+                        slot_records[index] = replace(old, presence_known=False)
+                        held.add(record.slot)
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
-            self._record_slot_changes(slot_records, observed_at)
+            self._record_slot_changes([record for record in slot_records if record.slot not in held], observed_at)
             reading.add_bays(slot_records)
             self._record_collection_stage(
                 "db.slot_state",

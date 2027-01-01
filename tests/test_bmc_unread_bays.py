@@ -25,7 +25,7 @@ from app.config import (
 )
 from app.models.domain import ManualMapping, slot_occupancy
 from app.services.inventory import MappingSlotDiskUnverifiable
-from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID as FATTWIN
+from app.services.profile_registry import ESXI_AOC_SLG4_2H8M2_PROFILE_ID as AOC, SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID as FATTWIN
 from app.services.ssh_probe import SSHCommandResult
 from app.services.supermicro_bmc import SupermicroBMCService
 from history_service.collector import HistoryCollector
@@ -370,17 +370,14 @@ class GuessedLayoutTests(BmcHost):
             ("esxi, page fails", "esxi", [0, 1], WEB_DOWN),
             ("ipmi, page fails", "ipmi", None, WEB_DOWN),
         ):
-            for restarted in (False, True):
-                with self.subTest(name, restarted=restarted):
-                    self.root = Path(tempfile.mkdtemp(dir=self.root))
-                    bmc = FakeBMC([eight], redfish_devices=[{"Name": "Physical Drive 0"}])
-                    service = self.build(platform, bmc, storcli=storcli, profile=None)
-                    self.assertEqual((await self.read(service))[1].selected_enclosure_id, FATTWIN)
-                    bmc.fail = fail
-                    if restarted:
-                        service = self.build(platform, bmc, storcli=storcli, profile=None)
-                    bays, snapshot = await self.read(service)
-                    self.assertEqual((snapshot.selected_enclosure_id, len(bays)), (FATTWIN, 6))
+            with self.subTest(name):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                bmc = FakeBMC([eight], redfish_devices=[{"Name": "Physical Drive 0"}])
+                service = self.build(platform, bmc, storcli=storcli, profile=None)
+                self.assertEqual((await self.read(service))[1].selected_enclosure_id, FATTWIN)
+                bmc.fail = fail
+                bays, snapshot = await self.read(service)
+                self.assertEqual((snapshot.selected_enclosure_id, len(bays)), (FATTWIN, 6))
 
     async def test_a_complete_answer_ends_the_guess_and_a_host_never_guessed_keeps_its_layout(self) -> None:
         bmc = FakeBMC([list(range(8))])
@@ -388,6 +385,8 @@ class GuessedLayoutTests(BmcHost):
         await self.read(service)
         for bmc.controllers, bmc.fail in (([[0, 1]], {}), ([[0, 1]], WEB_DOWN)):
             self.assertEqual(len((await self.read(service))[0]), 2)
+        restarted = self.build("esxi", bmc, storcli=[0, 1], profile=None)
+        self.assertEqual(len((await self.read(restarted))[0]), 2)
 
 
 class BmcHistoryHost(BmcHost):
@@ -466,6 +465,18 @@ class BmcHistoryTests(BmcHistoryHost):
                 self.assertEqual(sum(present for present, _serial in recorded["good"].values()), 4)
                 self.assertEqual((recorded["broken"], events), (recorded["good"], []))
 
+    async def test_a_bay_that_was_not_read_is_not_recorded_as_seen(self) -> None:
+        bmc = FakeBMC([[0, 1]], redfish_devices=[{"Name": "Physical Drive 0"}])
+        seen = []
+
+        def note_then_fail() -> None:
+            seen.append(HistoryStore(str(self.root / "history.db")).get_slot_states("synthetic", FATTWIN)[1].last_seen_at)
+            bmc.fail = WEB_DOWN
+
+        await self.history(self.build("ipmi", bmc), note_then_fail, note_then_fail)
+        note_then_fail()
+        self.assertEqual(len(set(seen)), 1)
+
     async def test_a_disk_swapped_while_the_bmc_page_fails_is_recorded_from_the_raid_card_or_afterwards(self) -> None:
         bmc = FakeBMC([[0, 1]], redfish_devices=[{"Name": "Physical Drive 0"}, {"Name": "Physical Drive 1"}])
         service = self.build("esxi", bmc, storcli=[0])
@@ -480,6 +491,34 @@ class BmcHistoryTests(BmcHistoryHost):
         recorded, events, _page = await self.history(service, swap_during_failure, bmc_answers_again)
         self.assertEqual([(event["slot"], event["serial"]) for event in events], [(0, "NEW-0"), (1, "NEW-1")])
         self.assertEqual(recorded["broken"][FATTWIN, 1], (True, "NEW-1"))
+
+    async def test_what_the_raid_card_or_redfish_reports_during_the_failure_is_recorded_without_a_serial(self) -> None:
+        for name, platform, profile, before, state in (
+            ("disk inserted", "esxi", AOC, [0], "JBOD"),
+            ("replacement failed", "esxi", AOC, [0, 1], "UBad"),
+            ("disk inserted, bay numbered by the BMC", "esxi", FATTWIN, [0], "JBOD"),
+            ("Redfish reports a fault", "ipmi", FATTWIN, [0, 1], None),
+        ):
+            with self.subTest(name):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                bmc = FakeBMC([before], redfish_devices=[
+                    {"Name": f"Physical Drive {number}", "Status": {"Health": "OK" if number == 0 else "Critical"}}
+                    for number in (before if state is None else [0])])
+                service = self.build(platform, bmc, storcli=before, profile=profile)
+
+                def change(bmc=bmc, service=service, state=state) -> None:
+                    bmc.fail = WEB_DOWN
+                    if state:
+                        reply = json.loads(storcli_reply([0, 1]))
+                        disk = reply["Controllers"][0]["Response Data"]["Drive Information"][1]
+                        del disk["SN"]
+                        disk.update(State=state, Model="SYN-NEW")
+                        service.ssh_probe.run_planned_commands.return_value[0].stdout = json.dumps(reply)
+
+                await self.history(service, change)
+                row = HistoryStore(str(self.root / "history.db")).get_slot_states("synthetic", profile)[1]
+                self.assertEqual((row.present, row.state == "fault", row.serial),
+                                 (True, state != "JBOD", None if state else "SANITIZED-1"))
 
     async def test_disks_that_answer_with_other_numbers_are_not_recorded_as_removed(self) -> None:
         bmc = FakeBMC([[0, 1, 2, 6]])

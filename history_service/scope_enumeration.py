@@ -90,20 +90,28 @@ def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
 
 
 def bays_unread_by_bmc(snapshot: dict[str, Any]) -> set[int]:
-    """Bays that nothing read while the BMC's web page failed: unknown, or a disk without its own serial number (#1979)."""
+    """Bays that nothing read while the BMC's web page failed: unknown, or a disk that only Redfish lists (#1979).
+
+    Redfish gives no serial number and no enclosure. A disk from the RAID card counts as read, with or without a serial.
+    """
     context = snapshot.get("platform_context")
     if isinstance(context, dict) and normalize_text(snapshot.get("selected_system_platform")) == "esxi":
         context = context.get("bmc")
     if not isinstance(context, dict) or context.get("web_list_failed") is not True:
         return set()
-    unread = set()
-    for slot in snapshot.get("slots") or []:
-        raw_status = slot.get("raw_status") or {}
-        # The bay's serial can come from a saved assignment; ``serial_hint`` is what the hardware said.
-        serial = raw_status.get("serial_hint") if raw_status.get("bmc_slot_number") is not None else slot.get("serial")
-        if slot_occupancy(slot) == "unknown" or (slot_occupancy(slot) == "present" and not normalize_text(serial)):
-            unread.add(int(slot.get("slot") or 0))
-    return unread
+
+    def only_redfish(slot: dict[str, Any]) -> bool:
+        if snapshot.get("storage_view_id"):
+            return not slot.get("serial") and slot.get("snapshot_slot") is None
+        raw = slot.get("raw_status") or {}
+        # The bay's own serial can come from a saved assignment; ``serial_hint`` is what the hardware said.
+        return (raw.get("bmc_slot_number") is not None and raw.get("bmc_enclosure_id") is None
+                and not raw.get("serial_hint") and not raw.get("storcli_physical_drive"))
+
+    return {
+        int(slot.get("slot") or 0) for slot in snapshot.get("slots") or []
+        if slot_occupancy(slot) == "unknown" or (slot_occupancy(slot) == "present" and only_redfish(slot))
+    }
 
 
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
@@ -216,6 +224,7 @@ def build_storage_view_scopes(
             slot_payloads.append(
                 {
                     "slot": slot_index,
+                    "snapshot_slot": slot_payload.get("snapshot_slot"),
                     **({"temperature_c": slot_payload.get("temperature_c")} if platform == "core" else {}),
                     "slot_label": normalize_text(slot_payload.get("slot_label")) or f"{slot_index:02d}",
                     "enclosure_id": f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",
