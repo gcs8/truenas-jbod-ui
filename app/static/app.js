@@ -9373,7 +9373,13 @@
 
   function renderLiveSlotDetail(slot, options = {}) {
     const detailTitle = options.detailTitle || slotLocationLabel(slot);
-    const smartEntry = options.smartEntry || getSmartSummaryEntry(slot);
+    if (typeof options.ensureSmart === "function") {
+      void options.ensureSmart();
+    } else {
+      void ensureSmartSummary(slot);
+    }
+    const smartEntry = (typeof options.getSmartEntry === "function" ? options.getSmartEntry() : options.smartEntry)
+      || getSmartSummaryEntry(slot);
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
     const showQuantastorContext = currentPlatform() === "quantastor";
@@ -9485,11 +9491,6 @@
     if (state.history.panelOpen && isHistoryAvailable()) {
       void loadHistoryForSelectedSlot(false);
     }
-    if (typeof options.ensureSmart === "function") {
-      void options.ensureSmart();
-      return;
-    }
-    void ensureSmartSummary(slot);
   }
 
   function renderDetail() {
@@ -9511,7 +9512,7 @@
       if (liveBackedSlot) {
         renderLiveSlotDetail(liveBackedSlot, {
           detailTitle: `Slot ${storageViewSlot.slot_label}`,
-          smartEntry: getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot) || getSmartSummaryEntry(liveBackedSlot),
+          getSmartEntry: () => getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot) || getSmartSummaryEntry(liveBackedSlot),
           ensureSmart: () => getStorageViewSmartCacheKey(selectedStorageView, storageViewSlot)
             ? ensureStorageViewSmartSummary(selectedStorageView, storageViewSlot)
             : ensureSmartSummary(liveBackedSlot),
@@ -9523,10 +9524,10 @@
         return;
       }
 
-      const smartEntry = getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot);
       if (!state.snapshotMode) {
         void ensureStorageViewSmartSummary(selectedStorageView, storageViewSlot);
       }
+      const smartEntry = getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot);
 
       detailEmpty.classList.add("hidden");
       detailContent.classList.remove("hidden");
