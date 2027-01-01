@@ -133,7 +133,8 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
       if (key) cache.misses += 1;
       const response = await route.fetch({ maxRedirects: 0, timeout: 300_000 });
       const status = response.status();
-      const headers = response.headers();
+      // The body below is already unpacked, so its packed size and encoding no longer apply.
+      const { "content-encoding": _encoding, "content-length": _length, ...headers } = response.headers();
       if (isRedirect(status)) {
         stats.blocked.push(`${method} ${url.pathname} (answered ${status}, a redirect to ${redirectTarget(headers.location, url)}; not followed)`);
         return route.abort();

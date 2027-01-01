@@ -455,7 +455,9 @@ tooling exists to catch those automatically.
   path no route matches. A reading class (`read`, `read-post`, `read-heavy`,
   `appliance-load`) also has to agree with the app: it fails on a route that
   the main UI guards as a write or a sign-in, and on any POST, PUT, PATCH or
-  DELETE that `READING_NON_GET` in `qa/ui-crawl/routes.js` does not name.
+  DELETE that `READING_NON_GET` in `qa/ui-crawl/routes.js` does not name. That
+  file also names every GET that is not a plain `read` (`NOT_PLAIN_GET`), so
+  giving one of these routes another reading class takes a change in both files.
 - `qa/ui-read-reach.json` is generated (`node scripts/generate_ui_read_reach.js`;
   do not edit it). It lists, per page and scope kind (an enclosure or a
   storage view on the main page), every `read`/`read-post` request the page's
