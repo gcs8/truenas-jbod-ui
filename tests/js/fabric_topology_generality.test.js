@@ -338,6 +338,25 @@ test("an x4 port beside an x8 port to another backplane is not a finding; SATA d
   assert.doesNotMatch(row, /Not read for 2 bays/);
 });
 
+test("a SATA disk is noted only when it is slower than its drive, its PHY and another SATA disk on the expander", () => {
+  // Per bay: [rate, drive maximum, PHY maximum]; every other bay holds a 12 Gb/s SAS disk.
+  const statuses = (disks) => build(byId["wide-x4-sata"], 1150, (fabric) => {
+    const rows = fabric.nodes.find((node) => node.id === "expander:controller:host1:expander-1:0").raw.phys;
+    for (const [bay, [rate, drive, phy]] of Object.entries(disks)) {
+      fabric.traces.find((trace) => trace.id === `bay:${bay}`).metrics.drive_maximum_link_rate = drive && `${drive}.0 Gb/s`;
+      Object.assign(rows.find((row) => row.phy === Number(bay)), { negotiated_rate_gbps: rate, maximum_rate_gbps: phy });
+    }
+    return fabric;
+  }).checks.filter((check) => check.id.startsWith("port-rates")).map((check) => check.status);
+  same(statuses({ 2: [3, 6, 12], 3: [6, 6, 12] }), ["warning"]);
+  same(statuses({ 2: [6, 6, 12], 3: [6, 6, 12] }), ["pass"], "6 Gb/s disks behind a 12 Gb/s expander");
+  same(statuses({ 2: [3, 3, 12], 3: [6, 6, 12] }), ["pass"], "an older drive");
+  same(statuses({ 2: [3, 6, 3], 3: [6, 6, 12] }), ["pass"], "a PHY limited to 3 Gb/s");
+  same(statuses({ 2: [3, 6, 12], 3: [3, 6, 12] }), ["pass"], "every SATA disk at the same rate");
+  same(statuses({ 2: [3, null, 12], 3: [6, 6, 12] }), ["pass"], "a drive maximum not read");
+  same(statuses({ 2: [3, null, 12], 3: [6, null, 12] }), [], "nothing to compare: no check at all");
+});
+
 for (const mode of ["unread", "warning"]) {
   test(`a single expected SATA path is a muted note beside ${mode} evidence`, () => {
     const model = build(byId["wide-x4-sata"], 1150, (fabric) => {

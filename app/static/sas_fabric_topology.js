@@ -788,6 +788,10 @@ function rateText(rate) {
     return rate === null ? `rate ${NOT_READ}` : `${rate} Gb/s`;
   }
 
+function driveMaxText(bay) {
+    return bay?.driveMax ? `drive maximum ${rateText(bay.driveMax)}` : `drive maximum ${NOT_READ}`;
+  }
+
 function counterText(row) {
     const read = PHY_COUNTERS.filter(([key]) => row.counters?.[key]).map(([key, label]) => `${row.counters[key]} ${label}`);
     // A counter not read is named, never shown as a value.
@@ -1972,6 +1976,8 @@ function buildTopologyModel(given, options = {}) {
         status: item.status || "",
         occupancy: bayOccupancy(metrics),
         deviceName: metrics.device_name || trace?.metrics?.device_name || "",
+        // The drive's own maximum, from its last SMART read; null is not read.
+        driveMax: sasRate(text(trace?.metrics?.drive_maximum_link_rate).replace(/ Gb\/s$/, "")),
         terms: searchTerms(item, trace, inventorySlot),
         identities: identityTerms(item, trace, inventorySlot),
         reported: reportedPlace(item, trace, inventorySlot),
@@ -2892,6 +2898,7 @@ function modelParts(fabric, core) {
     tail: { configurable: true, get: () => tail },
     addressTail: { configurable: true, get: () => addressTail },
     protocolOf: { configurable: true, get: () => protocolOf },
+    driveMaxText: { configurable: true, get: () => driveMaxText },
     phyFacts: { configurable: true, get: () => phyFacts },
     sasIndex: { configurable: true, get: () => sasIndex },
     joinPort: { configurable: true, get: () => joinPort },
