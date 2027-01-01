@@ -927,14 +927,16 @@ class HistoryCollector(EventIndexMixin):
         else:
             self._trusted_fleet_scopes = {(scope.system_id, scope.enclosure_id) for scope in scopes} - skipped
         previous = self._scope_collection_degraded_reason if root_only or enumeration_failed else None
-        unread = storcli_unread if storcli_unread & failed_at.keys() else storcli_unread - remembered
+        # Only hosts with a failed disk, or with one whose last result isn't known, are named.
+        named = storcli_unread & failed_at.keys() | storcli_unread - remembered
+        unread = storcli_unread if storcli_unread & failed_at.keys() else named
         if not root_only and not has_trusted_scopes and untrusted_scopes:
             self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
         elif unread and (not root_only or not previous or newly_skipped):
-            detail = storcli_unread_text(
+            self._scope_collection_degraded_reason = storcli_unread_text(
                 self.store, zip(scopes, skip_reasons, strict=True), unread, self._smart_evidence_disk_key, run_started,
+                named=named, previous=previous,
             )
-            self._scope_collection_degraded_reason = f"{previous} {detail}" if previous else detail
         elif root_only and not previous and not self._trusted_fleet_scopes and "storcli_missing" in skip_reasons:
             self._scope_collection_degraded_reason = "The quick refresh could not read the ESXi bay map without StorCLI."
         else:
