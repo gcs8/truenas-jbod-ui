@@ -157,6 +157,12 @@ class QuantastorStorageViewClaimTests(unittest.TestCase):
             ("the other node", {"storageSystemId": "node-b"}, None, 1),
             ("this node, by the hardware row", {}, "node-a", 0),
             ("the other node, by the hardware row", {}, "node-b", 1),
+            ("this node, the other one by the hardware row", {"storageSystemId": "node-a"}, "node-b", 1),
+            ("this node, a hardware row of each", {"storageSystemId": "node-a"}, "node-a node-b", 0),
+            ("this node and a controller", {"storageSystemId": "node-a", "controllerId": "controller-1"}, None, 0),
+            ("this node and a controller, by both rows", {"storageSystemId": "node-a", "controllerId": "controller-1"}, "node-a", 0),
+            ("this node, the other one as controller", {"storageSystemId": "node-a", "controllerId": "node-b"}, None, 1),
+            ("only a controller", {"controllerId": "controller-1"}, None, 1),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as temp_dir:
                 service = _service(temp_dir)
@@ -170,9 +176,11 @@ class QuantastorStorageViewClaimTests(unittest.TestCase):
                          "enclosureId": "shelf-1", "slot": 3, **owner},
                     ],
                     hw_disks=[
-                        {"id": "hw-b", "serialNum": "SANITIZED-QS-B", "enclosureId": "shelf-1", "slot": 3,
-                         "storageSystemId": hardware_owner},
-                    ] if hardware_owner else [],
+                        {"id": f"hw-{node}", "serialNum": "SANITIZED-QS-B", "enclosureId": "shelf-1", "slot": slot,
+                         "storageSystemId": node}
+                        # The row with the longer slot is kept for the disk, here that of the last node.
+                        for slot, node in zip(("3", "12"), (hardware_owner or "").split())
+                    ],
                 )
                 service.system.storage_views = [
                     _view("card", node_id="node-a", mode="serial", serials=["SANITIZED-QS-A", "SANITIZED-QS-B"]),
