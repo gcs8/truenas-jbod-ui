@@ -312,7 +312,7 @@ def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], int]:
         for key, disk in filter(None, (_to_list(*row) for row in rows)):
             listed.setdefault(key, (disk, {}))[1].update(dict.fromkeys(disk.places))
         saved = len(listed) if len(rows) < LIST_LIMIT else len(
-            {found[0] for row in connection.execute(query, _STATE_RANGE) if (found := _to_list(*row))})
+            {hash(found[0]) for row in connection.execute(query, _STATE_RANGE) if (found := _to_list(*row))})  # Keys are large.
         place_names = lru_cache(None)(lambda bay: _place_names(connection, bay))
         return [{
             "serial": _short(disk.serial), "model": _short(disk.model), "read_at": disk.read_at,
@@ -343,7 +343,8 @@ def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | N
 
 def _place_names(connection: sqlite3.Connection, place: Bay) -> dict[str, str | None]:
     system, enclosure, bay = connection.execute(
-        "SELECT substr(system_label, 1, 81), substr(enclosure_label, 1, 81), substr(slot_label, 1, 81) "  # See ``_short``.
+        "SELECT substr(CAST(system_label AS TEXT), 1, 81), substr(CAST(enclosure_label AS TEXT), 1, 81), "
+        "substr(CAST(slot_label AS TEXT), 1, 81) "  # See ``_short``.
         "FROM slot_state_current WHERE system_id = ? AND enclosure_key = ? AND slot = ?", place,
     ).fetchone() or (None, None, None)
     return {"system": _short(system or place[0]), "enclosure": _short(enclosure or place[1]),
