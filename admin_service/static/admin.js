@@ -1181,14 +1181,17 @@
   // the variables and secret files of the main UI (#2236). Names what the form uses and Admin can't see.
   function unseenCredentials(payload) {
     const saved = getSystemById(state.loadedSystemId);
-    if (saved?.in_systems_list !== false) return "";
-    // Left out, the save keeps the key that the platform provides under this ID.
-    const keepsKey = payload.ssh_key_path === undefined && saved.ssh_key_id;
+    if (saved?.in_systems_list !== false) return [];
+    // Left out, the save keeps the key that the platform provides under this ID. An ID whose key Admin
+    // can't see means that Admin was started differently, so the main UI may have a password too (#2241).
+    const keyId = payload.ssh_key_path === undefined && saved.ssh_key_id;
+    const seesKey = keyId && getSshKeyByName(`external:${keyId}`);
     return [
       ["core", "scale"].includes(payload.platform) && !payload.api_key && "API key",
       payload.platform === "quantastor" && !payload.api_password && "API password",
-      payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path && !keepsKey && "SSH password or key",
-    ].filter(Boolean).join(" and no ");
+      payload.ssh_enabled && !payload.ssh_password && !payload.ssh_key_path && !seesKey
+        && (keyId ? "SSH password" : "SSH password or key"),
+    ].filter(Boolean);
   }
 
   // #954: compare hosts the way the server's credential authority does: scheme
@@ -8478,10 +8481,11 @@
     ))) {
       return;
     }
-    const unseen = payload.replace_existing ? unseenCredentials(payload) : "";
-    if (unseen && !(await confirmActionDialog(
+    const unseen = payload.replace_existing ? unseenCredentials(payload) : [];
+    const [some, them] = unseen.length > 1 ? ["any of them", "them"] : ["one", "it"];
+    if (unseen.length && !(await confirmActionDialog(
       "Save without credentials?",
-      `Admin sees no ${unseen} for ${payload.label}.\n\nIf only the main UI gets one, from its own settings or secret files, it can't use it anymore after this save. Press Cancel to enter it here. Or start Admin with the same settings and secret files, then reload this page before you save.`,
+      `Admin sees no ${unseen.join(" and no ")} for ${payload.label}.\n\nIf only the main UI gets ${some}, from its own settings or secret files, it may lose ${them} after this save. Press Cancel to enter ${them} here. Or start Admin with the same settings and secret files, then reload this page before you save.`,
       "Save anyway",
       elements.setupCreateButton
     ))) {
