@@ -744,10 +744,14 @@ class InventorySourceCollectionMixin:
         if outputs and enrichment_failures and len(enrichment_failures) == len(failures):
 
             def contexts_text(details: list[dict[str, Any]]) -> str:
-                by_words: dict[str, set[str]] = {}
+                reasons: dict[str, set[str]] = {}
                 for detail in details:
-                    words = SSH_READ_FAILURE_WORDS.get(str(detail.get("reason")), "")
-                    by_words.setdefault(words, set()).add(str(detail.get("context_label") or "Storage Fabric enrichment"))
+                    label = str(detail.get("context_label") or "Storage Fabric enrichment")
+                    reasons.setdefault(label, set()).add(SSH_READ_FAILURE_WORDS.get(str(detail.get("reason")), ""))
+                by_words: dict[str, set[str]] = {}
+                for label, found in reasons.items():
+                    # Two controllers can fail the same read for different reasons: then none is given.
+                    by_words.setdefault(found.pop() if len(found) == 1 else "", set()).add(label)
                 texts: list[str] = []
                 for words, labels in sorted(by_words.items()):
                     text = ", ".join(sorted(labels)[:3])

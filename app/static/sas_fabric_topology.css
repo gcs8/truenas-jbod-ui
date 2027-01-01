@@ -863,6 +863,13 @@ body.fabric-topology-mode .fabric-page-shell {
   visibility: hidden;
 }
 
+/* Where the bar has one row, the button's empty place is behind the note. */
+@media (min-width: 1366px) {
+  .fabric-topology .fabric-topology-clear {
+    order: 1;
+  }
+}
+
 /* r6: two head ends on one backplane. The head end this page is on has a
    heavier outline; nothing else about the drawing depends on it. */
 .fabric-topology-svg .topo-node.is-own-view > rect {

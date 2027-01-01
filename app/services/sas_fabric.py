@@ -2185,10 +2185,12 @@ def _mpr_failure_reason(
     controllers: list[Any],
     contexts: tuple[str, ...] = ("sas_fabric_mprutil", "sas_fabric_adapter_discovery"),
 ) -> str:
-    """Why these controllers' reads failed, as a sentence with a leading space, or ''."""
-    words = {SSH_READ_FAILURE_WORDS.get(str(item.get("reason"))) for item in failures or []
-             if item.get("controller") in controllers and str(item.get("context")).startswith(contexts)}
-    return f" Reason: {'; '.join(sorted(filter(None, words)))}." if any(words) else ""
+    """One sentence per reason, for the controllers whose failed reads all have it, or ''."""
+    found = {name or "mprutil": {SSH_READ_FAILURE_WORDS.get(str(item.get("reason"))) for item in failures or []
+                                 if item.get("controller") == name and str(item.get("context")).startswith(contexts)}
+             for name in controllers}
+    named = {words: [name for name, reasons in found.items() if reasons == {words}] for words in SSH_READ_FAILURE_WORDS.values()}
+    return "".join(f" Reason for {_bounded_name_list(names)}: {words}." for words, names in named.items() if names)
 
 
 def _mpr_units_missing_list(unit_data: dict[int, dict[str, Any]], subcommand: str) -> list[str]:
