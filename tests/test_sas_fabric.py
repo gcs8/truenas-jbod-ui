@@ -1388,8 +1388,7 @@ Adapter     Chip           Board Name        Firmware
 
         controller = events["by_controller"]["mpr0"]
         device = events["by_device"]["da60"]
-        target_lines = events["by_controller_target"]
-        target = merge_mpr_event_summaries(target_lines["mpr0:180"], target_lines["mpr0:180:da60"])
+        target = merge_mpr_event_summaries(*(events["by_controller_target"][key] for key in ("mpr0:180", "mpr0:180:da60")))
 
         self.assertEqual(events["event_count"], 5)
         self.assertEqual(controller["ioc_terminated_count"], 1)
@@ -1403,7 +1402,7 @@ Adapter     Chip           Board Name        Firmware
         self.assertEqual(target["operation_counts"]["WRITE(16)"], 1)
         self.assertEqual(target["primary_fault"]["family"], "sas_protocol")
         self.assertIn("NAK received", target["operator_summary"])
-        ioc_event = next(event for event in target_lines["mpr0:180"]["recent_events"] if event["event_type"] == "ioc_terminated")
+        [ioc_event] = events["by_controller_target"]["mpr0:180"]["recent_events"]
         self.assertNotIn("decoded", ioc_event)
         records = target["event_table"]["rows"]
         ioc_record = next(record for record in records if record["event_type"] == "ioc_terminated")
