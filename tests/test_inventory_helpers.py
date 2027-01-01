@@ -76,6 +76,12 @@ class InventoryHelpersTests(unittest.TestCase):
                 {"node": "sda", "slot": 1}, {"node": "sdb", "slot": value}]), ["SER-GOOD"]) for value in (-1, "-1", 0)),
             ("quantastor", "00", {"systems": [{"id": "node-a"}], "disks": [
                 {"id": "a", "storageSystemId": "node-a", "serialNumber": "SER-BAD", "slot": "00"}]}, ParsedSSHData(), []),
+            ("quantastor", "zero SAS address", {"systems": [{"id": "node-a"}], "disks": [
+                {"id": name, "storageSystemId": "node-a", "serialNumber": f"SER-{name}"} for name in "AB"
+            ], "hw_disks": [
+                {"id": f"hw-{name}", "physicalDiskId": name, "storageSystemId": "node-a", "serialNum": f"SER-{name}",
+                 "slot": slot, "sasAddress": "0x0000000000000000"} for name, slot in (("A", "01"), ("B", "02"))
+            ]}, ParsedSSHData(), ["SER-A", "SER-B"]),
             ("scale", "zero ID", {"disks": [{**disk, "lunid": "0x0000000000000000"}]}, zero_bay, []),
             ("core", "0x05000da0", {"disks": [disk], "enclosures": [
                 {"id": "shelf-a", "elements": [{"slot": 5, "status": "OK", "value_raw": "0x05000da0"}]}]}, ParsedSSHData(), []),
@@ -91,7 +97,7 @@ class InventoryHelpersTests(unittest.TestCase):
                     "enclosures": [], "disks": [], "pools": [], "disk_temperatures": {}, "smart_test_results": [], **api})
                 slots = service._correlate(raw, ssh_data, [], {"linux": None, "quantastor": "node-a"}.get(platform, "shelf-a"))[0]
                 self.assertEqual([slot.serial for slot in slots if slot.serial], expected)
-                if platform == "quantastor":
+                if value == "00":
                     self.assertNotIn(SlotState.empty, {slot.state for slot in slots})
 
     def test_effective_main_view_order_uses_disk_counts_and_tie_rules(self) -> None:

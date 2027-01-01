@@ -10919,8 +10919,9 @@ class InventoryService(
             slot = self._extract_quantastor_slot(row)
             if slot is None:
                 continue
+            sas_address = normalize_hex_identifier(row.get("sasAddress"))
             group_key = (
-                normalize_hex_identifier(row.get("sasAddress"))
+                (sas_address if sas_address != "0" else None)  # All zeros names no disk.
                 or normalize_text(row.get("serialNum") or row.get("serialNumber"))
                 or normalize_value_text(row.get("physicalDiskId"))
                 or normalize_value_text(row.get("id"))
