@@ -25,6 +25,7 @@ from app.models.domain import (
 )
 from app.services.core_expander_counters import KeptCounterRead, ReadKey
 from app.services.disk_health import disk_health
+from app.services.inventory_ssh_failures import SSH_READ_FAILURE_WORDS
 from app.services.parsers import (
     ParsedSSHData, bay_peer_devices, canonicalize_ssh_command, normalize_device_name, normalize_text, parse_camcontrol_devlist,
 )
@@ -885,16 +886,18 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
             "so controller details are unknown."
         )
     elif not controller_names and not paths:
-        fabric_warnings.append("No CORE SAS controller/path data is available yet. Check SSH and mprutil permissions.")
+        fabric_warnings.append("No CORE SAS controller/path data is available yet. Check SSH and mprutil permissions."
+                               + _mpr_failure_reason(command_failures, [*unread_units, None]))
     elif not unit_data:
         fabric_warnings.append(
             "CORE mprutil returned no controller data, so expander and enclosure counts and "
-            "controller details were not read."
+            "controller details were not read." + _mpr_failure_reason(command_failures, [*unread_units, None])
         )
     elif unread_units:
         fabric_warnings.append(
             f"CORE controller data could not be read for {_bounded_name_list(unread_units)}, "
             "so controller, expander and enclosure counts may be incomplete."
+            + _mpr_failure_reason(command_failures, unread_units)
         )
     else:
         missing_lists = _dedupe_strings([
@@ -906,6 +909,7 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
             fabric_warnings.append(
                 f"CORE controller {_bounded_name_list(missing_lists)} did not return a readable expander or "
                 "enclosure list, so those counts may be incomplete."
+                + _mpr_failure_reason(command_failures, missing_lists, ("sas_fabric_mprutil_expanders", "sas_fabric_mprutil_enclosures"))
             )
     if rejected_units:
         fabric_warnings.append(
@@ -2174,6 +2178,19 @@ def _mpr_unit_read_results(
             result = "no_output"
         results.append({"controller": _mpr_controller_name_for_unit(unit), "result": result})
     return results, len(rejected)
+
+
+def _mpr_failure_reason(
+    failures: list[dict[str, Any]] | None,
+    controllers: list[Any],
+    contexts: tuple[str, ...] = ("sas_fabric_mprutil", "sas_fabric_adapter_discovery"),
+) -> str:
+    """One sentence per reason, for the controllers whose failed reads all have it, or ''."""
+    found = {name or "mprutil": {SSH_READ_FAILURE_WORDS.get(str(item.get("reason"))) for item in failures or []
+                                 if item.get("controller") == name and str(item.get("context")).startswith(contexts)}
+             for name in controllers}
+    named = {words: [name for name, reasons in found.items() if reasons == {words}] for words in SSH_READ_FAILURE_WORDS.values()}
+    return "".join(f" Reason for {_bounded_name_list(names)}: {words}." for words, names in named.items() if names)
 
 
 def _mpr_units_missing_list(unit_data: dict[int, dict[str, Any]], subcommand: str) -> list[str]:

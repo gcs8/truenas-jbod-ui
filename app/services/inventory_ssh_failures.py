@@ -7,6 +7,16 @@ from typing import Iterable
 
 from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
 
+# Why a read failed, in plain words. A reason not listed here says no more than that it failed.
+SSH_READ_FAILURE_WORDS: dict[str, str] = {
+    "device_busy": "the controller or device was busy and is read again at the next refresh",
+    "timeout": "no answer in time",
+    "channel_refused": "the SSH server refused another command",
+    "command_not_found": "the command was not found on the host",
+    "permission_denied": "permission was denied",
+    "sudo_password_required": "sudo asked for a password",
+}
+
 # Local connection failures that pause optional SSH batches for a while.
 SSH_CONNECTION_STARTUP_FAILURE_REASONS = frozenset(
     {"connection_refused", "host_unreachable", "protocol_error", "ssh_transport_failed", "timeout"}
