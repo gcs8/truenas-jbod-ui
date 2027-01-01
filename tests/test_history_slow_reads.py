@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import unittest
 import urllib.error
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ from app.services.snapshot_export import (
 )
 from app.routes import templates
 from history_service import main as history_main
+from history_service.segment_reader import SegmentedHistoryReader
 from history_service.store import HistoryStore
 from tests import test_history_bulk_bounds as bulk_bounds
 from tests.test_segmented_history_reader import _write_covering_catalog
@@ -114,6 +115,67 @@ class FixedReadWindowTests(unittest.TestCase):
             response = http_request("POST", BUNDLE, json=self._document(24))
         self.assertEqual(response.status_code, 413, response.text)
         self.assertEqual(response.json()["detail"], "History request exceeds returned_rows limit.")
+
+
+class SegmentedReadWorkTests(unittest.TestCase):
+    def test_bay_and_shelf_reads_do_not_multiply_work_by_bays_or_days(self) -> None:
+        # Each of these reads once scanned the matching history again for every
+        # bay or every day, which took seconds on a year of summaries (#864).
+        start, days, bays = datetime(2025, 1, 1, tzinfo=timezone.utc), 60, 12
+        with tempfile.TemporaryDirectory() as directory:
+            hot, segment = Path(directory) / "hot.sqlite3", Path(directory) / "segment-0001.sqlite3"
+            for path, first_day in ((segment, 0), (hot, days)):
+                HistoryStore(str(path), recover_unreadable_database=False)
+                with closing(sqlite3.connect(path)) as connection, connection:
+                    for seconds in (3600, 86400):
+                        connection.executemany(
+                            """INSERT INTO metric_rollups (
+                                bucket_start, bucket_seconds, system_id, enclosure_key, slot, slot_label,
+                                metric_name, sample_count, value_sum, value_min, value_max, last_value,
+                                last_observed_at, disk_identity_key
+                            ) VALUES (?1, ?2, 'system-1', 'enclosure-1', ?3, 'slot', 'temperature_c',
+                                      1, 30, 30, 30, 30, ?1, 'disk-' || ?3)""",
+                            (((start + timedelta(days=first_day, seconds=seconds * step)).isoformat(), seconds, bay)
+                             for step in range(days * 86400 // seconds) for bay in range(bays)),
+                        )
+                    connection.executemany(
+                        """INSERT INTO metric_samples (
+                            observed_at, system_id, enclosure_key, slot, slot_label, metric_name, value_integer
+                        ) VALUES (?, 'system-1', 'enclosure-1', ?, 'slot', 'bytes_read', 1)""",
+                        (((start + timedelta(days=first_day, hours=hour)).isoformat(), bay)
+                         for hour in range(days * 24) for bay in range(bays)),
+                    )
+            reader = SegmentedHistoryReader(hot_path=hot, segment_paths=[segment])
+            original_query, work = reader._query_connection, 0
+
+            def progress() -> int:
+                nonlocal work
+                work += 1_000
+                return 0
+
+            @contextmanager
+            def counted_query(path, hot_connection=None):
+                with original_query(path, hot_connection) as connection:
+                    connection.set_progress_handler(progress, 1_000)
+                    yield connection
+
+            def scope(metric: str) -> int:
+                return sum(len(history["metrics"][metric]) for history in reader.list_scope_history(
+                    "system-1", "enclosure-1", slots=list(range(bays)), event_limit=0,
+                    metric_limits={metric: 2}, since=start.isoformat(), now=start + timedelta(days=2 * days),
+                ).values())
+
+            rows = 2 * bays * days * 25
+            with patch.object(reader, "_query_connection", side_effect=counted_query):
+                for name, read, expected, budget in (
+                    ("readings", lambda: scope("bytes_read"), 2 * bays, rows),
+                    ("summaries", lambda: scope("temperature_c"), 2 * bays, 80 * rows),
+                    ("homes", lambda: reader.list_disk_metric_homes("disk-1")[0]["sample_count"], 2 * days * 24, 80 * rows),
+                ):
+                    with self.subTest(read=name):
+                        work = 0
+                        self.assertEqual(read(), expected)
+                        self.assertLess(work, budget)
 
 
 class ExportWithFailingHistoryTests(unittest.IsolatedAsyncioTestCase):
