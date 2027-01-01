@@ -3143,7 +3143,7 @@
         ].filter(Boolean).join(" / "),
         facts: [
           ["Visible on", list(pathNode?.raw?.visible_on_labels).join(", ")],
-          ["Slots", sortedSlots(poolNode?.slots).length || null],
+          ["Slots", sortedSlots(poolNode?.related_slots).length || null],
         ],
         status: poolNode?.status || stateName,
         nodeId: poolNode?.id || "",
@@ -3153,7 +3153,7 @@
         title: vdevTitle,
         subtitle: slot?.pool_name || trace.metrics?.pool_name || "",
         facts: [
-          ["Slots", sortedSlots(vdevNode?.slots).length || null],
+          ["Slots", sortedSlots(vdevNode?.related_slots).length || null],
           ["State", vdevNode?.status],
         ],
         status: vdevNode?.status || stateName,
