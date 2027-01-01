@@ -28,6 +28,7 @@ from smbprotocol.transport import Tcp
 
 from history_service.backup_archive import transport
 from history_service.backup_archive.settings import ArchiveTargetSettings
+from history_service.backup_archive.target_disk import TargetDisks
 from history_service.backup_scheduler import service
 from tests import sftp_stall_server
 from tests import test_backup_archive_transport as transport_fixtures
@@ -731,6 +732,22 @@ class UnmountedDiskTests(SchedulerTestBase):
             self.night(scheduler)
             self.assertTrue(scheduler.library()["targets"][0]["last_run"]["ok"])
             self.assertEqual(json.loads(record.read_text()), {"nas": str(self.folder / "jbod")})
+
+    def test_two_targets_recorded_at_the_same_moment_both_stay(self) -> None:
+        disks = TargetDisks(self.root)
+        load, other = disks._load, [str(self.disk), "other"]
+
+        def load_then_other_saves() -> dict[str, str]:
+            seen = load()
+            if other:
+                root, target_id = other
+                other.clear()
+                disks.require_folder(root, target_id)
+            return seen
+
+        with mock.patch.object(disks, "_load", load_then_other_saves):
+            disks.require_folder(str(self.disk), "nas")
+        self.assertEqual(load(), {"nas": str(self.disk), "other": str(self.disk)})
 
 
 class FailedFullCopyTests(SchedulerTestBase):
