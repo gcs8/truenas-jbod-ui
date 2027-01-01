@@ -20,7 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from app.compose_profiles import kubernetes_runtime, owner_for_new_file
+from app.compose_profiles import kubernetes_runtime, mode_without_fs_group, owner_for_new_file
 from history_service import restore_marker
 from history_service.segment_catalog import file_identity, open_regular_file, path_entry_exists
 from history_service.startup import HistoryStartupError
@@ -84,7 +84,7 @@ def _unmoved_identity(info: os.stat_result) -> tuple[int, ...]:
     """What a rename leaves as it is. Kubernetes can set mode and group again at each start."""
     identity = list(file_identity(info)[:-1])
     if kubernetes_runtime():
-        identity[2] = identity[5] = 0
+        identity[2], identity[5] = mode_without_fs_group(info), 0
     return tuple(identity)
 
 

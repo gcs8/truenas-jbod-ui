@@ -329,13 +329,18 @@ def config_folder() -> Path:
 
 
 def remove_abandoned_work_folders(*folders: Path) -> int:
-    """At start-up: remove leftover work folders, except those a marker names."""
-    found = [attempts for folder in folders if (attempts := read(folder)) is not None]
+    """At start-up: remove leftover work folders, except those a marker names. Nothing while a restore runs."""
+    try:
+        require_none_running(*folders)
+        return remove_unneeded_work_folders(*folders)
+    except RestoreRunning:
+        return 0
+
+
+def remove_unneeded_work_folders(*folders: Path) -> int:
+    """The same for a restore that holds the claims and has not written its marker yet."""
+    found = [attempts for folder in folders if (attempts := _examine(folder)) is not None]
     keep = {attempt.work_folder for attempts in found for attempt in attempts}
-    for folder in folders:
-        if path_entry_exists(folder / f"{NAME}.new"):  # Of a restore killed before it had a marker.
-            with suppress(OSError, RestoreRunning):
-                _drop_claim(folder, _claim(folder))
     return work_folders.remove_abandoned(None if () in found else keep)
 
 
@@ -392,7 +397,7 @@ def require_none_running(*folders: Path) -> None:
     """Stop at once. The restore itself takes the lock only after it has read the whole backup."""
     for folder in folders:
         _examine(folder)
-        if path_entry_exists(folder / f"{NAME}.new"):
+        if path_entry_exists(folder / f"{NAME}.new"):  # Possibly of a restore killed before it had a marker.
             with suppress(OSError):
                 _drop_claim(folder, _claim(folder))
 

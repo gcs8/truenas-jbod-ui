@@ -104,7 +104,6 @@ def restore(backup: str | None, *, apply: bool) -> None:
     archive = folder / backup
     history = get_history_settings()
     folders = (restore_marker.config_folder(), Path(history.sqlite_path).parent)
-    restore_marker.remove_abandoned_work_folders(*folders)
     service = SystemBackupService(history, HistoryStore(
         history.sqlite_path, recover_unreadable_database=False, initialize=False,
         segment_catalog_path=history.segment_catalog_path,
@@ -116,11 +115,16 @@ def restore(backup: str | None, *, apply: bool) -> None:
         print(f"Made {found['exported_at']} by v{found['app_version']}. Contains: {', '.join(found['present_groups'])}.")
         print(f"Nothing was changed.\n\n{HOW_TO_STOP}")
         return
+
+    def keep_earlier_state(interrupted: bool) -> None:
+        restore_marker.remove_unneeded_work_folders(*folders)
+        _keep_current_state(service, settings, interrupted)
+
     restore_marker.require_none_running(*folders)
     digest = service.preflight_import_bundle_file(archive, passphrase=passphrase)
     result = service.import_bundle_from_file(
         archive, passphrase=passphrase, preflighted_archive_sha256=digest,
-        keep_earlier_state=lambda interrupted: _keep_current_state(service, settings, interrupted),
+        keep_earlier_state=keep_earlier_state,
     )
     print(f"Restored {archive}")
     for label, lines in (("Kept damaged files: ", result["set_aside_history_files"]), ("", [result["key_notice"]])):

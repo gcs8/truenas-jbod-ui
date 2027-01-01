@@ -1612,9 +1612,20 @@ class KubernetesBackupTests(unittest.TestCase):
                 self.assertNotIn("interrupted", said)
                 self.assertEqual(len(list((used / "backups").glob("before-restore-*"))), int(keeps_copy))
                 self.kill(process, used)
+                # Another try runs. The first one's work folder still holds the earlier files.
+                process = self.stopped_at(used, target, backup)
+                before = {path: path.is_file() and path.read_bytes() for path in used.rglob("*")}
+                self.run_job(used, restore_backup_main.main, backup)
+                self.run_job(used, restore_backup_main.main, backup, "--apply", code=1)
+                self.assertEqual({path: path.is_file() and path.read_bytes() for path in used.rglob("*")}, before)
+                self.kill(process, used)
+                before = {path: path.is_file() and path.read_bytes() for path in used.rglob("*")}
+                self.run_job(used, restore_backup_main.main, backup)
+                self.assertEqual({path: path.is_file() and path.read_bytes() for path in used.rglob("*")}, before)
                 self.run_job(used, restore_backup_main.main, backup, "--apply")
                 self.assertEqual(self.content(used), alpha)
                 self.assertFalse(unfinished.exists())
+                self.assertEqual(list((used / "tmp").iterdir()), [])
                 for copy in (used / "backups").glob("before-restore-*"):
                     copy.unlink()
 

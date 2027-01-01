@@ -458,7 +458,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: restore
-          image: ghcr.io/gcs8/truenas-jbod-ui:latest   # the version the app runs
+          image: IMAGE-OF-THE-APP   # exactly the same tag or digest, see below
           command: ["python", "-m", "history_service.restore_backup_main"]
           args: []                # first empty, then ["NAME"], then ["NAME", "--apply"]
           securityContext:
@@ -493,6 +493,20 @@ spec:
           emptyDir: {}
         - name: passphrase
           secret: {secretName: jbod-backup, defaultMode: 0400}
+```
+
+Replace `IMAGE-OF-THE-APP` with the image the app runs, so that both are the same
+version. Read it before you stop the app (`statefulset` instead of `deployment` if
+you use one):
+
+```bash
+kubectl get deployment APP -o jsonpath='{.spec.template.spec.containers[*].image}'
+```
+
+If that is a tag that moves, such as `latest`, use the digest the pod really runs:
+
+```bash
+kubectl get pod POD -o jsonpath='{.status.containerStatuses[*].imageID}'
 ```
 
 To restore:
