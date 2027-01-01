@@ -281,6 +281,7 @@ test("the setup and maintenance view links to each of its sections (#412)", () =
     "admin-section-containers",
     "admin-section-timing",
     "admin-section-backup",
+    "admin-section-failed-disks",
     "admin-section-history",
   ]);
   const operationsView = TEMPLATE.slice(

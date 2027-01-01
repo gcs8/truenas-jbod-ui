@@ -471,6 +471,9 @@ h3 {
 }
 
 .backup-column > h3 ~ h3 { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
+
+.failed-disks { display: grid; gap: 14px; margin: 12px 0; padding: 0; list-style: none; }
+.failed-disk { display: grid; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .field-error { grid-column: 1 / -1; display: block; flex-basis: 100%; color: var(--danger); font-size: 0.84rem; margin-top: 4px; }
 
 .runtime-card {
