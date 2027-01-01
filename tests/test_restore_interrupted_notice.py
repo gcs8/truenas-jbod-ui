@@ -993,6 +993,20 @@ os._exit(0)
         with self.assertRaises(ValueError):
             restore_recovery.settle(target.store(), "undo")
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+        # Nor does a damaged earlier database take its place.
+        for damage in ("empty", "broken"):
+            target = self.install("segmented")
+            data = bytearray(target.database.read_bytes())
+            data[4096:] = b"\xff" * (len(data) - 4096)
+            target.database.write_bytes(b"" if damage == "empty" else data)
+            # As when it got damaged right after the restore checked it.
+            with self.subTest(damage=damage), patch("history_service.system_backup.segmented_damage", return_value=None):
+                self.assertIsNotNone(self.killed(target, "segmented", "/.history.db.previous-", calls=("replace",)))
+                before = contents(target.root)
+                self.assertEqual([item["choice"] for item in restore_recovery.examine(target.store())["choices"]], ["finish"])
+                with self.assertRaises(ValueError):
+                    restore_recovery.settle(target.store(), "undo")
+                self.assertEqual(contents(target.root), before)
 
     def test_settings_retry_after_marker_damage_does_not_block_recovery(self) -> None:
         target = self.install("segmented")

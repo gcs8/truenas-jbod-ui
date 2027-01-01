@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 
 from history_service import restore_remainders
 from history_service.rename_noreplace import rename_noreplace_in
-from history_service.restore_damaged_history import finish_pending
+from history_service.restore_damaged_history import finish_pending, opens_alone
 from history_service.restore_marker import sibling as restore_sibling
 from history_service.segment_catalog import (
     PublicationLink,
@@ -1300,7 +1300,7 @@ def _can_undo_finished(
         ).verify_catalog_segments()
     except ValueError:
         return False
-    return True
+    return opens_alone(previous_hot)
 
 
 def _record_undo(folder_record: dict[str, Any], transaction_id: str) -> None:
@@ -1436,7 +1436,7 @@ def recover_segmented_restore(
         if not (candidate_live and configuration_candidate_live and _can_undo_finished(paths, configuration_targets)):
             raise SegmentedRestoreRecoveryRefused(
                 "undo-unavailable",
-                "There is no complete earlier History to go back to, so the restore can only be finished.",
+                "There is no complete earlier History that can be read, so the restore can only be finished.",
             )
         finish_candidate = False
     # A history-only journal cannot grant new deletion authority. Require the

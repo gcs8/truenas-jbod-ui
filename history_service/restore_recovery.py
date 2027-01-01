@@ -5,6 +5,7 @@ The work is done by ``recover_pending_rotation``, as for the recovery command.
 
 from __future__ import annotations
 
+import errno
 import logging
 from pathlib import Path
 from typing import Any, Literal
@@ -12,7 +13,7 @@ from typing import Any, Literal
 from history_service import restore_marker
 from history_service.recovery import end_pause_after_restore
 from history_service.segment_rotation import recover_pending_rotation
-from history_service.store import HistoryStore
+from history_service.store import HistoryStore, history_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ def examine(store: HistoryStore) -> dict[str, Any]:
             return {"message": "All files of the backup are in place, and the earlier files are still there too.",
                     "choices": [_FINISH, _UNDO]}
         return {"message": "All files of the backup are in place. The restore can't be undone: "
-                           "there is no complete earlier History to go back to.", "choices": [_FINISH]}
+                           "there is no complete earlier History that can be read.", "choices": [_FINISH]}
     if state == "prior-generation-ready-to-restore":
         return {"message": "The restore stopped before it was complete, so it can only be undone. "
                            "If you want the backup, undo this first, then restore the same backup again.",
@@ -54,12 +55,21 @@ def examine(store: HistoryStore) -> dict[str, Any]:
                        f"Nothing was changed. Keep all files. Details: {receipt.get('message')}", "choices": []}
 
 
+def require_waiting(store: HistoryStore) -> None:
+    """Refuse a stale click or a busy History before anything is paused for it."""
+    _folders(store)
+    with history_write_lock(store.file_path, blocking=False):
+        pass
+
+
 def settle(store: HistoryStore, choice: Literal["finish", "undo"]) -> dict[str, Any]:
     """Do it. Stopped at any point, it can be repeated the same way."""
     folders = _folders(store)
     try:
         receipt = recover_pending_rotation(**folders, apply=True, choice=choice)
     except (ValueError, OSError) as error:
+        if getattr(error, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise  # Admin names the folder it can't write to, as for a restore.
         raise ValueError(f"The restore could not be {choice}{'ed' if choice == 'finish' else 'ne'}: {error}") from error
     finished = receipt["recovery_state"] == "candidate-finalized"
     if not finished and receipt["recovery_state"] != "prior-generation-restored":

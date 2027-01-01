@@ -403,6 +403,8 @@ class AdminMaintenanceService:
     ) -> tuple[dict[str, Any], MaintenanceOutcome]:
         """Finish or undo it while the main UI and History are paused, as for a restore."""
         with reserve_runtime_targets((*self._reservation_targets, "ui", "history")):
+            restore_recovery.require_waiting(store)
+
             def operation(stopped: list[str]) -> dict[str, Any]:
                 self.runtime_service.require_restore_quiescence(stopped, confirm_unpaused=confirm_unpaused)
                 return restore_recovery.settle(store, choice)
