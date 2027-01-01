@@ -6686,12 +6686,17 @@
   // self reference adds the location prefix without duplicating the bay text.
   // Keep health and tooltip details in the description, not the spoken label.
   function bayName(tile, detail, lead = tile.dataset.lead) {
+    const previousId = tile.id;
     tile.id = `grid-bay-${tile.dataset.slot}`;
-    tile.dataset.lead = lead;
+    tile.dataset.lead = lead || "";
     const context = (part, text) => {
-      if (!text) return null;
       const id = `${tile.id}-${part}`;
+      if (previousId && previousId !== tile.id) tile.querySelector(`#${previousId}-${part}`)?.remove?.();
       let label = tile.querySelector(`#${id}`);
+      if (!text) {
+        label?.remove?.();
+        return null;
+      }
       if (!label) {
         label = document.createElement("span");
         label.id = id;
