@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from types import ModuleType
 from typing import Any, Iterable, Literal
 
-from app.models.domain import SlotView, SmartSummaryView, SourceStatus
+from app.models.domain import SlotView, SmartSummaryView, SourceStatus, utcnow
 from app.perf import perf_stage
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,
@@ -302,6 +302,8 @@ class InventorySourceBundle:
     parsed_ssh_data_by_enclosure: dict[str, ParsedSSHData] = field(default_factory=dict)
     publication: SourcePublication = field(default_factory=SourcePublication, repr=False, compare=False)
     proxmox: Cluster | None = None
+    # Collection builds the bundle when its last source has answered.
+    read_at: datetime = field(default_factory=utcnow, compare=False)
 
 # --- Names that stay in app.services.inventory, looked up there at each use ---
 

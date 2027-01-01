@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import os
+import re
+import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +21,7 @@ from app.config import (
     FILE_SECRET_ENV_OVERRIDES,
     HANodeConfig,
     PIN_NEEDS_HTTPS,
+    PROXMOX_SAVED_TOKEN_PREFIX,
     Settings,
     SSHConfig,
     TrueNASConfig,
@@ -31,12 +35,14 @@ from app.config import (
     apply_env_overrides,
     is_placeholder_known_hosts_path,
     known_hosts_placeholder_paths,
+    new_proxmox_saved_token_path,
     normalize_text,
+    proxmox_token_bound,
     proxmox_token_secret_path,
     validate_settings_document,
 )
 from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
-from app.secret_files import write_text_atomically
+from app.secret_files import ReplacedDurabilityUncertainError, fsync_directory, write_text_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
@@ -46,6 +52,7 @@ from app.services.credential_authority import (
     same_credential_authority,
     ssh_credential_authorities,
 )
+from app.services.proxmox_api import ReadFailure, read_token_secret
 from app.services.external_ssh_keys import platform_key_binding
 from app.services.parsers import CORE_ZPOOL_STATUS_BY_DEVICE_COMMAND
 from app.services.sas_fabric import (
@@ -175,7 +182,11 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
     },
     "proxmox": {
         "summary": "Reads each cluster member's local disks and SMART health. No bays or drive lights.",
-        "required": ("A verified HTTPS address, leaf certificate fingerprint and a read-only token with its secret mounted as a file.",),
+        "required": (
+            "The address of one cluster member, for example https://pve.example.test:8006.",
+            "An API token (Datacenter > Permissions > API Tokens). Give its user and the token itself the PVEAuditor role on /.",
+            "The certificate fingerprint. Pin this certificate in step 2 fills it in.",
+        ),
         "optional": (),
         "guidance": "Add the cluster once. The disk list offers a separate view for each member.",
     },
@@ -193,7 +204,7 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
         "summary": "VMware ESXi is host-managed and read-only here. The app reads inventory over SSH with ESXCLI and StorCLI; add BMC access for chassis and drive lights.",
         "required": (
             "An SSH login on the ESXi host (usually root).",
-            "StorCLI or PercCLI installed on the host. Step 3 can install it for you.",
+            "StorCLI or PercCLI installed on the host. After you save, step 3 can install it for you.",
         ),
         "optional": (
             "Management controller (BMC) access for chassis and drive lights.",
@@ -286,6 +297,42 @@ def default_ssh_commands_for_platform(platform: str) -> list[str]:
     if normalized in {"ipmi", "proxmox"}:
         return []
     return list(SSHConfig().commands)
+
+
+def saved_token_path(config_path: str | Path, runtime_path: str) -> Path:
+    """Where Admin writes the Proxmox token that the other services read at ``runtime_path``."""
+    return Path(config_path).parent / "ssh" / os.path.basename(runtime_path)
+
+
+def saved_token_unusable(config_path: str | Path, runtime_path: str | None) -> bool:
+    """True when the config names a token saved by Admin that the main UI can't use, as after a restore without it."""
+    if not (runtime_path or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+        return False
+    path = saved_token_path(config_path, runtime_path or "")
+    try:
+        folder, info = path.parent.stat(), path.lstat()
+    except OSError:
+        return True
+    if _main_ui_has_own_account():
+        if not (_main_ui_may(folder, 0o1) and _main_ui_may(info, 0o4)):
+            return True
+        if stat.S_ISREG(info.st_mode) and info.st_size and not os.access(path, os.R_OK):
+            return False  # Only the main UI can read it, so its content can't be checked here.
+    try:
+        read_token_secret(str(path))
+    except ReadFailure:
+        return True
+    return False
+
+
+def _main_ui_has_own_account() -> bool:
+    """docker-compose.nonroot.yml runs Admin as 0:APP_GID and the main UI as APP_UID:APP_GID."""
+    return os.name == "posix" and os.geteuid() == 0 and 0 < os.getegid() == int(os.getenv("APP_GID") or "10001")
+
+
+def _main_ui_may(info: os.stat_result, bit: int) -> bool:
+    uid, gid = int(os.getenv("APP_UID") or "10001"), int(os.getenv("APP_GID") or "10001")
+    return bool(info.st_mode & (bit << 6 if info.st_uid == uid else bit << 3 if info.st_gid == gid else bit))
 
 
 SECRET_REUSE_MISMATCH_DETAIL = (
@@ -990,6 +1037,22 @@ class SystemSetupService:
             # added later, keeps its value instead of returning to the model
             # default. A new system starts from the model defaults.
             base = existing_system if existing_system is not None else SystemConfig()
+            token_file = new_token = None
+            if payload.platform == "proxmox":
+                binding = (truenas_host or "", payload.token_id, payload.tls_leaf_sha256)
+                saved_file = existing_system.truenas.token_secret_file if existing_system is not None else None
+                new_token = payload.token_secret if payload.token_secret != PRESERVE_SECRET_SENTINEL else None
+                if new_token:
+                    token_file = new_proxmox_saved_token_path(*binding)
+                # A page opened before the token was saved sends none. That must not drop the saved one.
+                elif payload.token_secret or (saved_file or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX):
+                    token_file = saved_file
+                    if not proxmox_token_bound(token_file, *binding):
+                        raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
+                    if saved_token_unusable(self.config_path, token_file):
+                        raise ValueError("The saved token secret is missing or can't be read. Enter it again and save.")
+                else:
+                    token_file = proxmox_token_secret_path(*binding)
             truenas_updates: dict[str, Any] = {
                 "host": truenas_host,
                 "api_key": resolve_secret(
@@ -1003,10 +1066,7 @@ class SystemSetupService:
                 ),
                 "platform": payload.platform,
                 "token_id": payload.token_id if payload.platform == "proxmox" else None,
-                "token_secret_file": (
-                    proxmox_token_secret_path(truenas_host or "", payload.token_id, payload.tls_leaf_sha256)
-                    if payload.platform == "proxmox" else None
-                ),
+                "token_secret_file": token_file,
                 "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
                 "verify_ssl": payload.verify_ssl,
                 "tls_ca_bundle_path": tls_ca_bundle_path,
@@ -1142,7 +1202,17 @@ class SystemSetupService:
                     if system.first_bmc_bay_number is not None and not payload.make_default else system_id
                 )
 
-            published_mode = self._write_config(config)
+            try:
+                if new_token:
+                    self._write_token(token_file or "", new_token)
+                published_mode = self._write_config(config)
+            except ReplacedDurabilityUncertainError:
+                raise  # The new config is in place and names the new token.
+            except BaseException:
+                if new_token:
+                    with contextlib.suppress(OSError):
+                        saved_token_path(self.config_path, token_file or "").unlink(missing_ok=True)
+                raise
             if copies_environment_secret and os.name == "posix" and published_mode & 0o044:
                 # The copy neither refuses nor changes the mode: other services
                 # may read this file under another account. It says so instead.
@@ -1150,6 +1220,29 @@ class SystemSetupService:
                 self.last_save_note = SECRET_FILE_READABLE_NOTE
             record_config_change("system.save", system_id)
             return system, existing_system is not None
+
+    def _write_token(self, runtime_path: str, secret: str) -> None:
+        """Always a new file. The token in use stays as it is until config.yaml names this one."""
+        if not re.fullmatch(r"[!-~]{1,1022}", secret):
+            raise ValueError("The token secret is too long, or has a space or an unusual character in it. Copy it again from Proxmox.")
+        path = saved_token_path(self.config_path, runtime_path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Same folder, mode and backup group as the SSH keys that Admin creates. No .tmp file
+            # first: prepare_nonroot_bind_mounts.py refuses one that a kill left behind.
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640), "wb") as handle:
+                with contextlib.suppress(OSError):
+                    path.chmod(0o640)
+                handle.write(secret.encode("ascii"))
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
+                             "Check that Admin can write to that folder.") from exc
+        # After a power cut config.yaml must not name a file that its folder lost. Not every file system can do this.
+        for folder in (path.parent, path.parent.parent):
+            with contextlib.suppress(OSError):
+                fsync_directory(folder)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():

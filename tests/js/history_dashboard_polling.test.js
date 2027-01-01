@@ -211,10 +211,11 @@ async function sendRecovery(d, channel, collector, code = 200) {
   }
 }
 
-function assertRecovery(d, required, stamp, warning = required !== false) {
+function assertRecovery(d, required, stamp, warning = required === true) {
   assert.equal(d.element("status-history-recovery-required").textContent,
     required === true ? recoveryWarning : required === false ? "no" : "unknown");
   assert.equal(d.element("status-history-recovery-required").classList.contains("status-error"), warning);
+  assert.equal(d.element("status-history-recovery-required").classList.contains("status-unknown"), typeof required !== "boolean");
   assert.equal(d.element("status-history-quarantined-at").textContent, stamp);
 }
 

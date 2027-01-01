@@ -581,6 +581,7 @@ STABLE_SMART_DETAIL_FIELDS = (
     "sas_address",
     "attached_sas_address",
     "negotiated_link_rate",
+    "maximum_link_rate",
 )
 # smartctl exit metadata describes the read, not a SMART measurement, so it
 # must not make a summary count as available (#1171).
@@ -2197,6 +2198,8 @@ class InventoryService(
         if not waited and self._background_refresh_abandoned_at is None and not self._background_refresh_overdue():
             return None
         read_at = snapshot.last_updated
+        if read_at is None:
+            return None
         if read_at.tzinfo is None:
             read_at = read_at.replace(tzinfo=timezone.utc)
         read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -2998,6 +3001,10 @@ class InventoryService(
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
                     if discovery_failure_reason(candidate):
+                        self._record_inventory_read(
+                            candidate, self._built_source_publication(source_publications or []).sequence,
+                            retained=self.peek_cached_snapshot(),
+                        )
                         # Discard only this attempt's source publication. Correlation
                         # can overlap a newer source read, which must remain usable.
                         if (source_publications and self._source_bundle is not None
@@ -5014,7 +5021,7 @@ class InventoryService(
         snapshot = self._cache.get(key)
         if snapshot is not None or exact or not self._cache:
             return snapshot
-        return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
+        return max(self._cache.values(), key=lambda snapshot: snapshot.generated_at)
 
     def _schedule_missing_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
@@ -5819,6 +5826,8 @@ class InventoryService(
             if entry is None or not self._slot_detail_entry_matches(slot_view, entry):
                 continue
 
+            maximum = entry.smart_fields.get("maximum_link_rate")
+            slot_view.maximum_link_rate = maximum if isinstance(maximum, str) else None
             manual_only = _slot_status_is_manual_only(slot_view.raw_status)
             for field_name in STABLE_SLOT_DETAIL_FIELDS:
                 if manual_only and field_name in _BAY_SCOPED_SLOT_DETAIL_FIELDS:
@@ -8743,7 +8752,7 @@ class InventoryService(
             selected_system_platform=self.system.truenas.platform,
             disk_temperatures_at=raw_data.disk_temperatures_at if (api := sources.get("api")) and api.ok else None,
             warnings=warnings,
-            last_updated=utcnow(),
+            last_updated=source_bundle.read_at,
             generated_at=utcnow(),
             systems=[
                 SystemOption(
@@ -8763,6 +8772,8 @@ class InventoryService(
             capabilities=capabilities,
             summary=summary,
         )
+        if discovery_failure_reason(snapshot) and all(slot_occupancy(slot) == "unknown" for slot in slots):
+            snapshot.last_updated = None  # Only the saved layout: no bay was read.
         if self.system.truenas.platform == "core":
             populate_core_observed_paths(
                 snapshot, (disk.lookup_keys for disk in source_disks), source_bundle.ssh_outputs, ssh_data,

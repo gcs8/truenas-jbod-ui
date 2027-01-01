@@ -1171,9 +1171,12 @@ def parse_smartctl_summary(output: str) -> dict[str, Any]:
         )
     read_cache_enabled = _reported_cache_flag(payload, "read_lookahead", unread, "read_cache_enabled")
     writeback_cache_enabled = _reported_cache_flag(payload, "write_cache", unread, "writeback_cache_enabled")
-    interface_speed = _reported_object(payload, "interface_speed", unread, "negotiated_link_rate")
+    interface_speed = _reported_object(payload, "interface_speed", unread, "negotiated_link_rate", "maximum_link_rate")
     interface_speed_current = _reported_object(interface_speed, "current", unread, "negotiated_link_rate")
     negotiated_link_rate = _reported_text(interface_speed_current, "string", unread, "negotiated_link_rate")
+    # The SATA drive's own maximum. smartctl reports none for a SAS drive.
+    interface_speed_max = _reported_object(interface_speed, "max", unread, "maximum_link_rate")
+    maximum_link_rate = _reported_text(interface_speed_max, "string", unread, "maximum_link_rate")
 
     # NVMe drives do not rotate; infer 0 only when no rotation rate was
     # reported, never in place of a reported value that could not be read.
@@ -1257,6 +1260,7 @@ def parse_smartctl_summary(output: str) -> dict[str, Any]:
             "sas_address": sas_address,
             "attached_sas_address": attached_sas_address,
             "negotiated_link_rate": negotiated_link_rate,
+            "maximum_link_rate": maximum_link_rate,
             "sas_ports": _extract_smartctl_sas_ports(payload),
             "sata_phy_events": _extract_smartctl_sata_phy_events(payload),
         },
@@ -1417,6 +1421,7 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
     sas_address: str | None = None
     attached_sas_address: str | None = None
     negotiated_link_rate: str | None = None
+    maximum_link_rate: str | None = None
     trim_supported: bool | None = None
     fragments = "Protocol Specific port log page" not in output
     phys = _extract_smartctl_sas_ports_text(output, fragments=fragments)
@@ -1456,6 +1461,9 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
                     negotiated_link_rate = normalize_text(current_match.group(1))
                     value = normalize_text(value[: current_match.start()].rstrip(" ,")) or value
                 protocol_version = value
+                # "SATA 3.1, 6.0 Gb/s": the version, then the drive's own maximum.
+                if value.endswith(" Gb/s"):
+                    maximum_link_rate = value.rpartition(", ")[2]
         elif line.startswith("Transport protocol:"):
             transport_protocol = normalize_text(line.split(":", 1)[1])
         elif line.startswith("Logical Unit id:"):
@@ -1503,6 +1511,7 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
         "sas_address": sas_address,
         "attached_sas_address": attached_sas_address,
         "negotiated_link_rate": negotiated_link_rate,
+        "maximum_link_rate": maximum_link_rate,
         "trim_supported": trim_supported,
         "sas_ports": sas_ports,
         "sata_phy_events": sata_phy_events,

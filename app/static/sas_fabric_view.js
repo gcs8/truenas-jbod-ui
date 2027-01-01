@@ -1621,6 +1621,9 @@
     const slots = sortedSlots(path.slots || trace?.slots);
     const related = selected || selectionTouchesSlots(slots);
     const stateName = path.state || trace?.metrics?.state || "unknown";
+    const label = displayLabel(path) || stateName;
+    // A path with a name of its own still says its state.
+    const stateNote = label.toLowerCase().split(/[^a-z]+/).includes(stateName.toLowerCase()) ? "" : `${stateName} / `;
     const slotListOptions = { limit: compact ? 16 : 28, expandKey: `path:${path.id}` };
     const portFacts = list(path.sas_transport_port_ids).map((id) => window.SasFabricTransport?.resolveTransportPort?.(fabric, id));
     const phyNote = portFacts.map((port) => port?.state === "read" ? `${port.phys.length} reported PHY rows` : "PHY rows not read").join(" / ") || (fabric.raw?.sas_transport_available === true ? "PHY rows not read" : "");
@@ -1628,8 +1631,8 @@
       <div class="fabric-path-cell" data-fabric-slot-cell="${escapeHtml(slotListOptions.expandKey)}" data-fabric-slot-limit="${slotListOptions.limit}">
         <button type="button" class="fabric-path-card status-${classToken(stateName)}${selected ? " is-selected" : ""}${related ? " is-related" : ""}${compact ? " compact" : ""}" data-fabric-trace="${escapeHtml(path.id)}"${phyNote ? ` title="${escapeHtml(phyNote)}"` : ""}>
           <span>${escapeHtml(path.controller_label || path.controller || "path")}</span>
-          <strong>${escapeHtml(displayLabel(path) || stateName)}</strong>
-          <small>${escapeHtml(`${path.count || slots.length || 0} ${aggregateDiskNoun(slots, path.count || slots.length)}${(path.count || slots.length) === 1 ? "" : "s"}`)}</small>
+          <strong>${escapeHtml(label)}</strong>
+          <small>${escapeHtml(`${stateNote}${path.count || slots.length || 0} ${aggregateDiskNoun(slots, path.count || slots.length)}${(path.count || slots.length) === 1 ? "" : "s"}`)}</small>
           <em>${renderSlotList(slots, slotListOptions)}</em>
         </button>
         ${renderSlotOverflowToggle(slots, slotListOptions)}
@@ -3358,6 +3361,40 @@
     `;
   }
 
+  // What one word says: a path word of Topology, a bay state, or a health word of
+  // disk_health.py, which the page gets from the server. "" when it says nothing.
+  function wordStatus(text) {
+    const word = String(text || "").trim().toLowerCase();
+    const known = { active: "active", standby: "standby", fault: "fail", missing: "missing", mapped: "mapped", unmapped: "unmapped" }[window.SasFabricTopology?.pathTone?.(word)]
+      || { healthy: "active", empty: "empty" }[word];
+    const words = window.SAS_FABRIC_BOOTSTRAP?.healthWords;
+    if (known || !words || new RegExp(words.coded).test(word)) return known || "";
+    const said = word.replace(new RegExp(words.denied, "g"), " ");
+    if (new RegExp(words.failed).test(said)) return "fail";
+    if (new RegExp(words.warning).test(said)) return "warning";
+    return words.good.includes(word) ? "active" : "";
+  }
+
+  // The one colour rule: each word and each health grade is judged alone, and the
+  // worst that says something decides. "unknown" only when none of them does.
+  function worstStatus(words, grades) {
+    const said = [...words.map(wordStatus), ...grades.map((grade) => ({ critical: "fail", warning: "warning", good: "active" })[grade])];
+    return ["fail", "missing", "warning", "active", "standby", "unmapped", "mapped", "empty"].find((status) => said.includes(status)) || "unknown";
+  }
+
+  function pathMemberStatus(pathState) {
+    return worstStatus([pathState?.state], [pathState?.health_grade]);
+  }
+
+  // An older snapshot can say only that the light is on. Then the same rule reads
+  // the disk's health, and the paths when there is none. The light's own colour stays when nothing is known.
+  function bayHeroStatus(bayState, slot, pathStates, fallback) {
+    if (bayState && bayState !== "identify") return bayState;
+    let status = worstStatus([slot?.health], pathStates.map((item) => item.health_grade));
+    if (status === "unknown") status = worstStatus([...pathStates.map((item) => item.state), fallback], []);
+    return bayState && status === "unknown" ? bayState : status;
+  }
+
   function renderBayPathMembers(pathStates) {
     return list(pathStates).length ? `
       <div class="fabric-path-member-list">
@@ -3365,7 +3402,7 @@
           const stateName = pathState.state || "unknown";
           const deviceName = pathState.device_name || pathState.member_device_name || "";
           return `
-            <div class="fabric-path-member-card status-${classToken(stateName)}">
+            <div class="fabric-path-member-card status-${pathMemberStatus(pathState)}">
               <div>
                 <strong>${escapeHtml(pathState.controller_label || pathState.controller || pathState.path_id || "path")}</strong>
                 <span>${escapeHtml(stateName)}</span>
@@ -3423,7 +3460,7 @@
     const pathLabel = displayLabel(pathNode) || pathStates[0]?.ses_device || pathStates[0]?.path_id || pathStates[0]?.path_type;
     return `
       <div class="fabric-selected-bay">
-        <section class="fabric-selected-bay-hero status-${classToken(bayState || stateName)}">
+        <section class="fabric-selected-bay-hero status-${classToken(bayHeroStatus(bayState, slot, pathStates, trace.status))}">
           <div>
             <span class="fabric-stage-title">Selected ${escapeHtml(location.kind)}</span>
             <strong>${escapeHtml(bayLabel)}</strong>
@@ -3683,7 +3720,7 @@
             <h4>Path Members</h4>
             <div class="fabric-state-list">
               ${pathStates.map((pathState) => `
-                <div class="fabric-state-row status-${classToken(pathState.state)}">
+                <div class="fabric-state-row status-${pathMemberStatus(pathState)}">
                   <span>${escapeHtml(pathState.controller_label || pathState.controller || "path")}</span>
                   <strong>${escapeHtml(pathState.state || "unknown")}</strong>
                   <small>${escapeHtml(pathState.device_name || "")}</small>
@@ -3822,7 +3859,7 @@
     elements.summaryEnclosures.textContent = fabricCountText(fabric, "enclosures", list(fabric.enclosures).length);
     elements.summaryTraces.textContent = String(list(fabric.traces).length);
     elements.summaryLinks.textContent = String(list(fabric.links).length);
-    elements.lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated || fabric.generated_at);
+    elements.lastUpdated.textContent = state.snapshot.last_updated ? formatTimestamp(state.snapshot.last_updated) : "Not read";
   }
 
   function fabricRefreshingWindowSeconds(refreshIntervalSeconds) {

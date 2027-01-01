@@ -10,12 +10,12 @@ import re
 from typing import Any
 
 from app.models.domain import SlotState, SlotView
-from app.models.smart_health import is_scsi_test_sense, smart_health_result
+from app.models.smart_health import FAILED_WORDS, is_scsi_test_sense, smart_health_result
 from app.services.parsers import SES_STATUS_BYTES_REGEX, SESMapSlot, _apply_ses_status_bytes, normalize_text
 
 # Words of a failed disk, found anywhere in the text, and StorCLI's
 # abbreviations (offline, unconfigured bad), found as whole words.
-_FAILED = re.compile(r"(?<![a-z0-9])fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
+_FAILED = re.compile(r"(?:^|[^a-z0-9])fault|fail|unavail|offline|removed|critical|unrecoverable|\b(?:offln|ubad|ubunsp|msng)\b")
 # A disk can take this word from its pool, so it is a warning for the disk.
 _DEGRADED = re.compile(r"degrad|\bdgrd\b")
 # "No fault" and "0 faults" report none. SES "Noncritical" is a condition code
@@ -33,6 +33,22 @@ _SES_FLAGS = (
     ("ses_disabled", "warning", "disabled"),
     ("ses_fault_requested", "warning", "fault light requested"),
 )
+
+
+def health_words() -> dict[str, Any]:
+    """These words for the Storage Fabric page: patterns that Python and JavaScript read alike.
+
+    The page needs them for health text that came without a grade. It doesn't
+    judge a sentence with a SCSI sense code: that needs the code, not the words.
+    """
+    failed = "|".join(sorted(FAILED_WORDS)).lower()
+    return {
+        "denied": _DENIED.pattern,
+        "coded": r"\[asc=",
+        "failed": rf"{_FAILED.pattern}|^(?:{failed})!?$",
+        "warning": rf"{_DEGRADED.pattern}|^\s*warning\s*$",
+        "good": sorted(_GOOD),
+    }
 
 
 def without_denied_faults(text: str) -> str:

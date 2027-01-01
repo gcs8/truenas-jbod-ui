@@ -2416,7 +2416,7 @@
     return `
       <button type="button" class="${sasFabricItemClasses({ selected, related, status: stateName, extra: "sas-fabric-path-card" })}" data-sas-fabric-trace="${escapeHtml(path.id)}" title="${escapeHtml(label)}">
         <span class="sas-fabric-item-label">${escapeHtml(label)}</span>
-        <span class="sas-fabric-item-meta">${escapeHtml(`${path.count || slots.length || 0} bay${(path.count || slots.length) === 1 ? "" : "s"} affected`)}</span>
+        <span class="sas-fabric-item-meta">${escapeHtml(`${label.toLowerCase().split(/[^a-z]+/).includes(stateName.toLowerCase()) ? "" : `${stateName} / `}${path.count || slots.length || 0} bay${(path.count || slots.length) === 1 ? "" : "s"} affected`)}</span>
         <span class="sas-fabric-item-slots">${escapeHtml(formatSasFabricSlots(slots, slots.length))}</span>
       </button>
     `;
@@ -3104,7 +3104,8 @@
   }
 
   function snapshotUpdatedMs(snapshot) {
-    const parsed = Date.parse(snapshot?.last_updated || "");
+    // Two pictures of one host read have the same read time.
+    const parsed = Date.parse(snapshot?.generated_at || snapshot?.last_updated || "");
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
@@ -4072,8 +4073,10 @@
     snapshotGeneratedValue.textContent = generatedLabel;
     snapshotGeneratedValue.title = generatedAt || "";
     if (snapshotBannerCaptured) {
-      snapshotBannerCaptured.textContent = generatedLabel;
-      snapshotBannerCaptured.title = generatedAt || "";
+      const readAt = state.snapshot?.last_updated;
+      snapshotBannerCaptured.textContent = readAt
+        ? `bays read ${formatTimestamp(readAt)}` : `bays not read, captured ${generatedLabel}`;
+      snapshotBannerCaptured.title = readAt || generatedAt || "";
     }
     if (snapshotGeneratedNote) {
       const browserTimeZone = getBrowserTimeZone();
@@ -8927,6 +8930,7 @@
     detailHistoryEmpty.classList.add("hidden");
     detailHistoryLoading.classList.add("hidden");
     detailHistoryError.classList.add("hidden");
+    detailHistoryError.classList.remove("error");
     detailHistoryContent.classList.add("hidden");
     detailHistoryError.textContent = "";
     if (detailHistoryNote) {
@@ -8945,6 +8949,7 @@
 
     if (state.history.panelError && !payload) {
       detailHistoryError.textContent = state.history.panelError;
+      detailHistoryError.classList.add("error");
       detailHistoryError.classList.remove("hidden");
       detailHistorySummary.textContent = "History query failed. Use Retry History to try again.";
       return;
@@ -10034,7 +10039,7 @@
     let stateText = "not used";
     if (used) {
       stateText = source.ok ? "OK" : source.required_ok === true ? "partial" : "error";
-      className = snapshotMode ? "status-chip snapshot" : `status-chip ${stateText.toLowerCase()}`;
+      className = snapshotMode && source.ok ? "status-chip snapshot" : `status-chip ${stateText.toLowerCase()}`;
     } else if (snapshotMode) {
       className = "status-chip snapshot";
     }
@@ -10145,7 +10150,7 @@
       }
     }
 
-    lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated);
+    lastUpdated.textContent = state.snapshot.last_updated ? formatTimestamp(state.snapshot.last_updated) : "Not read";
     lastUpdated.title = "Shown in your local time zone.";
     renderTimezoneLabel();
     renderSnapshotBanner();
@@ -10682,7 +10687,7 @@
         key: "snapshot",
         label: "Snapshot",
         ttlSeconds: SNAPSHOT_CACHE_TTL_SECONDS,
-        startMs: snapshotStartMs,
+        startMs: parseTimestampMs(state.snapshot?.generated_at),
         title: "Time left before the inventory shown here is considered stale.",
       },
       {
