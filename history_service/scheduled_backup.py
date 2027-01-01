@@ -238,6 +238,7 @@ class ScheduledBackupRunner:
         apply_retention: bool = True,
         rotation: Callable[..., Any] | None = None,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
+        before_write: Callable[[str], None] | None = None,
         before_publish: Callable[[Path, Path], None] | None = None,
         count_contents: Callable[[Any], frozenset[str] | None] | None = None,
     ) -> None:
@@ -256,6 +257,7 @@ class ScheduledBackupRunner:
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
         self.last_history_started_at: str | None = None
+        self.before_write = before_write
         self.before_publish = before_publish
         self._count_contents = count_contents
         # Passed in, because the main UI imports this module only to read the status.
@@ -538,9 +540,10 @@ class ScheduledBackupRunner:
         passphrase: str,
     ) -> tuple[int, str, list[str]]:
         require_space(target.parent, source.stat().st_size, "Scheduled backup")
-        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.job.tmp")
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        if self.before_write is not None:
+            self.before_write(temporary.name)
         descriptor: int | None = None
-        lock_descriptor: int | None = None
         identity_mismatch = False
         try:
             descriptor = os.open(
@@ -552,8 +555,6 @@ class ScheduledBackupRunner:
                 | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
             )
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lock_descriptor = os.dup(descriptor)
             with source.open("rb") as input_stream, os.fdopen(descriptor, "wb") as output_stream:
                 descriptor = None
                 shutil.copyfileobj(input_stream, output_stream, length=_COPY_CHUNK_BYTES)
@@ -651,12 +652,8 @@ class ScheduledBackupRunner:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-            try:
-                if not identity_mismatch:
-                    temporary.unlink(missing_ok=True)
-            finally:
-                if lock_descriptor is not None:
-                    os.close(lock_descriptor)
+            if not identity_mismatch:
+                temporary.unlink(missing_ok=True)
 
     def _status_absent_groups(self, absent_groups: list[str], filename: str) -> list[str]:
         absent = list(absent_groups)

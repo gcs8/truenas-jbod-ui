@@ -225,7 +225,7 @@ class OneShotRotation:
         disk.require_folder(str(folder), str(status.parent.stat().st_dev), job=True)
 
     def __post_init__(self) -> None:
-        remove_abandoned_backups(self.folder, lock_held=True)
+        remove_abandoned_backups(self.folder)
         payload = self.load() or {}
         # Another version may mean something else by the same words. The archives are then read again.
         if type(payload.get("schema_version")) is not int or payload["schema_version"] != SCHEMA_VERSION:
