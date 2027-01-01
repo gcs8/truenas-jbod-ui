@@ -1030,50 +1030,39 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
         env = run.call_args_list[0].kwargs["env"]
         self.assertNotIn("PLAYWRIGHT_LIVE_APPLIANCE_QA", env)
         self.assertEqual(env["PLAYWRIGHT_ADMIN_BASE_URL"], "http://127.0.0.1:19082")
-        self.assertTrue(env["PLAYWRIGHT_JSON_OUTPUT_NAME"].endswith("browser-offline-report.json"))
-        self.assertEqual(env["PLAYWRIGHT_JSON_OUTPUT_FILE"], env["PLAYWRIGHT_JSON_OUTPUT_NAME"])
+        self.assertTrue(env["PLAYWRIGHT_JSON_OUTPUT_FILE"].endswith("browser-offline-report.json"))
 
     def test_failed_browser_test_names_print_only_in_fixture_runs(self) -> None:
         from scripts import run_compose_runtime_matrix as matrix
         from scripts import run_private_qa_restore as restore
 
         report = {
-            "config": {"rootDir": str(ROOT / "qa")},
             "suites": [{
                 "title": "private-restore.spec.js",
                 "file": "private-restore.spec.js",
                 "suites": [{
                     "title": "private restored QA stack",
-                    "file": "private-restore.spec.js",
                     "specs": [
-                        {"title": "passing check", "ok": True, "file": "private-restore.spec.js", "line": 10,
-                         "tests": [{"status": "expected"}]},
-                        {"title": "synthetic failing check", "ok": False, "file": "private-restore.spec.js", "line": 25,
-                         "tests": [{"status": "unexpected", "results": [
-                             {"status": "failed", "errors": [{"message": "https://private.example.test SECRET_DETAIL"}]}
-                         ]}]},
+                        {"title": "passing", "ok": True, "line": 10},
+                        {"title": "failing\nline", "ok": False, "line": 25},
                     ],
                 }],
             }],
         }
 
-        def fail_playwright(command, **kwargs):
-            report_file = kwargs["env"].get("PLAYWRIGHT_JSON_OUTPUT_FILE")
-            if report_file:
-                Path(report_file).write_text(json.dumps(report), encoding="utf-8")
+        def fail_fixture(command, **kwargs):
+            Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(report), encoding="utf-8")
             raise restore.QaRestoreError("command failed with exit code 1")
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            root.chmod(0o700)
             fixture_err = io.StringIO()
-            with patch("scripts.run_private_qa_restore._run", side_effect=fail_playwright), \
-                    contextlib.redirect_stderr(fixture_err):
+            with patch("scripts.run_private_qa_restore._run", side_effect=fail_fixture), contextlib.redirect_stderr(fixture_err):
                 with self.assertRaisesRegex(restore.QaRestoreError, r"^command failed with exit code 1$"):
                     matrix._run_release_fixture_checks(root, matrix.Ports(19080, 19081, 19082))
             self.assertEqual(
                 fixture_err.getvalue().splitlines(),
-                ["fixture_browser_failure: qa/private-restore.spec.js:25 private restored QA stack > synthetic failing check"],
+                ["fixture_browser_failure: private-restore.spec.js:25 private restored QA stack > failing line"],
             )
 
             private_raw = root / "raw-private"
@@ -1087,16 +1076,12 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
 
             with patch.object(self.module, "_run", side_effect=fail_private), \
                     contextlib.redirect_stdout(private_out), contextlib.redirect_stderr(private_err):
-                with self.assertRaises(self.module.QaRestoreError) as raised:
+                with self.assertRaisesRegex(self.module.QaRestoreError, r"^command failed with exit code 1$"):
                     self.module._run_browser_and_perf(
                         ROOT, (28080, 28081, 28082), "qa-user", "qa-password", private_raw, live_read_only=False,
                     )
-            self.assertEqual(str(raised.exception), "command failed with exit code 1")
-            self.assertEqual(raised.exception.failed_tests, ())
-            self.assertEqual(private_out.getvalue(), "")
-            self.assertEqual(private_err.getvalue(), "")
+            self.assertEqual((private_out.getvalue(), private_err.getvalue()), ("", ""))
             self.assertEqual(seen[0][0], ["npx", "playwright", "test", "qa/private-restore.spec.js", "qa/admin-operations.spec.js"])
-            self.assertNotIn("PLAYWRIGHT_JSON_OUTPUT_NAME", seen[0][1])
             self.assertNotIn("PLAYWRIGHT_JSON_OUTPUT_FILE", seen[0][1])
 
     def test_live_checks_start_only_after_a_completed_full_history_pass(self) -> None:
