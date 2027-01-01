@@ -454,7 +454,7 @@ class BackupScheduler:
                     and (
                         not isinstance(temporary_name, str)
                         or re.fullmatch(
-                            rf"\.{re.escape(target_name)}\.[0-9a-f]{{32}}\.tmp",
+                            rf"\.{re.escape(target_name)}\.[0-9a-f]{{32}}(?:\.job)?\.tmp",
                             temporary_name,
                         )
                         is None

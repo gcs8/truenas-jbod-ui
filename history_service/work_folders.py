@@ -7,6 +7,7 @@ can tell an abandoned folder from one that another process still uses.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -29,8 +30,12 @@ logger = logging.getLogger(__name__)
 RESTORE_PREFIX = "truenas-jbod-ui-import-"
 CHECK_PREFIX = "truenas-jbod-ui-check-"
 _SUFFIX = ".job"
+_BACKUP_LOCK_FILE = ".scheduled-backup.lock"
 _ARCHIVE = r"jbod-scheduled-backup-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.(?:7z|tar\.zst\.enc)"
-_UNFINISHED_BACKUP = re.compile(rf"(?:\.{_ARCHIVE}\.[0-9a-f]{{32}}\.tmp|{_ARCHIVE}\.partial)")
+_JOB_BACKUP_TMP = re.compile(rf"\.{_ARCHIVE}\.[0-9a-f]{{32}}{re.escape(_SUFFIX)}\.tmp")
+_UNFINISHED_BACKUP = re.compile(
+    rf"(?:\.{_ARCHIVE}\.[0-9a-f]{{32}}(?:{re.escape(_SUFFIX)})?\.tmp|{_ARCHIVE}\.partial)"
+)
 _NAME = re.compile(
     r"truenas-jbod-ui-(?:import|export|debug-export|file-import|7z-import|json-keys|check"
     r"|admitted-import|admin-import|admin-catalog)-[A-Za-z0-9_]+(?:\.job)?"
@@ -149,25 +154,153 @@ def remove_abandoned(keep: Collection[Path] | None) -> int:
     return removed
 
 
-def remove_abandoned_backups(folder: Path, *, keep: Collection[str] = ()) -> tuple[int, int]:
-    """Remove TNJ unfinished backup files in ``folder`` older than a day."""
+def _open_backup_folder_lock(dir_fd: int, folder: Path, uid: int) -> tuple[int | None, bool, bool]:
+    """Acquire ``.scheduled-backup.lock`` in ``dir_fd`` if present.
+
+    Returns ``(lock_fd, folder_locked, stop)``. ``stop`` is True when another
+    backup job holds the lock or the lock file cannot be verified.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        dir_fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        lock_fd = os.open(_BACKUP_LOCK_FILE, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, False, False
     except OSError:
+        logger.warning("Kept unfinished backup files in %s because the backup lock could not be verified.", folder)
+        return None, False, True
+    try:
+        meta = os.fstat(lock_fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid or stat.S_IMODE(meta.st_mode) & 0o077:
+            logger.warning("Kept unfinished backup files in %s because the backup lock could not be verified.", folder)
+            os.close(lock_fd)
+            return None, False, True
+        if fcntl is None:
+            os.close(lock_fd)
+            return None, False, False
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.info("Kept unfinished backup files in %s because another backup job is running.", folder)
+            os.close(lock_fd)
+            return None, False, True
+        except OSError:
+            os.close(lock_fd)
+            return None, False, False
+        current = os.stat(_BACKUP_LOCK_FILE, dir_fd=dir_fd, follow_symlinks=False)
+        if not os.path.samestat(meta, current):
+            logger.warning("Kept unfinished backup files in %s because the backup lock could not be verified.", folder)
+            os.close(lock_fd)
+            return None, False, True
+        return lock_fd, True, False
+    except OSError:
+        os.close(lock_fd)
+        logger.warning("Kept unfinished backup files in %s because the backup lock could not be verified.", folder)
+        return None, False, True
+
+
+def remove_abandoned_backups(
+    folder: Path,
+    *,
+    keep: Collection[str] = (),
+    lock_held: bool = False,
+) -> tuple[int, int]:
+    """Remove abandoned TNJ unfinished backup files in ``folder``.
+
+    Lock-marked ``.job.tmp`` files owned by this user are removed as soon as
+    both the folder lock and the file lock are free. Older unlocked ``.tmp``
+    and ``.partial`` files still wait ``UNLOCKED_KEEP_SECONDS``. Files whose
+    ownership or lock state cannot be proved are kept and logged.
+    """
+    try:
+        dir_fd = os.open(
+            folder,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+    except FileNotFoundError:
+        return 0, 0
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and folder.is_symlink():
+            logger.warning("Kept unfinished backup files in %s because the folder is a link.", folder)
         return 0, 0
     removed = removed_bytes = 0
     now, uid = time.time(), os.geteuid()
+    folder_lock_fd: int | None = None
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with suppress(OSError), os.scandir(dir_fd) as entries:
-            for entry in entries:
-                if entry.name in keep or _UNFINISHED_BACKUP.fullmatch(entry.name) is None:
+        try:
+            with os.scandir(dir_fd) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if entry.name not in keep and _UNFINISHED_BACKUP.fullmatch(entry.name) is not None
+                )
+        except OSError:
+            return 0, 0
+        if not names:
+            return 0, 0
+        if lock_held:
+            folder_locked = True
+        else:
+            folder_lock_fd, folder_locked, stop = _open_backup_folder_lock(dir_fd, folder, uid)
+            if stop:
+                return 0, 0
+        for name in names:
+            try:
+                fd = os.open(name, open_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    logger.warning("Kept unfinished backup file %s in %s because it is a link.", name, folder)
+                else:
+                    logger.warning("Kept unfinished backup file %s in %s because its owner could not be proved.", name, folder)
+                continue
+            try:
+                meta = os.fstat(fd)
+                if not stat.S_ISREG(meta.st_mode):
+                    logger.warning("Kept unfinished backup file %s in %s because it is not a regular file.", name, folder)
                     continue
-                with suppress(OSError):
-                    meta = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-                    if stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and now - meta.st_mtime > UNLOCKED_KEEP_SECONDS:
-                        os.unlink(entry.name, dir_fd=dir_fd)
-                        removed, removed_bytes = removed + 1, removed_bytes + meta.st_size
+                if meta.st_uid != uid:
+                    logger.warning("Kept unfinished backup file %s in %s because another user owns it.", name, folder)
+                    continue
+                if meta.st_nlink != 1:
+                    logger.warning("Kept unfinished backup file %s in %s because it has another link.", name, folder)
+                    continue
+                locked = False
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                    except BlockingIOError:
+                        logger.info("Kept unfinished backup file %s in %s because another job is still writing it.", name, folder)
+                        continue
+                    except OSError:
+                        locked = False
+                if _JOB_BACKUP_TMP.fullmatch(name) is not None:
+                    if not (locked and folder_locked and stat.S_IMODE(meta.st_mode) & 0o077 == 0):
+                        logger.warning("Kept unfinished backup file %s in %s because its owner could not be proved.", name, folder)
+                        continue
+                elif now - meta.st_mtime <= UNLOCKED_KEEP_SECONDS:
+                    logger.warning("Kept unfinished backup file %s in %s because its owner could not be proved.", name, folder)
+                    continue
+                current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not os.path.samestat(meta, current) or current.st_nlink != 1:
+                    logger.warning("Kept unfinished backup file %s in %s because it changed during the check.", name, folder)
+                    continue
+                os.unlink(name, dir_fd=dir_fd)
+                removed, removed_bytes = removed + 1, removed_bytes + meta.st_size
+            except FileNotFoundError:
+                continue
+            except OSError:
+                logger.warning("Kept unfinished backup file %s in %s because it could not be removed.", name, folder)
+            finally:
+                os.close(fd)
+        if removed:
+            with suppress(OSError):
+                os.fsync(dir_fd)
     finally:
+        if folder_lock_fd is not None:
+            os.close(folder_lock_fd)
         os.close(dir_fd)
     if removed:
         logger.info("Removed %d unfinished backup %s (%d bytes) from %s.", removed, "file" if removed == 1 else "files", removed_bytes, folder)

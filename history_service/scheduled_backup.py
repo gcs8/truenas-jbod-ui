@@ -538,8 +538,9 @@ class ScheduledBackupRunner:
         passphrase: str,
     ) -> tuple[int, str, list[str]]:
         require_space(target.parent, source.stat().st_size, "Scheduled backup")
-        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.job.tmp")
         descriptor: int | None = None
+        lock_descriptor: int | None = None
         identity_mismatch = False
         try:
             descriptor = os.open(
@@ -551,6 +552,8 @@ class ScheduledBackupRunner:
                 | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
             )
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_descriptor = os.dup(descriptor)
             with source.open("rb") as input_stream, os.fdopen(descriptor, "wb") as output_stream:
                 descriptor = None
                 shutil.copyfileobj(input_stream, output_stream, length=_COPY_CHUNK_BYTES)
@@ -648,8 +651,12 @@ class ScheduledBackupRunner:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-            if not identity_mismatch:
-                temporary.unlink(missing_ok=True)
+            try:
+                if not identity_mismatch:
+                    temporary.unlink(missing_ok=True)
+            finally:
+                if lock_descriptor is not None:
+                    os.close(lock_descriptor)
 
     def _status_absent_groups(self, absent_groups: list[str], filename: str) -> list[str]:
         absent = list(absent_groups)
