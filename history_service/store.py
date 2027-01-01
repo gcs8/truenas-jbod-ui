@@ -27,7 +27,7 @@ from history_service.hot_summary_counts import (
     HotSystemSummaryCounts,
     sqlite_order,
 )
-from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous, followed_key
+from history_service.disk_history import EVENT_HOME_INDEX, EVENT_HOME_SQL, add_previous, same_disk
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
     build_scope_coverage_query,
@@ -3987,13 +3987,14 @@ class HistoryStore:
                 MAX(enclosure_label) AS enclosure_label,
                 slot,
                 MAX(slot_label) AS slot_label,
+                MIN(logical_unit_id) AS first_own_id, MAX(logical_unit_id) AS last_own_id,
                 MIN(first_seen_at) AS first_seen_at,
                 MAX(last_seen_at) AS last_seen_at,
                 SUM(sample_count) AS sample_count
             FROM (
                 SELECT
                     system_id, system_label, enclosure_key, enclosure_id,
-                    enclosure_label, slot, slot_label,
+                    enclosure_label, slot, slot_label, logical_unit_id,
                     observed_at AS first_seen_at,
                     observed_at AS last_seen_at,
                     1 AS sample_count
@@ -4002,7 +4003,7 @@ class HistoryStore:
                 UNION ALL
                 SELECT
                     system_id, system_label, enclosure_key, enclosure_id,
-                    enclosure_label, slot, slot_label,
+                    enclosure_label, slot, slot_label, logical_unit_id,
                     bucket_start AS first_seen_at,
                     bucket_start AS last_seen_at,
                     sample_count
@@ -4013,7 +4014,7 @@ class HistoryStore:
                 UNION ALL
                 SELECT
                     system_id, system_label, enclosure_key, enclosure_id,
-                    enclosure_label, slot, slot_label,
+                    enclosure_label, slot, slot_label, logical_unit_id,
                     bucket_start AS first_seen_at,
                     bucket_start AS last_seen_at,
                     sample_count
@@ -4134,7 +4135,6 @@ class HistoryStore:
         since: str | None,
     ) -> dict[str, Any]:
         current = self.get_slot_state(system_id, enclosure_id, slot, connection=connection)
-        disk_identity_key = followed_key(connection, asdict(current)) if current else None
         events = self.list_slot_events(
             system_id,
             enclosure_id,
@@ -4161,18 +4161,24 @@ class HistoryStore:
         current_enclosure_key = enclosure_id or ""
         current_home_key = (system_id, current_enclosure_key, slot)
 
+        homes = self.list_disk_metric_homes(
+            current.disk_identity_key, since=since, connection=connection,
+        ) if current and current.disk_identity_key else []
+        follow_key, homes, left_out = same_disk(connection, asdict(current) if current else None, homes)
         for metric_name, limit in metric_limits.items():
-            if disk_identity_key:
+            if follow_key:
                 samples = self.list_followed_metric_samples(
                     system_id,
                     enclosure_id,
                     slot,
-                    disk_identity_key,
+                    follow_key,
                     metric_name=metric_name,
-                    limit=limit,
+                    limit=MAX_HISTORY_QUERY_LIMIT if left_out else limit,
                     since=since,
                     connection=connection,
                 )
+                if left_out:
+                    samples = [s for s in samples if (s["system_id"], s["enclosure_key"], s["slot"]) not in left_out][:limit]
             else:
                 samples = self.list_metric_samples(
                     system_id,
@@ -4187,12 +4193,7 @@ class HistoryStore:
             latest_values[metric_name] = samples[0].get("value") if samples else None
             sample_counts[metric_name] = len(samples)
 
-        if disk_identity_key:
-            homes = self.list_disk_metric_homes(
-                disk_identity_key,
-                since=since,
-                connection=connection,
-            )
+        if current and current.disk_identity_key:
             disk_history["identity_available"] = True
             disk_history["homes"] = homes
             def home_scope_key(home: dict[str, Any]) -> tuple[str | None, str, int]:
@@ -4223,8 +4224,7 @@ class HistoryStore:
             "disk_history": disk_history,
         }
         if current and current.disk_identity_key:
-            disk = {**asdict(current), "disk_identity_key": disk_identity_key or ""}
-            add_previous(bundle, disk, metric_limits, since, (nullcontext(connection),))
+            add_previous(bundle, asdict(current), metric_limits, since, (nullcontext(connection),))
         return apply_observations(bundle, current.metric_observations_json if current else None)
 
     @staticmethod

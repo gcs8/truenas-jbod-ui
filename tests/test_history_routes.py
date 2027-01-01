@@ -104,7 +104,9 @@ class SlotHistoryRouteTests(unittest.TestCase):
             self.assertEqual(json.dumps(bundle()), json.dumps(fallback))
 
     def test_history_follows_one_disk_and_never_joins_two(self) -> None:
+        import sqlite3
         import tempfile
+        from contextlib import closing
 
         from app.services.inventory_records import resolve_persistent_id
         from history_service.domain import MetricSample, SlotStateRecord
@@ -128,14 +130,20 @@ class SlotHistoryRouteTests(unittest.TestCase):
             "LUN missing": (("gptid/part-a", None), partuuid, False),
             "only a serial number": ((dumb, None), (dumb, None), False),
             "link with only a serial number": (*[("/dev/disk/by-id/usb-Disk_" + serial, None)] * 2, False),
+            "ESXi name with only a serial number": (*[("t10.ATA_____Disk_____" + serial, None)] * 2, False),
             "blank LUN": (("gptid/part-a", "50" + zeros), ("gptid/part-b", "50" + zeros), False),
             "blank EUI": (*[("eui.01" + zeros, None)] * 2, False),
+            "blank lsblk WWN": (*[("0x50" + zeros, None)] * 2, False),
+            "WWN made up by the host": (*[("/dev/disk/by-id/wwn-0x3" + "c" * 15, None)] * 2, False),
+            "device name": (("/dev/sdb", "3" + lun), ("/dev/sdb", "3" + lun), True),
+            "device name, other LUN": (("/dev/sdb", "3" + lun), ("/dev/sdb", "3" + other), False),
         }
         runs = [(name, *case, "empty") for name, case in cases.items()]
         # An unread bay keeps its last disk. Two bays read in one pass are two disks, also after one of them was pulled.
         runs += [("old bay unread", gptid, partuuid, True, "unread"), ("twins", gptid, partuuid, False, "present"),
                  ("twins with one ID", *[("0x" + lun, None)] * 2, False, "present"),
-                 ("twin pulled", gptid, partuuid, False, "pulled")]
+                 ("twin pulled", gptid, partuuid, False, "pulled"),
+                 ("StorCLI, only summaries left", *[(serial, "naa." + lun)] * 2, True, "summaries")]
         for name, before, after, same, old_bay in runs:
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 store = HistoryStore(str(Path(directory) / "history.db"))
@@ -146,6 +154,15 @@ class SlotHistoryRouteTests(unittest.TestCase):
                             "slot": slot, "present": True, "serial": serial, "logical_unit_id": lunid, "gptid": value,
                             "persistent_id_label": label, "state": "unknown" if old_bay == "unread" and not slot else "healthy",
                         }), "2026-01-04T00:00:00+00:00")
+                    if old_bay == "summaries" and not slot:
+                        with closing(sqlite3.connect(store.file_path)) as db, db:
+                            db.executemany("""INSERT INTO metric_rollups(bucket_start,bucket_seconds,system_id,enclosure_key,slot,
+                                slot_label,metric_name,sample_count,value_sum,value_min,value_max,last_value,last_observed_at,
+                                serial,disk_identity_key,logical_unit_id)
+                                SELECT ?,86400,'s','',0,'0','temperature_c',1,?,?,?,?,?,?,?,?""", [
+                                (stamp := f"2026-01-0{day}T00:00:00+00:00", day, day, day, day, stamp, serial,
+                                 f"{serial}|unknown|{value}".lower(), lunid) for day in (1, 2)])
+                        continue
                     days = (3, 4) if slot else (1, 2, 3) if old_bay in ("present", "pulled") else (1, 2)
                     store.insert_metric_samples([
                         MetricSample(f"2026-01-0{day}T00:00:00+00:00", "s", None, "", None, None, slot, str(slot),

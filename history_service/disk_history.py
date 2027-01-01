@@ -17,9 +17,8 @@ logger = logging.getLogger(__name__)
 _LOOKUPS = threading.BoundedSemaphore(2)
 
 
-_NAA = re.compile(r"(?:3|naa\.|(?:wwn-)?(?:0x)?)([25][0-9a-f]{15}|6[0-9a-f]{31})")  # scsi_id puts a 3 in front.
-# TrueNAS gives an NVMe disk's EUI or NGUID without "eui.". A bare 3 is a number that the host made up.
-_EUI = re.compile(r"(?:eui\.|(?!3))([0-9a-f]{16}|[0-9a-f]{32})")
+_ID = re.compile(r"(3(?=[256])|eui\.|naa\.|(?:wwn-)?(?:0x)?)([0-9a-f]{16}|[0-9a-f]{32})")  # scsi_id puts a 3 in front.
+_DEVICE_NAME = re.compile(r"/dev/.*|(?:sd|hd|vd|xvd)[a-z]+\d*|(?:da|ada|nda|nvd)\d+(?:p\d+)?|nvme\d+n\d+(?:p\d+)?|dm-\d+")
 
 
 class _Uncertain(Exception):
@@ -28,40 +27,64 @@ class _Uncertain(Exception):
 
 def _device(text: str) -> tuple[str, bool] | None:
     """The digits of a WWN, LUN ID or EUI, and whether they name a disk. None for any other text."""
-    if found := _NAA.fullmatch(text):
-        maker_at = 4 if found[1][0] == "2" else 1
-    elif found := _EUI.fullmatch(text):
-        maker_at = len(found[1]) - 16
-    else:
+    if not (found := _ID.fullmatch(text)):
         return None
+    prefix, digits = found.groups()
+    kind, maker_at = (digits[0], len(digits)), len(digits) - 16  # An EUI or NGUID. TrueNAS gives it without "eui.".
+    if prefix != "eui.":
+        if kind in (("2", 16), ("5", 16), ("6", 32)):
+            maker_at = 4 if digits[0] == "2" else 1
+        elif kind == ("3", 16):
+            return digits, False  # The host made this number up.
+        elif kind == ("6", 16) and prefix:
+            return None  # Half of a longer ID.
     # Cheap disks and USB bridges leave the maker's or the disk's own number blank, all with the same ID.
-    maker, number = found[1][maker_at:maker_at + 6], found[1][maker_at + 6:]
-    return found[1], all(part.strip(blank) for part in (maker, number) for blank in "0f")
+    maker, number = digits[maker_at:maker_at + 6], digits[maker_at + 6:]
+    return digits, all(part.strip(blank) for part in (maker, number) for blank in "0f")
 
 
 def _was_read(row) -> bool:
     return slot_occupancy(row) == "present" and row.get("state") not in ("unknown", "unmapped")
 
 
-def followed_key(db, row) -> str | None:
-    """The stored key, unless two disks can have it. Then only the bay's own readings belong to the disk."""
-    key = row["disk_identity_key"] if row else None
-    if not key:
-        return None
+def _key_names_disk(row) -> bool:
+    """False if two disks can have the stored key: besides the serial number it only has a device name or a blank ID."""
     serial, label, value = (str(row[name] or "").lower() for name in ("serial", "persistent_id_label", "gptid"))
-    if serial and (value.removeprefix("{serial}").strip() == serial or label == "disk id" and serial in value):
-        return None  # It only repeats the serial number (#987).
-    if label in ("wwn", "eui64", "lun", "serial/lun id"):
-        device = _device(value.rpartition("_")[2])
-        if device and not device[1]:
-            return None
+    if serial and (value.removeprefix("{serial}").strip() == serial or (label == "disk id" or "t10." in value) and serial in value):
+        return False  # Only the serial number again (#987).
+    if not label and _DEVICE_NAME.fullmatch(value):
+        return False
+    device = _device(value.rpartition("_")[2])
+    return not device or device[1]
+
+
+def same_disk(db, row, homes) -> tuple[str | None, list, set]:
+    """The key to follow, the bays that held this disk, and other bays to leave out although they have the key.
+
+    A key that names a disk connects its bays. Any other key needs the disk's own ID in the bay's readings.
+    """
+    key, here = (row["disk_identity_key"], _home(row)) if row else (None, None)
+    ids = {_home(home): {home.pop("first_own_id"), home.pop("last_own_id")} for home in homes}
+    elsewhere = ids.keys() - {here}
+    if not elsewhere:
+        return key, homes, set()
     if _was_read(row) and db.execute(
         "SELECT 1 FROM slot_state_current WHERE disk_identity_key = ? AND system_id = ? AND enclosure_key = ? "
         "AND slot <> ? AND last_seen_at = ? AND present = 1 AND COALESCE(state, '') NOT IN ('unknown', 'unmapped') LIMIT 1",
-        (key, *_home(row), row["last_seen_at"]),
+        (key, *here, row["last_seen_at"]),
     ).fetchone():
-        return None  # Two bays of one enclosure hold it at the same time.
-    return key
+        unproven = elsewhere  # Two bays of one enclosure hold it at the same time.
+    elif _key_names_disk(row):
+        return key, homes, set()
+    else:
+        try:
+            drive = _provable(row)
+        except _Uncertain:
+            drive = None
+        unproven = {home for home in elsewhere if not drive or any(
+            (_device(str(own_id).lower()) or ("",))[0] != drive for own_id in ids[home])}
+    homes = [home for home in homes if _home(home) not in unproven]
+    return (None, homes, set()) if unproven == elsewhere else (key, homes, unproven)
 
 
 def _drive(row) -> str | None:
