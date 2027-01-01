@@ -1375,7 +1375,7 @@
       || (smartFieldNotRead(summary, "smart_health_status") ? "SMART health not read" : slot?.health || slot?.state);
     const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
       : smartFieldNotRead(summary, "temperature_c") ? "temperature not read"
-        : slot?.temperature_c ? `${slot.temperature_c} C` : null;
+        : slot?.temperature_c != null && slot.temperature_c !== "" ? `${slot.temperature_c} C` : null;
     return [health, temperature].filter(Boolean).join(" / ");
   }
 
