@@ -112,9 +112,9 @@ from app.services.bay_lights import (
     note_empty_bay,
     note_other_disk,
     point_light_at,
+    shelf_key,
     slot_has_live_empty_evidence,
     withhold_light_off,
-    without_shared_positions,
 )
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
@@ -1757,8 +1757,6 @@ class InventoryService(
         # post-write background refresh replaces the main cache.
         self._led_slot_targets: dict[tuple[str, int], SlotView] = {}
         self._core_light_fallbacks: dict[tuple[str | None, int], tuple[str | None, str | None, int]] = {}
-        # The lights that Identify turned on, by bay. A later reading can give the bay another light (#2048).
-        self._lit_lights: dict[tuple[str | None, int], dict[tuple[Any, ...], SlotView]] = {}
         self._led_slot_target_sequences: dict[str, int] = {}
         # Request sequence of the latest trusted retirement. A build that began
         # before it cannot remember a key the newer topology no longer lists.
@@ -6136,66 +6134,17 @@ class InventoryService(
                 )
         if not slot_view:
             raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
-        # Compared now: a newer reading can arrive while the command runs.
-        disk_notice = self.changed_disk_notice(slot_view, shown_serial)
-        requested_active = self._locate_action_state(action)
-        bay = (slot_view.enclosure_id, slot_view.slot)
-        lights = self._lights_to_clear(slot_view) if action == LedAction.clear else [slot_view]
-        # The app knows the lights that it turned on and off itself, until a restart.
-        unknown = action == LedAction.clear and bay not in self._lit_lights
-        forget = False
-        switched: list[tuple[dict[str, Any], str | None]] = []
-        errors: list[TrueNASAPIError] = []
-        for light in lights:
-            # Forgotten before the command runs, so that a later Identify keeps its own record.
-            lit = None if requested_active else self._forget_lit_light(light)
-            try:
-                switched.append(await self._switch_light(light, slot, action, selected_enclosure_id, retired_at))
-            except TrueNASAPIError as exc:
-                errors.append(exc)
-                if lit and not isinstance(exc, LedTargetMovedError):
-                    self._remember_lit_light(lit)
-                elif lit or (requested_active and light.led_backend == "supermicro_bmc"):
-                    forget = True  # Whether this light is on isn't known any more.
-            else:
-                if requested_active or (lit and switched[-1][0].get("identify_active")):
-                    self._remember_lit_light(light)
-        if forget:
-            self._lit_lights.pop(bay, None)
-        if errors:
-            if switched:
-                errors[0].not_dispatched = False
-            raise errors[0]
-        # With two lights, "off" is only confirmed if both are.
-        confirmation, reading = next((item for item in switched if not item[0].get("confirmed")), switched[0])
-        if unknown and len(lights) == 1 and slot_view.other_light:
-            withhold_light_off(slot_view.slot_label, confirmation, "another light of this bay may still be on")
-
-        if invalidate_snapshot:
-            self.invalidate_physical_enclosure_snapshot_cache(
-                reason="set_slot_led",
-                enclosure_id=slot_view.enclosure_id,
-                invalidate_source_bundle=True,
-            )
-        notice = slot_view.led_notices.get(reading or "") if requested_active else None
-        warning = " ".join(filter(None, (notice or confirmation.get("warning"), disk_notice)))
-        return {
-            "slot": slot_view.slot,
-            "slot_label": slot_view.slot_label,
-            "requested_active": requested_active,
-            **confirmation,
-            **({"warning": warning} if warning else {}),
-        }
-
-    async def _switch_light(
-        self, slot_view: SlotView, slot: int, action: LedAction, selected_enclosure_id: str | None, retired_at: int,
-    ) -> tuple[dict[str, Any], str | None]:
-        """Switch the one light that this view names. Returns what was read back, and which reading it goes by."""
         if not slot_view.led_supported or not slot_view.led_backend:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
+
+        if slot_view.identify_refusal and action != LedAction.clear:
+            raise self._led_pre_dispatch_error(slot_view.identify_refusal)
+
+        # Compared now: a newer reading can arrive while the command runs.
+        disk_notice = self.changed_disk_notice(slot_view, shown_serial)
 
         async def dispatch_sudo_led() -> dict[str, Any]:
             if action != LedAction.clear:
@@ -6271,7 +6220,7 @@ class InventoryService(
                 confirmation = await self._set_unifi_slot_led_over_ssh(slot_view, action)
         elif slot_view.led_backend == "supermicro_bmc":
             if self.bmc_service is None:
-                raise self._led_pre_dispatch_error(slot_view.led_reason or "BMC / IPMI access is not configured for this system.")
+                raise self._led_pre_dispatch_error("BMC / IPMI access is not configured for this system.")
             controller_id = slot_view.raw_status.get("bmc_controller_id")
             physical_index = slot_view.raw_status.get("bmc_physical_index")
             if not isinstance(controller_id, int) or not isinstance(physical_index, int):
@@ -6307,7 +6256,22 @@ class InventoryService(
                     del self._core_light_fallbacks[bay]
             else:
                 confirmation["warning"] = f"Bay {slot_view.slot_label}: the locate light may still be on."
-        return confirmation, reading
+
+        if invalidate_snapshot:
+            self.invalidate_physical_enclosure_snapshot_cache(
+                reason="set_slot_led",
+                enclosure_id=slot_view.enclosure_id,
+                invalidate_source_bundle=True,
+            )
+        notice = slot_view.led_notices.get(reading or "") if requested_active else None
+        warning = " ".join(filter(None, (notice or confirmation.get("warning"), disk_notice)))
+        return {
+            "slot": slot_view.slot,
+            "slot_label": slot_view.slot_label,
+            "requested_active": requested_active,
+            **confirmation,
+            **({"warning": warning} if warning else {}),
+        }
 
     @staticmethod
     def _locate_action_state(action: LedAction) -> bool | None:
@@ -9064,7 +9028,7 @@ class InventoryService(
 
         bay_assignments.warn_shelf(warnings, slot_views, bays)
 
-        bay_lights.finish(slot_views, bmc_available=self._bmc_may_have_lights(bmc_inventory))
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(slot_views)
 
     def _build_system_disk_virtual_enclosure(
@@ -10142,7 +10106,7 @@ class InventoryService(
 
         bay_assignments.warn_shelf(warnings, slot_views, bays)
 
-        bay_lights.finish(slot_views, bmc_available=self._bmc_may_have_lights(bmc_inventory))
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(
             slot_views,
             selected_meta=selected_meta,
@@ -10236,12 +10200,14 @@ class InventoryService(
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, bay_hints, bay_hints, selected_option.id,
             disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures,
-            # The same node lists these under another name. A row of the other node proves nothing: both nodes can
-            # reach the same bays, each through its own expander.
+            # SES names a shelf in another way. A shelf of the other node can be this one, reached through its own expander.
             other_shelves={
-                enclosure.enclosure_id for enclosure in self._match_quantastor_ses_enclosures(
-                    raw_data, selected_system_id, quantastor_ses_data, lambda shelf_id: shelf_id not in (None, selected_hw_enclosure_id))[0]
-            } if selected_hw_enclosure_id else (),
+                shelf_key(normalize_value_text(row.get(key)))
+                for row in self._quantastor_hw_enclosure_rows(raw_data)
+                if selected_hw_enclosure_id and normalize_value_text(row.get("storageSystemId")) == selected_system_id
+                and self._quantastor_hw_enclosure_id(row) != selected_hw_enclosure_id
+                for key in ("logicalId", "logical_id", "id", "enclosureId", "enclosure_id", "sasAddress", "sas_address", "wwn", "wwid")
+            } - {""},
         )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
@@ -10332,7 +10298,7 @@ class InventoryService(
 
         bay_assignments.warn_shelf(warnings, slot_views, bays)
 
-        bay_lights.finish(slot_views, bmc_available=self._bmc_may_have_lights(bmc_inventory))
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(slot_views)
 
     def _build_quantastor_enclosure_options(
@@ -10522,9 +10488,18 @@ class InventoryService(
             enclosure_owner_ids, _enclosure_rows_by_owner = self._index_quantastor_hw_enclosures(raw_data)
         return enclosure_owner_ids.get(option_id, option_id)
 
-    def _match_quantastor_ses_enclosures(
-        self, raw_data: TrueNASRawData, selected_system_id: str, ses_data: ParsedSSHData, wanted: Callable[[str | None], bool],
-    ) -> tuple[list[SESMapEnclosure], set[str]]:
+    def _select_quantastor_ses_candidates(
+        self,
+        raw_data: TrueNASRawData,
+        selected_system_id: str,
+        ses_data: ParsedSSHData,
+        slot_count: int,
+        selected_profile_id: str,
+        selected_enclosure_id: str | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        if not ses_data.ses_enclosures:
+            return ses_data.ses_slot_candidates
+
         selected_enclosure_aliases: set[str] = set()
         logical_ids: set[str] = set()
         for row in self._quantastor_hw_enclosure_rows(raw_data):
@@ -10534,7 +10509,7 @@ class InventoryService(
             if owner_id != selected_system_id:
                 continue
             row_id = self._quantastor_hw_enclosure_id(row)
-            if not wanted(row_id):
+            if selected_enclosure_id and row_id != selected_enclosure_id:
                 continue
             # The SES primary logical identifier need not be the port SAS address.
             for key in ("logicalId", "logical_id"):
@@ -10561,22 +10536,7 @@ class InventoryService(
             # Count each shelf once. Disagreeing aliases must never pick a winner.
             if normalized_hex in logical_ids or aliases & selected_enclosure_aliases:
                 selected_enclosures.append(enclosure)
-        return selected_enclosures, logical_ids
 
-    def _select_quantastor_ses_candidates(
-        self,
-        raw_data: TrueNASRawData,
-        selected_system_id: str,
-        ses_data: ParsedSSHData,
-        slot_count: int,
-        selected_profile_id: str,
-        selected_enclosure_id: str | None = None,
-    ) -> dict[int, dict[str, Any]]:
-        if not ses_data.ses_enclosures:
-            return ses_data.ses_slot_candidates
-
-        selected_enclosures, logical_ids = self._match_quantastor_ses_enclosures(
-            raw_data, selected_system_id, ses_data, lambda row_id: not selected_enclosure_id or row_id == selected_enclosure_id)
         if not selected_enclosures and selected_enclosure_id is None:
             # On HA grids the last reachable shelf may belong to the peer.
             # Scope weaker profile/single-shelf guesses to the reporting host.
@@ -14006,7 +13966,7 @@ class InventoryService(
         bmc_inventory: BMCInventory | None,
         platform_disks: Iterable[DiskRecord],
     ) -> dict[str, DiskRecord]:
-        bmc_disks = without_shared_positions(self._build_bmc_disk_records(bmc_inventory))
+        bmc_disks = self._build_bmc_disk_records(bmc_inventory)
         bmc_serial_counts: Counter[str] = Counter()
         platform_serial_counts: Counter[str] = Counter()
 
@@ -14027,12 +13987,6 @@ class InventoryService(
                 continue
             index[serial_key] = disk
         return index
-
-    def _bmc_may_have_lights(self, bmc_inventory: BMCInventory | None) -> bool:
-        """Not without a BMC, nor if its whole disk list was read and gives no drive a position."""
-        return self.bmc_service is not None and (bmc_inventory is None or bool(bmc_inventory.drive_list_gap) or any(
-            isinstance(drive.controller_id, int) and isinstance(drive.physical_index, int) for drive in bmc_inventory.drives
-        ))
 
     def _match_bmc_disk_by_serial(
         self,
@@ -14118,7 +14072,7 @@ class InventoryService(
             keys = self._disk_record_serial_identity_keys(disk)
             return index.get(next(iter(keys))) if len(keys) == 1 else None
 
-        return BayLights(*evidence, self.system.truenas.platform, bmc_drive_of=bmc_drive_of, lit=self._lit_lights, **api)
+        return BayLights(*evidence, self.system.truenas.platform, bmc_drive_of=bmc_drive_of, **api)
 
     def _apply_bay_bmc(
         self, raw_slot_status: dict[str, Any], slot: int, bay: bay_assignments.Bay,

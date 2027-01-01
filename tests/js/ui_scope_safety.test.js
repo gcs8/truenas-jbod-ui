@@ -959,7 +959,7 @@ function lightNoticeFixture() {
     selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0, latestRefreshToken: 1, selectionEpoch: 0,
     mappingDraftRevision: 0, snapshotReuseCache: {}, mutationsInFlight: {}, mutationResults: {}};
   let reply;
-  const c = load(["cloneJsonValue", "snapshotReuseCacheKey", "snapshotUpdatedMs", ...guardNames, "applyMappingChangeSnapshot", "showLightNotice", "ledStatusLabel", "sendLedAction"], {
+  const c = load(["cloneJsonValue", "snapshotReuseCacheKey", "snapshotUpdatedMs", ...guardNames, "applyMappingChangeSnapshot", "showLightNotice", "sendLedAction"], {
     state, detailLightNotice, URLSearchParams, writeBlockedByPolicy: () => false, getSlotById: () => slot, renderAll() {}, handleWriteRejection() {},
     refreshSnapshot: (...args) => { refreshes.push(args); },
     detailLedControls: {getBoundingClientRect: () => ({top: 100})},
@@ -1000,16 +1000,6 @@ test("a light reply shows its warning once in the status line and below the butt
   assert.deepEqual([f.shown(), f.status.at(-1)[1]], ["", undefined]);
   await f.light("IDENTIFY", new Error("synthetic"));
   assert.match(f.shown(), /Could not change/);
-});
-
-test("the LED line does not say Off while the page warns that a light may still be on", async () => {
-  const f = lightNoticeFixture();
-  await f.light("CLEAR", {identify_active: null, confirmed: false, warning: NOTICE});
-  assert.deepEqual([f.shown(), f.c.ledStatusLabel(f.slot)], [NOTICE, "Not confirmed"]);
-  await f.light("IDENTIFY");
-  assert.equal(f.c.ledStatusLabel(f.slot), "On");
-  await f.light("CLEAR");
-  assert.deepEqual([f.shown(), f.c.ledStatusLabel(f.slot)], ["", "Off"]);
 });
 
 test("a light tells the server which disk the page shows, and a notice about the disk names its shelf", async () => {
