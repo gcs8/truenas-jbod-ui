@@ -23,7 +23,7 @@
     {"service":"ui","method":"GET","path":"/","class":"read","why":"Main page document.","fingerprint":"3ce35952e425505682b49ef0"},
     {"service":"ui","method":"GET","path":"/api/release-status","class":"read","why":"Cached release-check status.","fingerprint":"0ed8dfbb3755df87347242eb"},
     {"service":"ui","method":"POST","path":"/api/upgrade-notice/dismiss","class":"forbidden","why":"App-local dismissal with no revert path in the UI.","fingerprint":"5f759a22f3c55f2feec478b3"},
-    {"service":"ui","method":"GET","path":"/sas-fabric","class":"read","why":"Storage Fabric page document.","fingerprint":"224e3eaeb2ada56abafb3714"},
+    {"service":"ui","method":"GET","path":"/sas-fabric","class":"read","why":"Storage Fabric page document.","fingerprint":"3b648c53a56f0bd5ed0ae511"},
     {"service":"ui","method":"GET","path":"/api/inventory","class":"read","query_classes":{"force":"appliance-load"},"why":"Cached inventory snapshot; force=true polls the appliance (reuse_sources=true reuses already-refreshed source data).","fingerprint":"80156261c35521dcc5b24614"},
     {"service":"ui","method":"GET","path":"/api/read-ui/auth/verify","class":"forbidden","why":"Write sign-in check (an account action); the crawl never signs in.","fingerprint":"2e4155266fac5d5feaf30031"},
     {"service":"ui","method":"GET","path":"/api/sas-fabric","class":"read","query_classes":{"force":"appliance-load"},"why":"Cached Storage Fabric snapshot (also lists saved aliases); force=true polls the appliance.","fingerprint":"9891e0d8cf953285318660e5"},

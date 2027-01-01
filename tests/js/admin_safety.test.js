@@ -167,7 +167,7 @@ test("incomplete timing save cannot report success", async () => {
   const state = {runtimeBehavior: {fields: [{key: "interval", value: 15}]}};
   const banners = [];
   await load(["saveRuntimeBehaviorSettings"], {state, elements: {runtimeBehaviorSaveButton: {}}, collectRuntimeBehaviorValues: () => ({interval: "99"}), fetchJson: async () => ({}), renderRuntimeBehaviorSettings() {}, renderRuntimeCards() {}, setBanner(text, kind) {banners.push(kind);}}).saveRuntimeBehaviorSettings();
-  assert.deepEqual(banners, ["error"]);
+  assert.deepEqual(banners, ["warning"]);
 });
 // These integer keys and boolean ownership flags are emitted by
 // app.config.runtime_behavior_settings_payload, including env-owned fields.
@@ -268,7 +268,7 @@ function assertUnknownTimingSave(probe) {
   assert.equal(probe.renders, 0);
   assert.equal(probe.posts, 1);
   assert.equal(probe.elements.runtimeBehaviorSaveButton.disabled, false);
-  assert.equal(probe.banners[0].kind, "error");
+  assert.equal(probe.banners[0].kind, "warning");
   assert.match(probe.banners[0].text, /outcome is unknown/i);
   assert.match(probe.banners[0].text, /may already have been saved/i);
   assert.match(probe.banners[0].text, /check.*saved.*before/i);
@@ -469,7 +469,7 @@ for (const [label, fetchFor] of [
     assert.match(text, /outcome is unknown/i);
     assert.match(text, /Refresh the history source list/);
     assert.doesNotMatch(probe.banners.at(-1).text, /failed/i);
-    assert.equal(probe.banners.at(-1).kind, "info");
+    assert.equal(probe.banners.at(-1).kind, "warning");
     assert.equal(probe.elements.historyAdoptButton.disabled, true, "Adopt stays disabled until readback");
     assert.equal(probe.state.orphanedHistory, probe.rows, "last-known rows stay visible");
     probe.handlers.renderHistoryMaintenance();
@@ -625,7 +625,7 @@ for (const [name, resultKey, valid] of MUTATIONS) {
       assert.equal(probe.counts().fetches, 1, "no automatic retry");
       assert.ok(probe.banners.every((banner) => banner.kind !== "success"));
       const last = probe.banners.at(-1);
-      assert.equal(last.kind, "error");
+      assert.equal(last.kind, "warning");
       assert.match(last.text, /outcome is unknown/);
       assert.match(last.text, /may or may not have been applied/);
       assert.doesNotMatch(last.text, / failed:/);
