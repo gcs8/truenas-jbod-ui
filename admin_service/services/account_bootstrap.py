@@ -165,7 +165,7 @@ _BOOTSTRAP_REFUSALS = {
         "This user belongs to builtin_administrators. Use a dedicated service account without full admin access."
     ),
     "scale_full_admin": (
-        "This user has full admin access through the FULL_ADMIN role. "
+        "This user has full admin access (FULL_ADMIN role), usually through builtin_administrators or another group. "
         "Use a dedicated service account without full admin access."
     ),
     "scale_group_sudo": (
@@ -180,7 +180,7 @@ _BOOTSTRAP_REFUSALS = {
         "Could not read the service user's roles from TrueNAS SCALE user.query. Nothing was changed on the host."
     ),
     "scale_groups_unverified": (
-        "Could not verify the service user's local group sudo grants from TrueNAS SCALE middleware. "
+        "Could not verify builtin_administrators or the service user's local group sudo grants from TrueNAS SCALE middleware. "
         "Nothing was changed on the host."
     ),
     "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",

@@ -389,7 +389,7 @@ Restore any temporary SSH settings after setup.
 | `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
 | `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
 | `scale_admin_group` | The account belongs to `builtin_administrators`. Use a dedicated local service account without full admin access. |
-| `scale_full_admin` | The account has the `FULL_ADMIN` role. Use a dedicated local service account without full admin access. |
+| `scale_full_admin` | The account has the `FULL_ADMIN` role, usually through `builtin_administrators` or another group. Use a dedicated local service account without full admin access. |
 | `scale_group_sudo` | One of the account's local groups grants sudo commands. Use a dedicated local service account without group sudo grants. |
 | `scale_admin_group_missing` | TrueNAS SCALE middleware did not return `builtin_administrators`, so Admin could not verify admin membership. Nothing was changed on the host. |
 | `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
