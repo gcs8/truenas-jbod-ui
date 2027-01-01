@@ -1261,7 +1261,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     async def list_remembered_failed_disks() -> JSONResponse:
         store = get_history_store()
         if not store.file_path.exists():
-            return JSONResponse({"history": False, "disks": [], "more": 0, "counted": None},
+            return JSONResponse({"history": False, "disks": [], "more": False, "counted": None},
                                 headers={"Cache-Control": "no-store"})
         try:
             disks, more = await asyncio.to_thread(list_failed_disks, store)

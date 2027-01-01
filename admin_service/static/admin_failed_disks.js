@@ -29,12 +29,12 @@ window.setupFailedDisks = function setupFailedDisks({ fetchJson, formatLocalTime
       if (own !== newest) return;
       if (!Array.isArray(disks)) throw new Error("Invalid answer. Reload the page.");
       list.replaceChildren(...disks.map(row));
-      const saved = disks.length + more;
+      const saved = disks.length;
       result.textContent = !history ? "There is no History database yet." : [
-        `${saved || "No"} failed ${saved > 1 ? "disks are" : "disk is"} saved in History's database.`,
-        more ? `This list shows ${disks.length} of them.` : "",
+        more ? `This list shows the newest ${saved}. More are saved in History's database.`
+          : `${saved || "No"} failed ${saved > 1 ? "disks are" : "disk is"} saved in History's database.`,
         !Number.isInteger(counted) || counted < 0 ? "How many History's last collection counted is not known."
-          : counted !== saved ? `History's last collection counted ${counted}. The next collection updates that number.` : "",
+          : more || counted !== saved ? `History's last collection counted ${counted}. The next collection updates that number.` : "",
       ].filter(Boolean).join(" ");
     } catch (error) {
       if (own !== newest) return;

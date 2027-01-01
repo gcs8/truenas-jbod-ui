@@ -1281,7 +1281,7 @@ class FailedDiskTests(unittest.TestCase):
 
         reply = listed()
         self.assertEqual([disk["serial"] for disk in reply["disks"]], ["SANITIZED-B"])
-        self.assertEqual((len(reply["disks"]), reply["more"]), (fleet.said()[0], 0))
+        self.assertEqual((len(reply["disks"]), reply["more"]), (fleet.said()[0], False))
         rows = [("failed_disk:" + json.dumps({"places": [["s", "s1", n + bay] for bay in range(20)], "serial": serial}),
                  f"2031-01-01T00:{n // 60:02d}:{n % 60:02d}+00:00")
                 for n, serial in enumerate(["\ud800", {}, "x" * 5000] + [f"SANITIZED-{n}" for n in range(600)])]
@@ -1290,8 +1290,7 @@ class FailedDiskTests(unittest.TestCase):
         reply = listed()
         self.assertEqual(reply["disks"][0]["serial"], "SANITIZED-599")
         self.assertEqual((len(reply["disks"][0]["places"]), reply["disks"][0]["more_places"]), (8, 12))
-        self.assertLessEqual(len(reply["disks"]), 500)
-        self.assertEqual(len(reply["disks"]) + reply["more"], 601)  # Broken rows are not failed disks.
+        self.assertEqual((len(reply["disks"]), reply["more"]), (500, True))
 
     def test_listing_the_disks_of_a_stopped_history_leaves_no_file(self) -> None:
         fleet = self.fleet()

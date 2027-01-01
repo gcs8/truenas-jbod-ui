@@ -19,7 +19,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
-from hashlib import sha256
 from itertools import combinations
 from typing import Any
 
@@ -298,29 +297,27 @@ def _count_key(disk: FailedDisk) -> FailedDisk | str:
 LIST_LIMIT, PLACES_LIMIT, TEXT_LIMIT = 500, 8, 80
 
 
-def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], int]:
-    """For Admin: the saved failed disks, newest reading first, and how many more there are.
+def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], bool]:
+    """For Admin: the saved failed disks, newest reading first, and whether there are more.
 
     The database can come from a restored backup, so what is read, looked up and sent for each disk has a limit.
     """
-    query = ("SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ? "
-             "AND length(name) <= 4096 AND length(backup_at) <= 64 ")
     listed: dict[FailedDisk | str, tuple[FailedDisk, dict[Bay, None]]] = {}
     with _look(store.file_path) as connection:
         connection.text_factory = lambda raw: raw.decode(errors="replace")
         connection.execute("BEGIN")
-        rows = connection.execute(query + "ORDER BY backup_at DESC LIMIT ?", (*_STATE_RANGE, LIST_LIMIT)).fetchall()
-        for key, disk in filter(None, (_to_list(*row) for row in rows)):
+        rows = connection.execute(
+            "SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ? "
+            "AND length(name) <= 4096 AND length(backup_at) <= 64 ORDER BY backup_at DESC LIMIT ?",
+            (*_STATE_RANGE, LIST_LIMIT + 1)).fetchall()
+        for key, disk in filter(None, (_to_list(*row) for row in rows[:LIST_LIMIT])):
             listed.setdefault(key, (disk, {}))[1].update(dict.fromkeys(disk.places))
-        saved = len(listed) if len(rows) < LIST_LIMIT else len(
-            {sha256(repr(found[0]).encode()).digest() for row in connection.execute(query, _STATE_RANGE)
-             if (found := _to_list(*row))})  # The keys themselves can take 1 GiB.
         place_names = lru_cache(None)(lambda bay: _place_names(connection, bay))
         return [{
             "serial": _short(disk.serial), "model": _short(disk.model), "read_at": disk.read_at,
             "places": [place_names(bay) for bay in list(bays)[:PLACES_LIMIT]],
             "more_places": max(0, len(bays) - PLACES_LIMIT),
-        } for disk, bays in listed.values()], saved - len(listed)
+        } for disk, bays in listed.values()], len(rows) > LIST_LIMIT
 
 
 def _short(text: str | None) -> str | None:

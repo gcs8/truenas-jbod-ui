@@ -155,8 +155,9 @@ Admin lists the remembered disks under **Failed disks**, newest first and at mos
 500, with serial number, last bay, system and the time each was read as failed.
 The list only shows them. A failed disk that only a storage view shows, without
 any identifier, counts but can't be listed. The line under the list says how many
-are saved and, if it differs, how many the last collection counted. After a
-restore the two can differ until the next collection.
+are saved, or that there are more than it shows, and, if it differs, how many the
+last collection counted. After a restore the two can differ until the next
+collection.
 
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or

@@ -100,7 +100,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
     }
     if (url.pathname === "/api/admin/storage-views/live-enclosures") return json({ enclosures: [], system_id: url.searchParams.get("system_id") });
     if (url.pathname === "/api/admin/history/orphaned") return json({ orphaned_systems: [] });
-    if (url.pathname === "/api/admin/history/failed-disks") return json({ history: true, disks: [], more: 0, counted: 0 });
+    if (url.pathname === "/api/admin/history/failed-disks") return json({ history: true, disks: [], more: false, counted: 0 });
     if (url.pathname === "/api/admin/system-setup/sudoers-preview") return json({ content: "Synthetic preview" });
     pending.unexpected.push(url.pathname);
     return json({ detail: "Unmocked synthetic endpoint" }, 404);
@@ -182,7 +182,7 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
   const state = { systems: [configStep(null)], default_system_id: "box", ssh_keys: [] };
   const reads = require("./ui-crawl/transport").fixtureHandler({ pages: { "admin:/": renderFixture(state) }, api: {
     "admin:/api/admin/state": state, "admin:/api/admin/ssh-keys": { keys: [] },
-    "admin:/api/admin/history/orphaned": { orphaned_systems: [] }, "admin:/api/admin/history/failed-disks": { history: true, disks: [], more: 0, counted: 0 }, "admin:/api/admin/backups": { artifacts: [] },
+    "admin:/api/admin/history/orphaned": { orphaned_systems: [] }, "admin:/api/admin/history/failed-disks": { history: true, disks: [], more: false, counted: 0 }, "admin:/api/admin/backups": { artifacts: [] },
     "admin:/api/admin/storage-views/live-enclosures": { enclosures: [] }, "admin:/api/admin/storage-views/candidates": { candidates: [] },
   } });
   await page.route("**/*", route => {

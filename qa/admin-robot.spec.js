@@ -28,7 +28,7 @@ async function fixture(page, platform) {
     "admin:/api/admin/state": state, "admin:/api/admin/ssh-keys": { keys },
     "admin:/api/admin/backups": { available: true, classes: {}, targets: [], artifacts: [] },
     "admin:/api/admin/history/orphaned": { orphaned_systems: [] },
-    "admin:/api/admin/history/failed-disks": { history: true, disks: [], more: 0, counted: 0 },
+    "admin:/api/admin/history/failed-disks": { history: true, disks: [], more: false, counted: 0 },
     "admin:/api/admin/storage-views/live-enclosures": { enclosures: [] },
     "admin:/api/admin/storage-views/candidates": { candidates: [] },
   } });
