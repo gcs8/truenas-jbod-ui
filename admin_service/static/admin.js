@@ -1255,6 +1255,7 @@
       apiEndpointIdentity(elements.setupTruenasHost?.value) !== apiEndpointIdentity(system.truenas_host)
       || elements.setupProxmoxToken?.value.trim() !== system.token_id
       || elements.setupProxmoxPin?.value.trim().replace(/:/g, "").toLowerCase() !== system.tls_leaf_sha256);
+    const tokenMissing = !copying && !tokenChanged && Boolean(system?.token_secret_missing);
     const pending = [];
     secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
@@ -1262,7 +1263,7 @@
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
-      const unusable = copying ? used : configuredKey === "token_secret_configured" ? tokenChanged
+      const unusable = copying ? used : configuredKey === "token_secret_configured" ? tokenChanged || tokenMissing
         : changed && configuredKey.startsWith("api_");
       const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
@@ -1278,9 +1279,10 @@
     const names = pending.join(", ").replace(/, ([^,]*)$/, " and $1");
     const note = elements.setupApiSecretReentryNote;
     if (note) {
-      const reason = copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings";
+      const reason = tokenMissing ? "Admin can't find the saved token secret."
+        : `${copying ? "A new system ID makes a copy" : "You changed the host, user, or TLS settings"}, so the saved ${names} can't be reused.`;
       note.textContent = pending.length
-        ? `${reason}, so the saved ${names} can't be reused. Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
+        ? `${reason} Enter ${pending.length === 1 ? "it" : "them"} again before saving.`
         : "";
       note.classList.toggle("hidden", pending.length === 0);
     }
@@ -6089,7 +6091,8 @@
       throw new Error("Provide either the ESXi SSH password or key path before running host prep.");
     }
     const saved = getSystemById(state.loadedSystemId);
-    if (!sameConnectionHost(saved?.ssh_host, setupPayload.ssh_host) || Number(saved.ssh_port) !== setupPayload.ssh_port) {
+    if (saved?.platform !== "esxi" || !sameConnectionHost(saved.ssh_host || saved.truenas_host, setupPayload.ssh_host)
+      || Number(saved.ssh_port) !== setupPayload.ssh_port) {
       throw new Error("Save this system first. Then StorCLI can be installed on the host.");
     }
     const selectedPackage = getSelectedEsxiHostPrepPackage();

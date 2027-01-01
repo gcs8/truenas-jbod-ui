@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import os
 import re
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -39,8 +41,8 @@ from app.config import (
     validate_settings_document,
 )
 from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
-from app.secret_files import write_text_atomically
-from app.services.atomic_write import write_atomically
+from app.secret_files import ReplacedDurabilityUncertainError, write_text_atomically
+from app.services.atomic_write import temporary_path_for, write_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
@@ -294,6 +296,17 @@ def default_ssh_commands_for_platform(platform: str) -> list[str]:
     if normalized in {"ipmi", "proxmox"}:
         return []
     return list(SSHConfig().commands)
+
+
+def saved_token_path(config_path: str | Path, runtime_path: str) -> Path:
+    """Where Admin writes the Proxmox token that the other services read at ``runtime_path``."""
+    return Path(config_path).parent / "ssh" / os.path.basename(runtime_path)
+
+
+def saved_token_missing(config_path: str | Path, runtime_path: str | None) -> bool:
+    """True when the config names a token saved by Admin but the file is gone, as after a restore without it."""
+    return bool(runtime_path and runtime_path.startswith(PROXMOX_SAVED_TOKEN_PREFIX)
+                and not os.path.isfile(saved_token_path(config_path, runtime_path)))
 
 
 SECRET_REUSE_MISMATCH_DETAIL = (
@@ -1154,15 +1167,19 @@ class SystemSetupService:
                     if system.first_bmc_bay_number is not None and not payload.make_default else system_id
                 )
 
+            token_write: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
             if payload.platform == "proxmox" and payload.token_secret:
-                token_file = system.truenas.token_secret_file
+                token_file = system.truenas.token_secret_file or ""
                 if payload.token_secret != PRESERVE_SECRET_SENTINEL:
                     # Refuse an invalid save before it touches a token.
                     validate_settings_document(config, source=str(self.config_path))
-                    self._save_token(token_file or "", payload.token_secret)
+                    token_write = self._saved_token(token_file, payload.token_secret)
                 elif existing_system is None or existing_system.truenas.token_secret_file != token_file:
                     raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
-            published_mode = self._write_config(config)
+                elif saved_token_missing(self.config_path, token_file):
+                    raise ValueError("Admin can't find the saved token secret. Enter it again and save.")
+            with token_write:
+                published_mode = self._write_config(config)
             if existing_system is not None and existing_system.truenas.token_secret_file != system.truenas.token_secret_file:
                 self._remove_saved_token(existing_system)
             if copies_environment_secret and os.name == "posix" and published_mode & 0o044:
@@ -1173,26 +1190,43 @@ class SystemSetupService:
             record_config_change("system.save", system_id)
             return system, existing_system is not None
 
-    def _saved_token_path(self, runtime_path: str) -> Path:
-        return self.config_path.parent / "ssh" / os.path.basename(runtime_path)
-
-    def _save_token(self, runtime_path: str, secret: str) -> None:
+    @contextlib.contextmanager
+    def _saved_token(self, runtime_path: str, secret: str) -> Iterator[None]:
+        """Write the token, and bring the old one back if the config can't be written after it."""
         # Same folder, mode and backup group as the SSH keys that Admin creates.
         if not re.fullmatch(r"[!-~]+", secret):
             raise ValueError("The token secret has a space or an unusual character in it. Copy it again from Proxmox.")
-        path = self._saved_token_path(runtime_path)
+        path = saved_token_path(self.config_path, runtime_path)
+        previous = temporary_path_for(path)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_atomically(path, lambda handle: handle.write(secret.encode("ascii")), binary=True, mode=0o640)
-        except OSError as exc:
-            raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
-                             "Check that Admin can write to that folder.") from exc
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists():
+                    old = path.read_bytes()
+                    write_atomically(previous, lambda handle: handle.write(old), binary=True, mode=0o640)
+                write_atomically(path, lambda handle: handle.write(secret.encode("ascii")), binary=True, mode=0o640)
+            except OSError as exc:
+                raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
+                                 "Check that Admin can write to that folder.") from exc
+            try:
+                yield
+            except ReplacedDurabilityUncertainError:
+                raise  # The new config is in place and needs the new token.
+            except BaseException:
+                if previous.exists():
+                    previous.replace(path)
+                else:
+                    path.unlink()
+                raise
+        finally:
+            with contextlib.suppress(OSError):
+                previous.unlink(missing_ok=True)
 
     def _remove_saved_token(self, system: SystemConfig) -> None:
         runtime_path = system.truenas.token_secret_file or ""
         if runtime_path.startswith(PROXMOX_SAVED_TOKEN_PREFIX):
             try:
-                self._saved_token_path(runtime_path).unlink(missing_ok=True)
+                saved_token_path(self.config_path, runtime_path).unlink(missing_ok=True)
             except OSError:
                 logger.warning("The token file of %s is no longer used but could not be deleted.", system.id)
 

@@ -129,6 +129,18 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
                     save(**refused)
                 self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
 
+            # A config that can't be written leaves the old config and the old token.
+            for changed in ({}, {"truenas_host": "https://other.fixture.invalid"}):
+                with self.subTest(changed=changed), patch.object(service, "_write_config", side_effect=OSError), \
+                        self.assertRaises(OSError):
+                    save(token_secret="synthetic-two", **changed)
+                self.assertEqual((path.read_bytes(), files()), (before, {first: "synthetic-one"}))
+
+            # After a restore without the token, a save asks for it.
+            (Path(root) / "ssh" / Path(first).name).unlink()
+            with self.assertRaisesRegex(ValueError, "Enter it again"):
+                save(token_secret=PRESERVE_SECRET_SENTINEL)
+
             second = save(token_secret="synthetic-two", tls_leaf_sha256="b" * 64)
             self.assertEqual(files(), {second: "synthetic-two"})
             service.delete_system("cluster-a")

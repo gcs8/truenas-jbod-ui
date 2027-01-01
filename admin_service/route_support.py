@@ -73,6 +73,7 @@ from app.services.system_setup import (
     default_ssh_commands_for_platform,
     legacy_delete_blocked_reason,
     resolve_preserved_secret,
+    saved_token_missing,
     setup_requirements_for_platform,
     system_is_unconfigured_placeholder,
 )
@@ -965,7 +966,8 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "api_key_configured": bool(system.truenas.api_key),
             "api_user": system.truenas.api_user,
             **({"token_id": system.truenas.token_id, "tls_leaf_sha256": system.truenas.tls_leaf_sha256,
-                "token_secret_configured": (system.truenas.token_secret_file or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX)}
+                "token_secret_configured": (system.truenas.token_secret_file or "").startswith(PROXMOX_SAVED_TOKEN_PREFIX),
+                "token_secret_missing": saved_token_missing(settings.config_file, system.truenas.token_secret_file)}
                if system.truenas.platform == "proxmox" else {}),
             "api_password": "",
             "api_password_configured": bool(system.truenas.api_password),

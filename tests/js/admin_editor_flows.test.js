@@ -702,7 +702,7 @@ test("ESXi host prep uses canonical preserved secrets and configured timeout", (
       getSelectedEsxiHostPrepPackage: () => ({ token: "package-token" }),
       platformSupportsEsxiHostPrep: () => true,
       state,
-      getSystemById: (id) => id && { ssh_host: "192.0.2.25", ssh_port: 22 },
+      getSystemById: (id) => id && { platform: "esxi", ssh_host: "", truenas_host: "192.0.2.25", ssh_port: 22 },
       sameConnectionHost: (left, right) => left === right,
     }
   );
