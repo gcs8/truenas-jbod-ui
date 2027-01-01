@@ -471,6 +471,43 @@ class OneNodeRuleTests(PairCase):
                 self.assertEqual(summary.power_on_hours, hours)
                 self.assertIn(message, summary.message or "")
 
+    async def test_a_floating_address_reported_on_one_node_still_needs_proof(self) -> None:
+        shared = "192.0.2.40"
+        for source in ("settings", "ha_group", "virtual_port"):
+            for identity, hours in (({}, None), (None, 101)):
+                with self.subTest(source=source, proved=identity is None):
+                    pair = self.pair(extra_hosts=(shared,))
+                    ssh = pair.service.system.ssh
+                    if source == "settings":
+                        pair.service.system.truenas.host = f"https://{shared}"
+                        ssh.host, ssh.extra_hosts, ssh.ha_enabled, ssh.ha_nodes = shared, [], False, []
+                    else:
+                        pair.node_state[HOSTS["node-a"]] = "down"
+                        if source == "ha_group":
+                            pair.rows["haGroupEnum"] = [
+                                {"id": "hag-1", "virtualInterfaceList": [{"ipAddress": shared}]}
+                            ]
+                        else:
+                            pair.cli = {
+                                "cli_network_ports": [{
+                                    "name": "bond0.1337:hab0", "storageSystemId": "node-a",
+                                    "ipAddress": shared, "isVirtualInterface": True, "isVirtualPort": True,
+                                }]
+                            }
+                    pair.rows["storageSystemEnum"][0]["ipAddresses"] = [shared]
+                    for request in ("physicalDiskEnum", "hwDiskEnum"):
+                        pair.rows[request] = [
+                            row for row in pair.rows[request]
+                            if (row["storageSystemId"], row["serialNumber"]) != ("node-b", serial(1))
+                        ]
+                    pair.reaches[shared], pair.smart_identity = "node-a", identity
+                    await self.read(pair, "node-a")
+                    pair.ssh_log.clear()
+                    summary = await pair.service.get_slot_smart_summary(1, selected_enclosure_id="node-a")
+                    self.assertEqual(summary.power_on_hours, hours)
+                    if hours is None:
+                        self.assertIn("SMART data not used", summary.message or "")
+
     async def test_nobody_is_asked_when_only_other_nodes_have_an_address(self) -> None:
         pair = self.pair()
         await self.read(pair)

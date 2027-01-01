@@ -222,6 +222,7 @@ from app.services.quantastor_smart import (
 from app.services.quantastor_placement import merge_ses_candidate, quantastor_bay_claims
 from app.services.quantastor_reads import (
     NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, hosts_to_prove, note_unread_bays,
+    shared_hosts_from_raw,
 )
 from app.services.storage_view_bays import storage_view_history_bay, storage_view_live_bay
 from app.services.parsers import (
@@ -1897,6 +1898,7 @@ class InventoryService(
         self._scale_preferred_ses_host: str | None = None
         self._quantastor_preferred_ses_host: str | None = None
         self._quantastor_learned_names: dict[str, list[Any]] = {}
+        self._quantastor_learned_shared: set[str] = set()
         self._core_ses_enclosure_id_cache: tuple[list[Any], dict[tuple[str | None, str], str]] | None = None
         self._sg_ses_device_cache: dict[str, tuple[list[str], datetime]] = {}
 
@@ -7396,7 +7398,7 @@ class InventoryService(
             return SmartSummaryView(available=False, message=str(exc) or "SMART response identifies a different disk; refresh inventory and retry.")
         if not self._smart_request_is_current(cache_key, generation_token):
             return self._replaced_disk_smart_summary()
-        if summary.available is False or summary.unavailable_reason:
+        if summary.available is False or summary.unavailable_reason or summary.message == UNPROVEN_DISK.public_message:
             self._store_negative_smart_summary(cache_key, summary, expected_generation=generation_token)
         elif self._smart_cache_generation_token(cache_key) == generation_token:
             self._smart_negative_cache.pop(cache_key, None)
@@ -7466,6 +7468,7 @@ class InventoryService(
             return summary
         if self.system.truenas.platform == "quantastor":
             summary = self._merge_smart_summary(slot_view, self._build_quantastor_smart_summary(slot_view))
+            unproven = False
             if (
                 self.system.ssh.enabled
                 and candidates
@@ -7488,7 +7491,9 @@ class InventoryService(
                         summary.message = ssh_error.public_message
                 elif ssh_error is UNPROVEN_DISK:
                     summary.message = ssh_error.public_message
-            await persist(summary)
+                    unproven = True
+            if not unproven:
+                await persist(summary)
             self._observe_smart_summary_request("quantastor-live")
             return summary
 
@@ -8066,10 +8071,14 @@ class InventoryService(
                     )
                     text_result = result_by_command.get(text_command)
                     if text_result is not None and text_result.stdout.strip():
-                        summary = self._merge_missing_smart_fields(
-                            summary,
-                            self._parse_smart_payload_for_slot(slot_view, text_result.stdout, text=True),
-                        )
+                        try:
+                            text_summary = self._parse_smart_payload_for_slot(slot_view, text_result.stdout, text=True)
+                        except _SmartIdentityConflict:
+                            if target_host not in to_prove:
+                                raise
+                            unproven, skipped_candidate = UNPROVEN_DISK, candidate
+                            continue
+                        summary = self._merge_missing_smart_fields(summary, text_summary)
                     nvme_summary = self._parse_linux_nvme_enrichment_results(
                         nvme_parsers,
                         result_by_command,
@@ -11637,6 +11646,7 @@ class InventoryService(
         selected_system_id: str | None,
         platform_context: dict[str, Any],
     ) -> None:
+        self._quantastor_node_names(raw_data)
         system_labels = self._quantastor_system_label_index(raw_data)
         hosts_by_system = {
             system_id: host
@@ -13101,7 +13111,7 @@ class InventoryService(
                 hosts.append(host)
         if not slot_view:
             return hosts
-        return hosts_that_reported(hosts, slot_view.raw_status, self._quantastor_node_names(slot_view=slot_view))
+        return hosts_that_reported(hosts, slot_view.raw_status, self._quantastor_node_names(raw_data, slot_view=slot_view))
 
     def _quantastor_node_names(
         self, raw_data: TrueNASRawData | None = None, *, slot_view: SlotView | None = None,
@@ -13112,15 +13122,22 @@ class InventoryService(
                 node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, [])]
                 for row in raw_data.systems if (node := normalize_value_text(row.get("id")))
             }
+            self._quantastor_learned_shared = shared_hosts_from_raw(
+                raw_data, self._normalize_host_identity, self._quantastor_unusable_auto_host,
+            )
         learned = self._quantastor_learned_names
         configured = {  # Without node IDs that the appliance does not have.
             node: host for node, host in collection_destination_plan(self.system).quantastor_node_hosts
             if not learned or node in learned
         }
         in_bay = slot_view.raw_status.get("quantastor_ssh_hosts_by_system_id") if slot_view else None
+        shared = list(getattr(self, "_quantastor_learned_shared", ()))
+        if api_host := self._quantastor_api_endpoint_host():
+            shared.append(api_host)
         return NodeNames(
             self._normalize_host_identity, learned,
             *({node: [host]} for hosts in (configured, in_bay or {}) for node, host in hosts.items()),
+            shared=shared,
         )
 
     def _configured_quantastor_host_for_system(
@@ -13555,7 +13572,7 @@ class InventoryService(
         try:
             return str(ipaddress.ip_address(identity or ""))  # One spelling per IPv6 address.
         except ValueError:
-            return identity
+            return identity.removesuffix(".") or None if identity else None
 
     _merge_quantastor_ses_candidate = staticmethod(merge_ses_candidate)
 
