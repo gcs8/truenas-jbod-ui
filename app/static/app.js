@@ -3250,14 +3250,14 @@
   }
 
   // A small message that is not the result of a change. A warning or an error stays in front of it.
-  function setNotice(message, tone = "info") {
+  function setNotice(message) {
     const last = state.statusNotice;
     const warning = last?.line === statusText.textContent ? last.warning
       : ["error", "warning"].includes(statusText.dataset.tone) ? statusText.textContent : "";
     const line = `${warning} ${message}`.trim();
     state.statusNotice = { line, warning };
     setTextIfChanged(statusText, line);
-    if (!warning) statusText.dataset.tone = tone;
+    if (!warning) statusText.dataset.tone = "info";
   }
 
   function isSelectedBay({ scope, view, slot }) {
@@ -7425,7 +7425,7 @@
     });
     // A bay that still looks the same keeps its last answer. Measuring all of them took most of a refresh on a large shelf.
     const look = ([tile, num]) => [window.innerWidth, chassisShell.dataset.faceStyle, tile.className,
-      tile.clientWidth, tile.clientHeight, num.textContent].join("|");
+      tile.clientWidth, tile.clientHeight, num.clientWidth, num.textContent].join("|");
     const changed = tiles.filter((entry) => entry[0].measuredLook !== look(entry));
     changed.forEach(([tile]) => tile.classList.remove("slot-number-below-led"));
     const colliding = [];
@@ -7798,9 +7798,10 @@
       button.addEventListener("click", async () => {
         try {
           await copyTextToClipboard(decodeURIComponent(button.dataset.copy));
+          if (statusText.textContent.startsWith("Copy failed:")) setStatus("", "info", false); // This try worked.
           setNotice("Copied to clipboard.");
         } catch (error) {
-          setNotice(`Copy failed: ${error}`, "error");
+          setStatus(`Copy failed: ${error}`, "error");
         }
       });
     });
