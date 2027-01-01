@@ -2029,12 +2029,14 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         fallback = await restored.get_snapshot()
         self.assertFalse(restored._snapshot_has_trusted_topology(fallback))
         self.assertEqual(fallback.slots[0].notes, "Saved bay note")
+        self.assertIsNone(fallback.last_updated)  # The saved layout is not a read.
         with patch.object(restored, "get_slot_smart_summaries", return_value=[]) as smart:
             status, headers, body = await call_app(self.application, "POST", path + "/estimate", query=query, body={})
             self.assertEqual(status, 200, body[:300])
             self.assertNotIn("retry-after", headers)
             self.assertTrue(json.loads(body)["partial"])
             self.assertEqual(json.loads(body)["inventory_note"], "TrueNAS API could not be reached.")
+            self.assertIsNone(json.loads(body)["inventory_read_at"])
             self.assertIs(self.exported_snapshots[-1], fallback)
             self.assertFalse(restored._snapshot_refresh_tasks)
             smart.assert_not_awaited()
