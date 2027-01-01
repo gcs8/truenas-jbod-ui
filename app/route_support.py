@@ -971,7 +971,7 @@ async def readback_after_write(
     try:
         try:
             snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
-            enclosure_missing = snapshot is fallback
+            enclosure_missing = snapshot is fallback or bool(enclosure_id and snapshot.selected_enclosure_id != enclosure_id)
         except (UnknownEnclosureError, InventoryDiscoveryUnavailable):
             if not reuse_sources:
                 raise
@@ -980,6 +980,9 @@ async def readback_after_write(
             # Without an ID: a refresh that missed the enclosure may have dropped it, which would refuse the read.
             await service.get_snapshot(force_refresh=True)
             snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
+        # A failed read can also answer with a generic layout instead of an error.
+        if fallback is not None and enclosure_id and snapshot.selected_enclosure_id != enclosure_id:
+            raise UnknownEnclosureError()
     except (
         SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable, UnknownEnclosureError, InventoryDiscoveryUnavailable,
     ) as exc:

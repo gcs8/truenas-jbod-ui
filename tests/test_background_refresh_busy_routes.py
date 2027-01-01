@@ -280,6 +280,26 @@ class UserActionsDuringBackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["snapshot"]["selected_enclosure_id"], SHELF)
         self.assert_budget_respected(reads=3)
 
+    async def test_stored_save_keeps_the_shelf_when_the_read_after_it_finds_no_enclosures(self) -> None:
+        real_collect = self.appliance.collect
+
+        async def collect():
+            bundle = await real_collect()
+            bundle.ssh_outputs = {}
+            bundle.sources["ssh"] = SourceStatus(enabled=True, ok=False, required_ok=False, message="SSH commands failed")
+            return bundle
+
+        self.service.system.truenas.platform = "core"
+        self.service._collect_inventory_source_bundle = collect
+        status, _headers, content = await call_app(
+            self.application, "POST", "/api/slots/0/mapping",
+            query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}",
+            body={"expected_revision": editor_revision(self.service, 0), "notes": "kept", "clear_identify_after_save": False},
+        )
+        reply = json.loads(content)
+        self.assertEqual((status, reply["snapshot"]["selected_enclosure_id"], len(reply["snapshot"]["slots"])), (200, SHELF, 12))
+        self.assertIn("Saved the bay assignment.", reply["warning"])
+
     async def test_save_rereads_when_running_refresh_started_before_source_ttl(self) -> None:
         real_collect = self.appliance.collect
         disk = "da0"
