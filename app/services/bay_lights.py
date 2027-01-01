@@ -408,25 +408,25 @@ class BayLights:
         """The bays that have their disk only from a slot number, while an enclosure reads it in another bay.
 
         Until an enclosure is matched to this shelf, only one that is certainly another shelf counts. One without an ID
-        is another shelf if TrueNAS lists several. The motherboard's SATA ports never are one.
+        can be another shelf if TrueNAS lists several, but its bay with the same number can also be this very bay.
+        The motherboard's SATA ports never are a shelf.
         A bay whose own enclosure reads the disk keeps it: two paths to one bay can look like two shelves.
         """
         matched = any(bay.get("ses_targets") for bay in bays)
         own = _shelf_key(self._enclosure_id)
         listed = [row for row in self._api_shelves if not is_ahci_sgpio_enclosure(
             SESMapEnclosure(enclosure_name=row.get("name"), enclosure_label=row.get("label")))]
-
-        def is_other(shelf: SESMapEnclosure) -> bool:
-            if platform == "quantastor":
-                return shelf.enclosure_id in other_shelves
+        read: set[int] = set()
+        for shelf in self._ses_shelves:
             key = _shelf_key(shelf.enclosure_id)
-            return key != own if key else len(listed) > 1
-
-        read = {
-            id(disk) for shelf in self._ses_shelves
-            if not is_ahci_sgpio_enclosure(shelf) and (matched or is_other(shelf))
-            for disk in self._read_in(shelf.slots.values())
-        }
+            is_other = shelf.enclosure_id in other_shelves if platform == "quantastor" else key != own if key else len(listed) > 1
+            if is_ahci_sgpio_enclosure(shelf) or not (matched or is_other):
+                continue
+            for number, bay in shelf.slots.items():
+                disks = {id(disk) for disk in self._read_in([bay])}
+                if not matched and not key:
+                    disks.discard(id(self.placed.get(number)))
+                read |= disks
         return {
             slot for slot, disk in self.placed.items()
             if id(disk) in read and {reading.mapping_source for reading in self.readings[slot]} <= SLOT_NUMBERS
