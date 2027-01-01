@@ -434,7 +434,8 @@ async def _load_snapshot_export_source(
                 note = (api.message if api and api.enabled and not api.ok else None) or "Inventory discovery was incomplete."
         if note and note not in preview.inventory_notes:
             preview.inventory_notes.append(note)
-        preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
+        if snapshot.last_updated:
+            preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
         summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
         preview.unread_smart_bays += len(snapshot.slots) - len(summaries)
         return snapshot, summaries

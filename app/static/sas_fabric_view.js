@@ -3822,7 +3822,7 @@
     elements.summaryEnclosures.textContent = fabricCountText(fabric, "enclosures", list(fabric.enclosures).length);
     elements.summaryTraces.textContent = String(list(fabric.traces).length);
     elements.summaryLinks.textContent = String(list(fabric.links).length);
-    elements.lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated || fabric.generated_at);
+    elements.lastUpdated.textContent = state.snapshot.last_updated ? formatTimestamp(state.snapshot.last_updated) : "Not read";
   }
 
   function fabricRefreshingWindowSeconds(refreshIntervalSeconds) {

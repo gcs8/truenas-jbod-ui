@@ -101,9 +101,9 @@ class InventoryReadOutcome:
     def notice(self, snapshot: InventorySnapshot) -> str | None:
         if not self.failure:
             return None
-        if self.read_at is None:
-            return self.failure
         read_at = snapshot.last_updated
+        if read_at is None:
+            return self.failure
         if read_at.tzinfo is None:
             read_at = read_at.replace(tzinfo=timezone.utc)
         stamp = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -125,9 +125,8 @@ def health_snapshot(service: Any) -> InventorySnapshot | None:
     evidence = InventorySnapshot(
         slots=[], selected_system_platform=service.system.truenas.platform,
         refresh_interval_seconds=service.settings.app.refresh_interval_seconds,
-        sources=read.sources, warnings=list(read.warnings),
+        sources=read.sources, warnings=list(read.warnings), last_updated=read.read_at,
     )
-    evidence.last_updated = read.read_at  # None until a read has succeeded.
     if notice := read.notice(evidence):
         evidence.stale_notice = notice
         evidence.warnings.insert(0, notice)
@@ -146,8 +145,8 @@ class InventorySnapshotReadMixin:
         if failure is None and not self._snapshot_has_trusted_topology(snapshot):
             failure = "The latest inventory refresh was incomplete."
         read_at = (retained or snapshot).last_updated
-        if failure and retained is None:
-            read_at = self._host_read.read_at if self._host_read else None
+        if read_at is None and self._host_read:
+            read_at = self._host_read.read_at
         read = InventoryReadOutcome(
             sequence, utcnow(), read_at,
             {**(retained.sources if retained else {}), **snapshot.sources}, tuple(snapshot.warnings), failure,

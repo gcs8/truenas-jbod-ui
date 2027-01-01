@@ -2194,6 +2194,8 @@ class InventoryService(
         if not waited and self._background_refresh_abandoned_at is None and not self._background_refresh_overdue():
             return None
         read_at = snapshot.last_updated
+        if read_at is None:
+            return None
         if read_at.tzinfo is None:
             read_at = read_at.replace(tzinfo=timezone.utc)
         read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -8764,6 +8766,8 @@ class InventoryService(
             capabilities=capabilities,
             summary=summary,
         )
+        if discovery_failure_reason(snapshot) and not any(slot.presence_known for slot in slots):
+            snapshot.last_updated = None  # Only the saved layout: no bay was read.
         if self.system.truenas.platform == "core":
             populate_core_observed_paths(
                 snapshot, (disk.lookup_keys for disk in source_disks), source_bundle.ssh_outputs, ssh_data,

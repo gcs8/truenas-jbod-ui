@@ -584,7 +584,7 @@ class InventorySnapshot(BaseModel):
     layout_rows: list[list[int | None]] = Field(default_factory=list)
     layout_slot_count: int = 0
     layout_columns: int = 0
-    last_updated: datetime = Field(default_factory=utcnow)
+    last_updated: datetime | None = Field(default_factory=utcnow)  # When the bays were read; None: never.
     generated_at: datetime = Field(default_factory=utcnow)
     refresh_interval_seconds: int
     selected_system_id: str | None = None

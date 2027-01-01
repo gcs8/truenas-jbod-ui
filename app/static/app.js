@@ -4073,9 +4073,10 @@
     snapshotGeneratedValue.textContent = generatedLabel;
     snapshotGeneratedValue.title = generatedAt || "";
     if (snapshotBannerCaptured) {
-      const readAt = state.snapshot?.last_updated || generatedAt;
-      snapshotBannerCaptured.textContent = readAt ? formatTimestamp(readAt) : "Unknown";
-      snapshotBannerCaptured.title = readAt || "";
+      const readAt = state.snapshot?.last_updated;
+      snapshotBannerCaptured.textContent = readAt
+        ? `bays read ${formatTimestamp(readAt)}` : `bays not read, captured ${generatedLabel}`;
+      snapshotBannerCaptured.title = readAt || generatedAt || "";
     }
     if (snapshotGeneratedNote) {
       const browserTimeZone = getBrowserTimeZone();
@@ -10147,7 +10148,7 @@
       }
     }
 
-    lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated);
+    lastUpdated.textContent = state.snapshot.last_updated ? formatTimestamp(state.snapshot.last_updated) : "Not read";
     lastUpdated.title = "Shown in your local time zone.";
     renderTimezoneLabel();
     renderSnapshotBanner();

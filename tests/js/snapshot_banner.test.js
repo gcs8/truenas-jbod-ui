@@ -138,6 +138,7 @@ test("the snapshot banner explains the capture time in plain words", () => {
   const snapshotGeneratedValue = element();
   const snapshotGeneratedNote = element();
   const snapshotBannerCaptured = element();
+  const snapshot = { last_updated: "2026-09-01T09:40:00+00:00" };
   const renderSnapshotBanner = loadFunction("renderSnapshotBanner", {
     snapshotGeneratedValue,
     snapshotGeneratedNote,
@@ -145,7 +146,7 @@ test("the snapshot banner explains the capture time in plain words", () => {
     state: {
       snapshotMode: true,
       snapshotExportMeta: { generated_at: "2026-09-01T10:00:00+00:00" },
-      snapshot: { last_updated: "2026-09-01T09:40:00+00:00" },
+      snapshot,
     },
     formatTimestamp: (value) => `formatted:${value}`,
     getBrowserTimeZone: () => "Europe/Madrid",
@@ -154,8 +155,11 @@ test("the snapshot banner explains the capture time in plain words", () => {
   renderSnapshotBanner();
 
   assert.equal(snapshotGeneratedValue.textContent, "formatted:2026-09-01T10:00:00+00:00");
-  assert.equal(snapshotBannerCaptured.textContent, "formatted:2026-09-01T09:40:00+00:00");
+  assert.equal(snapshotBannerCaptured.textContent, "bays read formatted:2026-09-01T09:40:00+00:00");
   assert.equal(snapshotBannerCaptured.title, "2026-09-01T09:40:00+00:00");
+  snapshot.last_updated = null;
+  renderSnapshotBanner();
+  assert.equal(snapshotBannerCaptured.textContent, "bays not read, captured formatted:2026-09-01T10:00:00+00:00");
   assert.equal(snapshotGeneratedNote.textContent, "Times shown in your local time zone (Europe/Madrid)");
   assert.doesNotMatch(snapshotGeneratedNote.textContent, /viewer|artifact/i);
 });
