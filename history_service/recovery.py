@@ -92,14 +92,17 @@ def end_pause_after_restore(store: HistoryStore, result: dict[str, Any]) -> dict
     paused = store.read_collection_pause()[0]
     follow_up = ""
     try:
-        # Without either there is nothing to end.
+        # Without either there is nothing to end, and no notice of the restored History is touched.
         if paused or store._quarantine_evidence_timestamps():
             follow_up = " ".join(_settle(store, result.get("exported_at"), paused))
-        if not follow_up and lost_history.live_history(store).started_at:
-            lost_history.settle(store)  # Like Start over: someone chose to go on with this History.
     except Exception as exc:  # noqa: BLE001 - a finished restore stays finished.
         logger.exception("The pause or damage notice of the replaced History could not be ended.")
         follow_up = _not_checked(paused, getattr(exc, "strerror", None) or str(exc))
+    else:
+        try:
+            lost_history.note_restored(store)
+        except Exception:  # noqa: BLE001 - at most a notice about an earlier History appears, and nothing is deleted.
+            logger.warning("Could not note that History was restored from a backup.", exc_info=True)
     return {**result, "history_follow_up": follow_up} if follow_up else result
 
 
@@ -132,7 +135,7 @@ def _settle(store: HistoryStore, exported_at: Any, paused: bool) -> list[str]:
         store._require_no_pending_quarantine_intent()
         store._require_no_pending_lifecycle_markers()
         if (check := store.quick_check()) != "ok":
-            return [_not_checked(paused, check)]
+            raise sqlite3.DatabaseError(check)
         with store._readonly_connection() as restored, closing(sqlite3.connect(":memory:")) as no_notice:
             no_notice.execute(_NOTICE_TABLE)
             has_table = restored.execute(

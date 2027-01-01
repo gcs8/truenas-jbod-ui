@@ -289,6 +289,14 @@ class LostHistoryTests(unittest.TestCase):
             self.nights(2, 3)
             self.assert_said(False)
 
+        with self.subTest("a notice in the backup is not taken for decided"):
+            self.lose()
+            self.history()
+            self.nights(4)
+            shutil.copy(self.archive.parents[1] / "local" / "full" / max(self.files()["scheduler"]), moved)
+            self.restore(moved)
+            self.assertEqual(lost_history.live_history(self.history()).kind, "lost")
+
     def restore(self, bundle: Path) -> None:
         SystemBackupService(get_history_settings(), HistoryStore(
             str(self.db), recover_unreadable_database=False, initialize=False,

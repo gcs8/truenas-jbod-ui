@@ -1717,7 +1717,15 @@ class CoverageSchedulerTests(SchedulerTestBase):
                 self.survivors(scheduler, names[-3:] + new[-3:])
                 # Once it is restored, the usual limit applies again.
                 FakeRunner.last_history_started_at = first
-                self.survivors(scheduler, [self.night(scheduler) for _ in range(3)])
+                self.now += wrong
+                right = [self.night(scheduler) for _ in range(3)]
+                self.survivors(scheduler, right)
+                # Restoring another one by mistake decides nothing: the right one keeps its backups.
+                self.now -= wrong
+                FakeRunner.last_history_started_at = self.now.isoformat()
+                with patch.object(FakeRunner, "last_history_restored", True, create=True):
+                    other = [self.night(scheduler) for _ in range(8)]
+                self.survivors(scheduler, right + other[-3:])
 
     def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
         from history_service.backup_archive.policy import policy_from_section

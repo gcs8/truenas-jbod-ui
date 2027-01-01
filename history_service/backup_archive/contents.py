@@ -50,7 +50,7 @@ def archived_contents(
     ``archived_at`` says that the archive is an older one. An error then says nothing
     about it, so it is raised instead of being taken for a copy without usable History.
     """
-    usable, started_at = False, None
+    usable, started_at, restored = False, None, False
     if history is not None:
         try:
             with _open_history(history) as connection:
@@ -58,13 +58,13 @@ def archived_contents(
                     # Only used History is ever segmented.
                     segmented or lost_history.decided(connection) or not lost_history.never_used(connection)
                 )
-                started_at = lost_history.undecided_start(connection)
+                started_at, restored = lost_history.undecided_start(connection), lost_history.restored(connection)
         except (OSError, ValueError, sqlite3.Error):
             if archived_at is not None:
                 raise
             usable = False
     contents = frozenset(present) - (frozenset() if usable else {HISTORY_GROUP})
-    return {"contents": sorted(contents), "history_started_at": started_at if usable else None}
+    return {"contents": sorted(contents), "history_started_at": started_at if usable else None, "history_restored": restored}
 
 
 @contextmanager
