@@ -83,12 +83,13 @@
   "admin": {
    "service": "admin",
    "template": "admin_service/templates/index.html",
-   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin_restore.js","admin_service/static/admin_elements.js","admin_service/static/admin.js"],
+   "scripts": ["admin_service/static/admin_backup_model.js","admin_service/static/admin_backups.js","admin_service/static/admin_profile_model.js","admin_service/static/admin_bmc_bays.js","admin_service/static/admin_restore.js","admin_service/static/admin_failed_disks.js","admin_service/static/admin_elements.js","admin_service/static/admin.js"],
    "scopes": {
     "page": [
      {"method":"GET","path":"/api/admin/backups","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},
      {"method":"GET","path":"/api/admin/backups/{artifact_id}","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#showDetails via artifactUrl"]},
      {"method":"GET","path":"/api/admin/backups/policy","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},
+     {"method":"GET","path":"/api/admin/history/failed-disks","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_failed_disks.js#load"]},
      {"method":"GET","path":"/api/admin/history/orphaned","class":"read","query":["wait_for_preview"],"bind":[],"sites":["admin_service/static/admin.js#purgeOrphanedHistory","admin_service/static/admin.js#runOrphanedHistoryScan"]},
      {"method":"GET","path":"/api/admin/history/systems","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#loadHistoryRowCounts"]},
      {"method":"GET","path":"/api/admin/restore/interrupted","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_restore.js#check"]},

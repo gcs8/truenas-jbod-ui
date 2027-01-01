@@ -94,6 +94,7 @@ from admin_service.services.runtime_control import (
 from admin_service.services.tls_trust import TLSTrustStoreService  # noqa: F401  (kept importable here)
 from admin_service.transport_routes import add_transport_routes
 from app import __version__
+from history_service.failed_disks import list_failed_disks
 from history_service.lost_history import can_start_over, describe, known_loss, start_over
 from app.services.bmc_bays import bmc_number_advice, needs_bmc_number
 from app.services.profile_registry import ProfileRegistry
@@ -132,6 +133,7 @@ from app.services.credential_authority import (
     ssh_credential_authorities,
 )
 from app.services.demo_system_factory import DemoSystemFactory
+from app.services.file_lock import HeldFileLock
 from app.services.inventory_registry import InventoryRegistry
 from app.services.parsers import fixed_device_sg_ses_note, fixed_device_sg_ses_reads, normalize_text
 from app.services.profile_builder import ProfileBuilderService
@@ -1287,6 +1289,27 @@ def build_router(admin_settings: Any) -> APIRouter:
             )
             raise HTTPException(status_code=409, detail=detail) from exc
         return JSONResponse({"ok": True, "detail": "History goes on with the new readings."})
+
+    @router.get("/api/admin/history/failed-disks")
+    async def list_remembered_failed_disks() -> JSONResponse:
+        store = get_history_store()
+        if not store.file_path.exists():
+            return JSONResponse({"history": False, "disks": [], "more": False, "counted": None},
+                                headers={"Cache-Control": "no-store"})
+        try:
+            disks, more = await asyncio.to_thread(list_failed_disks, store)
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("Unable to read the failed disks from History")
+            raise HTTPException(status_code=503, detail="Admin couldn't read the History database; see admin logs.") from exc
+        # The collecting History leaves its number of failed disks, which has those it can't save, in its lock file.
+        lock = HeldFileLock(store.file_path.with_name(f".{store.file_path.name}.collector.lock"))
+        try:
+            counted = json.loads(await asyncio.to_thread(lock.read_note)).get("last_smart_failure_evidence_disks")
+        except (AttributeError, ValueError):
+            counted = None
+        known = type(counted) is int and counted >= 0
+        return JSONResponse({"history": True, "disks": disks, "more": more, "counted": counted if known else None},
+                            headers={"Cache-Control": "no-store"})
 
     @router.get("/api/admin/history/orphaned")
     async def list_orphaned_history(wait_for_preview: bool = False) -> JSONResponse:
