@@ -3361,6 +3361,24 @@
     `;
   }
 
+  // The colour of a path member. A disk's own health has the server's grade; a
+  // path has the word list of Topology. A word neither one knows is unknown.
+  function pathMemberStatus(pathState) {
+    const word = String(pathState?.state || "unknown").toLowerCase();
+    const tone = window.SasFabricTopology?.pathTone?.(word);
+    const status = { active: "active", standby: "standby", fault: "fail", missing: "missing", mapped: "mapped", unmapped: "unmapped" }[tone] || "unknown";
+    const grade = pathState?.health_grade;
+    if (!grade || word === "unknown") return status;
+    return { good: "active", critical: "fail", warning: status === "fail" ? "fail" : "warning" }[grade] || "unknown";
+  }
+
+  // An older snapshot can say only that the light is on. Then the disk's health decides.
+  function bayHeroStatus(bayState, slot, pathStates, fallback) {
+    if (bayState && bayState !== "identify") return bayState;
+    const status = pathMemberStatus({ state: slot?.health || pathStates[0]?.state || fallback, health_grade: pathStates[0]?.health_grade });
+    return bayState && status === "unknown" ? bayState : status;
+  }
+
   function renderBayPathMembers(pathStates) {
     return list(pathStates).length ? `
       <div class="fabric-path-member-list">
@@ -3368,7 +3386,7 @@
           const stateName = pathState.state || "unknown";
           const deviceName = pathState.device_name || pathState.member_device_name || "";
           return `
-            <div class="fabric-path-member-card status-${classToken(stateName)}">
+            <div class="fabric-path-member-card status-${pathMemberStatus(pathState)}">
               <div>
                 <strong>${escapeHtml(pathState.controller_label || pathState.controller || pathState.path_id || "path")}</strong>
                 <span>${escapeHtml(stateName)}</span>
@@ -3426,7 +3444,7 @@
     const pathLabel = displayLabel(pathNode) || pathStates[0]?.ses_device || pathStates[0]?.path_id || pathStates[0]?.path_type;
     return `
       <div class="fabric-selected-bay">
-        <section class="fabric-selected-bay-hero status-${classToken(bayState || stateName)}">
+        <section class="fabric-selected-bay-hero status-${classToken(bayHeroStatus(bayState, slot, pathStates, trace.status))}">
           <div>
             <span class="fabric-stage-title">Selected ${escapeHtml(location.kind)}</span>
             <strong>${escapeHtml(bayLabel)}</strong>
@@ -3686,7 +3704,7 @@
             <h4>Path Members</h4>
             <div class="fabric-state-list">
               ${pathStates.map((pathState) => `
-                <div class="fabric-state-row status-${classToken(pathState.state)}">
+                <div class="fabric-state-row status-${pathMemberStatus(pathState)}">
                   <span>${escapeHtml(pathState.controller_label || pathState.controller || "path")}</span>
                   <strong>${escapeHtml(pathState.state || "unknown")}</strong>
                   <small>${escapeHtml(pathState.device_name || "")}</small>

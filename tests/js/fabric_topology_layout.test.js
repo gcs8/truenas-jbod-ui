@@ -358,7 +358,7 @@ test("path marks are at least 8 px, differ by shape, and contrast with every cel
 
   // Contrast, from the page's own custom properties.
   const css = topologyCss();
-  const vars = Object.fromEntries([...ROOT_CSS.matchAll(/--([a-z0-9-]+):\s*(#[0-9a-f]{6});/g)].map((match) => [match[1], match[2]]));
+  const vars = Object.fromEntries([...ROOT_CSS.split("@media print")[0].matchAll(/--([a-z0-9-]+):\s*(#[0-9a-f]{6});/g)].map((match) => [match[1], match[2]]));
   const resolve = (value) => vars[/var\(--([a-z0-9-]+)\)/.exec(value)[1]];
   const ruleFor = (selector) => new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(css)?.[1] || "";
   const groupFill = resolve(/fill:\s*([^;]+);/.exec(ruleFor(".topo-group > rect"))[1]);
@@ -1030,7 +1030,7 @@ test("the piece redrawn across a crossing gap is continuous through the crossing
 
 test("every chain colour's bay bundle has at least 3:1 contrast against the scroll surface after its opacity", () => {
   const css = topologyCss();
-  const vars = Object.fromEntries([...ROOT_CSS.matchAll(/--([a-z0-9-]+):\s*(#[0-9a-f]{6});/g)].map((match) => [match[1], match[2]]));
+  const vars = Object.fromEntries([...ROOT_CSS.split("@media print")[0].matchAll(/--([a-z0-9-]+):\s*(#[0-9a-f]{6});/g)].map((match) => [match[1], match[2]]));
   const resolve = (value) => vars[/var\(--([a-z0-9-]+)\)/.exec(value)[1]];
   const surface = resolve(/\.fabric-topology-scroll\s*\{[^}]*background:\s*([^;]+);/.exec(css)[1]);
   const bundle = /\.fabric-topology-svg \.topo-link\.is-bundle\s*\{([^}]*)\}/.exec(css)[1];

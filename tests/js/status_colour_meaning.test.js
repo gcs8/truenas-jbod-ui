@@ -237,6 +237,16 @@ const COLOUR_TABLE = [
   ["main", ".fabric-selected-bay-hero.status-unknown .fabric-selected-bay-state", "color", "blue", 4.5, BG_CARD],
   ["main", ".fabric-selected-bay-hero.status-healthy .fabric-selected-bay-state", "color", "green", 4.5, BG_CARD],
   ["admin", ".runtime-card-status.is-unknown", "color", "blue", 4.5, BG_ADMIN],
+  // The border and the word of a path member agree.
+  ["main", ".fabric-path-member-card.status-active", "border-left-color", "green", 3.0, BG_CARD],
+  ["main", ".fabric-path-member-card.status-active > div span", "color", "green", 4.5, BG_CARD],
+  ["main", ".fabric-path-member-card.status-unknown", "border-left-color", "blue", 3.0, BG_CARD],
+  ["main", ".fabric-path-member-card.status-unknown > div span", "color", "blue", 4.5, BG_CARD],
+  ["main", ".fabric-path-member-card.status-unmapped", "border-left-color", "orange", 3.0, BG_CARD],
+  ["main", ".fabric-path-member-card.status-unmapped > div span", "color", "orange", 4.5, BG_CARD],
+  ["main", ".fabric-path-member-card.status-warning", "border-left-color", "yellow", 3.0, BG_CARD],
+  ["main", ".fabric-path-member-card.status-warning > div span", "color", "yellow", 4.5, BG_CARD],
+  ["main", ".fabric-path-member-card.status-fail > div span", "color", "red", 4.5, BG_CARD],
 ];
 
 test("shipped stylesheets follow one meaning per status colour with WCAG contrast", () => {
