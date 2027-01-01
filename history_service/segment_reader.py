@@ -1486,6 +1486,9 @@ class SegmentedHistoryReader:
             "prior_home_count": 0,
             "window_limited": bool(since),
         }
+        if current:
+            for field in ("present", "identify_active"):
+                current[field] = current[field] == 1
         disk_identity_key = followed_key(hot_connection, current)
         for metric_name, limit in metric_limits.items():
             samples = (
@@ -1546,8 +1549,6 @@ class SegmentedHistoryReader:
             "disk_history": disk_history,
         }
         if current and current.get("disk_identity_key") and len(self.segment_paths) <= self.max_segments_per_query:
-            for field in ("present", "identify_active"):
-                current[field] = current[field] == 1
             current["disk_identity_key"] = disk_identity_key or ""
             paths = (self.hot_path, *self._selected_segment_paths(since=None))
             sources = (self._query_connection(path, hot_connection) for path in paths)

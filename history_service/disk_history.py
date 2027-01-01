@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 from contextlib import ExitStack
+from dataclasses import asdict
 from datetime import timedelta
 from time import monotonic
 
@@ -39,7 +40,7 @@ def _device(text: str) -> tuple[str, bool] | None:
 
 
 def _was_read(row) -> bool:
-    return row.get("present") == 1 and row.get("state") not in ("unknown", "unmapped")
+    return slot_occupancy(row) == "present" and row.get("state") not in ("unknown", "unmapped")
 
 
 def followed_key(db, row) -> str | None:
@@ -124,6 +125,8 @@ class _Budget:
 
 
 def _veto_rows(db, serial, bounds, budget):
+    from history_service.store import HistoryStore
+
     # A current slot can have a LUN but no display ID (hence no key).
     states = db.execute(
         "SELECT * FROM slot_state_current INDEXED BY idx_slot_state_disk_identity "
@@ -133,7 +136,7 @@ def _veto_rows(db, serial, bounds, budget):
     for row in states:
         budget.visit()
         if row["serial"] == serial:
-            yield dict(row)
+            yield asdict(HistoryStore._row_to_slot_state(row))
 
     for name, in db.execute(
         "SELECT name FROM history_maintenance_state WHERE name >= 'failed_disk:' AND name < 'failed_disk;' LIMIT ?",
@@ -365,7 +368,7 @@ def _merge(bundle, current, extra, limits, since, budget):
 
 
 def add_previous(bundle, current, limits, since, sources):
-    if not limits or slot_occupancy(current) != "present" or current.get("state") in ("unknown", "unmapped"):
+    if not limits or not _was_read(current):
         return
     try:
         if not (drive := _provable(current)):
