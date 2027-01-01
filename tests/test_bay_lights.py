@@ -559,8 +559,14 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             f"  Element {bay + 101}, Type: Array Device Slot\n    Status: OK\n    Description: Slot{bay:02}\n    Device Names: da{9 - bay}\n" for bay in (0, 1))
         listed = (f"ses0:\n  Enclosure ID: {SHELF}\n  Element 1, Type: Array Device Slot\n    Description: ArrayDevice\n",
                   f"ses0:  <ExampleCo SynthShelf 0001>; ID: {SHELF}\nSlot00  -  -  -  Unknown\n")
-        for outputs, said in (({"sesutil map": nameless}, "reports disk SER-Y at this light"), ({"sesutil map": listed[0] + nameless, "sesutil show": listed[1]}, None)):
-            with self.subTest(said=said):
+        mainboard = "ses2:\n  Enclosure Name: AHCI SGPIO Enclosure 2.00\n  Enclosure ID: 300a\n  Element 1, Type: Array Device Slot\n    Description: Slot 00\n"
+        for outputs, said in (
+            ({"sesutil map": nameless}, "reports disk SER-Y at this light"),
+            ({"sesutil map": nameless + mainboard}, "reports disk SER-Y at this light"),  # Its SATA ports aren't a shelf.
+            ({"sesutil map": mainboard + "    Device Names: da9\n"}, None),
+            ({"sesutil map": listed[0] + nameless, "sesutil show": listed[1]}, None),
+        ):
+            with self.subTest(outputs=outputs):
                 self.bays("core", {0: "SER-C"}, bmc=False, listed=True)
                 raw = TrueNASRawData(
                     enclosures=[dict(id=SHELF, label="Shelf", elements=[dict(slot=1, status="OK")])], pools=[], disk_temperatures={}, smart_test_results=[],

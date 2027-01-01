@@ -20,6 +20,7 @@ from app.services.parsers import (
     ParsedSSHData,
     SESMapEnclosure,
     extract_enclosure_slot_candidates,
+    is_ahci_sgpio_enclosure,
     normalize_device_name,
     normalize_hex_identifier,
     normalize_lookup_keys,
@@ -316,6 +317,15 @@ def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord | 
     )
 
 
+def is_shelf(name: str | None, label: str | None) -> bool:
+    """The motherboard's SATA ports are listed as an enclosure, too, but aren't a shelf."""
+    return not is_ahci_sgpio_enclosure(SESMapEnclosure(enclosure_name=name, enclosure_label=label))
+
+
+def shelf_ids(enclosures: Iterable[SESMapEnclosure]) -> set[str | None]:
+    return {item.enclosure_id for item in enclosures if is_shelf(item.enclosure_name, item.enclosure_label)}
+
+
 def _of_this_shelf(readings: list[BayReading]) -> list[BayReading]:
     """With several shelves, SES's bare slot number can be another one's. What this shelf read comes by name, too.
 
@@ -367,7 +377,8 @@ class BayLights:
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
         self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
-        self._shares_slots = max(len({shelf.enclosure_id for shelf in self._ses_shelves}), len(list(api_shelves))) > 1
+        listed = [row for row in api_shelves if is_shelf(row.get("name"), row.get("label"))]
+        self._shares_slots = max(len(shelf_ids(self._ses_shelves)), len(listed)) > 1
         self._enclosure_id = enclosure_id
         self._bmc_drive_of = bmc_drive_of
         self._serial_hints: dict[int, str | None] = {}
