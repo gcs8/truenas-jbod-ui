@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import unittest
+from pathlib import Path
 
 from app.models.domain import SlotState, SlotView
 from app.models.smart_health import smart_health_result
-from app.services.disk_health import assess_disk, disk_health
+from app.services.disk_health import assess_disk, disk_health, health_words
 from app.services.inventory import InventoryService
 
 
@@ -106,6 +108,11 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(assess_disk("Noncritical (0x03 0x00 0x00 0x40)", {}), (SlotState.unknown, "not_read", ""))
         slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True, state=SlotState.healthy, health="OK (0x07 0x00 0x00 0x00)", raw_status={})
         self.assertEqual(disk_health(slot, "quantastor"), {"health_grade": "unknown", "health_text": "ok (0x07 0x00 0x00 0x00)"})
+
+    def test_the_words_of_the_page_test_are_these_words(self) -> None:
+        # tests/js/status_colour_meaning.test.js judges health text with this file.
+        fixture = Path(__file__).parent / "fixtures" / "health_words.json"
+        self.assertEqual(json.loads(fixture.read_text(encoding="utf-8")), health_words())
 
 
 if __name__ == "__main__":

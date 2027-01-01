@@ -85,6 +85,11 @@
     }
   }
 
+  function setError(id, value) {
+    setText(id, statusValue(value, "none"));
+    document.getElementById(id)?.classList?.toggle("status-error", Boolean(value));
+  }
+
   function statusValue(value, fallback = "never") {
     return value === null || value === undefined || value === "" ? fallback : String(value);
   }
@@ -205,6 +210,7 @@
       stateValue.textContent = collectorStateLabel(collector);
       stateValue.classList.toggle("status-ok", Boolean(collector.collector_running));
       stateValue.classList.toggle("status-error", !collector.collector_running);
+      stateValue.classList.toggle("status-warning", false);
     }
     const currentCollection = collector.collection_running
       ? `${collector.collection_kind || "background"} for ${formatDuration(collector.collection_elapsed_seconds)}: ${collector.collection_activity || "working"}`
@@ -228,7 +234,9 @@
         ? "yes, earlier history was quarantined and this database started empty"
         : recoveryRequired === false ? "no" : "unknown",
     );
-    document.getElementById("status-history-recovery-required")?.classList?.toggle("status-error", recoveryRequired !== false);
+    const recovery = document.getElementById("status-history-recovery-required");
+    recovery?.classList?.toggle("status-error", recoveryRequired === true);
+    recovery?.classList?.toggle("status-unknown", typeof recoveryRequired !== "boolean");
     const quarantinedAt = collector.history_quarantined_at;
     setText(
       "status-history-quarantined-at",
@@ -264,12 +272,12 @@
     setText("status-last-fast-metrics-at", formatTimestamp(collector.last_fast_metrics_at));
     setText("status-last-slow-metrics-at", formatTimestamp(collector.last_slow_metrics_at));
     setText("status-last-backup-at", formatTimestamp(collector.last_backup_at));
-    setText("status-last-backup-error", statusValue(collector.last_backup_error, "none"));
+    setError("status-last-backup-error", collector.last_backup_error);
     setText("status-last-retention-at", formatTimestamp(collector.last_retention_at));
     setText("status-last-retention-duration", collectionDurationLabel(collector.last_retention_duration_seconds));
     setCount("status-last-retention-rows-removed", collector.last_retention_rows_removed);
     setText("status-last-retention-has-more", collector.last_retention_has_more ? "yes" : "no");
-    setText("status-last-retention-error", statusValue(collector.last_retention_error, "none"));
+    setError("status-last-retention-error", collector.last_retention_error);
     setText("status-last-retention-skip-reason", statusValue(collector.last_retention_skip_reason, "no"));
     setText("status-last-retention-skip-until", formatTimestamp(collector.last_retention_skip_until, "not waiting"));
     setText("status-last-collection-duration", collectionDurationLabel(collector.last_collection_duration_seconds));
@@ -279,7 +287,7 @@
     setCount("status-background-failures", collector.background_consecutive_failures);
     setText("status-background-backoff", backoffLabel(collector.background_backoff_seconds_remaining));
     setText("status-background-backoff-until", formatTimestamp(collector.background_backoff_until, "not active"));
-    setText("status-last-error", statusValue(collector.last_error, "none"));
+    setError("status-last-error", collector.last_error);
     setText("status-last-error-summary", statusValue(collector.last_error_summary, "nothing recorded"));
   }
 
@@ -410,6 +418,9 @@
       return;
     }
     const collector = payload?.collector || payload || {};
+    const waiting = Number(collector.background_backoff_seconds_remaining || 0) > 0;
+    collectorBanner.classList?.toggle("is-running", Boolean(collector.collection_running));
+    collectorBanner.classList?.toggle("is-standby", !collector.collection_running && !waiting && Boolean(collector.collector_standby_notice));
     if (collector.collection_running) {
       const kind = collector.collection_kind || "background";
       const activity = collector.collection_activity || "working";
@@ -476,12 +487,15 @@
       }
       stateValue.classList.toggle("status-ok", false);
       stateValue.classList.toggle("status-error", false);
+      stateValue.classList.toggle("status-warning", true);
     }
     const current = document.getElementById("status-current-collection");
     if (current && !current.textContent.startsWith("Stale")) {
       current.textContent = `Stale (last known: ${current.textContent})`;
     }
     if (collectorBanner) {
+      collectorBanner.classList?.toggle("is-running", false);
+      collectorBanner.classList?.toggle("is-standby", false);
       collectorBanner.hidden = false;
       collectorBanner.textContent = "Collector activity is stale; current activity is unknown.";
     }
@@ -581,6 +595,7 @@
     markCollectorStale("manual refresh in progress");
     markOverviewStale("manual refresh in progress");
     if (status) {
+      status.className = "action-status";
       status.textContent = mode === "full"
         ? "Running full history refresh..."
         : "Running quick history refresh...";
@@ -630,6 +645,7 @@
       refreshUnknown = !error.confirmedFailure;
       if (error.retryAfterSeconds !== undefined) updateFullRefreshCooldown(error.retryAfterSeconds);
       if (status) {
+        status.className = `action-status ${refreshUnknown ? "status-warning" : "status-error"}`;
         status.textContent = refreshUnknown
           ? "Refresh outcome unknown: collection may still be running. Verify collector status before reloading this page to enable another refresh. No automatic retry was sent."
           : `Refresh failed: ${error.message || error}`;

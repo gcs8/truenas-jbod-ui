@@ -127,15 +127,15 @@ if (require.main === module) for (const label of ["Friendly source", '<img src=x
     }
     const bay = data.fabric.traces.find(t => t.id === "bay:0");
     bay.node_ids = ["host", ...data.fabric.nodes.filter(n => ["controller", "ses-enclosure"].includes(n.kind)).map(n => n.id), "bay:0"];
-    bay.metrics.path_states = [0, 1].map(c => ({controller: `storage-v2:synthetic-${c}`, controller_label: label, state: c ? "fault" : "healthy", device_name: `da${c}`, path_id: data.fabric.paths[c * 2].id}));
+    bay.metrics.path_states = [0, 1].map(c => ({controller: `storage-v2:synthetic-${c}`, controller_label: label, state: c ? "fault" : "healthy", health_grade: c ? "critical" : "good", device_name: `da${c}`, path_id: data.fabric.paths[c * 2].id}));
     const generic = {...bay, id: "synthetic-trace", kind: "path"};
     data.fabric.traces.push(generic);
     const ui = load(data);
     ui.renderInspector(data.fabric);
     const active = ui.elements.get("fabric-inspector-body").innerHTML;
     if (view === "active") assert.ok(active.split("<h4>Path Members</h4>")[1].split("</section>")[0].includes(`<strong>${escaped}</strong>`));
-    assert.match(active, /status-healthy/);
-    assert.match(active, /status-fault/);
+    assert.match(active, /member-card status-active/);
+    assert.match(active, /member-card status-fail/);
     if (label) assert.ok(!active.includes(label) || label === "Friendly source");
     ui.state.selectedTraceId = generic.id;
     ui.renderInspector(data.fabric);

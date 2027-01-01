@@ -357,6 +357,9 @@ def _build_sas_fabric_result(
         available = available or any(_slot_has_disk(slot) for slot in location_unknown_slots)
     if nodes is not None and links is not None and traces is not None:
         from app.services.sas_fabric_enclosures import project_enclosures
+        for slot in snapshot.slots:
+            if slot.maximum_link_rate and f"bay:{slot.slot}" in traces:
+                traces[f"bay:{slot.slot}"].metrics["drive_maximum_link_rate"] = slot.maximum_link_rate
         project_enclosures(nodes, links, traces, snapshot)
         _apply_sas_fabric_aliases(nodes=nodes, traces=traces, controllers=controllers or [], paths=paths or [],
                                  aliases=_sas_fabric_alias_map(aliases or []))

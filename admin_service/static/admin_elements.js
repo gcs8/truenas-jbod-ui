@@ -68,6 +68,7 @@ globalThis.collectAdminElements = function () {
     setupSystemId: document.getElementById("setup-system-id"),
     setupPlatform: document.getElementById("setup-platform"),
     setupProxmoxToken: document.getElementById("setup-proxmox-token-id"),
+    setupProxmoxSecret: document.getElementById("setup-proxmox-token-secret"),
     setupProxmoxPin: document.getElementById("setup-proxmox-pin"),
     setupProfile: document.getElementById("setup-profile"),
     setupMakeDefault: document.getElementById("setup-make-default"),

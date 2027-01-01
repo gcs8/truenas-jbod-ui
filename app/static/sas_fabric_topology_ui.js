@@ -122,7 +122,7 @@ function transportNote(model) {
     const open = [
       inferred ? `Inferred, and marked so: the far end of ${context.plural(inferred, "cable")} (the child expander's only linked PHYs that are in no port).` : "",
       farUnread ? `Not read: the far-end PHYs of ${context.plural(farUnread, "cable")}.` : "",
-      "Not read: which PHY pairs with which across a cable; whether a path is active or standby; each drive's own maximum rate; HBA temperature and slot; when the counters were last reset (one reading, so no trend).",
+      "Not read: which PHY pairs with which across a cable; whether a path is active or standby; a drive's own maximum rate where its SMART data does not give it (SAS drives); HBA temperature and slot; when the counters were last reset (one reading, so no trend).",
     ].filter(Boolean);
     return { measured, open };
   }
@@ -707,7 +707,7 @@ function wiringChecks(model, fabric) {
         else cover.ok(link.id);
       }
       check("lanes", "Every cable has the same lane count and every lane runs at the maximum of both its ends", flags, unread, `${context.plural(cables.length, "cable")}${widths.length === 1 ? `, each x${widths[0]}` : ` (${widths.map((width) => `x${width}`).join(", ")})`}, every lane at the maximum of both its ends`,
-        ["A lane is judged only where both of its ends report their maximum: below it is critical; a cable narrower than another into the same backplane is a warning. Disk ports are not judged for rate: the drive's maximum is not in the payload.",
+        ["A lane is judged only where both of its ends report their maximum: below it is critical; a cable narrower than another into the same backplane is a warning. Disk ports are judged on their own, and only where the drive's maximum is read.",
           ...(farInferred ? [`The far end of ${context.plural(farInferred, "cable")} is inferred (the child expander's only linked PHYs in no port): sysfs has a port on the parent only.`] : [])], cover);
     }
 
@@ -1248,7 +1248,57 @@ function wiringChecks(model, fabric) {
       check("port-errors", "No PHY errors on the disk ports", flags, unread, `no errors on ${context.plural(cover.count("ok"), "disk port PHY")}`, notes, cover);
     }
 
-    // (g) Path states, per HBA side.
+    // (g) Disk port rates. A lower rate alone is normal: an older drive, an
+    // older expander, a limit someone set. Only a SATA disk slower than its
+    // drive, its PHY and another SATA disk on the same expander is a finding.
+    // smartctl gives no maximum for a SAS drive, so those are never judged.
+    {
+      checking = "disk link rate";
+      severity = "warning";
+      const flags = [];
+      const unread = [];
+      const cover = coverage("SATA disk");
+      const disks = model.bays.filter((bay) => bay.protocol === "SATA" && bay.occupancy !== "no").map((bay) => {
+        const port = bay.ports[0];
+        const reading = bay.ports.length === 1 && context.portPhyOwner(model, port).ok ? readingOf(port.expanderId, port.phy.phy) : null;
+        // Every HBA that sees the PHY has to report the same, or it is not read.
+        const same = reading && !reading.missing.length && !reading.conflict && new Set(reading.observations.map(({ row }) => `${row.rate}|${row.max}`)).size === 1;
+        const row = same ? reading.observations[0].row : null;
+        return { bay, port, reading, chip: chipOf(port.expanderId), rate: row?.rate ?? null, max: row?.max ?? null };
+      });
+      const judged = disks.filter(({ bay }) => bay.ports.length === 1);
+      for (const { bay, port, reading, chip, rate, max } of judged) {
+        cover.expect(bay.bayId, bay.label);
+        const cap = max === null ? bay.driveMax : Math.min(bay.driveMax, max);
+        const near = judged.filter((other) => other.bay !== bay && other.chip === chip);
+        const faster = near.find((other) => other.rate > rate);
+        const why = !reading ? "which PHY it is on is not read"
+          : rate === null ? "its link rate is not read, or its readings disagree"
+          : bay.driveMax === null ? "its drive maximum is not read"
+          : rate >= cap ? ""
+          : max === null ? "the maximum of its PHY is not read"
+          : faster ? ""
+          : !near.length ? "it runs below its maximum, and no other SATA disk is on the same expander or HBA to compare it with"
+          : near.some((other) => other.rate === null) ? "it runs below its maximum, and not every SATA disk beside it is read to compare it with" : "";
+        if (why) {
+          cover.unread(bay.bayId);
+          unread.push(unreadItem("SATA disk", bay.bayId, why, `${bay.label}: ${why}`));
+        } else if (rate < cap && faster) {
+          const text = tiered(`${bay.label}${bay.deviceName ? ` (${bay.deviceName})` : ""}: ${rate} Gb/s on PHY ${port.phy.phy} of ${chip.label}; the drive and the PHY can both do ${cap} Gb/s, and ${faster.bay.label} on ${chip.label} runs at ${faster.rate} Gb/s`);
+          cover.bad(bay.bayId);
+          flags.push(text);
+          flag("bay", bay.bayId, text);
+          flag("port", port.key, text);
+        } else cover.ok(bay.bayId);
+      }
+      // Before any drive maximum is read there is nothing to compare.
+      if (judged.some(({ bay }) => bay.driveMax !== null)) {
+        check("port-rates", "No SATA disk runs slower than its drive, its PHY and its neighbours can", flags, unread, `${context.plural(judged.length, "SATA disk")} compared`,
+          ["SAS disks are not compared, because their SMART data has no maximum rate. SATA disks with more than one path are not compared either."], cover);
+      }
+    }
+
+    // (h) Path states, per HBA side.
     pathStates();
   }
 
@@ -1659,9 +1709,9 @@ function phyCounters(row) {
     return `${row.errors ? "" : "no errors read, "}${context.counterText(row)}`;
   }
 
-function phyLine(row, counted = row) {
+function phyLine(row, counted = row, bay = null) {
     const disk = /^(SAS|SATA) Target$|^End device \(disk/.test(row.device);
-    const range = disk ? " (drive maximum not read)" : row.min !== null && row.max !== null ? ` (PHY ${row.min}–${row.max})` : "";
+    const range = disk ? ` (${context.driveMaxText(bay)})` : row.min !== null && row.max !== null ? ` (PHY ${row.min}–${row.max})` : "";
     return `${context.rateText(row.rate)}${range} · ${phyCounters(counted)}`;
   }
 
@@ -1703,7 +1753,7 @@ function detailFor(model, ref) {
           const owner = port.phy ? context.phyOwner(model, port.expanderId, port.phy.phy) : null;
           const own = owner?.known && owner.bays[0] === bay;
           const fault = ["fault", "missing"].includes(context.pathTone(port.state, port.basis)) ? "critical" : "";
-          rows.push(kvRow(`${bay.label}${port.phy ? ` · PHY ${port.phy.phy}` : ""}`, `${port.state} · ${!port.phy ? `PHY ${context.NOT_READ}` : own ? `${phyLine(port.phy)}${otherReading(model, owner.reading, port.expanderId)}` : owner.text}`, fault || (own ? owner.reading.tier : "")));
+          rows.push(kvRow(`${bay.label}${port.phy ? ` · PHY ${port.phy.phy}` : ""}`, `${port.state} · ${!port.phy ? `PHY ${context.NOT_READ}` : own ? `${phyLine(port.phy, port.phy, bay)}${otherReading(model, owner.reading, port.expanderId)}` : owner.text}`, fault || (own ? owner.reading.tier : "")));
         }
       } else if (context.LANE_LINKS.has(link.kind) && link.lanes) {
         title = "Selected cable";
@@ -1763,7 +1813,8 @@ function detailFor(model, ref) {
         for (const phy of context.chipPhyNumbers(model, entry.id)) {
           const reading = context.phyReading(model, entry.id, phy);
           const row = (reading.observations.find((item) => item.owner === entry.id) || reading.observations[0])?.row;
-          const value = !row ? context.NOT_READ : row.rate !== null || row.handle ? `${phyPeer(model, entry.id, row)} · ${phyLine(row, reading.worst)}`
+          const owner = context.phyOwner(model, entry.id, phy);
+          const value = !row ? context.NOT_READ : row.rate !== null || row.handle ? `${phyPeer(model, entry.id, row)} · ${phyLine(row, reading.worst, owner.known ? owner.bays[0] : null)}`
             : `${row.device || "no device"}${reading.worst.errors ? ` · ${context.counterText(reading.worst)}` : ""}`;
           const missing = reading.missing.map((id) => model.nodeById.get(model.nodeById.get(id)?.controllerId)?.label || id);
           rows.push(kvRow(`PHY ${phy}`, `${value}${context.disagreement(reading)}${row && missing.length ? `; ${context.NOT_READ} via ${missing.join(", ")}` : ""}`, reading.tier));
