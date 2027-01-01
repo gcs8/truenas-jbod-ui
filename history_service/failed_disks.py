@@ -190,8 +190,11 @@ class PassReading:
     def add_smart(self, record: SlotStateRecord, summary: dict[str, Any]) -> None:
         bay = (record.system_id, record.enclosure_key, record.slot)
         status, errors = normalize_text(summary.get("smart_health_status")), summary.get("predictive_errors")
-        if smart_summary_indicates_failure(summary):
-            self.failed[bay] = smart_health_result(status) == "failed"
+        if smart_summary_indicates_failure(summary):  # It outweighs a healthy reading of the same pass.
+            self.failed[bay] = self.failed.get(bay, False) or smart_health_result(status) == "failed"
+            self.healthy.pop(bay, None)
+        elif bay in self.failed:
+            return
         elif ends_smart_failure(status) or errors == 0 and not isinstance(errors, bool):
             self.healthy[bay] = ends_smart_failure(status)
 
