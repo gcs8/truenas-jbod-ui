@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import InventorySnapshot, LedAction, ManualMapping
 from app.services.bay_lights import BayLights, BayReading, certainly_different, note_bay_readings, note_disk_name
-from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
+from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot, parse_ssh_outputs
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, UNIFI_UNVR_FRONT_4_PROFILE_ID
 from app.services.ssh_probe import SSHCommandResult
 from app.services.supermicro_bmc import BMCDriveRecord, BMCInventory
@@ -520,6 +520,39 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set(slot.led_notices), {"api", "ses", "bmc"})
                     for notice in slot.led_notices.values():
                         self.assertIn("reports disk SER-A at this light, but the page shows SER-C.", notice)
+
+    async def test_a_disk_that_sesutil_reads_in_another_shelf_is_not_named(self) -> None:
+        """Before a shelf is selected, the parser keeps the larger one, and the page shows the first one of TrueNAS."""
+        def show(device, shelf, bays, disk):
+            rows = [f"Slot00  {disk}  -  -  {'Unknown' if disk == '-' else 'OK'}"] + [f"Slot{bay:02}  -  -  -  Not Installed" for bay in range(1, bays)]
+            return "\n".join([f"{device}:  <ExampleCo SynthShelf 0001>; ID: {shelf}", "Desc  Device  Model  Serial  Status", *rows, ""])
+
+        def element(device, shelf, disk):
+            return (f"{device}:\n  Enclosure Name: ExampleCo SynthShelf\n  Enclosure ID: {shelf}\n  Element 1, Type: Array Device Slot\n"
+                    f"    Status: OK\n    Description: Slot00\n" + ("" if disk == "-" else f"    Device Names: {disk},pass0\n"))
+
+        for read, said in (("-", None), ("da0", None), ("da1", "the shelf reports disk SER-B here, but TrueNAS reports disk SER-A")):
+            for selected, other_bays in itertools.product((None, SHELF), (8, 24)):
+                with self.subTest(read=read, selected=selected, other_bays=other_bays):
+                    self.bays("core", bmc=False, listed=True)
+                    disks = [("da0", "SER-A", SHELF), ("da9", "SER-Y", "shelf-b"), ("da1", "SER-B", None)]
+                    raw = TrueNASRawData(
+                        enclosures=[dict(id=shelf, label=shelf, elements=[dict(slot=1, status="OK", dev=name)]) for name, _, shelf in disks[:2]],
+                        disks=[dict(name=name, serial=serial, **(dict(enclosure=dict(id=shelf, slot=1)) if shelf else {})) for name, serial, shelf in disks],
+                        pools=[], disk_temperatures={}, smart_test_results=[])
+                    data = parse_ssh_outputs({
+                        "sesutil map": element("ses0", SHELF, read) + element("ses1", "shelf-b", "da9"),
+                        "sesutil show": show("ses0", SHELF, 12, read) + show("ses1", "shelf-b", other_bays, "da9"),
+                    }, 24, None, selected)
+                    slots = self.service._correlate(raw, data, [], selected)[0]
+                    self.snapshot = InventorySnapshot(slots=slots, selected_enclosure_id=SHELF, refresh_interval_seconds=30)
+                    self.service._remember_led_snapshot(SHELF, self.snapshot)
+                    self.service.get_snapshot = AsyncMock(return_value=self.snapshot)
+                    self.assertEqual(slots[0].serial, "SER-A")
+                    self.assertEqual(await self.commands(0), [(SHELF, 1, "IDENTIFY"), (SHELF, 1, "CLEAR")])
+                    self.assertEqual(self.replies[0].get("warning"), said and f"Bay 00: {said}. Check the serial number before you pull a drive.")
+                    # When TrueNAS's call fails, the shelf's own element is switched.
+                    self.assertEqual(await self.commands(0, api_fails=True, actions=[LedAction.identify]), ["sudo -n /usr/sbin/sesutil locate -u /dev/ses0 1 on"])
 
     def test_the_enclosure_of_the_mainboard_hides_no_disk_that_truenas_has_in_the_bay(self) -> None:
         # The shelf reads disk C in bay 0. TrueNAS has disk A in this slot and doesn't say which shelf it means.

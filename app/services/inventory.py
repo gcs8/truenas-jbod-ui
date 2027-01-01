@@ -8908,10 +8908,12 @@ class InventoryService(
                 self.system.truenas.enclosure_filter,
                 physical_enclosure_id,
             )
+            # Where no shelf was selected yet, the parser can have read these bays from another shelf than the page shows.
             existing_selected_candidates = {
                 slot: candidate
                 for slot, candidate in ssh_data.ses_slot_candidates.items()
                 if slot in rebuilt_ses_candidates
+                and len({candidate.get("enclosure_id"), rebuilt_ses_candidates[slot]["enclosure_id"]} - {None}) < 2
             }
             ses_candidates = merge_slot_candidate_maps(
                 rebuilt_ses_candidates,
