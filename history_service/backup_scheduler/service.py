@@ -1183,11 +1183,11 @@ class BackupScheduler:
                 return
             # Saved first: a run that is killed while reading must not try the same archive for ever.
             save_tries(record.artifact_id, tries + 1)
+            read += record.size  # A damaged copy is read to its end as well.
             opened = False
             try:
                 with self.materialize(record.artifact_id) as (_, handle):
                     opened = True
-                    read += record.size
                     self._record_older_contents(runner, record, handle)
             except Exception as exc:  # noqa: BLE001 - a copy that can't be read stays
                 logger.warning("Older backup %s could not be looked into (%s).", record.name, type(exc).__name__)
