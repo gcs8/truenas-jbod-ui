@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 P = ParamSpec("P")
 ResultT = TypeVar("ResultT")
 
+# What a bay view cannot do without; the API on every platform not listed.
+REQUIRED_SOURCES = {"core": ("api", "ssh"), "linux": ("ssh",), "esxi": ("ssh",), "ipmi": ("bmc",)}
+
 
 def appliance_command(command: Callable[P, Awaitable[ResultT]]) -> Callable[P, Awaitable[ResultT]]:
     """Mark a method that changes the appliance.
@@ -68,7 +71,7 @@ class SharedRefreshMixin:
         return bundle if self._source_publication_meets(bundle.publication, required) else None
 
     def track_running_source_refresh(self) -> Callable[[], bool]:
-        """Check later whether a recently started refresh already in flight supplied healthy, still-current sources."""
+        """Check later whether the refresh already in flight started recently and read what the platform needs."""
         task = self._source_bundle_refresh_task
         sequence = self._source_bundle_published_sequence
         ticket = self._background_refresh_workers.get(task) if task is not None else None
@@ -84,8 +87,10 @@ class SharedRefreshMixin:
             ttl = max(0, int(self.settings.app.source_bundle_cache_ttl_seconds))
             if asyncio.get_running_loop().time() - ticket.started >= ttl:
                 return False
-            enabled = [status for status in bundle.sources.values() if status.enabled]
-            return bool(enabled) and all(status.ok for status in enabled)
+            # A failed optional read, such as the BMC of a NAS, would only fail again.
+            required = REQUIRED_SOURCES.get(self.system.truenas.platform, ("api",))
+            return all(status.ok or status.required_ok or not status.enabled
+                       for name, status in bundle.sources.items() if name in required)
 
         return published_since_request
 
