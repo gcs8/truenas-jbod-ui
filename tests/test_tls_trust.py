@@ -20,7 +20,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 from admin_service.services.tls_trust import TLSTrustStoreService
-from app.config import BMCConfig, TrueNASConfig
+from app.config import BMCConfig, HistoryConfig, TrueNASConfig
+from app.services.history_backend import HistoryBackendClient, HistoryBackendResponseError
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.services.tls_context import (
@@ -617,6 +618,7 @@ class _RedirectProbeServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - stdlib handler name
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 probe.requests.append((self.path, self.headers.get("Authorization")))
                 if probe.location and self.path != "/final":
                     self.send_response(302)
@@ -630,6 +632,8 @@ class _RedirectProbeServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            do_POST = do_GET
 
             def log_message(self, *_args) -> None:
                 return
@@ -928,6 +932,19 @@ class CredentialRedirectTests(unittest.TestCase):
 
         self.assertEqual(other.requests, [])
         self.assertEqual(len(origin.requests), 1)
+
+    def test_history_refresh_sends_its_token_only_to_the_configured_service(self) -> None:
+        other = self.start_server()
+        origin = self.start_server(location=f"{other.base_url}/final")
+        client = HistoryBackendClient(
+            HistoryConfig(service_url=origin.base_url, refresh_token="synthetic-token", timeout_seconds=5)
+        )
+
+        with self.assertRaises(HistoryBackendResponseError):
+            asyncio.run(client.refresh("fast"))
+
+        self.assertEqual(other.requests, [])
+        self.assertEqual(origin.requests, [("/api/history/refresh", "Bearer synthetic-token")])
 
 
 class TLSBundleStagingTests(unittest.TestCase):
