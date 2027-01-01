@@ -69,8 +69,10 @@ class BmcHost(unittest.IsolatedAsyncioTestCase):
         ]
         generic = EnclosureProfileConfig(id=GENERIC, label="Synthetic six bays", rows=1, columns=6,
                                          slot_layout=[[0, 1, 2, 3, 4, 5]])
+        partly = EnclosureProfileConfig(id="partly-numbered", label="Synthetic four bays", rows=1, columns=4,
+                                        slot_layout=[[0, 1, 2, 3]], slot_hints={2: ["bmc-slot:0"], 3: ["bmc-slot:1"]})
         return build_inventory_service(
-            Settings(systems=[system], profiles=[generic]), system, AsyncMock(), probe, str(self.root),
+            Settings(systems=[system], profiles=[generic, partly]), system, AsyncMock(), probe, str(self.root),
             SupermicroBMCService(bmc.config()) if bmc is not None else None,
         )
 
@@ -234,6 +236,31 @@ class UnreadBmcBayTests(BmcHost):
                 bays, after = await self.read(service)
                 self.assertEqual((bays, {bay.serial for bay in after.slots}), ("??????", {None}))
                 self.assert_warns(after, reason, "order of the bays")
+
+    async def test_bays_without_a_number_never_take_the_disk_of_a_numbered_bay(self) -> None:
+        for name, controllers, serials in (
+            ("no other disk", [[0, 1]], [None, None, 0, 1]),
+            ("one disk for two bays", [[0, 1, 7]], [None, None, 0, 1]),
+            ("a disk for every bay", [[0, 1, 6, 7]], [6, 7, 0, 1]),
+            ("a numbered bay is empty", [[1, 6, 7]], [6, 7, None, 1]),
+            ("list with a gap", [[0, 1, 6, 7], None], [None, None, 0, 1]),
+        ):
+            with self.subTest(name):
+                service = self.build("ipmi", FakeBMC(controllers), profile="partly-numbered")
+                _bays, snapshot = await self.read(service)
+                self.assertEqual([bay.serial for bay in snapshot.slots],
+                                 [None if number is None else f"SANITIZED-{number}" for number in serials])
+                self.assertEqual([bay.led_supported for bay in snapshot.slots], [number is not None for number in serials])
+                self.assertEqual([slot_occupancy(bay) for bay in snapshot.slots[:2]],
+                                 ["unknown" if number is None else "present" for number in serials[:2]])
+
+    @unittest.skipUnless(os.name == "posix", "persisting a mapping requires POSIX descriptor modes")
+    async def test_a_disk_left_over_beside_numbered_bays_can_be_assigned_by_hand(self) -> None:
+        service = self.build("ipmi", FakeBMC([[0, 1, 7]]), profile="partly-numbered")
+        self.assert_warns((await self.read(service))[1], "number 7", "assign the bay by hand")
+        await service.save_mapping(1, {"serial": "SANITIZED-7"}, "partly-numbered")
+        bays, snapshot = await self.read(service)
+        self.assertEqual((bays, snapshot.slots[1].serial), ("?DDD", "SANITIZED-7"))
 
     async def test_a_controller_that_answers_without_a_list_holds_back_no_disk_but_proves_no_bay_empty(self) -> None:
         for name, controllers, numbered, by_order in (
