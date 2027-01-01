@@ -5273,10 +5273,10 @@
       }
     }
     if (elements.backupImportButton) {
-      elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
+      elements.backupImportButton.disabled = Boolean(state.sessionStopped) || Boolean(state.operationPromises?.importBackup);
     }
     if (elements.backupExportButton) {
-      elements.backupExportButton.disabled = Boolean(state.operationPromises?.exportBackup) || !state.selectedBackupPaths.length || !backupPolicy.allowed;
+      elements.backupExportButton.disabled = Boolean(state.sessionStopped) || Boolean(state.operationPromises?.exportBackup) || !state.selectedBackupPaths.length || !backupPolicy.allowed;
     }
     if (elements.backupExportResult) {
       if (!backupPolicy.allowed) {
@@ -5290,15 +5290,13 @@
     if (elements.backupExportRestartToggle) {
       const stopEnabled = Boolean(elements.backupExportStopToggle?.checked);
       elements.backupExportRestartToggle.disabled = !stopEnabled;
-
     }
     if (elements.backupImportRestartToggle) {
       const stopEnabled = Boolean(elements.backupImportStopToggle?.checked);
       elements.backupImportRestartToggle.disabled = !stopEnabled;
-
     }
     if (elements.debugExportButton) {
-      elements.debugExportButton.disabled = Boolean(state.operationPromises?.exportDebugBundle) || !state.selectedDebugPaths.length || !debugPolicy.allowed;
+      elements.debugExportButton.disabled = Boolean(state.sessionStopped) || Boolean(state.operationPromises?.exportDebugBundle) || !state.selectedDebugPaths.length || !debugPolicy.allowed;
     }
     if (elements.debugExportResult) {
       if (!debugPolicy.allowed) {
@@ -5312,7 +5310,6 @@
     if (elements.debugExportRestartToggle) {
       const stopEnabled = Boolean(elements.debugExportStopToggle?.checked);
       elements.debugExportRestartToggle.disabled = !stopEnabled;
-
     }
   }
 
@@ -7562,7 +7559,7 @@
       const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
-      const { response, body: download } = await fetchWithTimeout(
+      const { response, body: download } = await fetchOrReportStopped(
         `/api/admin/backup/export?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
@@ -7644,7 +7641,7 @@
       const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
-      const { response, body: download } = await fetchWithTimeout(
+      const { response, body: download } = await fetchOrReportStopped(
         `/api/admin/debug/export?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
@@ -7799,7 +7796,7 @@
       const secretHeaders = passphrase !== null
         ? { "X-Backup-Passphrase-Base64": encodeUtf8Base64(passphrase) }
         : {};
-      const { response: inspectionResponse, body: inspection } = await fetchWithTimeout("/api/admin/backup/inspect", {
+      const { response: inspectionResponse, body: inspection } = await fetchOrReportStopped("/api/admin/backup/inspect", {
         timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
         readBody: readJsonResponse,
         method: "POST",
