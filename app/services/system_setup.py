@@ -42,7 +42,7 @@ from app.config import (
     validate_settings_document,
 )
 from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
-from app.secret_files import ReplacedDurabilityUncertainError, write_text_atomically
+from app.secret_files import ReplacedDurabilityUncertainError, fsync_directory, write_text_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
@@ -1239,6 +1239,10 @@ class SystemSetupService:
         except OSError as exc:
             raise ValueError(f"The token secret can't be written to {path.parent}, so nothing was saved. "
                              "Check that Admin can write to that folder.") from exc
+        # After a power cut config.yaml must not name a file that its folder lost. Not every file system can do this.
+        for folder in (path.parent, path.parent.parent):
+            with contextlib.suppress(OSError):
+                fsync_directory(folder)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():
