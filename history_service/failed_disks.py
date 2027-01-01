@@ -30,6 +30,7 @@ from history_service.domain import (
     slot_occupancy,
     smart_health_result,
 )
+from history_service.lost_history import _look
 from history_service.scope_enumeration import STORAGE_VIEW_SCOPE_PREFIX, ScopeSnapshot
 
 logger = logging.getLogger(__name__)
@@ -277,6 +278,86 @@ def _age(disk: FailedDisk) -> tuple[datetime, tuple[Bay, ...]]:
     return history_utc_instant(disk.read_at) or datetime.min.replace(tzinfo=timezone.utc), disk.places
 
 
+def _from_row(name: str, read_at: object) -> FailedDisk | None:
+    try:
+        fields = json.loads(name[len(_STATE_PREFIX):])
+        places = tuple((str(system), str(scope), int(slot)) for system, scope, slot in fields.pop("places"))
+        return FailedDisk(places, str(read_at), **fields) if places else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None  # Not written by this code; the next save removes it.
+
+
+def _count_key(disk: FailedDisk) -> FailedDisk | str:
+    """One serial number with one persistent ID counts once."""
+    key = smart_evidence_disk_key(disk)
+    return disk if key.startswith("slot\x1f") else key
+
+
+LIST_LIMIT, PLACES_LIMIT, TEXT_LIMIT = 500, 8, 80
+
+
+def list_failed_disks(store: Any) -> tuple[list[dict[str, Any]], bool]:
+    """For Admin: the saved failed disks, newest reading first, and whether there are older rows.
+
+    The database can come from a restored backup, so what is read, looked up and sent for each disk has a limit.
+    """
+    listed: dict[FailedDisk | str, tuple[FailedDisk, dict[Bay, None]]] = {}
+    with _look(store.file_path) as connection:
+        connection.text_factory = lambda raw: raw.decode(errors="replace")
+        connection.execute("BEGIN")
+        rows = connection.execute(
+            "SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ? "
+            "AND length(name) <= 4096 AND length(backup_at) <= 64 ORDER BY backup_at DESC LIMIT ?",
+            (*_STATE_RANGE, LIST_LIMIT + 1)).fetchall()
+        for key, disk in filter(None, (_to_list(*row) for row in rows[:LIST_LIMIT])):
+            listed.setdefault(key, (disk, {}))[1].update(dict.fromkeys(disk.places))
+        shown = {key: list(bays)[:PLACES_LIMIT] for key, (_disk, bays) in listed.items()}
+        names = _place_names(connection, {bay for bays in shown.values() for bay in bays})
+        return [{
+            "serial": _short(disk.serial), "model": _short(disk.model), "read_at": disk.read_at,
+            "places": [names[bay] for bay in shown[key]],
+            "more_places": max(0, len(bays) - PLACES_LIMIT),
+        } for key, (disk, bays) in listed.items()], len(rows) > LIST_LIMIT
+
+
+def _short(text: str | None) -> str | None:
+    return text if text is None or len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + "…"
+
+
+def _to_list(name: str, read_at: str) -> tuple[FailedDisk | str, FailedDisk] | None:
+    """A saved row as its count key and its disk, or None if it is broken or its text can't be sent."""
+    try:
+        disk = _from_row(name, read_at)
+        if disk is None or any(bay[2].bit_length() > 63 for bay in disk.places):
+            return None
+        shown = replace(disk, **{field: value if isinstance(value := getattr(disk, field), str) else None
+                                 for field in ("serial", "model")})
+        json.dumps([shown.places, shown.serial, shown.model], ensure_ascii=False).encode()
+        key = _count_key(disk)
+        hash(key)
+        return key, shown
+    except (AttributeError, OverflowError, RecursionError, TypeError, ValueError):
+        return None
+
+
+def _place_names(connection: sqlite3.Connection, places: set[Bay]) -> dict[Bay, dict[str, str | None]]:
+    """One query for all, so that a restored table without its key is read once, not once for each place."""
+    found: dict[Bay, list[str | None]] = {}
+    for system_id, scope, slot, *labels in connection.execute(
+        "SELECT system_id, enclosure_key, slot, substr(CAST(system_label AS TEXT), 1, 81), "
+        "substr(CAST(enclosure_label AS TEXT), 1, 81), substr(CAST(slot_label AS TEXT), 1, 81) "  # See ``_short``.
+        "FROM slot_state_current WHERE (system_id, enclosure_key, slot) IN "
+        "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?))",
+        (json.dumps(list(places)),)):
+        found.setdefault((system_id, scope, slot), labels)
+    names = {}
+    for place in places:
+        system, enclosure, bay = found.get(place) or (None, None, None)
+        names[place] = {"system": _short(system or place[0]), "enclosure": _short(enclosure or place[1]),
+                        "bay": _short(bay or f"{place[2]:02d}")}
+    return names
+
+
 class FailedDiskMemory:
     """The failed disks of this database, oldest reading first. Every pass reads and saves them."""
 
@@ -299,16 +380,8 @@ class FailedDiskMemory:
             rows = connection.execute(
                 "SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ?", _STATE_RANGE,
             ).fetchall()
-        known: list[FailedDisk] = []
-        for name, read_at in rows if isinstance(rows, list) else ():
-            try:
-                fields = json.loads(name[len(_STATE_PREFIX):])
-                places = tuple((str(system), str(scope), int(slot)) for system, scope, slot in fields.pop("places"))
-                if places:
-                    known.append(FailedDisk(places, str(read_at), **fields))
-            except (AttributeError, KeyError, TypeError, ValueError):
-                continue  # Not written by this code; the next save removes it.
-        self._known = sorted(known, key=_age)
+        known = [_from_row(name, read_at) for name, read_at in rows] if isinstance(rows, list) else []
+        self._known = sorted(filter(None, known), key=_age)
 
     def try_load(self) -> bool:
         """The lookup at the start. It must not stop History; the next pass repeats it."""
@@ -377,9 +450,6 @@ class FailedDiskMemory:
         """Failed disks, how many are old results, and when the oldest was read. None: the database was not read."""
         if self._known is None:
             return None, 0, None
-        disks = {}  # One serial number with one persistent ID counts once, with the newest reading.
-        for disk in sorted(self.disks, key=_age):
-            key = smart_evidence_disk_key(disk)
-            disks[disk if key.startswith("slot\x1f") else key] = disk
+        disks = {_count_key(disk): disk for disk in sorted(self.disks, key=_age)}  # With the newest reading.
         old = [disk for disk in disks.values() if disk.read_at not in self._current]
         return len(disks), len(old), min(old, key=_age).read_at if old else None
