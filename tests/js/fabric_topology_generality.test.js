@@ -369,6 +369,7 @@ test("a SATA disk is noted only when it is slower than its drive, its PHY and an
   const two = (disks, change) => statuses("dual-domain-linux", disks, change);
   same(two({ 0: [3, 6, 12], 1: [6, 6, 12] }), ["warning"]);
   same(two({ 0: [3, 6, 12], 1: [3, 6, 12, 6] }), ["not_read"], "a neighbour whose readings disagree proves nothing");
+  same(two({ 0: [3, 6, 12], 1: [3, 6, 12, 6], 2: [6, 6, 12] }), ["warning", "not_read"], "nor does it hide a slow disk");
   same(two({ 0: [3, 6, 12, null], 1: [6, 6, 12] }), ["not_read"], "a disk one HBA has no reading for");
   same(two({ 0: [3, 6, 12] }), ["not_read"], "no SATA disk beside it");
   const secondPath = (fabric) => {
