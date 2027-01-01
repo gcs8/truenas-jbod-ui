@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -1395,6 +1397,99 @@ class OneShotRotationTests(unittest.TestCase):
                 self.assertEqual(self.left(), "ch c", "it settles whatever the kill left behind")
                 self.assertEqual(self.kept()["count"], 1)
         self.assertGreater(step, 30)
+
+
+@unittest.skipIf(os.geteuid() == 0, "root may give files away, a pod without root may not")
+class KubernetesBackupTests(unittest.TestCase):
+    """Split volumes that belong to root and the pod's fsGroup, as the kubelet leaves them (#1676)."""
+
+    GROUP = next((group for group in os.getgroups() if group != os.getegid()), os.getegid())
+
+    def pod(self, name: str) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / name
+        for volume in ("config", "data", "history", "backups", "secret/..data", "tmp"):
+            (root / volume).mkdir(parents=True)
+        (root / "secret/..data/passphrase").write_text("synthetic")
+        (root / "secret/..data/passphrase").chmod(0o440)
+        os.chown(root / "secret/..data/passphrase", -1, self.GROUP)
+        (root / "secret/passphrase").symlink_to("..data/passphrase")
+        self.mount(root)
+        return root
+
+    def mount(self, root: Path) -> None:
+        for path in [path for volume in ("config", "data", "history", "backups") for path in (root / volume, *(root / volume).rglob("*"))]:
+            os.chown(path, -1, self.GROUP)
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | (0o2770 if path.is_dir() else 0o660))
+
+    def run_job(self, root: Path, main, *arguments: str) -> str:
+        from history_service.config import get_history_settings
+        from history_service.system_backup import default_backup_included_paths
+
+        volumes = {(root / name).stat().st_ino for name in ("config", "data", "history", "backups")}
+        real_stat = os.stat
+
+        def volumes_belong_to_root(*args, **kwargs):
+            found = real_stat(*args, **kwargs)
+            if found.st_ino not in volumes:
+                return found
+            return os.stat_result([*found[:4], 0, *found[5:]], {"st_mtime_ns": found.st_mtime_ns, "st_ctime_ns": found.st_ctime_ns})
+
+        environment = {
+            "KUBERNETES_SERVICE_HOST": "cluster.example.test", "APP_GID": str(self.GROUP),
+            "APP_CONFIG_PATH": str(root / "config/config.yaml"), "HISTORY_SQLITE_PATH": str(root / "history/history.db"),
+            "SCHEDULED_BACKUP_ENABLED": "true", "SCHEDULED_BACKUP_RETENTION_COUNT": "3",
+            "SCHEDULED_BACKUP_DIR": str(root / "backups"), "SCHEDULED_BACKUP_STATUS_FILE": str(root / "backups/status.json"),
+            "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(root / "secret/passphrase"),
+            "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": json.dumps(default_backup_included_paths()),
+        }
+        output = io.StringIO()
+        get_history_settings.cache_clear()
+        self.addCleanup(get_history_settings.cache_clear)
+        with (
+            patch.dict(os.environ, environment, clear=True), patch.object(tempfile, "tempdir", str(root / "tmp")),
+            patch("os.stat", volumes_belong_to_root), patch.object(sys, "argv", ["job", *arguments]),
+            patch("history_service.scheduled_backup_main.configure_service_logging"), contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 0, output.getvalue())
+        self.mount(root)  # The next pod.
+        return output.getvalue()
+
+    def fill(self, root: Path, name: str) -> None:
+        from history_service.store import HistoryStore
+
+        (root / "config/config.yaml").write_text(f"systems:\n  - id: {name}\n")
+        store = HistoryStore(str(root / "history/history.db"))
+        store.health_truth_upgrade_cutover(f"2026-01-01T00:00:00+00:00 {name}")
+        self.mount(root)
+
+    def content(self, root: Path) -> tuple[str, list[str]]:
+        with closing(sqlite3.connect(root / "history/history.db")) as connection:
+            return (root / "config/config.yaml").read_text(), list(connection.iterdump())
+
+    def test_backup_and_restore_work_in_every_new_pod_and_keep_the_earlier_state(self) -> None:
+        from history_service import restore_backup_main, scheduled_backup_main
+
+        source, fresh, used = self.pod("source"), self.pod("fresh"), self.pod("used")
+        self.fill(source, "alpha")
+        self.fill(used, "beta")
+        for _ in range(2):
+            self.run_job(source, scheduled_backup_main.main)
+        status = source / "backups/status.json"
+        self.assertIsNone(read_scheduled_backup_status(status))
+        with patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "cluster.example.test"}):
+            self.assertEqual(read_scheduled_backup_status(status)["success_count"], 2)
+        backup = str(next((source / "backups").glob("jbod-*.enc")))
+        alpha, beta = self.content(source), self.content(used)
+
+        self.run_job(fresh, restore_backup_main.main, backup, "--apply")
+        self.assertEqual(self.content(fresh), alpha)
+        self.assertIn("Nothing was changed.", self.run_job(used, restore_backup_main.main, backup))
+        self.assertEqual(self.content(used), beta)
+        self.run_job(used, restore_backup_main.main, backup, "--apply")
+        self.assertEqual(self.content(used), alpha)
+        kept = next((used / "backups").glob("before-restore-*.enc"))
+        self.run_job(used, restore_backup_main.main, kept.name, "--apply")
+        self.assertEqual(self.content(used), beta)
 
 
 class ScheduledBackupDeploymentContractTests(unittest.TestCase):

@@ -60,6 +60,7 @@ except ImportError:  # pragma: no cover - exercised in runtime validation instea
     zstd = None
 
 from app import __version__
+from app.compose_profiles import owner_for_new_file
 from app.env_values import env_text
 from app.metrics import observe_backup_7z_deadline  # noqa: F401 - backup_7z reads it here
 from app.config import (
@@ -2154,8 +2155,7 @@ class _ImportActivationTransaction:
             return None
         if not directory and not path.is_file():
             return None
-        metadata = path.stat(follow_symlinks=False)
-        return int(metadata.st_uid), int(metadata.st_gid)
+        return owner_for_new_file(path.stat(follow_symlinks=False))
 
     @staticmethod
     def _apply_owner(path: Path, owner: tuple[int, int] | None) -> None:

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+from app.compose_profiles import mode_without_fs_group, owner_for_new_file
 from app.services.storage_writability import host_repair_path  # noqa: F401 - store_schema reads it here
 from history_service.domain import MetricSample, SlotEvent, SlotStateRecord, history_utc_instant
 from history_service.hot_summary_counts import (
@@ -2956,7 +2957,7 @@ class HistoryStore:
                 if damaged is not None and validated_content is not None:
                     damaged.publish(temp_path, temp_fd, validated_content, import_seeds)
                     return
-                os.fchown(temp_fd, ownership_metadata.st_uid, ownership_metadata.st_gid)
+                os.fchown(temp_fd, *owner_for_new_file(ownership_metadata))
                 restore_damaged_history.fold_log(self, undoing=rollback_allowance is not None)
                 publish_descriptor = temp_fd
                 temp_fd = None
@@ -5273,7 +5274,7 @@ class HistoryStore:
     @staticmethod
     def _open_private_cleanup_directory(path: Path) -> int:
         def require_private(metadata: os.stat_result) -> None:
-            if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) not in (0o700, 0o2700):
+            if not stat.S_ISDIR(metadata.st_mode) or mode_without_fs_group(metadata) not in (0o700, 0o2700):
                 raise ValueError(f"History replacement refuses non-private cleanup directory {path}.")
             if metadata.st_uid != os.geteuid():
                 raise ValueError(f"History replacement refuses foreign cleanup directory {path}.")

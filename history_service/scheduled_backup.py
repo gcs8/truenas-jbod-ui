@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.compose_profiles import kubernetes_runtime, mode_without_fs_group
 from history_service.backup_capacity import require_space
 
 _ARCHIVE_PREFIX = "jbod-scheduled-backup-"
@@ -151,7 +152,7 @@ def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
         metadata = os.fstat(descriptor)
         if (
             not stat.S_ISREG(metadata.st_mode)
-            or stat.S_IMODE(metadata.st_mode) & 0o022
+            or mode_without_fs_group(metadata) & 0o022
             or metadata.st_size > limit
         ):
             return None
@@ -303,7 +304,7 @@ class ScheduledBackupRunner:
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or path.is_symlink()
-            or stat.S_IMODE(metadata.st_mode) & 0o022
+            or mode_without_fs_group(metadata) & 0o022
         ):
             raise ValueError(f"Scheduled backup {label} must be a private directory.")
 
@@ -316,6 +317,17 @@ class ScheduledBackupRunner:
                 "Scheduled backup shared status directory must be pre-created."
             ) from exc
         process_groups = {os.getegid(), *os.getgroups()}
+        if kubernetes_runtime():
+            # The volume belongs to root there, and fsGroup decides its group and mode.
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or mode_without_fs_group(metadata) & 0o022
+                or metadata.st_gid not in process_groups
+            ):
+                raise ValueError(
+                    "The folder for the backup status must be on a volume that belongs to the pod's fsGroup."
+                )
+            return metadata
         if (
             type(app_gid) is not int
             or app_gid <= 0
@@ -337,14 +349,19 @@ class ScheduledBackupRunner:
         self._ensure_shared_status_directory(self.status_file.parent, app_gid=self.app_gid)
 
     def _read_passphrase(self) -> str:
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        return self.read_passphrase(self.passphrase_file)
+
+    @staticmethod
+    def read_passphrase(path: Path) -> str:
+        # A file in a Kubernetes Secret volume is always a link.
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | (0 if kubernetes_runtime() else getattr(os, "O_NOFOLLOW", 0))
         try:
-            descriptor = os.open(self.passphrase_file, flags)
+            descriptor = os.open(path, flags)
         except OSError as exc:
             raise ValueError("Scheduled backup passphrase must be a private regular file.") from exc
         try:
             metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) & 0o077:
+            if not stat.S_ISREG(metadata.st_mode) or mode_without_fs_group(metadata) & 0o077:
                 raise ValueError("Scheduled backup passphrase must be a private regular file.")
             content = os.read(descriptor, _MAX_PASSPHRASE_BYTES + 1)
             if len(content) > _MAX_PASSPHRASE_BYTES or os.read(descriptor, 1):
@@ -397,7 +414,7 @@ class ScheduledBackupRunner:
             raise RuntimeError("Scheduled backup lock could not be opened.") from exc
         try:
             metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) & 0o077:
+            if not stat.S_ISREG(metadata.st_mode) or mode_without_fs_group(metadata) & 0o077:
                 raise RuntimeError("Scheduled backup lock is not private.")
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -678,6 +695,22 @@ class ScheduledBackupRunner:
                 os.close(descriptor)
             if not identity_mismatch:
                 temporary.unlink(missing_ok=True)
+
+    def save_copy(self, name: str) -> Path | None:
+        """One checked backup outside the schedule, which no clean-up deletes. None if there is nothing to back up."""
+        self._ensure_private_directory(self.destination_dir, label="destination")
+        passphrase = self._validate_inputs()
+        artifact = self.backup_service.export_scheduled_bundle_to_file(
+            passphrase=passphrase, included_paths=list(self.included_groups), archive_format=self.archive_format,
+        )
+        try:
+            if not artifact.manifest["files"]:
+                return None
+            target = self.destination_dir / f"{name}{'.7z' if artifact.filename.endswith('.7z') else _ARCHIVE_SUFFIX}"
+            self._publish(artifact.path, target, passphrase=passphrase)
+            return target
+        finally:
+            artifact.cleanup()
 
     def _status_absent_groups(self, absent_groups: list[str], filename: str) -> list[str]:
         absent = list(absent_groups)
