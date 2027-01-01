@@ -19,8 +19,14 @@ def storcli_unread_text(
     unread: set[str],
     disk_key: Callable[[SlotStateRecord], str],
     now: datetime,
+    *,
+    named: set[str],
+    previous: str | None = None,
 ) -> str:
-    """Which recorded disks can't be read because StorCLI is missing, since when, and what helps (#1918)."""
+    """Which recorded disks can't be read because StorCLI is missing, since when, and what helps (#1918).
+
+    Only hosts with a disk in ``named`` are mentioned. The text continues ``previous`` and gives the advice once.
+    """
     # A renamed system or shelf has one row per name.
     seen: dict[tuple[str, str], list[datetime]] = {}
     for row in store.list_scopes(include_activity_counts=False):
@@ -37,12 +43,16 @@ def storcli_unread_text(
             disks.setdefault(scope.system_id, set()).update(found)
             labels[scope.system_id] = scope.system_label or scope.system_id
             reads.setdefault(scope.system_id, []).extend(seen.get((scope.system_id, scope.enclosure_id or ""), []))
+    disks = {system_id: found for system_id, found in disks.items() if found & named}
+    before, advice, plural = (previous or "").partition(" Install StorCLI on the host")
+    several = len(disks) > 1 or plural == "s." or bool(advice) and any(
+        f" on {labels[system_id]} can't be read" not in before for system_id in disks)
     sentences = [
         f"{len(found)} disk{'' if len(found) == 1 else 's'} on {labels[system_id]} can't be read "
         f"because StorCLI is missing there.{_last_read_text(max(reads[system_id], default=None), now)}"
         for system_id, found in disks.items()
     ]
-    return " ".join([*sentences, f"Install StorCLI on the host{'s' if len(disks) > 1 else ''}."])
+    return " ".join([*filter(None, [before]), *sentences, f"Install StorCLI on the host{'s' if several else ''}."])
 
 
 def _last_read_text(read: datetime | None, now: datetime) -> str:

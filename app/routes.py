@@ -1424,10 +1424,11 @@ def build_router() -> APIRouter:
                     selected_enclosure_id=enclosure_id,
                     invalidate_snapshot=False,
                 )
-                if led_lease_generations._clear_result_unconfirmed(led_result):
-                    if led_result.get("warning"):
-                        led_warning = f"Saved mapping. {led_result['warning']}"
-                    elif led_result.get("partial"):
+                # A warning counts even without a readback, or when the bay's current light reads as off (#2217).
+                if led_result.get("warning"):
+                    led_warning = f"Saved mapping. {led_result['warning']}"
+                elif led_lease_generations._clear_result_unconfirmed(led_result):
+                    if led_result.get("partial"):
                         led_warning = (
                             "Saved mapping, but the identify LED clear was only partially confirmed; "
                             "another path failed and may still be lit."

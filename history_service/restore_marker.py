@@ -131,8 +131,11 @@ class Attempt:
         )
 
 
-def sibling(target: Path, kind: Literal["previous", "restore"], attempt_id: str) -> Path:
-    """Where the restore ``attempt_id`` keeps the earlier copy of ``target``, or stages the new one."""
+def sibling(target: Path, kind: Literal["previous", "restore", "mismatch"], attempt_id: str) -> Path:
+    """Where the restore ``attempt_id`` keeps the earlier copy of ``target``, or stages the new one.
+
+    "mismatch" is a restored copy that was not what the backup held. Nothing removes it.
+    """
     return target.with_name(f".{target.name}.{kind}-{attempt_id}")
 
 

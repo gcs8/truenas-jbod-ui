@@ -26,7 +26,7 @@ class HistoryBackendBoundsTests(unittest.IsolatedAsyncioTestCase):
             {},
             io.BytesIO(b"busy"),
         )
-        with patch("app.services.history_backend.urllib.request.urlopen", side_effect=error):
+        with patch("urllib.request.OpenerDirector.open", side_effect=error):
             with self.assertRaises(HistoryBackendBusyError):
                 client._request_bytes_sync("/api/history/scopes/bundle")
 
@@ -76,7 +76,7 @@ class HistoryBackendBoundsTests(unittest.IsolatedAsyncioTestCase):
         response.__exit__ = Mock(return_value=None)
         response.read.return_value = b'{"ok":true}'
         response.headers.items.return_value = []
-        with patch("app.services.history_backend.urllib.request.urlopen", return_value=response) as urlopen:
+        with patch("urllib.request.OpenerDirector.open", return_value=response) as urlopen:
             payload = asyncio.run(client._send_json("/api/history/refresh", {"mode": "fast"}))
         request = urlopen.call_args.args[0]
         self.assertEqual(payload, {"ok": True})

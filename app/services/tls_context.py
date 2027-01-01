@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 from app.config import TrueNASConfig
 
-_DEFAULT_PORTS = {"http": 80, "https": 443}
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 CROSS_ORIGIN_REDIRECT_REASON = "redirect to a different origin was refused"
 _TLS_CONTEXT_CACHE: dict[tuple[bool, str | None, tuple[int, int, int, int] | None], ssl.SSLContext] = {}
 _TLS_CONTEXT_CACHE_LOCK = threading.Lock()

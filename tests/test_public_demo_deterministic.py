@@ -49,6 +49,7 @@ EXPECTED_INPUT_PATHS = {
     Path("app/services/storage_view_templates.py"),
     Path("app/services/storage_view_bays.py"),
     Path("app/services/storage_views.py"),
+    Path("app/services/tls_context.py"),
     Path("scripts/build_public_demo.py"),
     Path("scripts/public_demo_inputs.py"),
     Path("scripts/public_demo_source_parity.py"),
