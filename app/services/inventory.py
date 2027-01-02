@@ -7714,7 +7714,7 @@ class InventoryService(
         try:
             entries = await detail_batch.entries()
             selected = [item for item in cohort if not (
-                allow_stale_cache and self._build_persisted_smart_summary(item[0], loaded_entries=entries) is not None
+                allow_stale_cache and (persisted := self._build_persisted_smart_summary(item[0], loaded_entries=entries)) is not None and persisted.available is not False
             )]
             if selected:
                 await self._wait_for_overview()
