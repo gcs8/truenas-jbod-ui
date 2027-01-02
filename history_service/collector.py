@@ -75,7 +75,6 @@ from history_service.domain import (
     MetricSample,
     SlotStateRecord,
     build_slot_events,
-    has_contradicting_hardware_id,
     history_utc_instant,
     isoformat_utc,
     normalize_text,
@@ -323,10 +322,6 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
             tuple[str, str, int],
             tuple[tuple[str | None, str | None, str | None], int],
         ] = {}
-        # Last identified disk of each bay while later readings arrive without a
-        # serial (#1979): never written onto a serial-less row, only used to tell
-        # recovery of the same disk from a real swap during the outage.
-        self._last_identified_slots: dict[tuple[str, str, int], SlotStateRecord] = {}
         self._run_lock = threading.Lock()
         collector_lock_path = (
             None
@@ -1967,11 +1962,8 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
         cutover_fn = getattr(self.store, "health_truth_upgrade_cutover", None)
         upgrade_cutover = cutover_fn(observed_at) if any(previous_records) and callable(cutover_fn) else None
         updates: list[SlotStateUpdate] = []
-        identified_updates: list[tuple[tuple[str, str, int], SlotStateRecord | None]] = []
         for previous, record in zip(previous_records, slot_records, strict=True):
-            key = self._slot_state_key(record)
-            unread = slot_occupancy(record) == "unknown"
-            if unread:
+            if slot_occupancy(record) == "unknown":
                 # Nothing was read about this bay's occupancy (#1218). Keep the
                 # recorded occupancy and disk and take only the new state, so an
                 # unread bay is never written as a removal or an insertion. A
@@ -1982,9 +1974,6 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
             if self._should_backfill_extended_state(previous, record):
                 updates.append(SlotStateUpdate(record=record, observed_at=observed_at))
                 continue
-            identity_previous = (
-                None if unread else self._plan_identity_baseline(key, previous, record, identified_updates)
-            )
             raw_topology_changed = previous is not None and self._topology_changed(previous, record)
             record, topology_degraded, topology_pending = self._prepare_slot_record_for_history(
                 previous,
@@ -2000,15 +1989,9 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
                 record,
                 observed_at,
                 upgrade_cutover=None if raw_topology_changed else upgrade_cutover,
-                identity_previous=identity_previous,
             )
             updates.append(SlotStateUpdate(record=record, observed_at=observed_at, events=list(events)))
         self.store.record_slot_updates(updates)
-        for key, remembered in identified_updates:
-            if remembered is None:
-                self._last_identified_slots.pop(key, None)
-            else:
-                self._last_identified_slots[key] = remembered
         if suppressed_topology_degradations:
             if mass_topology_degradation:
                 logger.warning(
@@ -2027,27 +2010,6 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
                 "Holding %s topology changes pending a second consecutive observation before writing durable history events.",
                 pending_topology_changes,
             )
-
-    def _plan_identity_baseline(
-        self,
-        key: tuple[str, str, int],
-        previous: SlotStateRecord | None,
-        current: SlotStateRecord,
-        identified_updates: list[tuple[tuple[str, str, int], SlotStateRecord | None]],
-    ) -> SlotStateRecord | None:
-        if slot_occupancy(current) != "present":
-            identified_updates.append((key, None))
-            return None
-        if current.serial:
-            identified_updates.append((key, None))
-            if previous is not None and slot_occupancy(previous) == "present" and not previous.serial:
-                return self._last_identified_slots.get(key)
-            return None
-        if previous is None or slot_occupancy(previous) != "present" or has_contradicting_hardware_id(previous, current):
-            identified_updates.append((key, None))
-        elif previous.serial:
-            identified_updates.append((key, previous))
-        return None
 
     def _prepare_slot_record_for_history(
         self,

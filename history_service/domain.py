@@ -482,27 +482,12 @@ def _is_health_truth_upgrade_transition(previous: SlotStateRecord, current: Slot
     )
 
 
-def has_contradicting_hardware_id(previous: SlotStateRecord, current: SlotStateRecord) -> bool:
-    if previous.serial and current.serial and previous.serial != current.serial:
-        return True
-    if previous.logical_unit_id and current.logical_unit_id and previous.logical_unit_id != current.logical_unit_id:
-        return True
-    return bool(
-        previous.persistent_id_label
-        and previous.persistent_id_label == current.persistent_id_label
-        and previous.gptid
-        and current.gptid
-        and previous.gptid != current.gptid
-    )
-
-
 def build_slot_events(
     previous: SlotStateRecord | None,
     current: SlotStateRecord,
     observed_at: str,
     *,
     upgrade_cutover: str | None = None,
-    identity_previous: SlotStateRecord | None = None,
 ) -> list[SlotEvent]:
     if previous is None:
         return []
@@ -515,18 +500,11 @@ def build_slot_events(
             previous, current, upgrade_cutover
         ):
             continue
-        baseline = identity_previous if event_type == "slot_identity_changed" and identity_previous is not None else previous
-        # A reading without a serial is not an identity change (#1979), unless
-        # another stable hardware identifier contradicts the prior disk.
-        if event_type == "slot_identity_changed" and (
-            not current.serial or not baseline.serial
-        ) and not has_contradicting_hardware_id(baseline, current):
-            continue
         changes: dict[str, dict[str, Any]] = {}
         for field_name in field_names:
-            old_value = getattr(baseline, field_name)
+            old_value = getattr(previous, field_name)
             new_value = getattr(current, field_name)
-            if _field_values_equal(baseline, current, field_name):
+            if _field_values_equal(previous, current, field_name):
                 continue
             changes[field_name] = {
                 "label": FIELD_LABELS.get(field_name, field_name),
@@ -546,7 +524,7 @@ def build_slot_events(
                 slot=current.slot,
                 slot_label=current.slot_label,
                 event_type=event_type,
-                previous_value=summarize_record(baseline, event_type),
+                previous_value=summarize_record(previous, event_type),
                 current_value=summarize_record(current, event_type),
                 device_name=current.device_name,
                 serial=current.serial,
