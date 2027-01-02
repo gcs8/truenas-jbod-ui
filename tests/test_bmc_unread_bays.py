@@ -466,20 +466,22 @@ class BmcHistoryTests(BmcHistoryHost):
     async def test_a_layout_guessed_from_the_bmc_stays_while_the_bmc_cannot_be_read(self) -> None:
         down = {**WEB_DOWN, "/redfish/v1/Systems/1": 503}
         redfish = [{"Name": f"Physical Drive {slot}", "Model": "SYN-DISK"} for slot in (0, 1)]
-        for name, platform, storcli, fail in (
-            ("esxi, BMC down", "esxi", [0, 1], down),
-            ("esxi, page fails", "esxi", [0, 1], WEB_DOWN),
-            ("ipmi, page fails", "ipmi", None, WEB_DOWN),
+        for name, platform, storcli, fail, stays in (
+            ("esxi, BMC down", "esxi", [0, 1], down, True),
+            ("esxi, page fails, Redfish lists disks without serials", "esxi", [0, 1], WEB_DOWN, False),
+            ("ipmi, page fails, Redfish lists disks without serials", "ipmi", None, WEB_DOWN, False),
         ):
             with self.subTest(name):
                 self.root = Path(tempfile.mkdtemp(dir=self.root))
-                bmc = FakeBMC([[0, 1], [2, 3, 4, 5, 6, 7]], redfish_devices=redfish)
+                bmc = FakeBMC([[0, 1], [2, 3, 4, 5, 6, 7]], redfish_devices=None if stays else redfish)
                 service = self.build(platform, bmc, storcli=storcli, profile=None)
                 _bays, before = await self.read(service)
                 self.assertEqual(before.selected_enclosure_id, FATTWIN)
                 bmc.fail = fail
                 bays, during = await self.read(service)
-                self.assertEqual((during.selected_enclosure_id, bays), (FATTWIN, "DD????"))
+                self.assertEqual(during.selected_enclosure_id == FATTWIN, stays)
+                if stays:
+                    self.assertEqual(bays, "DD????")
                 # A complete answer for another chassis ends the guess.
                 bmc.fail, bmc.controllers = {}, [[0, 1]]
                 _bays, after = await self.read(service)

@@ -13925,6 +13925,8 @@ class InventoryService(
             self._guessed_bmc_layout = SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID
         elif bmc_inventory.system_model and not bmc_inventory.drive_list_gap:
             self._guessed_bmc_layout = None  # Only a complete answer shows that it is another chassis.
+        elif any(not drive.serial for drive in bmc_inventory.drives):
+            return None  # To History, disks without a serial would look like other disks.
         return self._guessed_bmc_layout
 
     def _build_bmc_disk_records(self, bmc_inventory: BMCInventory | None) -> list[DiskRecord]:
