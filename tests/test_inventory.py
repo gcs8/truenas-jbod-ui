@@ -2130,8 +2130,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
                 *(f"enclosure:{option.id}" for option in options), "view:primary-chassis",
             ])
             self.assertTrue(any("Opening-view scoring was skipped" in warning
-                                for warning in runtime.warnings))
-            self.assertEqual(snapshots[options[0].id].warnings, [])
+                                for warning in snapshots[options[0].id].warnings))
 
         self.assertEqual(service.get_snapshot.await_count, 1)
 

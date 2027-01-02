@@ -3616,7 +3616,6 @@ class InventoryService(
         ha_owner_enclosure_id: str | None,
         force_refresh: bool,
         ignore_saved_order: bool = False,
-        warnings: list[str] | None = None,
     ) -> list[str]:
         topology_generation = self._snapshot_topology_generation
         source_generation = self._source_bundle_generation
@@ -3664,8 +3663,8 @@ class InventoryService(
                 f"Opening-view scoring was skipped because {reason}; "
                 "saved order followed by discovery order is shown."
             )
-            if warnings is not None and warning not in warnings:
-                warnings.append(warning)
+            if warning not in active_snapshot.warnings:
+                active_snapshot.warnings.append(warning)
             # This bounds scoring, not rendering. Equal zero counts retain
             # discovery order and saved preferences without building other shelves.
             return effective_main_view_order(
@@ -3894,7 +3893,6 @@ class InventoryService(
                 self._bay_list_gap(ssh_data, source_bundle.bmc_inventory),
                 all_views=self.system.truenas.platform == "ipmi",
             )
-        runtime_warnings: list[str] = []
         view_order = (
             await self._effective_runtime_view_order(
                 source_bundle=source_bundle,
@@ -3905,7 +3903,6 @@ class InventoryService(
                 ha_owner_enclosure_id=ha_owner_enclosure_id,
                 force_refresh=force_refresh,
                 ignore_saved_order=ignore_saved_view_order,
-                warnings=runtime_warnings,
             )
             if include_view_order
             else []
@@ -3919,7 +3916,6 @@ class InventoryService(
             views=runtime_views,
             view_order=view_order,
             default_selection=view_order[0] if view_order else None,
-            warnings=runtime_warnings,
         )
 
     async def get_system_disk_retention(

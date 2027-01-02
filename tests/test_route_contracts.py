@@ -693,8 +693,7 @@ class OpeningOrderRouteTests(unittest.IsolatedAsyncioTestCase):
         legacy = active.model_copy(deep=True)
         runtime = await self.service.get_storage_view_runtime(snapshot=legacy)
         self.assertEqual(runtime.view_order[0], "enclosure:enc-a")
-        self.assertTrue(any("current correlation inputs are unavailable" in warning for warning in runtime.warnings))
-        self.assertEqual(legacy.warnings, [])
+        self.assertTrue(any("current correlation inputs are unavailable" in warning for warning in legacy.warnings))
         _, retention = await self.service.get_snapshot_with_system_retention(
             selected_enclosure_id="enc-a",
         )
@@ -734,17 +733,14 @@ class OpeningOrderRouteTests(unittest.IsolatedAsyncioTestCase):
         legacy = active.model_copy(deep=True)
         self.assertIsNone(self.service._opening_order_inputs_for(legacy))
         secondary = AsyncMock(side_effect=AssertionError("unassociated snapshot entered secondary scoring"))
-        fallback_warnings: list[str] = []
         with patch.object(self.service, "_get_opening_order_snapshot", secondary):
             fallback = await self.service._effective_runtime_view_order(
                 active_snapshot=legacy,
                 known_snapshots={option.id: legacy for option in legacy.enclosures},
-                warnings=fallback_warnings,
                 **arguments,
             )
         self.assertEqual(fallback[0], "enclosure:enc-a")
-        self.assertTrue(any("current correlation inputs are unavailable" in warning for warning in fallback_warnings))
-        self.assertEqual(legacy.warnings, [])
+        self.assertTrue(any("current correlation inputs are unavailable" in warning for warning in legacy.warnings))
         self.assertFalse(self.service._view_order_cache)
         secondary.assert_not_awaited()
 
@@ -1048,10 +1044,9 @@ class OpeningOrderRouteTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     status, body = await self.request("/api/storage-views", b"enclosure_id=enc-0")
                     self.assertEqual(status, 200, body)
-                    payload = json.loads(body)
-                    self.assertEqual(payload["view_order"], expected)
-                    self.assertEqual(sum("Opening-view scoring was skipped" in warning for warning in payload["warnings"]), 1)
-                self.assertEqual(self.snapshots["enc-0"].warnings, [])
+                    self.assertEqual(json.loads(body)["view_order"], expected)
+                self.assertEqual(sum("Opening-view scoring was skipped" in warning
+                                     for warning in self.snapshots["enc-0"].warnings), 1)
         self.service._get_opening_order_snapshot.assert_not_awaited()
         # This is a page fallback, not permission to weaken retention accounting.
         from app.services.inventory import SystemRetentionTooLargeError
