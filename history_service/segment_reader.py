@@ -124,6 +124,9 @@ class SegmentCatalogMissingError(HistoryStorageUnavailableError):
     """
 
 
+_ROLLUP_COUNTER_METRICS = frozenset({"bytes_read", "bytes_written", "power_on_hours"})
+
+
 def metric_sample_identity(item: dict[str, Any]) -> tuple[Any, ...]:
     """Deduplicate repeated fetches, not equal aggregate measurements."""
     if item.get("id") is not None:
@@ -1766,6 +1769,9 @@ class SegmentedHistoryReader:
                         break
 
                     quota_json = json.dumps(quotas, separators=(",", ":"))
+                    boundary_column = (
+                        "last_observed_at" if metric_name in _ROLLUP_COUNTER_METRICS else "bucket_start"
+                    )
                     rollup_where = [
                         "system_id = ?",
                         "enclosure_key = ?",
@@ -1819,7 +1825,7 @@ class SegmentedHistoryReader:
                                 SELECT quotas.*, (
                                     SELECT julianday(bucket_start) FROM metric_rollups
                                     WHERE {' AND '.join(rollup_where)}
-                                      AND (boundary IS NULL OR julianday(bucket_start) < julianday(boundary))
+                                      AND (boundary IS NULL OR julianday({boundary_column}) < julianday(boundary))
                                     ORDER BY julianday(bucket_start) DESC
                                     LIMIT 1 OFFSET {limit + most_retained - 1}
                                 ) AS floor
@@ -1859,13 +1865,13 @@ class SegmentedHistoryReader:
                                 SELECT candidates.*,
                                        SUM(CASE WHEN retained = 0 THEN 1 ELSE 0 END) OVER (
                                            PARTITION BY slot, metric_name
-                                           ORDER BY julianday(_bucket_start) DESC
+                                           ORDER BY julianday(observed_at) DESC, julianday(_bucket_start) DESC
                                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                                        ) AS new_row_number
                                 FROM candidates
                                 WHERE retained = 1
                                    OR boundary IS NULL
-                                   OR julianday(_bucket_start) < julianday(boundary)
+                                   OR julianday(observed_at) < julianday(boundary)
                             )
                             SELECT * FROM ranked
                             WHERE retained = 1 OR new_row_number <= remaining
@@ -1918,14 +1924,14 @@ class SegmentedHistoryReader:
                         self._merge_rollup_rows(
                             rollups_by_metric_interval_slot[metric_name][bucket_seconds].get(slot, [])
                         ),
-                        key=lambda item: _parse_catalog_timestamp(item["_bucket_start"]),
+                        key=lambda item: _parse_catalog_timestamp(item["observed_at"]),
                         reverse=True,
                     )
                     additions = [
                         item
                         for item in candidates
                         if boundary is None
-                        or _parse_catalog_timestamp(item["_bucket_start"])
+                        or _parse_catalog_timestamp(item["observed_at"])
                         < _parse_catalog_timestamp(boundary)
                     ][: max(0, limit - len(samples))]
                     for item in additions:
@@ -1982,7 +1988,10 @@ class SegmentedHistoryReader:
                     if bucket_seconds == 86400 and hourly_rollup_added
                     else before
                 )
-                rollup_where.append("julianday(bucket_start) < julianday(?)")
+                rollup_where.append(
+                    "julianday(CASE WHEN metric_name IN ('bytes_read', 'bytes_written', 'power_on_hours')"
+                    " THEN last_observed_at ELSE bucket_start END) < julianday(?)"
+                )
                 rollup_parameters.append(boundary)
             paths = (self.hot_path, *self._selected_segment_paths(since=since))
             # Select logical points before hydrating fragments. As in the scope
@@ -2105,8 +2114,14 @@ class SegmentedHistoryReader:
                         ).fetchall()
                         rollups.extend(dict(row) for row in rows)
             rollups = self._merge_rollup_rows(rollups)
+            if before:
+                boundary_dt = _parse_catalog_timestamp(boundary)
+                rollups = [
+                    row for row in rollups
+                    if _parse_catalog_timestamp(row["observed_at"]) < boundary_dt
+                ]
             rollups.sort(
-                key=lambda row: _parse_catalog_timestamp(row["_bucket_start"]),
+                key=lambda row: _parse_catalog_timestamp(row["observed_at"]),
                 reverse=True,
             )
             rollups = rollups[:remaining]

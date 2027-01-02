@@ -3929,7 +3929,10 @@ class HistoryStore:
                     if bucket_seconds == 86400 and hourly_rollup_added
                     else before
                 )
-                rollup_where.append("bucket_start < ?")
+                rollup_where.append(
+                    f"CASE WHEN metric_name IN ({_ROLLUP_COUNTER_METRICS_SQL})"
+                    " THEN last_observed_at ELSE bucket_start END < ?"
+                )
                 rollup_parameters.append(boundary)
             rollup_parameters.append(remaining)
             rows = connection.execute(
@@ -3939,7 +3942,7 @@ class HistoryStore:
 {ROLLUP_TO_SAMPLE_PROJECTION}
                 FROM metric_rollups
                 WHERE {' AND '.join(rollup_where)}
-                ORDER BY bucket_start DESC
+                ORDER BY bucket_start DESC, observed_at DESC
                 LIMIT ?
                 """,
                 rollup_parameters,
