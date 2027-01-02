@@ -153,8 +153,10 @@ def before_restore(target: Path, attempt_id: str) -> Path:
 
     A very long folder name is cut, because a file name can have 255 bytes.
     """
-    name = os.fsencode(target.name)[:255 - len(f".before-restore-{attempt_id}")]
-    return target.with_name(f"{os.fsdecode(name)}.before-restore-{attempt_id}")
+    name, ending = target.name, f".before-restore-{attempt_id}"
+    while len(os.fsencode(name + ending)) > 255:
+        name = name[:-1]  # Whole characters: half of one can't be shown in a page.
+    return target.with_name(name + ending)
 
 
 def _fsync_directory(folder: Path) -> None:
