@@ -131,13 +131,18 @@ class DiskSyncStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Sync multipath table", result.message)
         self.assertIn("da0", result.message)
         self.assertEqual(runner.commands, [])
-        # Also after an earlier sync finished unseen: clearing it drops the sources that this looks at.
-        self.source_bundle()
-        self.service._disk_inventory_sync_active_job_id = 17
-        self.service._run_ssh_command = runner = RecordingSSHRunner([ok(job_payload(17, "SUCCESS")), ok("18"), ok(job_payload(18, "SUCCESS"))])
-        result = await self.service.sync_disk_inventory(DiskInventorySyncMode.full)
-        self.assertEqual((result.state, len(runner.commands)), ("MULTIPATH_REQUIRED", 1))
-        self.assertIsNone(self.service._disk_inventory_sync_active_job_id)
+        # Also on each new try after an earlier sync: looking at that job must not drop the sources that this check needs.
+        for state in ("SUCCESS", "FAILED"):
+            self.source_bundle()
+            self.service._disk_inventory_sync_active_job_id = 17
+            notices = []
+            for _ in range(2):
+                self.service._run_ssh_command = runner = RecordingSSHRunner([ok(job_payload(17, state)), ok("18"), ok(job_payload(18, "SUCCESS"))])
+                result = await self.service.sync_disk_inventory(DiskInventorySyncMode.full)
+                self.assertEqual(result.state, "MULTIPATH_REQUIRED")
+                self.assertFalse([command for command in runner.commands if "disk.sync_all" in command and "get_jobs" not in command])
+                notices.append("job 17 failed" in result.message)
+            self.assertEqual(notices, [state == "FAILED", False])  # An old failure is told once.
 
     async def test_duplicate_identity_controls_do_not_gate_full_sync(self):
         for kwargs in ({"multipath": True}, {"same_serial": False}, {"same_lun": False}):

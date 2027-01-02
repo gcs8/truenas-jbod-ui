@@ -6413,8 +6413,6 @@ class InventoryService(
             started = self._disk_inventory_sync_clock()
             midclt = DISK_INVENTORY_SYNC_MIDCLT_BY_PLATFORM[self.system.truenas.platform]
             notice = ""
-            # First: a finished job clears the sources that this looks at.
-            prerequisite = self._disk_sync_multipath_prerequisite() if mode == DiskInventorySyncMode.full else None
             active_job_id = self._disk_inventory_sync_active_job_id
             if mode == DiskInventorySyncMode.full and active_job_id is not None:
                 previous = await self._disk_sync_status_result(
@@ -6427,8 +6425,11 @@ class InventoryService(
                     notice = f"The previous disk sync job {active_job_id}'s state is unknown. "
                 elif previous.state in {"FAILED", "ABORTED"}:
                     notice = previous.message + (f" {previous.error}" if previous.error else "") + " "
-            if prerequisite:
-                return DiskInventorySyncResult(mode=mode, state="MULTIPATH_REQUIRED", message=notice + prerequisite)
+                    self._disk_inventory_sync_active_job_id = None  # Told once. A finished sync stays: its page still asks.
+            if mode == DiskInventorySyncMode.full:
+                prerequisite = self._disk_sync_multipath_prerequisite()
+                if prerequisite:
+                    return DiskInventorySyncResult(mode=mode, state="MULTIPATH_REQUIRED", message=notice + prerequisite)
             if mode == DiskInventorySyncMode.multipath:
                 # disk.multipath_sync is synchronous and returns null on success.
                 await self._run_disk_inventory_sync_command(
