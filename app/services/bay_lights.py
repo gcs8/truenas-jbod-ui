@@ -585,11 +585,12 @@ def led_readback_result(
     }
 
 
-def withhold_light_off(slot_label: str, result: dict[str, Any]) -> None:
-    """A node that was not read may still light the bay, so "off" is not known."""
-    if result["identify_active"] is not True:
+def withhold_light_off(slot_label: str, result: dict[str, Any], reason: str | None = None) -> None:
+    """A node that was not read, or another lit position, may still light the bay, so "off" is not known."""
+    if result.get("identify_active") is not True:
         result.update(identify_active=None)
+    detail = reason or "one node couldn't be read, so this light may still be on"
     result.update(
         confirmed=False,
-        warning=f"Bay {slot_label}: one node couldn't be read, so this light may still be on. Check the light at the bay.",
+        warning=f"Bay {slot_label}: {detail}. Check the light at the bay.",
     )

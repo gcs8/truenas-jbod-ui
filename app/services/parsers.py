@@ -342,6 +342,7 @@ class SESMapEnclosure:
     # number, counted by contributing SES path.
     unplaced_sysfs_bindings_by_ses_device: dict[str, int] = field(default_factory=dict)
     ssh_host: str | None = None
+    slot_base: int | None = None
 
 
 @dataclass(slots=True)
@@ -2298,7 +2299,7 @@ def _infer_ses_slot_count(enclosure: SESMapEnclosure) -> int:
     if not enclosure.slots:
         return 0
     slot_numbers = sorted(enclosure.slots)
-    slot_base = 0 if slot_numbers[0] == 0 else 1
+    slot_base = 0 if enclosure.slot_base == 0 or slot_numbers[0] == 0 else 1
     return slot_numbers[-1] - slot_base + 1
 
 
@@ -2492,6 +2493,7 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
         target.layout_rows = target.layout_rows or enclosure.layout_rows
         target.layout_columns = target.layout_columns or enclosure.layout_columns
         target.slot_layout = target.slot_layout or enclosure.slot_layout
+        target.slot_base = 0 if target.slot_base == 0 or enclosure.slot_base == 0 else None
         if target.enclosure_id:
             enclosure_ids.setdefault(target.enclosure_id, key)
             shelf_index.identified.add(candidate_positions[key])
@@ -3080,7 +3082,7 @@ def build_slot_candidates_from_ses_enclosures(
         if slot_numbers:
             min_slot = slot_numbers[0]
             max_slot = slot_numbers[-1]
-            slot_base = 0 if min_slot == 0 else 1
+            slot_base = 0 if enclosure.slot_base == 0 or min_slot == 0 else 1
             for slot_number, slot in sorted(enclosure.slots.items()):
                 combined_slot = offset + slot_number - slot_base
                 if combined_slot < 0 or combined_slot >= slot_count:

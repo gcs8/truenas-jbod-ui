@@ -6156,6 +6156,12 @@ class InventoryService(
 
         # Compared now: a newer reading can arrive while the command runs.
         disk_notice = self.changed_disk_notice(slot_view, shown_serial)
+        if disk_notice and action != LedAction.clear:
+            raise self._led_pre_dispatch_error(
+                self.changed_disk_notice(slot_view, shown_serial, refused=True) or disk_notice
+            )
+
+        bay = (slot_view.enclosure_id, slot)
 
         async def dispatch_sudo_led() -> dict[str, Any]:
             if action != LedAction.clear:
@@ -6171,7 +6177,7 @@ class InventoryService(
             "paths": [],
         }
         reading = LED_READING_SOURCES.get(slot_view.led_backend)
-        bay = (slot_view.enclosure_id, slot)
+        api_succeeded = ses_clear_attempted = False
         fallback = self._core_light_fallbacks.get(bay) if action == LedAction.clear else None
         element = None
         if fallback or (requested_active and slot_view.led_backend == "api" and self.system.truenas.platform == "core"):
@@ -6208,12 +6214,14 @@ class InventoryService(
                 else:
                     raise
             else:
+                api_succeeded = True
                 self._log_led_action(
                     slot_view, device="truenas-api", element=api_slot_number,
                     action=action, exit_status=0, started=started,
                 )
                 # API recovery must not strand a light switched on through SES.
                 if fallback and fallback == element and self._core_light_fallbacks.get(bay) is fallback:
+                    ses_clear_attempted = True
                     with suppress(TrueNASAPIError):
                         confirmation = await dispatch_sudo_led()
         elif slot_view.led_backend in self.SUDO_LED_BACKENDS:
@@ -6262,11 +6270,22 @@ class InventoryService(
             )
         if fallback:
             if element == fallback and confirmation.get("confirmed") and confirmation.get("identify_active") is False:
-                # A later Identify owns a new record even at the same address.
                 if self._core_light_fallbacks.get(bay) is fallback:
                     del self._core_light_fallbacks[bay]
             else:
                 confirmation["warning"] = f"Bay {slot_view.slot_label}: the locate light may still be on."
+        if action == LedAction.clear:
+            self._reconcile_clear_led_positions(
+                bay, slot_view, slot, confirmation, disk_notice,
+                api_succeeded=api_succeeded, ses_clear_attempted=ses_clear_attempted,
+                used_ses_fallback=(slot_view.led_backend == "api" and reading == "ses"),
+            )
+        else:
+            self._record_lit_led_positions(
+                bay, slot_view, slot,
+                backend="ses_fallback" if slot_view.led_backend == "api" and reading == "ses" else slot_view.led_backend,
+                retired_at=retired_at,
+            )
 
         if invalidate_snapshot:
             self.invalidate_physical_enclosure_snapshot_cache(
@@ -6283,33 +6302,6 @@ class InventoryService(
             **confirmation,
             **({"warning": warning} if warning else {}),
         }
-
-    @staticmethod
-    def _locate_action_state(action: LedAction) -> bool | None:
-        if action == LedAction.identify:
-            return True
-        if action == LedAction.clear:
-            return False
-        return None
-
-    def _log_led_action(
-        self,
-        slot_view: SlotView,
-        *,
-        device: str,
-        element: int,
-        action: LedAction,
-        exit_status: int | str | None,
-        started: float,
-    ) -> None:
-        self._log_led_action_result(
-            slot_view,
-            device=device,
-            element=element,
-            action=action,
-            exit_status=exit_status,
-            duration_seconds=max(0.0, time.perf_counter() - started),
-        )
 
     def _log_led_action_result(
         self,
@@ -8867,6 +8859,9 @@ class InventoryService(
         quantastor_ses_data: ParsedSSHData | None = None,
         bmc_inventory: BMCInventory | None = None,
     ) -> tuple[list[SlotView], list[EnclosureOption], dict[str, Any], list[list[int | None]], int, int]:
+        ssh_data, quantastor_ses_data = self._apply_remembered_ses_slot_bases(
+            ssh_data, quantastor_ses_data, selected_enclosure_id,
+        )
         if self.system.truenas.platform == "linux":
             return self._correlate_linux_host(ssh_data, warnings, selected_enclosure_id)
         if self.system.truenas.platform == "esxi":
@@ -14344,7 +14339,7 @@ class InventoryService(
         if not enclosure.enclosure_id:
             return None
         slot_numbers = sorted(enclosure.slots) if enclosure.slots else []
-        slot_base = 0 if slot_numbers and slot_numbers[0] == 0 else 1
+        slot_base = 0 if getattr(enclosure, "slot_base", None) == 0 or (slot_numbers and slot_numbers[0] == 0) else 1
         slot_count = slot_numbers[-1] - slot_base + 1 if slot_numbers else 0
         return EnclosureOption(
             id=enclosure.enclosure_id,
