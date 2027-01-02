@@ -280,7 +280,7 @@ from app.services.inventory_records import (
     _QuantastorCliDiskHints,
     _read_capacity_bytes,
     build_lunid_alias_tiers,
-    build_lunid_aliases,
+    build_lunid_aliases as build_lunid_aliases,
     lunid_alias_tier_sets,
     parse_size_to_bytes,
     resolve_persistent_id,
@@ -15543,36 +15543,32 @@ class InventoryService(
             )
             pool_name = self._extract_pool_name(disk)
             enclosure_id, slot = self._extract_enclosure_slot(disk)
-            lookup_keys = set()
+            exact_lunid, shifted_lunids = build_lunid_alias_tiers(disk.get("lunid"), self.system.truenas.platform)
+            exact_keys: dict[str, None] = {}
             for value in (
                 device_name,
                 path_device_name,
                 multipath_member,
-                serial,
-                model,
-                identifier,
-                disk.get("zfs_guid"),
                 disk.get("name"),
                 disk.get("devname"),
                 disk.get("multipath_name"),
                 disk.get("multipath_member"),
+                f"multipath/{multipath_name}" if multipath_name else None,
             ):
-                lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
-
-            if multipath_name:
-                lookup_keys.update(normalize_lookup_keys(f"multipath/{multipath_name}"))
-
+                exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(str(value) if value is not None else None))))
+            if exact_lunid:
+                exact_keys[exact_lunid] = None
+            for value in (serial, identifier, disk.get("zfs_guid"), model):
+                exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(str(value) if value is not None else None))))
             if device_name:
                 for gptid in self._gpt_labels_for_device(device_name, ssh_data):
-                    lookup_keys.update(normalize_lookup_keys(gptid))
-
+                    exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(gptid))))
             for candidate in dict.fromkeys(filter(None, [path_device_name, multipath_member, device_name])):
                 for peer in ssh_data.camcontrol_peer_devices.get(candidate.lower(), []):
-                    lookup_keys.update(normalize_lookup_keys(peer))
+                    exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(peer))))
+            shifted_keys = sorted(shifted_lunids)
 
-            lookup_keys.update(build_lunid_aliases(disk.get("lunid"), self.system.truenas.platform))
-
-            linux_blockdevice = self._lookup_index_by_keys(linux_block_index, lookup_keys)
+            linux_blockdevice = self._lookup_index_by_keys(linux_block_index, (*exact_keys, *shifted_keys))
             if linux_blockdevice is not None:
                 for value in (
                     linux_blockdevice.get("name"),
@@ -15582,14 +15578,10 @@ class InventoryService(
                     linux_blockdevice.get("serial"),
                     linux_blockdevice.get("wwn"),
                 ):
-                    lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
+                    exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(str(value) if value is not None else None))))
 
-            linux_scsi_device = self._lookup_index_by_keys(linux_scsi_index, lookup_keys)
-            if linux_scsi_device is None and linux_blockdevice is not None:
-                linux_scsi_device = self._lookup_index_by_keys(
-                    linux_scsi_index,
-                    normalize_lookup_keys(str(linux_blockdevice.get("hctl")) if linux_blockdevice.get("hctl") is not None else None),
-                )
+            linux_scsi_device = self._lookup_index_by_keys(linux_scsi_index, (*exact_keys, *shifted_keys))
+            lookup_keys = set(exact_keys) | shifted_lunids
             if linux_scsi_device is not None:
                 for value in (
                     getattr(linux_scsi_device, "hctl", None),
