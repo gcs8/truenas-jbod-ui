@@ -2637,3 +2637,111 @@ class InventoryHelpersTests(unittest.TestCase):
             self.assertEqual(aoc_view.matched_count, 2)
             self.assertEqual([slot.slot_label for slot in aoc_view.slots], ["M2-1", "M2-2"])
             self.assertEqual([slot.snapshot_slot for slot in aoc_view.slots], [0, 1])
+
+    def test_exact_disk_names_beat_shifted_lunids_and_shared_serials(self) -> None:
+        from app.services.parsers import LinuxScsiDevice
+        from app.services.truenas_ws import TrueNASWebsocketClient
+
+        ws_client = TrueNASWebsocketClient(TrueNASConfig(api_key="token", platform="scale"))
+        self.assertEqual(
+            ws_client._disk_lookup_keys(
+                {
+                    "name": "nvme0n1",
+                    "devname": "dev-n1",
+                    "identifier": "id-n1",
+                    "lunid": "lun-n1",
+                    "serial_lunid": "ser-lun-n1",
+                    "serial": "SANITIZED-NVME-SHARED",
+                }
+            ),
+            ("nvme0n1", "dev-n1", "id-n1", "lun-n1", "ser-lun-n1", "sanitized-nvme-shared"),
+        )
+        call_method = AsyncMock(
+            side_effect=[
+                [
+                    {"name": "nvme0n1", "devname": "nvme0n1", "serial": "SANITIZED-NVME-SHARED"},
+                    {"name": "nvme0n2", "devname": "nvme0n2", "serial": "SANITIZED-NVME-SHARED"},
+                    {"name": "nvme1n1", "devname": "nvme1n1", "serial": "SANITIZED-NVME-ONLY"},
+                ],
+                {
+                    "used": [
+                        {
+                            "name": "nvme0n2",
+                            "devname": "nvme0n2",
+                            "serial": "SANITIZED-NVME-SHARED",
+                            "pool": "tank",
+                            "description": "data-ns",
+                        }
+                    ],
+                    "unused": [
+                        {
+                            "name": "nvme0n1",
+                            "devname": "nvme0n1",
+                            "serial": "SANITIZED-NVME-SHARED",
+                            "description": "spare-ns",
+                        },
+                        {
+                            "name": "nvme9n9",
+                            "serial": "SANITIZED-NVME-ONLY",
+                            "description": "serial-fallback",
+                        },
+                    ],
+                },
+            ]
+        )
+        merged = {row["name"]: row for row in asyncio.run(ws_client._fetch_disks(call_method))}
+        self.assertIsNone(merged["nvme0n1"].get("pool"))
+        self.assertEqual(merged["nvme0n1"].get("description"), "spare-ns")
+        self.assertEqual(merged["nvme0n2"].get("pool"), "tank")
+        self.assertEqual(merged["nvme0n2"].get("description"), "data-ns")
+        self.assertEqual(merged["nvme1n1"].get("description"), "serial-fallback")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            system = SystemConfig(id="scale-order", truenas=TrueNASConfig(platform="scale"), ssh=SSHConfig(enabled=True))
+            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), AsyncMock(), temp_dir)
+            lun_a = "5000" + ("0" * 8) + "1000"
+            lun_b = "5000" + ("0" * 8) + "1002"
+            lun_c = "5000" + ("0" * 8) + "2000"
+            lun_c_plus1 = "5000" + ("0" * 8) + "2001"
+            disks = [
+                {"name": "sda", "devname": "sda", "serial": "SANITIZED-SAS-A", "lunid": lun_a},
+                {"name": "sdb", "devname": "sdb", "serial": "SANITIZED-SAS-B", "lunid": lun_b},
+                {"name": "sdc", "devname": "sdc", "serial": "SANITIZED-SAS-C", "lunid": lun_c},
+                {"name": "nvme0n1", "devname": "nvme0n1", "serial": "SANITIZED-NVME-SHARED"},
+                {"name": "nvme0n2", "devname": "nvme0n2", "serial": "SANITIZED-NVME-SHARED"},
+            ]
+            ssh_data = ParsedSSHData(
+                linux_blockdevices=[
+                    {"name": "sda", "kname": "sda", "path": "/dev/sda", "hctl": "0:0:1:0", "serial": "SANITIZED-SAS-A", "wwn": lun_a},
+                    {"name": "sdb", "kname": "sdb", "path": "/dev/sdb", "hctl": "0:0:2:0", "serial": "SANITIZED-SAS-B", "wwn": lun_b},
+                    {"name": "nvme0n1", "kname": "nvme0n1", "path": "/dev/nvme0n1", "serial": "SANITIZED-NVME-SHARED", "wwn": "eui.0001"},
+                    {"name": "nvme0n2", "kname": "nvme0n2", "path": "/dev/nvme0n2", "serial": "SANITIZED-NVME-SHARED", "wwn": "eui.0002"},
+                ],
+                linux_scsi_devices=[
+                    LinuxScsiDevice(hctl="0:0:1:0", device_type="disk", transport="sas", transport_address=f"0x{lun_a}", block_device="/dev/sda", sg_device="/dev/sg1"),
+                    LinuxScsiDevice(hctl="0:0:2:0", device_type="disk", transport="sas", transport_address=f"0x{lun_b}", block_device="/dev/sdb", sg_device="/dev/sg2"),
+                    LinuxScsiDevice(hctl="0:0:9:0", device_type="disk", transport="sas", transport_address=f"0x{lun_c_plus1}", block_device="", sg_device="/dev/sg9"),
+                ],
+            )
+            observed_calls: list[list[str]] = []
+            orig_lookup = service._lookup_index_by_keys
+
+            def record_lookup(indexed, keys):
+                self.assertNotIsInstance(keys, set)
+                observed_calls.append(list(keys))
+                return orig_lookup(indexed, keys)
+
+            with patch.object(service, "_lookup_index_by_keys", side_effect=record_lookup):
+                by_name = {record.device_name: record for record in service._build_disk_records(disks, ssh_data, {}, {})}
+
+            self.assertEqual(by_name["sda"].raw["linux_blockdevice"]["name"], "sda")
+            self.assertEqual(by_name["sda"].raw["sg_device"], "/dev/sg1")
+            self.assertEqual(by_name["sdb"].raw["linux_blockdevice"]["name"], "sdb")
+            self.assertEqual(by_name["sdb"].raw["sg_device"], "/dev/sg2")
+            self.assertEqual(by_name["sdc"].raw["sg_device"], "/dev/sg9")
+            self.assertEqual(by_name["nvme0n1"].raw["linux_blockdevice"]["name"], "nvme0n1")
+            self.assertEqual(by_name["nvme0n2"].raw["linux_blockdevice"]["name"], "nvme0n2")
+            sda_block_keys = observed_calls[0]
+            self.assertLess(sda_block_keys.index("sda"), sda_block_keys.index(lun_a))
+            self.assertLess(sda_block_keys.index(lun_a), sda_block_keys.index("sanitized-sas-a"))
+            self.assertLess(sda_block_keys.index("sanitized-sas-a"), sda_block_keys.index(lun_b))
