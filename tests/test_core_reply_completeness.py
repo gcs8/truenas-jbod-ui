@@ -216,10 +216,6 @@ class CoreMprutilFixedColumnAndReasonTests(unittest.TestCase):
              ("00", "01", f"5{13:015x}", "000d", "0009", "SATA Initiator", "6.0", "0010", "01")),
             ("Unknown Device touching unknown speed", row("00   02", 14, "000e", "0009", "Unknown Device", "???", "0010", "02", 1),
              ("00", "02", f"5{14:015x}", "000e", "0009", "Unknown Device", "???", "0010", "02")),
-            ("wide target touching SAS address", row("00   10000", 15, "000f", "0009", "SAS Target", "12 ", "0010", "03", 1),
-             ("00", "10000", f"5{15:015x}", "000f", "0009", "SAS Target", "12", "0010", "03")),
-            ("wide bus and target touching SAS address", row("100   1000", 16, "0011", "0009", "SAS Target", "12 ", "0010", "04", 1),
-             ("100", "1000", f"5{16:015x}", "0011", "0009", "SAS Target", "12", "0010", "04")),
         ]
         for name, line, expected in cases:
             with self.subTest(name):
@@ -233,15 +229,14 @@ class CoreMprutilFixedColumnAndReasonTests(unittest.TestCase):
                 )
         fabric = _fabric({**_healthy_unit(), "mprutil -u 0 show devices": DEVICES_HEADING + _device_row("SAS Target") + "".join(c[1] for c in cases)})
         self.assertEqual(fabric.raw["controller_read"]["lists"]["mpr0"]["devices"], "read")
-        self.assertNotIn("list_reasons", fabric.raw["controller_read"])
+        self.assertNotIn("mpr_list_reasons", fabric.controllers[0])
 
     def test_partial_blank_or_malformed_touching_rows_stay_rejected(self) -> None:
         addr = f"5{20:015x}"
         for name, bad_row in {
             "blank enc with non-blank slot": f"00   01   {addr} 000c    0009      SAS Target    12          01    1\n",
             "non-blank enc with blank slot": f"00   01   {addr} 000c    0009      SAS Target    12    0010       1\n",
-            "touching target over uint16 limit": f"00   70000{addr} 000c    0009      SAS Target    12    0010 01    1\n",
-            "touching target with unknown device": f"00   10000{addr} 000c    0009      Mystery Thing 12    0010 01    1\n",
+            "target touching the address": f"00   10000{addr} 000c    0009      SAS Target    12    0010 01    1\n",
         }.items():
             with self.subTest(name):
                 rows, rejected = parse_mpr_device_list(DEVICES_HEADING + _device_row("SAS Target") + bad_row)
@@ -253,7 +248,6 @@ class CoreMprutilFixedColumnAndReasonTests(unittest.TestCase):
         no_dev = {k: v for k, v in _healthy_unit().items() if k != "mprutil -u 0 show devices"}
         cases = [
             ("not allowed via sudo", no_dev, [{"context": "sas_fabric_mprutil_devices", "controller": "mpr0", "reason": "sudo_password_required"}], {"reason": "not_allowed"}),
-            ("not allowed via mprutil error", {**_healthy_unit(), "mprutil -u 0 show devices": "mprutil: mps_open: Permission denied\n"}, None, {"reason": "not_allowed"}),
             ("failed via ssh", no_dev, [{"context": "sas_fabric_mprutil_devices", "controller": "mpr0", "reason": "ssh_command_failed"}], {"reason": "failed"}),
             ("failed via utility error", {**_healthy_unit(), "mprutil -u 0 show devices": DEVICE_ERROR}, None, {"reason": "failed"}),
             ("two rejected rows", {**_healthy_unit(), "mprutil -u 0 show devices": DEVICES_HEADING + _device_row("SAS Target") + bad * 2}, None, {"reason": "rejected_rows", "rejected_rows": 2}),
@@ -262,9 +256,8 @@ class CoreMprutilFixedColumnAndReasonTests(unittest.TestCase):
         for name, outputs, failures, expected in cases:
             with self.subTest(name):
                 fabric = _core_fabric(outputs, slots=[_inventory_slot()], selected=SELECTED_ENCLOSURE, command_failures=failures)
-                self.assertEqual(fabric.raw["controller_read"]["list_reasons"]["mpr0"]["devices"], expected)
                 self.assertEqual(fabric.controllers[0]["mpr_list_reasons"]["devices"], expected)
-                self.assertNotIn(addr, str(fabric.raw["controller_read"]["list_reasons"]))
+                self.assertNotIn(addr, str(fabric.controllers[0]["mpr_list_reasons"]))
 
 
 if __name__ == "__main__":

@@ -342,7 +342,6 @@ test("HBA and cable cards say why an unread mprutil list was not read, without a
     controllerOf(data).mpr_lists.devices = detail.reason === "rejected_rows" || detail.reason === "unreadable" ? "unreadable" : "not_read";
     controllerOf(data).mpr_list_reasons = { devices: detail };
     data.fabric.raw.controller_read.lists.mpr0.devices = controllerOf(data).mpr_lists.devices;
-    data.fabric.raw.controller_read.list_reasons = { mpr0: { devices: detail } };
     const built = coreModel(data);
     const cable = built.links.find((entry) => entry.source === MPR0 && entry.lanes);
     const hbaInView = cardRows(built, { kind: "node", id: MPR0 }).find((entry) => entry.label === "In this view")?.value || "";
@@ -360,7 +359,6 @@ test("HBA and cable cards say why an unread mprutil list was not read, without a
   controllerOf(hostile).mpr_lists.devices = "not_read";
   controllerOf(hostile).mpr_list_reasons = { devices: { reason: fakeAddr } };
   hostile.fabric.raw.controller_read.lists.mpr0.devices = "not_read";
-  hostile.fabric.raw.controller_read.list_reasons = { mpr0: { devices: { reason: fakeAddr } } };
   const builtHostile = coreModel(hostile);
   const hbaHostile = cardRows(builtHostile, { kind: "node", id: MPR0 }).find((entry) => entry.label === "In this view")?.value || "";
   assert.ok(!hbaHostile.includes(fakeAddr), hbaHostile);

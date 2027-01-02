@@ -960,7 +960,6 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
         # Per read unit: whether each list reply was read, printed empty (a
         # measured zero), unreadable, or not kept at all.
         "lists": {_mpr_controller_name_for_unit(unit): dict(payload["lists"]) for unit, payload in sorted(unit_data.items())},
-        **({"list_reasons": reasons} if (reasons := _sas_fabric_core._mpr_all_list_reasons(unit_data, command_failures)) else {}),
         "rejected_units": rejected_units,
         # Adapter summary rows that name no adapter device, and admitted units
         # past the summary's unit bound: counts only, never the text.
@@ -2010,7 +2009,7 @@ def _parse_mpr_unit_payload(outputs: dict[str, str], prefix: str) -> dict[str, A
     if rejected_expander_headers:
         payload["lists"]["expanders"] = "unreadable"
     payload["list_parse_reasons"] = _sas_fabric_core._mpr_list_parse_reasons(
-        payload["lists"], rejected_device_rows, rejected_expander_headers, failed, outputs, prefix,
+        payload["lists"], rejected_device_rows, rejected_expander_headers, failed,
     )
     return payload
 

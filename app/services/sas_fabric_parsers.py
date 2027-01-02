@@ -158,12 +158,11 @@ _MPR_DEVICES_HEADING = re.compile(r"^\s*B_*T?\s+SAS Address\s+Handle\s+Parent\s+
 _MPR_DEVICE_RATE = re.compile(r"\d+(?:\.\d+)?")
 _MPR_DEVICE_SPEED = re.compile(r"\d+(?:\.\d+)?|Unk|\?\?\?")
 # Fixed-column prefixes for FreeBSD `usr.sbin/mpsutil/mps_show.c` `show_devices()`:
-#   printf("%-10s", bt);  # "       " or "%02d   %02d" (touches SAS Address when len >= 10)
+#   printf("%-10s", bt);  # "       " or "%02d   %02d"; a row where it touches the SAS address stays refused
 #   printf("%-17s", sas); printf("%-8s", handle); printf("%-10s", parent);
 #   printf("%-14s%-6s%-5s%-6s%d\n", type, speed, enchandle, slot, width);
 _MPR_FIXED_PREFIX_BLANK = re.compile(r"^\s*([0-9a-fA-F]{16}) ")
 _MPR_FIXED_PREFIX_BT = re.compile(r"^\s*(\d+)\s+(\d+)\s+([0-9a-fA-F]{16}) ")
-_MPR_FIXED_PREFIX_TOUCHING = re.compile(r"^([0-9]{2,5})   ([0-9]{2,5})([0-9a-fA-F]{16}) ")
 _MPR_TOUCHING_SAS_ROW = re.compile(r"^\s*\d+\s+\d+[0-9a-fA-F]{16}(?:\s|$)")
 _MPR_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
 _MPR_FIXED_SPEED = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|Unk|\?\?\?) +")
@@ -175,9 +174,9 @@ def _parse_mpr_fixed_device_row(line: str) -> dict[str, str | None] | None:
     """Parse one fixed-column `mprutil show devices` row by its printed column offsets.
 
     Accepts exact `mps_show.c` column positions only: blank Speed (`""`),
-    blank Enc+Slot together (`EnclosureHandle == 0`), 14-char Device types
-    (`SATA Initiator`, `Unknown Device`) touching Speed, and wide `B____T`
-    touching SAS Address. Never shifts a column into its neighbour's place.
+    blank Enc+Slot together (`EnclosureHandle == 0`) and 14-char Device types
+    (`SATA Initiator`, `Unknown Device`) touching Speed. Never shifts a column
+    into its neighbour's place.
     """
     bus: str | None = None
     target: str | None = None
@@ -185,10 +184,6 @@ def _parse_mpr_fixed_device_row(line: str) -> dict[str, str | None] | None:
         sas_pos = match.start(1)
     elif match := _MPR_FIXED_PREFIX_BT.match(line):
         bus, target, sas_pos = match.group(1), match.group(2), match.start(3)
-    elif match := _MPR_FIXED_PREFIX_TOUCHING.match(line):
-        bus, target, sas_pos = match.group(1), match.group(2), match.start(3)
-        if len(bus) + 3 + len(target) < 10 or int(bus, 10) > 65534 or int(target, 10) > 65534:
-            return None
     else:
         return None
     if len(line) < sas_pos + 67:

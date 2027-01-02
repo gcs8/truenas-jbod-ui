@@ -198,11 +198,11 @@ function listReasonWords(entry) {
     return "";
   }
 
-// Merge per-list unread reasons across an HBA's records and controller_read.
+// Merge per-list unread reasons across an HBA's records.
 // Only an agreed, recognized reason where no source reported the list as read
 // is kept.
-function mergeListReasons(group, listedReasons, sources, keys) {
-    const reasonSources = group.flatMap((item) => [item.mpr_list_reasons, listedReasons[text(item.name)]].filter(context.isRecord));
+function mergeListReasons(group, sources, keys) {
+    const reasonSources = group.map((item) => item.mpr_list_reasons).filter(context.isRecord);
     if (!reasonSources.length || !keys.length) return {};
     const flat = sources.flat();
     return Object.fromEntries(keys.map((key) => {

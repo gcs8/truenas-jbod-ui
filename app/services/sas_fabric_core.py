@@ -1074,36 +1074,11 @@ _MPR_NOT_ALLOWED_REASONS = frozenset({"permission_denied", "sudo_password_requir
 _MPR_LIST_ORDER = ("expanders", "enclosures", "devices")
 
 
-def _mpr_utility_error_not_allowed(text: str, subcommand: str, *, show_all: bool) -> bool:
-    """Whether a utility error line in `text` for `subcommand` reports permission denied."""
-    utility_error = _facade._MPR_UTILITY_ERROR
-    if not show_all:
-        return any(
-            utility_error.match(line.strip()) and "permission denied" in line.lower()
-            for line in text.splitlines()
-        )
-    current: str | None = None
-    for line in text.splitlines():
-        stripped = line.strip()
-        if current == subcommand and utility_error.match(stripped):
-            if "permission denied" in stripped.lower():
-                return True
-            continue
-        label = line.rstrip()
-        if _facade._MPR_SHOW_ALL_LABEL.fullmatch(label) and not (
-            current == "adapter" and _facade._MPR_ADAPTER_NAME_LINE.fullmatch(label)
-        ):
-            current = _facade._MPR_SHOW_ALL_SECTIONS.get(label)
-    return False
-
-
 def _mpr_list_parse_reasons(
     lists: Mapping[str, str],
     rejected_device_rows: int,
     rejected_expander_headers: int,
     failed: set[str],
-    outputs: Mapping[str, str],
-    prefix: str,
 ) -> dict[str, dict[str, Any]]:
     """Per-list unread reasons derived from the parsed reply itself (no raw text or addresses)."""
     reasons: dict[str, dict[str, Any]] = {}
@@ -1118,12 +1093,7 @@ def _mpr_list_parse_reasons(
         elif state == "unreadable":
             reasons[subcommand] = {"reason": "unreadable"}
         elif subcommand in failed:
-            dedicated_key = f"{prefix} {subcommand}"
-            if dedicated_key in outputs:
-                not_allowed = _mpr_utility_error_not_allowed(outputs[dedicated_key], subcommand, show_all=False)
-            else:
-                not_allowed = _mpr_utility_error_not_allowed(outputs.get(f"{prefix} all", ""), subcommand, show_all=True)
-            reasons[subcommand] = {"reason": "not_allowed" if not_allowed else "failed"}
+            reasons[subcommand] = {"reason": "failed"}
     return reasons
 
 
@@ -1164,19 +1134,6 @@ def _mpr_unit_list_reasons(
             not_allowed = any(item.get("reason") in _MPR_NOT_ALLOWED_REASONS for item in matches)
             reasons[subcommand] = {"reason": "not_allowed" if not_allowed else "failed"}
     return reasons
-
-
-def _mpr_all_list_reasons(
-    unit_data: Mapping[int, Mapping[str, Any]],
-    command_failures: Sequence[Mapping[str, Any]] | None,
-) -> dict[str, dict[str, dict[str, Any]]]:
-    """Per-controller unread list reasons across all read units."""
-    all_reasons: dict[str, dict[str, dict[str, Any]]] = {}
-    for unit, payload in sorted(unit_data.items()):
-        reasons = _mpr_unit_list_reasons(unit, payload, command_failures)
-        if reasons:
-            all_reasons[_mpr_controller_name_for_unit(unit)] = reasons
-    return all_reasons
 
 
 def _add_mpr_infrastructure(

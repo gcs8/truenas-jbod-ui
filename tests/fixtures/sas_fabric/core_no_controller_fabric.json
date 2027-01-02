@@ -11480,16 +11480,6 @@
             "expanders": "partial",
             "paths": "complete"
           },
-          "list_reasons": {
-            "mpr0": {
-              "enclosures": {
-                "reason": "unreadable"
-              },
-              "expanders": {
-                "reason": "unreadable"
-              }
-            }
-          },
           "lists": {
             "mpr0": {
               "devices": "not_read",
