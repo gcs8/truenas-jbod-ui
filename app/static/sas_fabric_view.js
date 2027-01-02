@@ -1294,7 +1294,19 @@
   }
 
   function selectedSmartSlotNumber() {
-    const trace = selectedDiskTrace(state.fabric);
+    if (!state.fabric || state.fabric.available === false || containerHidden()) {
+      return null;
+    }
+    let trace = null;
+    if (state.mode === "disk") {
+      trace = selectedDiskTrace(state.fabric);
+    } else {
+      const current = selectedTrace();
+      const topologyDetail = state.mode === "topology" ? window.SasFabricTopology?.inspectorDetail?.() : null;
+      if (current?.kind === "bay" && (!topologyDetail || topologyDetail.withPage)) {
+        trace = current;
+      }
+    }
     const slotNumber = sortedSlots(trace?.slots)[0];
     return Number.isInteger(slotNumber) ? slotNumber : null;
   }
@@ -1363,7 +1375,7 @@
       || (smartFieldNotRead(summary, "smart_health_status") ? "SMART health not read" : slot?.health || slot?.state);
     const temperature = summary?.temperature_c != null ? `${summary.temperature_c} C`
       : smartFieldNotRead(summary, "temperature_c") ? "temperature not read"
-        : slot?.temperature_c ? `${slot.temperature_c} C` : null;
+        : slot?.temperature_c != null && slot.temperature_c !== "" ? `${slot.temperature_c} C` : null;
     return [health, temperature].filter(Boolean).join(" / ");
   }
 
@@ -3143,7 +3155,7 @@
         ].filter(Boolean).join(" / "),
         facts: [
           ["Visible on", list(pathNode?.raw?.visible_on_labels).join(", ")],
-          ["Slots", sortedSlots(poolNode?.slots).length || null],
+          ["Slots", sortedSlots(poolNode?.related_slots).length || null],
         ],
         status: poolNode?.status || stateName,
         nodeId: poolNode?.id || "",
@@ -3153,7 +3165,7 @@
         title: vdevTitle,
         subtitle: slot?.pool_name || trace.metrics?.pool_name || "",
         facts: [
-          ["Slots", sortedSlots(vdevNode?.slots).length || null],
+          ["Slots", sortedSlots(vdevNode?.related_slots).length || null],
           ["State", vdevNode?.status],
         ],
         status: vdevNode?.status || stateName,
@@ -4131,6 +4143,9 @@
     const defaultPathId = defaultTraceId(fabric);
     const defaultPath = traceById(defaultPathId, fabric);
     const defaultPathRecord = list(fabric.paths).find((path) => path.id === defaultPathId);
+    const defaultPathSlots = sortedSlots(defaultPath?.slots);
+    const defaultPathNoun = defaultPath ? inventoryRowNoun(defaultPathSlots) : "bays";
+    const defaultPathUnit = defaultPathSlots.length !== 1 ? defaultPathNoun : defaultPathNoun === "entries" ? "entry" : defaultPathNoun.slice(0, -1);
     // An open bay is the one the shortcut names; else the default bay.
     const bayOpen = state.mode === "disk" || [selectedTrace()?.kind, selectedNode()?.kind].includes("bay");
     const diskTrace = bayOpen ? selectedDiskTrace(fabric) : traceById(defaultDiskTraceId(fabric), fabric);
@@ -4150,7 +4165,7 @@
         title: displayLabel(defaultPath) || defaultPath.label || defaultPath.id,
         meta: [
           defaultPathRecord?.state || defaultPath.metrics?.state,
-          `${sortedSlots(defaultPath.slots).length} bay${sortedSlots(defaultPath.slots).length === 1 ? "" : "s"}`,
+          `${defaultPathSlots.length} ${defaultPathUnit}`,
         ].filter(Boolean).join(" / "),
         ref: { kind: "trace", id: defaultPath.id },
         mode: "impact",

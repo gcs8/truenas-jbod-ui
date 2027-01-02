@@ -1785,6 +1785,7 @@ function renderPort(model, bay, port, path, used) {
     const tone = portTone(model, port);
     used.add(`path-${tone}`);
     const flagged = context.flagTier(model, "port", port.key);
+    if (flagged) used.add(`flag-${flagged}`);
     const highlight = onPathClass(path, "ports", port.key) + (pinnedRef(path, "port", port.key) ? " is-pinned" : "");
     const candidateController = port.controllerId ? model.nodeById.get(port.controllerId) : null;
     const controller = candidateController?.kind === "controller" ? candidateController : null;
