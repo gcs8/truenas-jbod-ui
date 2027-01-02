@@ -88,6 +88,8 @@ class DockerRuntimeService:
     def __init__(self, settings: AdminSettings) -> None:
         self.settings = settings
         self.socket_path = settings.docker_socket_path.strip()
+        self._restart_lock = threading.Lock()
+        self._restart_generations: dict[str, int] = {}
         self.pending_restart_keys: set[str] = set()
         self.managed_containers = {
             "ui": {
@@ -264,25 +266,41 @@ class DockerRuntimeService:
         )
 
     def start_container(self, key: str) -> None:
+        with self._restart_lock:
+            generation = self._restart_generations.get(key, 0)
         self._request("POST", f"/containers/{self._quoted_name(key)}/start")
-        self.clear_restart_required([key])
+        self._clear_restart_required_at_generation(key, generation)
 
     def restart_container(self, key: str) -> None:
+        with self._restart_lock:
+            generation = self._restart_generations.get(key, 0)
         self._request(
             "POST",
             f"/containers/{self._quoted_name(key)}/restart?t={self._stop_grace_seconds}",
             timeout=self._control_response_timeout_seconds,
         )
-        self.clear_restart_required([key])
+        self._clear_restart_required_at_generation(key, generation)
 
     def mark_restart_required(self, keys: list[str] | tuple[str, ...]) -> None:
-        for key in keys:
-            if key in self.managed_containers:
-                self.pending_restart_keys.add(key)
+        with self._restart_lock:
+            for key in keys:
+                if key in self.managed_containers:
+                    self._restart_generations[key] = self._restart_generations.get(key, 0) + 1
+                    self.pending_restart_keys.add(key)
 
     def clear_restart_required(self, keys: list[str] | tuple[str, ...]) -> None:
-        for key in keys:
-            self.pending_restart_keys.discard(key)
+        with self._restart_lock:
+            for key in keys:
+                self.pending_restart_keys.discard(key)
+
+    def _clear_restart_required_at_generation(self, key: str, generation: int) -> None:
+        with self._restart_lock:
+            if self._restart_generations.get(key, 0) == generation:
+                self.pending_restart_keys.discard(key)
+
+    def _is_restart_required(self, key: str) -> bool:
+        with self._restart_lock:
+            return key in self.pending_restart_keys
 
     def _quoted_name(self, key: str) -> str:
         meta = self.managed_containers.get(key)
@@ -343,7 +361,7 @@ class DockerRuntimeService:
         status_text = str(container.get("Status") or raw_state or "unknown")
         health = self._extract_health(status_text)
         running = raw_state == "running"
-        restart_required = key in self.pending_restart_keys
+        restart_required = self._is_restart_required(key)
         lifecycle_state = "down"
         lifecycle_label = "Down"
         if running and restart_required:
@@ -380,7 +398,7 @@ class DockerRuntimeService:
             "status_text": "Docker did not find this container.",
             "running": None,
             "health": None,
-            "restart_required": key in self.pending_restart_keys,
+            "restart_required": self._is_restart_required(key),
             "lifecycle_state": "unknown",
             "lifecycle_label": "Unknown",
             "can_stop": False,

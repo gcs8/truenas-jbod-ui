@@ -3858,9 +3858,7 @@
   }
 
   function applyAllStorageViewCandidates() {
-    if (!storageViewCandidatesReady()) {
-      return;
-    }
+    if (!storageViewCandidatesReady()) return;
     const selectedStorageView = getSelectedStorageView();
     if (!selectedStorageView) {
       setBanner("Select a storage view first so the candidate bindings know where to land.", "error");
@@ -3871,12 +3869,17 @@
       setBanner("No unmapped inventory candidates are loaded yet.", "error");
       return;
     }
+    let addedCount = 0;
     availableCandidates.forEach((candidate) => {
       if (!candidateBindingAlreadyAttached(candidate, selectedStorageView)) {
         applyStorageViewCandidate(candidate);
+        addedCount += 1;
       }
     });
-    setBanner(`Added ${availableCandidates.length} unmapped inventory candidates to ${selectedStorageView.label}.`, "success");
+    const suffix = addedCount === 1 ? "candidate" : "candidates";
+    setBanner(addedCount
+      ? `Added ${addedCount} unmapped inventory ${suffix} to ${selectedStorageView.label}.`
+      : `All unmapped inventory candidates are already attached to ${selectedStorageView.label}.`, addedCount ? "success" : "info");
   }
 
   function candidateBusLabel(bus) {
@@ -5273,10 +5276,10 @@
       }
     }
     if (elements.backupImportButton) {
-      elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
+      elements.backupImportButton.disabled = Boolean(state.sessionStopped) || Boolean(state.operationPromises?.importBackup);
     }
     if (elements.backupExportButton) {
-      elements.backupExportButton.disabled = Boolean(state.operationPromises?.exportBackup) || !state.selectedBackupPaths.length || !backupPolicy.allowed;
+      elements.backupExportButton.disabled = Boolean(state.sessionStopped) || Boolean(state.operationPromises?.exportBackup) || !state.selectedBackupPaths.length || !backupPolicy.allowed;
     }
     if (elements.backupExportResult) {
       if (!backupPolicy.allowed) {
@@ -5290,15 +5293,13 @@
     if (elements.backupExportRestartToggle) {
       const stopEnabled = Boolean(elements.backupExportStopToggle?.checked);
       elements.backupExportRestartToggle.disabled = !stopEnabled;
-
     }
     if (elements.backupImportRestartToggle) {
       const stopEnabled = Boolean(elements.backupImportStopToggle?.checked);
       elements.backupImportRestartToggle.disabled = !stopEnabled;
-
     }
     if (elements.debugExportButton) {
-      elements.debugExportButton.disabled = Boolean(state.operationPromises?.exportDebugBundle) || !state.selectedDebugPaths.length || !debugPolicy.allowed;
+      elements.debugExportButton.disabled = Boolean(state.sessionStopped) || Boolean(state.operationPromises?.exportDebugBundle) || !state.selectedDebugPaths.length || !debugPolicy.allowed;
     }
     if (elements.debugExportResult) {
       if (!debugPolicy.allowed) {
@@ -5312,7 +5313,6 @@
     if (elements.debugExportRestartToggle) {
       const stopEnabled = Boolean(elements.debugExportStopToggle?.checked);
       elements.debugExportRestartToggle.disabled = !stopEnabled;
-
     }
   }
 
@@ -6455,6 +6455,8 @@
         && system.id !== systemId && typeof system.label === "string")
       && (result.default_system_id === null || (isNonEmptyString(result.default_system_id)
         && result.systems.some((system) => system.id === result.default_system_id)))
+      && (result.profiles === undefined || (Array.isArray(result.profiles)
+        && result.profiles.every((profile) => profile && isNonEmptyString(profile.id))))
       && purge && purge.requested === purgeHistory && typeof purge.ok === "boolean"
       && typeof purge.detail === "string"
       && (purge.summary === null || (purge.summary && Number.isInteger(purge.summary.total_rows)
@@ -7560,7 +7562,7 @@
       const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
-      const { response, body: download } = await fetchWithTimeout(
+      const { response, body: download } = await fetchOrReportStopped(
         `/api/admin/backup/export?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
@@ -7642,7 +7644,7 @@
       const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
-      const { response, body: download } = await fetchWithTimeout(
+      const { response, body: download } = await fetchOrReportStopped(
         `/api/admin/debug/export?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
@@ -7797,7 +7799,7 @@
       const secretHeaders = passphrase !== null
         ? { "X-Backup-Passphrase-Base64": encodeUtf8Base64(passphrase) }
         : {};
-      const { response: inspectionResponse, body: inspection } = await fetchWithTimeout("/api/admin/backup/inspect", {
+      const { response: inspectionResponse, body: inspection } = await fetchOrReportStopped("/api/admin/backup/inspect", {
         timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
         readBody: readJsonResponse,
         method: "POST",
@@ -8690,6 +8692,12 @@
       state.systems = payload.systems;
       state.defaultSystemId = payload.default_system_id;
       state.runtime = payload.runtime || state.runtime;
+      if (Array.isArray(payload.profiles)) {
+        state.profiles = payload.profiles;
+        renderProfilePreview();
+        renderProfileCatalog();
+        renderProfileBuilder();
+      }
 
       if (deletingLoadedSystem && ownsDraft) {
         resetSetupForm();
