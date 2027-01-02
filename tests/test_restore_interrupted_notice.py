@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
+from admin_service import route_support
 from admin_service.services.maintenance import AdminMaintenanceService
 from app.config import Settings
 from history_service import restore_marker, restore_recovery, store_backup, work_folders
@@ -71,6 +72,11 @@ def rows(database: Path) -> list[str]:
 
 def contents(folder: Path) -> dict[str, bytes]:
     return {str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def damaged_files(result: dict[str, Any]) -> list[str]:
+    """What a restore says it set aside as damaged, without the rest of the earlier History."""
+    return [path for path in result["set_aside_history_files"] if ".damaged-before-restore-" in path]
 
 
 class Deployment:
@@ -466,7 +472,7 @@ os._exit(0)
                 self.assertEqual(target.database.read_bytes(), before["history.db"])
                 result = self.restore(target, "segmented")
                 expected = {p.replace("history.db", str(stem)): data for p, data in before.items()}
-                self.assertCountEqual(result["set_aside_history_files"], expected)
+                self.assertCountEqual(damaged_files(result), expected)
                 for path, data in expected.items():
                     self.assertEqual(Path(path).read_bytes(), data)
                 self.assertEqual(target.history_label(), "new")
@@ -487,9 +493,65 @@ os._exit(0)
                 self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
                 self.assertFalse(pause.exists())
                 kept, = target.history.glob("history.db.damaged-before-restore-*Z")
-                self.assertCountEqual(result["set_aside_history_files"], [f"{kept}{s}" for s in suffixes])
+                self.assertCountEqual(damaged_files(result), [f"{kept}{s}" for s in suffixes])
                 self.assertEqual({s: Path(f"{kept}{s}").read_bytes() for s in suffixes}, before)
                 self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_segmented_restore_always_keeps_the_earlier_history(self) -> None:
+        def recovery_notice(target: Deployment, at: str) -> None:
+            with closing(sqlite3.connect(target.database)) as db, db:
+                db.execute("INSERT INTO history_maintenance_state (name, backup_at, state) VALUES ('quarantine_recovery', ?, 'ready')", (at,))
+
+        for state, change in (
+            ("sound", lambda target: None),
+            ("paused", lambda target: target.store().record_collection_pause(datetime.now(timezone.utc))),
+            ("recovery required", lambda target: recovery_notice(target, "2026-01-01T00:00:00+00:00")),
+            ("odd timestamp", lambda target: recovery_notice(target, "0001-01-01T00:00:00+01:00")),
+        ):
+            for finish in (False, True):  # After a kill between the database and the segments.
+                with self.subTest(state=state, finish=finish):
+                    target = self.install("segmented")
+                    change(target)
+                    before = (target.database.read_bytes(), contents(target.segments))
+                    if finish:
+                        self.assertIsNotNone(self.killed(target, "segmented", "/.segments.previous-", calls=("replace",)))
+                        said = restore_recovery.settle(target.store(), "finish")["detail"]
+                    else:
+                        said = str(self.restore(target, "segmented")["set_aside_history_files"])
+                    self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                    database, = target.history.glob("history.db.before-restore-*")
+                    segments, = target.history.glob("segments.before-restore-*")
+                    self.assertEqual((database.read_bytes(), contents(segments)), before)
+                    self.assertIn(str(database), said)
+                    self.assertIn(str(segments), said)
+                    self.assertEqual(set(self.notices(target).values()), {None})
+        for name in ("s" * 210, "\u00e9" * 105):  # Longer, and the restore's own names don't fit.
+            kept = restore_marker.before_restore(Path(name), "0" * 32).name
+            self.assertIn(len(kept.encode()), (254, 255))  # Half a character can't be encoded.
+
+    def test_admin_refuses_a_restore_that_would_delete_backups(self) -> None:
+        target = self.install("segmented")
+        inside, link = target.segments / "backups", target.root / "link"
+        inside.mkdir()
+        (inside / "earlier.enc").write_bytes(b"backup")
+        link.symlink_to(inside)
+        caches = (get_history_settings, route_support.get_history_store, route_support.get_backup_service)
+        for cached in caches:
+            self.addCleanup(cached.cache_clear)
+        for setting, folder in (
+            ("SCHEDULED_BACKUP_DIR", inside), ("SCHEDULED_BACKUP_DIR", link), ("SCHEDULED_BACKUP_DIR", os.path.relpath(inside)),
+            ("SCHEDULED_BACKUP_DIR", target.history), ("HISTORY_BACKUP_DIR", inside), ("HISTORY_LONG_TERM_BACKUP_DIR", inside),
+        ):
+            with self.subTest(setting=setting, folder=folder), patch.dict(os.environ, {setting: str(folder)}):
+                for cached in caches:
+                    cached.cache_clear()
+                service = AdminMaintenanceService(route_support.get_backup_service(), Mock(), clean_backup_targets=())
+                before = contents(target.root)
+                with self.assertRaises(ValueError) as refused:
+                    service.import_bundle_from_file(self.archives["segmented"], passphrase=PASSPHRASE)
+                for named in (f"{folder} and {target.segments} ", setting, "Nothing was changed"):
+                    self.assertIn(named, str(refused.exception))
+                self.assertEqual(contents(target.root), before)
 
     def test_segmented_rollback_recovers_the_last_write_from_the_wal(self) -> None:
         target = self.install("segmented")
@@ -524,7 +586,7 @@ os._exit(0)
 
                 with patch.object(shutil, "copyfile", no_hot_copy):
                     result = self.restore(target, "segmented")
-                self.assertEqual(result["set_aside_history_files"], [])
+                self.assertEqual(damaged_files(result), [])
                 self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
 
     def test_segmented_restore_checkpoints_a_wal_when_the_copy_runs_out_of_space(self) -> None:
@@ -540,7 +602,7 @@ os._exit(0)
         with patch.object(shutil, "copyfile", full), self.assertLogs(level="WARNING") as logs:
             result = self.restore(target, "segmented")
         self.assertIn("checkpoint", " ".join(logs.output).lower())
-        self.assertEqual(result["set_aside_history_files"], [])
+        self.assertEqual(damaged_files(result), [])
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
 
     def test_segmented_checkpoint_without_copy_space_preserves_btree_damage(self) -> None:
@@ -569,7 +631,7 @@ os._exit(0)
 
                 with patch.object(shutil, "disk_usage", space), patch.object(shutil, "copyfile", fail):
                     result = self.restore(target, "segmented")
-                kept, = map(Path, result["set_aside_history_files"])
+                kept, = map(Path, damaged_files(result))
                 self.assertEqual(kept.read_bytes()[offset:offset + 128], b"\xff" * 128)
                 self.assertEqual(rows(kept), ["last write"])
                 self.assertEqual(target.history_label(), "new")
@@ -589,7 +651,7 @@ os._exit(0)
                 result = self.restore(target, "segmented")
                 kept, = [p for p in target.history.glob("*.damaged-before-restore-*") if p != earlier]
                 self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
-                self.assertEqual(result["set_aside_history_files"], [str(kept)] if call == "unlink" else [])
+                self.assertEqual(damaged_files(result), [str(kept)] if call == "unlink" else [])
                 self.assertEqual(target.history_label(), "new")
 
     def test_segmented_restore_refuses_a_moving_database(self) -> None:
@@ -620,7 +682,7 @@ os._exit(0)
         self.assertIn("Restore the same backup again", notice["admin"] or "")
         self.assertIsNotNone(notice["history"])
         result = self.restore(target, "segmented")
-        self.assertCountEqual([Path(p).read_bytes() for p in result["set_aside_history_files"]], before)
+        self.assertCountEqual([Path(p).read_bytes() for p in damaged_files(result)], before)
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
         self.assertEqual(set(self.notices(target).values()), {None})
 

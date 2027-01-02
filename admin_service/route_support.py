@@ -576,7 +576,11 @@ def resolve_saved_secondary_secret(
 @lru_cache
 def get_backup_service() -> SystemBackupService:
     history_settings = get_history_settings()
-    return SystemBackupService(history_settings, get_history_store(), get_settings())
+    return SystemBackupService(history_settings, get_history_store(), get_settings(), backup_folders={
+        "HISTORY_BACKUP_DIR": history_settings.backup_dir,
+        "HISTORY_LONG_TERM_BACKUP_DIR": history_settings.long_term_backup_dir,
+        "SCHEDULED_BACKUP_DIR": (os.getenv("SCHEDULED_BACKUP_DIR") or "").strip(),
+    })
 
 
 @lru_cache

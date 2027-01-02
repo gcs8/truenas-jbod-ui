@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 from history_service import restore_remainders
 from history_service.rename_noreplace import rename_noreplace_in
 from history_service.restore_damaged_history import finish_pending, opens_alone
-from history_service.restore_marker import sibling as restore_sibling
+from history_service.restore_marker import before_restore, sibling as restore_sibling
 from history_service.segment_catalog import (
     PublicationLink,
     hash_descriptor,
@@ -1303,6 +1303,26 @@ def _can_undo_finished(
     return opens_alone(previous_hot)
 
 
+def keep_earlier_history(source: Path, segments_directory: Path, attempt_id: str) -> list[str]:
+    """Rename the earlier History instead of deleting it, whatever state it is in (#2307).
+
+    Returns what is kept, also if a killed run had renamed it already.
+    """
+    kept = []
+    for live in (source, segments_directory):
+        earlier, target = restore_sibling(live, "previous", attempt_id), before_restore(live, attempt_id)
+        if path_entry_exists(earlier):
+            if path_entry_exists(target):
+                raise ValueError(f"{target} exists already. Move it to another folder, then try again.")
+            os.replace(earlier, target)
+        if path_entry_exists(target):
+            _fsync_directory(target.parent)
+            kept.append(str(target))
+    if kept:
+        logger.info("The earlier History is kept: %s", ", ".join(kept))
+    return kept
+
+
 def _record_undo(folder_record: dict[str, Any], transaction_id: str) -> None:
     """Replace the commit decision before the first change, so that a repeated recovery undoes too."""
     path = folder_record["path"]
@@ -1488,18 +1508,7 @@ def recover_segmented_restore(
                 "recovery_state": "candidate-ready-to-finalize",
                 "undo_possible": _can_undo_finished(paths, configuration_targets),
             }
-        _remove_if_present(
-            previous_hot,
-            matcher=file_matches,
-            record=prior_hot,
-            label="prior hot database",
-        )
-        _remove_if_present(
-            previous_segments,
-            matcher=tree_matches,
-            record=prior_segments,
-            label="prior segment tree",
-        )
+        kept_history = keep_earlier_history(source, segments_directory, journal["transaction_id"])
         _remove_if_present(
             staged_hot,
             matcher=file_matches,
@@ -1533,9 +1542,10 @@ def recover_segmented_restore(
             label="activation journal",
         )
         _remove_import_seals(folder_records, journal["transaction_id"])
-        finish_pending(source, recovering=True)
+        kept_history += finish_pending(source, recovering=True)
         return {
             **remainder_report,
+            "kept_history": kept_history,
             "apply": True,
             "phase": journal["phase"],
             "recovery_state": "candidate-finalized",

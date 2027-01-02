@@ -261,7 +261,9 @@ checks the hot database in place unless a journal or nonempty WAL needs a
 private copy. If space runs out for that copy, Admin logs a warning and tries
 the usual checkpoint instead. When Admin detects damage, it keeps and lists
 the database and its logs as `*.damaged-before-restore-*`. The same clean-up
-rule applies. After an interruption,
+rule applies. The rest of the earlier History, or all of it if the database can be
+read, always stays as `history.db.before-restore-*` and `segments.before-restore-*`. See
+[[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]]. After an interruption,
 run the recovery command first if Admin shows it, then follow its instructions.
 A restore that fails, is undone or contains no History leaves the
 pause as it was. If something is left to do, Admin says so after the restore:

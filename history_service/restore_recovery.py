@@ -18,7 +18,7 @@ from history_service.store import HistoryStore, history_write_lock
 logger = logging.getLogger(__name__)
 
 _FINISH = {"choice": "finish", "label": "Finish the restore",
-           "effect": "Keeps the restored files and deletes the earlier ones."}
+           "effect": "Keeps the restored files and deletes the earlier ones. The earlier History stays under another name."}
 _UNDO = {"choice": "undo", "label": "Undo the restore",
          "effect": "Puts the earlier files back and removes the restored ones. The backup itself is not touched."}
 
@@ -78,6 +78,9 @@ def settle(store: HistoryStore, choice: Literal["finish", "undo"]) -> dict[str, 
     kept = [*receipt.get("retired_remainders", []), *receipt.get("mismatched_copies", [])]
     if kept:
         detail += f" These leftovers were kept: {', '.join(kept)}. Delete them when everything is right."
+    if history := receipt.get("kept_history"):
+        detail += (f" The earlier History is kept: {', '.join(history)}. It takes as much space as before. "
+                   "Delete it when the restored History is right.")
     restore_again = restore_marker.notice("admin", restore_marker.config_folder(), store.file_path.parent) is not None
     if restore_again:
         detail += " Now restore the same backup again: History or settings are still incomplete."

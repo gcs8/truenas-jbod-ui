@@ -112,6 +112,7 @@ from history_service.segmented_restore import (
     file_matches as restore_file_matches,
     import_seal_path,
     journaled_restore_integrity_message as _journaled_restore_integrity_message,
+    keep_earlier_history,
     record_file as record_restore_file,
     record_optional_file as record_optional_restore_file,
     record_optional_tree as record_optional_restore_tree,
@@ -124,7 +125,9 @@ from history_service.segmented_restore import (
     write_restore_journal,
 )
 from history_service.restore_damaged_history import DamagedHistory, finish_pending, rollback_copy, segmented_damage
-from history_service.restore_marker import RestoreMarker, require_replaceable_targets, sibling as restore_sibling
+from history_service.restore_marker import (
+    RestoreMarker, require_replaceable_targets, shared_backup_folder, sibling as restore_sibling,
+)
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     CURRENT_SCHEMA_VERSION,
@@ -755,6 +758,7 @@ class _ImportActivationTransaction:
         self._created_parents: list[Path] = []
         self._sibling_artifacts: dict[Path, Literal["file", "directory"]] = {}
         self.damage: DamagedHistory | None = None
+        self.kept_history: list[str] = []
         self._protected_history_keys = (
             self._history_artifact_keys(history_store) if history_store is not None else frozenset()
         )
@@ -2065,6 +2069,9 @@ class _ImportActivationTransaction:
                 segments["prior"],
             ):
                 raise ValueError(_segmented_integrity_message("prior segment tree"))
+            self.kept_history = keep_earlier_history(
+                prepared.hot_entry.target_path, prepared.segments_entry.target_path, self.restore_id
+            )
             if hot["prior"].get("kind") != "missing":
                 remove_recorded_restore_file(
                     prepared.previous_hot_path,
@@ -2364,8 +2371,12 @@ class SystemBackupService:
         history_settings: HistorySettings,
         store: HistoryStore,
         app_settings: Settings | None = None,
+        *,
+        backup_folders: Mapping[str, str | None] | None = None,
     ) -> None:
+        """``backup_folders``, by setting, must not share the segments folder that a restore replaces."""
         self.history_settings = history_settings
+        self.backup_folders = backup_folders or {}
         self.store = store
         self.app_settings = app_settings
         self._captured_config_files: Mapping[Path, bytes | None] = {}
@@ -3553,6 +3564,7 @@ class SystemBackupService:
                             transaction.damage.commit()
                         else:
                             result["set_aside_history_files"] = finish_pending(self.store.file_path)
+                        result["set_aside_history_files"] = [*result["set_aside_history_files"], *transaction.kept_history]
                     notice.finished()
                     return result
             except Exception:
@@ -3655,6 +3667,9 @@ class SystemBackupService:
             catalog_path = self.store.segment_catalog_path
             if catalog_path is None:
                 raise ValueError(SEGMENTED_CATALOG_NOT_SET_MESSAGE)
+            for setting, folder in self.backup_folders.items():
+                if folder and (shared := shared_backup_folder(catalog_path.parent, Path(folder), setting)):
+                    raise ValueError(shared)
             segmented_destination = _ImportRestoreDestination(
                 SEGMENTED_CATALOG_STAGING_KEY,
                 catalog_path.parent,
