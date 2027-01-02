@@ -1615,6 +1615,8 @@ class TrueNASWebsocketClient:
         for method in methods:
             try:
                 result = await call_method(method, [])
+            except TrueNASAPIBusyError:
+                raise
             except TrueNASAPIError as exc:
                 if first_error is None:
                     first_error = exc
@@ -1627,6 +1629,8 @@ class TrueNASWebsocketClient:
     async def _fetch_disks(self, call_method: MethodCaller) -> list[dict[str, Any]]:
         try:
             query_payload = await call_method("disk.query", [[], {"extra": {"pools": True}}])
+        except TrueNASAPIBusyError:
+            raise
         except TrueNASAPIError:
             logger.warning("disk.query with extra.pools failed; retrying without extra options.")
             query_payload = await call_method("disk.query", [[]])
