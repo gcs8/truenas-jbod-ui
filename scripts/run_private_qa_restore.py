@@ -602,10 +602,16 @@ def _resolve_service_access(
     )
 
 
+PROXY_CONNECT_TIMEOUT_SECONDS = 5.0
+PROXY_TRANSFER_TIMEOUT_SECONDS = 120.0
+
+
 class _ProxyServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     target: tuple[str, int]
+    connect_timeout: float = PROXY_CONNECT_TIMEOUT_SECONDS
+    transfer_timeout: float = PROXY_TRANSFER_TIMEOUT_SECONDS
 
 
 class _ProxyHandler(socketserver.BaseRequestHandler):
@@ -614,7 +620,9 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         if not isinstance(server, _ProxyServer):
             return
         try:
-            with socket.create_connection(server.target, timeout=5) as upstream:
+            with socket.create_connection(server.target, timeout=server.connect_timeout) as upstream:
+                upstream.settimeout(server.transfer_timeout)
+                self.request.settimeout(server.transfer_timeout)
                 selector = selectors.DefaultSelector()
                 try:
                     selector.register(self.request, selectors.EVENT_READ, upstream)
