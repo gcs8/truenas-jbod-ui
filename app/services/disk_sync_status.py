@@ -210,6 +210,11 @@ class DiskSyncStatusMixin:
             message = f"TrueNAS aborted disk sync job {job_id} before it finished."
         else:
             message = f"TrueNAS reported disk sync job {job_id} failed."
+        if state in DISK_INVENTORY_SYNC_TERMINAL_JOB_STATES:
+            if self._disk_inventory_sync_active_job_id == job_id:
+                self._disk_inventory_sync_active_job_id = None
+            if state == "SUCCESS":
+                self.invalidate_snapshot_cache(reason="disk_inventory_sync.full", invalidate_source_bundle=True)
         return DiskInventorySyncResult(mode=DiskInventorySyncMode.full, state=state, job_id=job_id,
                                        elapsed_seconds=self._disk_inventory_sync_elapsed(started), error=error, message=message)
 
@@ -221,13 +226,9 @@ class DiskSyncStatusMixin:
         if type(job_id) is not int or job_id < 0:
             return DiskInventorySyncResult(mode=DiskInventorySyncMode.full, state="UNKNOWN", message="No disk sync job is being tracked.")
         midclt = DISK_INVENTORY_SYNC_MIDCLT_BY_PLATFORM[self.system.truenas.platform]
-        result = await self._disk_sync_status_result(midclt, job_id, budget=min(50.0, max(1, self.settings.app.disk_inventory_sync_timeout_seconds)))
-        if result.state in DISK_INVENTORY_SYNC_TERMINAL_JOB_STATES:
-            if self._disk_inventory_sync_active_job_id == job_id:
-                self._disk_inventory_sync_active_job_id = None
-            if result.state == "SUCCESS":
-                self.invalidate_snapshot_cache(reason="disk_inventory_sync.full", invalidate_source_bundle=True)
-        return result
+        return await self._disk_sync_status_result(
+            midclt, job_id, budget=min(50.0, max(1, self.settings.app.disk_inventory_sync_timeout_seconds))
+        )
 
     def _disk_sync_multipath_prerequisite(self) -> str | None:
         bundle = self._source_bundle
