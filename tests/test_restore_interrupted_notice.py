@@ -806,7 +806,7 @@ os._exit(0)
 
     def test_an_interrupted_set_is_joined_after_a_move_or_refused(self) -> None:
         """Killed between the log and the database. Apart, the log's last readings would be lost (#2322)."""
-        for case in ("moved", "retry fails at its last step", "replaced", "unreadable"):
+        for case in ("moved", "retry fails at its last step", "replaced", "opened", "unreadable"):
             with self.subTest(case=case):
                 target = self.install("ordinary")
                 self.leave_wal(target)
@@ -831,11 +831,13 @@ os._exit(0)
                         self.restore(target, "ordinary")
                 elif case == "replaced":
                     os.utime(target.database, ns=(1, 1))
+                elif case == "opened":
+                    Path(f"{target.database}-wal").touch()
                 else:
                     record.write_bytes(b"(")
-                if case in ("replaced", "unreadable"):
+                if case in ("replaced", "opened", "unreadable"):
                     found = {p.name: p.read_bytes() for p in target.history.glob("history.db*")}
-                    with self.assertRaisesRegex(ValueError, "Nothing was restored. If you didn't replace history.db"):
+                    with self.assertRaisesRegex(ValueError, "Nothing was restored. Copy the History folder first"):
                         self.restore(target, "ordinary")
                     self.assertEqual({p.name: p.read_bytes() for p in target.history.glob("history.db*")}, found)
                     for log in target.history.glob(f"{stem.name}-*"):  # As the message says.

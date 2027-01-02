@@ -244,17 +244,19 @@ def _set_without_its_database(main: Path, checked: os.stat_result | None) -> Pat
             recorded = ast.literal_eval(os.read(descriptor, 4096).decode())
         if recorded is None:
             return None  # There was no database, only its log.
-        same = tuple(recorded[6:8]) == (checked.st_size, checked.st_mtime_ns)
+        same = tuple(recorded[6:8]) == (checked.st_size, checked.st_mtime_ns) and not any(
+            path_entry_exists(f"{stem}{suffix}") and path_entry_exists(f"{main}{suffix}") for suffix in _SUFFIXES
+        )  # A second log means that another program opened the database since.
     except (OSError, ValueError, SyntaxError, TypeError):
         same = False
     if not same:
         raise ValueError(
             f"An interrupted restore renamed the log of {main.name} to {stem.name}-*, and it isn't certain that the two "
-            f"still belong together. Nothing was restored. If you didn't replace {main.name} since, rename those files back "
-            f"to {main.name}-*. Otherwise move them to another folder. Then restore the backup again."
+            f"still belong together. Nothing was restored. Copy the History folder first. If you didn't replace or open "
+            f"{main.name} since, rename those files back to {main.name}-*. Otherwise move them to another folder. "
+            f"Then restore the backup again."
         )
-    taken = any(path_entry_exists(f"{stem}{suffix}") and path_entry_exists(f"{main}{suffix}") for suffix in _SUFFIXES)
-    return None if taken else stem
+    return stem
 
 
 def kept_by(attempts: Iterable[restore_marker.Attempt], main: Path) -> list[str]:
