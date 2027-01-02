@@ -419,6 +419,20 @@ class SharedCopyTests(unittest.TestCase):
         self.assertEqual(drawn[0]["device_name"], "/dev/disk/by-id/scsi-5000...1234")
         self.assertEqual(drawn[1]["notes"], "Drive 42\u00b0C \u2014 diskid/DISK-...0173p2")
 
+    def test_short_serial_in_wrapped_id_and_events_is_hidden_in_device_names(self) -> None:
+        for gptid, events in (
+            ("{serial}S1234", [{"event_type": "slot_identity_changed", "previous_value": "S1234", "current_value": "S9999"}]),
+            ("{serial}S1234", []),
+            ("diskid/DISK-S1234p2", [{"event_type": "slot_identity_changed", "previous_value": "S1234", "current_value": "S9999"}]),
+        ):
+            with self.subTest(gptid=gptid, events=bool(events)):
+                snapshot = build_snapshot()
+                slot = snapshot.slots[0]
+                slot.serial, slot.gptid, slot.device_name = None, gptid, "sda"
+                slot.smart_device_names = ["/dev/disk/by-id/ata-SYN8000_S1234"]
+                redacted = SnapshotRedactor(snapshot, {"0": {"events": events}}, {}).redact_snapshot(snapshot)
+                self.assertEqual(redacted.slots[0].smart_device_names, ["/dev/disk/by-id/ata-SYN8000_...1234"])
+
     def test_health_state_model_and_sentences_stay(self) -> None:
         for serial in ("DEGRADED", "CRITICAL", "HEALTHY", "ONLINE", "SUPERMICRO", "FIRMWARE", "12345", "1234567", "SYN16000NM001G-2KK103"):
             with self.subTest(serial):

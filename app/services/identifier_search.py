@@ -106,6 +106,7 @@ class IdentifierSearch:
         self._from_names: set[str] = set()  # Serial numbers read from the end of a longer name.
         self._direct_serials: set[str] = set()
         self._named_only: set[str] = set()
+        self._upper: set[str] = set()
         self._read: set[str] = set()
         self._systems: set[str] = set()
         self._models: set[str] = set()
@@ -131,8 +132,11 @@ class IdentifierSearch:
         fields = sorted(self._fields)
         self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
         # What only an event names is a serial number, too, also when a field that no text is searched for has it.
-        held = {form for kind, text in fields if kind not in _ONLY_IN_ITS_FIELD | {"event"}
-                for form in (_lower(text), self._unwrapped(text))}
+        held = {
+            form for kind, text in fields
+            if kind not in _ONLY_IN_ITS_FIELD | {"event"} and not _WRAPPED_SERIAL.fullmatch(text)
+            for form in (_lower(text), self._unwrapped(text))
+        }
         fields = sorted(
             ("serial" if kind == "event" and self._is_a_new_serial(text, held) else kind, text) for kind, text in fields
         )
@@ -148,6 +152,7 @@ class IdentifierSearch:
                 if whole in self._whole and left not in self._whole:
                     self._same.setdefault(left, whole)
         self._spellings = {}
+        self._upper = set()
         # What an event names depends on all the others.
         for event in (False, True):
             for kind, text in fields:
@@ -164,6 +169,8 @@ class IdentifierSearch:
                         keys |= (extra - self._serials.keys()) | {self._key(kind, text)}
                     for key in keys:
                         known[key] = min(known.get(key, entry), entry)
+                    if kind != "device" and text.isupper():
+                        self._upper |= keys | extra
                     spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
                     self._spellings.setdefault(spelling, plain)
         self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
@@ -232,6 +239,8 @@ class IdentifierSearch:
         elif match := _SERIAL_AT_END.fullmatch(text):
             self._from_names.add(_lower(match[1]))
             self._learn("serial", match[1], from_name=True)
+        elif (match := _WRAPPED_SERIAL.fullmatch(text)) and not match["geom"]:
+            self._learn("serial", match["serial"])
         self._fields.add((kind, text))
         self._values = None
 
@@ -284,7 +293,7 @@ class IdentifierSearch:
         ):
             return None
         if core.isalpha():
-            return False if kind != "device" and len(core) >= 8 and spelling.isupper() else None
+            return False if kind != "device" and len(core) >= 8 and (spelling.isupper() or plain in self._upper) else None
         if core.isdigit():
             return None if len(core) < 8 else len(core) >= 12
         return len(core) >= 8
