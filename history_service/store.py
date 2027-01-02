@@ -53,6 +53,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.segment_reader import (
+    LATEST_SCOPES_CTE,
     MAX_HISTORY_QUERY_LIMIT,
     HistoryStorageUnavailableError,
     SegmentCatalogMissingError,
@@ -4490,41 +4491,36 @@ class HistoryStore:
         with closing(self._connect()) as connection:
             if not include_activity_counts:
                 rows = connection.execute(
-                    """
+                    f"""{LATEST_SCOPES_CTE}
                     SELECT
                         current.system_id,
                         current.system_label,
                         current.enclosure_id,
                         current.enclosure_label,
                         current.enclosure_key,
-                        COUNT(*) AS tracked_slots,
-                        MAX(current.last_seen_at) AS last_seen_at,
+                        current.tracked_slots,
+                        current.last_seen_at,
                         NULL AS event_count,
                         NULL AS metric_sample_count,
                         NULL AS metric_rollup_count,
                         1 AS activity_counts_deferred
-                    FROM slot_state_current current
-                    GROUP BY
-                        current.system_id,
-                        current.system_label,
-                        current.enclosure_id,
-                        current.enclosure_label,
-                        current.enclosure_key
+                    FROM latest current
+                    WHERE current.row_number = 1
                     ORDER BY current.system_label, current.enclosure_label
                     """
                 ).fetchall()
                 return [dict(row) for row in rows]
 
             rows = connection.execute(
-                """
+                f"""{LATEST_SCOPES_CTE}
                 SELECT
                     current.system_id,
                     current.system_label,
                     current.enclosure_id,
                     current.enclosure_label,
                     current.enclosure_key,
-                    COUNT(*) AS tracked_slots,
-                    MAX(current.last_seen_at) AS last_seen_at,
+                    current.tracked_slots,
+                    current.last_seen_at,
                     (
                         SELECT COUNT(*)
                         FROM slot_events events
@@ -4543,13 +4539,8 @@ class HistoryStore:
                         WHERE rollups.system_id = current.system_id
                           AND rollups.enclosure_key = current.enclosure_key
                     ) AS metric_rollup_count
-                FROM slot_state_current current
-                GROUP BY
-                    current.system_id,
-                    current.system_label,
-                    current.enclosure_id,
-                    current.enclosure_label,
-                    current.enclosure_key
+                FROM latest current
+                WHERE current.row_number = 1
                 ORDER BY current.system_label, current.enclosure_label
                 """
             ).fetchall()

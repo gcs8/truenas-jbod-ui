@@ -125,6 +125,19 @@ class SegmentCatalogMissingError(HistoryStorageUnavailableError):
 
 
 _ROLLUP_COUNTER_METRICS = frozenset({"bytes_read", "bytes_written", "power_on_hours"})
+LATEST_SCOPES_CTE = """
+WITH latest AS (
+    SELECT
+        system_id, system_label, enclosure_id, enclosure_label,
+        enclosure_key, last_seen_at,
+        COUNT(*) OVER (PARTITION BY system_id, enclosure_key) AS tracked_slots,
+        ROW_NUMBER() OVER (
+            PARTITION BY system_id, enclosure_key
+            ORDER BY julianday(last_seen_at) DESC, slot DESC
+        ) AS row_number
+    FROM slot_state_current
+)
+"""
 
 
 def metric_sample_identity(item: dict[str, Any]) -> tuple[Any, ...]:
@@ -941,15 +954,12 @@ class SegmentedHistoryReader:
     def list_scopes(self, *, include_activity_counts: bool = True) -> list[dict[str, Any]]:
         with self._read_only_connection(self.hot_path) as connection:
             rows = connection.execute(
-                """
+                f"""{LATEST_SCOPES_CTE}
                 SELECT
                     system_id, system_label, enclosure_id, enclosure_label,
-                    enclosure_key, COUNT(*) AS tracked_slots,
-                    MAX(last_seen_at) AS last_seen_at
-                FROM slot_state_current
-                GROUP BY
-                    system_id, system_label, enclosure_id,
-                    enclosure_label, enclosure_key
+                    enclosure_key, tracked_slots, last_seen_at
+                FROM latest
+                WHERE row_number = 1
                 ORDER BY system_label, enclosure_label
                 """
             ).fetchall()
