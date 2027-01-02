@@ -4040,6 +4040,16 @@ class HistoryStore:
                         AND hourly.slot = daily.slot
                         AND hourly.metric_name = daily.metric_name
                         AND hourly.bucket_seconds = 3600 {other_clause}
+                        AND hourly.bucket_start >= substr(daily.bucket_start, 1, 10)
+                        AND hourly.bucket_start < CASE
+                            WHEN length(daily.bucket_start) >= 10
+                                 AND unicode(substr(daily.bucket_start, 10, 1)) < 1114111
+                            THEN substr(daily.bucket_start, 1, 9)
+                                 || char(unicode(substr(daily.bucket_start, 10, 1)) + 1)
+                            WHEN length(daily.bucket_start) < 10
+                            THEN substr(daily.bucket_start, 1, 10) || char(1)
+                            ELSE X''
+                        END
                         AND substr(hourly.bucket_start, 1, 10) = substr(daily.bucket_start, 1, 10)
                   )
             ) history
