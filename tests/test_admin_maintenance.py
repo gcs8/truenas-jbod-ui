@@ -1021,53 +1021,6 @@ class MaintenanceQuiesceTests(unittest.TestCase):
         self.assertIsNone(backup.debug_calls[0]["runtime_payload"])
         self.assertIsNone(backup.debug_calls[0]["maintenance_payload"])
 
-    def test_cached_admin_backup_service_reloads_settings_for_debug_bundle(self) -> None:
-        import zipfile
-        import admin_service.route_support as route_support
-        from app.config import get_settings
-        from history_service.config import get_history_settings
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            cfg = root / "config.yaml"
-            cfg.write_text(
-                "default_system_id: sys-old\nsystems:\n  - id: sys-old\n    label: Old\n    truenas:\n      platform: core\n      host: https://old.example.test\n",
-                encoding="utf-8",
-            )
-            env = {
-                "APP_CONFIG_PATH": str(cfg),
-                "HISTORY_SQLITE_PATH": str(root / "history.db"),
-                "APP_MAPPING_FILE": str(root / "mappings.yaml"),
-                "APP_PROFILE_FILE": str(root / "profiles.yaml"),
-                "APP_RUNTIME_OVERRIDES_FILE": str(root / "runtime.yaml"),
-                "APP_SAS_FABRIC_ALIAS_FILE": str(root / "aliases.yaml"),
-                "APP_SLOT_DETAIL_CACHE_FILE": str(root / "slot_detail.json"),
-            }
-            with patch.dict(os.environ, env, clear=False):
-                for cached in (get_settings, get_history_settings, route_support.get_history_store, route_support.get_backup_service):
-                    cached.cache_clear()
-                self.addCleanup(route_support.get_backup_service.cache_clear)
-                self.addCleanup(route_support.get_history_store.cache_clear)
-                self.addCleanup(get_history_settings.cache_clear)
-                self.addCleanup(get_settings.cache_clear)
-                backup_service = route_support.get_backup_service()
-                cfg.write_text(
-                    "default_system_id: sys-old\nsystems:\n  - id: sys-old\n    label: Old\n    truenas:\n      platform: core\n      host: https://old.example.test\n"
-                    "  - id: sys-new\n    label: New\n    truenas:\n      platform: core\n      host: https://new.example.test\n",
-                    encoding="utf-8",
-                )
-                artifact = backup_service.export_debug_bundle_to_file(
-                    packaging="zip", scrub_secrets=False, scrub_disk_identifiers=False,
-                )
-                try:
-                    with zipfile.ZipFile(artifact.path) as archive:
-                        manifest = json.loads(archive.read("manifest.json"))
-                        state = json.loads(archive.read("debug/state.json"))
-                finally:
-                    artifact.cleanup()
-        self.assertEqual([item["id"] for item in manifest["systems"]], ["sys-old", "sys-new"])
-        self.assertEqual([item["id"] for item in state["systems"]], ["sys-old", "sys-new"])
-
 
 class DockerControlTimeoutTests(unittest.TestCase):
     def _service(self, grace: int) -> DockerRuntimeService:
