@@ -112,6 +112,27 @@ test("no controller data: the inventory bays are drawn in an explained group", (
   assert.doesNotMatch(page.text, /No mapped bays/, page.text);
 });
 
+test("zero and unknown controller counts keep inventory bays visible without claiming a read failure", () => {
+  const { fabric, slots } = CASES.no_controller_bays;
+  const expectedChips = inventorySlots(fabric);
+
+  const reportedZero = structuredClone(fabric);
+  reportedZero.raw.controller_read.counts.controllers = "complete";
+  const zeroPage = render(reportedZero, slots);
+  assert.deepEqual(zeroPage.chips, expectedChips, zeroPage.text);
+  assert.match(zeroPage.text, /No controllers were reported\./, zeroPage.text);
+  assert.match(zeroPage.text, /Not attached to a controller\. No controllers were reported, so these come from the inventory\./, zeroPage.text);
+  assert.doesNotMatch(zeroPage.text, /Controller data could not be read/, zeroPage.text);
+
+  const unknown = structuredClone(fabric);
+  delete unknown.raw.controller_read;
+  const unknownPage = render(unknown, slots);
+  assert.deepEqual(unknownPage.chips, expectedChips, unknownPage.text);
+  assert.match(unknownPage.text, /Controller data did not say whether it was read whole\./, unknownPage.text);
+  assert.match(unknownPage.text, /Not attached to a controller\. Whether the controller data was read whole was not reported, so these come from the inventory\./, unknownPage.text);
+  assert.doesNotMatch(unknownPage.text, /Controller data could not be read/, unknownPage.text);
+});
+
 test("partial controller read: unattached inventory bays are drawn beside the lane, not in it", () => {
   const { fabric, slots } = CASES.unreadable_second_unit;
   const page = render(fabric, slots);

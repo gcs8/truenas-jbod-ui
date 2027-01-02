@@ -85,6 +85,12 @@ class CIWorkflowContractTests(unittest.TestCase):
                                             env={"QA_SCRATCH": temp, "PATH": temp + os.pathsep + os.defpath,
                                                  "FAKE_OUTPUT": output, "FAKE_STATUS": str(status)}, timeout=10)
                     self.assertEqual(result.returncode == 0, passes, result.stderr)
+            failed = subprocess.run(
+                ["bash", "-c", step], cwd=ROOT, capture_output=True, text=True, timeout=10,
+                env={"QA_SCRATCH": temp, "PATH": temp + os.pathsep + os.defpath, "FAKE_STATUS": "1",
+                     "FAKE_OUTPUT": "docker | private.example.test\nfixture_browser_failure: private-restore.spec.js:25 failing"},
+            )
+            self.assertEqual((failed.returncode, failed.stderr.strip()), (1, "fixture_browser_failure: private-restore.spec.js:25 failing"))
 
     def test_published_scan_is_main_only_serial_and_least_privilege(self) -> None:
         path = WORKFLOW_DIR / "published-image-scan.yml"
