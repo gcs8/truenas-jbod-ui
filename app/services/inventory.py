@@ -107,6 +107,7 @@ from app.services.bay_lights import (
     LED_READING_SOURCES,
     BayLights,
     bay_readings,
+    identify_refusal_reason,
     led_readback_result,
     is_shelf,
     note_bay_readings,
@@ -6149,10 +6150,8 @@ class InventoryService(
                 or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
 
-        if slot_view.lights_other_bay and action != LedAction.clear:
-            raise self._led_pre_dispatch_error(
-                f"Bay {slot_view.slot_label} couldn't be read, and another bay or shelf reports its disk, so no light was turned on."
-            )
+        if action != LedAction.clear and (refusal := identify_refusal_reason(slot_view)):
+            raise self._led_pre_dispatch_error(refusal)
 
         # Compared now: a newer reading can arrive while the command runs.
         disk_notice = self.changed_disk_notice(slot_view, shown_serial)
@@ -8990,7 +8989,7 @@ class InventoryService(
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, frame.actual_slot_ids(), slot_candidates, selected_meta.get("id"),
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures, bmc_inventory=bmc_inventory,
         )
         loaded_mappings = frame.loaded_mappings
 
@@ -10097,7 +10096,7 @@ class InventoryService(
         slots_to_render = frame.actual_slot_ids()
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, slots_to_render, slot_candidates, mapping_enclosure_id,
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures, bmc_inventory=bmc_inventory,
         )
         if is_sub_view:
             slot_count = len(slots_to_render)
@@ -10257,7 +10256,7 @@ class InventoryService(
             self._merge_quantastor_ses_candidate(bay_hints[slot], quantastor_ses_candidates.get(slot, {}))
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, bay_hints, bay_hints, selected_option.id,
-            disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures,
+            disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures, bmc_inventory=bmc_inventory,
             # SES names a shelf in another way. A shelf of the other node can be this one, reached through its own expander.
             other_shelves={
                 shelf_key(normalize_value_text(row.get(key)))
