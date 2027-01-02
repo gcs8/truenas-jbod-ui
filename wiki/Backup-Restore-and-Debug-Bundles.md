@@ -143,6 +143,7 @@ closed, so nothing is added to the mix. It ends when you follow the advice:
     stopped before it was complete. If you want the backup, undo first, then
     restore the same backup again.
   - **Finish the restore** keeps the restored files and deletes the earlier ones.
+    If the earlier History is damaged, it is kept and Admin names it.
     It is offered when all files of the backup are in place. Undo is offered too
     then, as long as the complete earlier History is still there and can be read.
 

@@ -1288,19 +1288,42 @@ def _can_undo_finished(
     Undoing it deletes the restored copy, so the earlier History must also
     open. The caller has compared every earlier copy that exists with its record.
     """
-    previous_hot, previous_segments = paths["previous_hot_path"], paths["previous_segments_path"]
-    if not (path_entry_exists(previous_hot) and path_entry_exists(previous_segments)) or any(
-        target["prior"].get("kind") != "missing" and not path_entry_exists(target["previous"])
+    return _earlier_history_opens(paths["previous_hot_path"], paths["previous_segments_path"]) and all(
+        target["prior"].get("kind") == "missing" or path_entry_exists(target["previous"])
         for target in configuration_targets
-    ):
-        return False
+    )
+
+
+def _earlier_history_opens(hot: Path, segments: Path) -> bool:
     try:
-        SegmentedHistoryReader.from_catalog(
-            hot_path=previous_hot, catalog_path=previous_segments / "catalog.json",
-        ).verify_catalog_segments()
+        SegmentedHistoryReader.from_catalog(hot_path=hot, catalog_path=segments / "catalog.json").verify_catalog_segments()
     except ValueError:
         return False
-    return opens_alone(previous_hot)
+    return opens_alone(hot)
+
+
+def keep_damaged_history(source: Path, segments_directory: Path, journal: dict[str, Any]) -> list[str]:
+    """Before the earlier History is deleted: if any part of it can't be read, rename what is left of it (#2307).
+
+    Returns what is kept. Can be repeated after a kill. The segments go first, so a
+    database without them is kept too. A sound History loses its database first, so
+    segments without one are kept only if the restore did not find one either.
+    """
+    attempt = journal["transaction_id"]
+    hot, segments = (restore_sibling(live, "previous", attempt) for live in (source, segments_directory))
+    if path_entry_exists(hot):
+        damaged = not _earlier_history_opens(hot, segments)
+    else:
+        damaged = journal["hot"]["prior"]["kind"] == "missing" and bool(journal["segments"]["prior"].get("files"))
+    kept = []
+    for earlier, live in ((segments, segments_directory), (hot, source)):
+        target = live.with_name(f"{live.name}.damaged-before-restore-{attempt}")
+        if damaged and path_entry_exists(earlier):
+            os.replace(earlier, target)
+            _fsync_directory(target.parent)
+        if path_entry_exists(target):
+            kept.append(str(target))
+    return kept
 
 
 def _record_undo(folder_record: dict[str, Any], transaction_id: str) -> None:
@@ -1488,6 +1511,7 @@ def recover_segmented_restore(
                 "recovery_state": "candidate-ready-to-finalize",
                 "undo_possible": _can_undo_finished(paths, configuration_targets),
             }
+        damaged_history = keep_damaged_history(source, segments_directory, journal)
         _remove_if_present(
             previous_hot,
             matcher=file_matches,
@@ -1533,9 +1557,10 @@ def recover_segmented_restore(
             label="activation journal",
         )
         _remove_import_seals(folder_records, journal["transaction_id"])
-        finish_pending(source, recovering=True)
+        damaged_history += finish_pending(source, recovering=True)
         return {
             **remainder_report,
+            **({"damaged_history": damaged_history} if damaged_history else {}),
             "apply": True,
             "phase": journal["phase"],
             "recovery_state": "candidate-finalized",
