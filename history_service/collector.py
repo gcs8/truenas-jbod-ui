@@ -2443,7 +2443,10 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
 
         system_label = normalize_text(system_snapshot.get("selected_system_label"))
         primary_skip_reason = self._scope_skip_reason(system_snapshot)
-        if primary_skip_reason == "storcli_missing":  # Assess sibling views on their own evidence.
+        if primary_skip_reason == "storcli_missing" or (
+            primary_skip_reason == "bmc_untrusted"
+            and normalize_text(system_snapshot.get("selected_system_platform")) == "esxi"
+        ):  # Assess sibling views on their own evidence.
             primary_skip_reason = None
         enclosures = system_snapshot.get("enclosures") or []
         if not enclosures:

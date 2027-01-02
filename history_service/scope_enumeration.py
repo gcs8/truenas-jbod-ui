@@ -77,16 +77,18 @@ def fresh_read_key(path: str, params: dict[str, Any]) -> tuple[Any, ...]:
     return (path, scope)
 
 
+def _bay_needs_bmc(snapshot: dict[str, Any], slot: dict[str, Any]) -> bool:
+    raw_status = slot.get("raw_status")
+    names = raw_status.get("device_names") if isinstance(raw_status, dict) else None
+    return bool(snapshot.get("storage_view_id")) or any(str(name).startswith("bmc-slot:") for name in names or [])
+
+
 def _bays_need_bmc(snapshot: dict[str, Any]) -> bool:
-    """Whether a bay that the BMC numbers went unread. Bays the RAID card lists don't need the BMC (#1979)."""
-    for slot in snapshot.get("slots") or []:
-        if not isinstance(slot, dict) or slot_occupancy(slot) != "unknown":
-            continue
-        raw_status = slot.get("raw_status")
-        names = raw_status.get("device_names") if isinstance(raw_status, dict) else None
-        if snapshot.get("storage_view_id") or any(str(name).startswith("bmc-slot:") for name in names or []):
-            return True
-    return False
+    """Whether every bay went unread and depends on the BMC. Bays read from the RAID card record per bay (#1979)."""
+    slots = [slot for slot in snapshot.get("slots") or [] if isinstance(slot, dict)]
+    return bool(slots) and all(slot_occupancy(slot) == "unknown" for slot in slots) and any(
+        _bay_needs_bmc(snapshot, slot) for slot in slots
+    )
 
 
 def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
