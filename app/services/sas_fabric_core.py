@@ -1109,27 +1109,19 @@ def _mpr_unit_list_reasons(
         for subcommand, detail in (payload.get("list_parse_reasons") or {}).items()
         if lists.get(subcommand) not in {"read", "empty"}
     }
-    if not command_failures:
-        return reasons
+    if not command_failures or unit < 0:
+        return reasons  # Commands without a unit number share one context, so nobody knows which of them failed.
     controller_name = _mpr_controller_name_for_unit(unit)
     for subcommand in _MPR_LIST_ORDER:
         if lists.get(subcommand) in {"read", "empty"} or subcommand in reasons:
             continue
-        if unit >= 0:
-            matches = [
-                item for item in command_failures
-                if item.get("controller") == controller_name and item.get("context") == f"sas_fabric_mprutil_{subcommand}"
-            ]
-            if not matches:
-                matches = [
-                    item for item in command_failures
-                    if item.get("controller") == controller_name and item.get("context") == "sas_fabric_mprutil_all"
-                ]
-        else:
-            matches = [
-                item for item in command_failures
-                if item.get("controller") == controller_name and item.get("context") == "sas_fabric_mprutil"
-            ]
+        matches = [
+            item for item in command_failures
+            if item.get("controller") == controller_name and item.get("context") == f"sas_fabric_mprutil_{subcommand}"
+        ] or [
+            item for item in command_failures
+            if item.get("controller") == controller_name and item.get("context") == "sas_fabric_mprutil_all"
+        ]
         if matches:
             not_allowed = any(item.get("reason") in _MPR_NOT_ALLOWED_REASONS for item in matches)
             reasons[subcommand] = {"reason": "not_allowed" if not_allowed else "failed"}
