@@ -759,14 +759,21 @@ class SegmentedHistoryReader:
         actual_start: datetime | None = None
         actual_end: datetime | None = None
         row_counts: dict[str, int] = {}
+        group_by = {"metric_rollups": "bucket_seconds, bucket_start"}
         for table_name, timestamp_column in HISTORY_TABLE_TIMESTAMPS.items():
-            rows = connection.execute(f"SELECT {timestamp_column} FROM {table_name}")
+            # Group by the leading covering-index columns so SQLite streams the
+            # timestamp index without a temp B-tree and Python parses each
+            # distinct timestamp once instead of once per disk/metric row.
+            rows = connection.execute(
+                f"SELECT {timestamp_column}, COUNT(*) FROM {table_name} "
+                f"GROUP BY {group_by.get(table_name, timestamp_column)}"
+            )
             row_count = 0
-            for row in rows:
-                row_count += 1
-                if row[0] is None:
+            for raw_timestamp, count in rows:
+                row_count += int(count)
+                if raw_timestamp is None:
                     continue
-                timestamp = _parse_catalog_timestamp(row[0])
+                timestamp = _parse_catalog_timestamp(raw_timestamp)
                 actual_start = timestamp if actual_start is None else min(actual_start, timestamp)
                 actual_end = timestamp if actual_end is None else max(actual_end, timestamp)
             row_counts[table_name] = row_count
