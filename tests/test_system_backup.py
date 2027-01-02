@@ -1164,7 +1164,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         from history_service.backup_archive import stream_envelope
 
         passphrase = "synthetic ratio boundary passphrase"
-        with sqlite3.connect(self.history_db_path) as connection:
+        with closing(sqlite3.connect(self.history_db_path)) as connection, connection:
             connection.execute("CREATE TABLE synthetic_filler (value BLOB)")
             connection.execute("INSERT INTO synthetic_filler VALUES (zeroblob(0))")
         accepted = refused = 0
@@ -1172,7 +1172,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}):
             while low <= high:
                 pages = (low + high) // 2
-                with sqlite3.connect(self.history_db_path) as connection:
+                with closing(sqlite3.connect(self.history_db_path)) as connection:
                     connection.execute(
                         "UPDATE synthetic_filler SET value=zeroblob(?)", (pages * 4096,)
                     )
@@ -2801,7 +2801,6 @@ class SystemBackupServiceTests(unittest.TestCase):
         from types import SimpleNamespace
 
         member_bytes = 400
-        live_bytes = self.history_db_path.stat().st_size
         manifest = {
             "schema_version": 1,
             "files": [{"key": "history", "group_key": HISTORY_DB_KEY}],
@@ -2830,7 +2829,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             os.path.normcase(str(history_folder)): 22,
         }
         # Enough for each folder on its own, short of both staged copies at once.
-        tight_free = member_bytes + live_bytes
+        tight_free = member_bytes
         tight_usage = SimpleNamespace(total=tight_free * 4, used=tight_free * 3, free=tight_free)
         with (
             patch("history_service.system_backup.shutil.disk_usage", return_value=tight_usage),
@@ -2841,7 +2840,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("Restore needs about", message)
         self.assertIn(f"free in {temp_folder}", message)
-        self.assertIn(self.backup_service._format_size(2 * member_bytes + live_bytes), message)
+        self.assertIn(self.backup_service._format_size(2 * member_bytes), message)
 
         with (
             patch("history_service.system_backup.shutil.disk_usage", return_value=tight_usage),
@@ -2852,7 +2851,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         ):
             self.backup_service._require_restore_free_space(manifest, group_entries, extracted)
 
-        roomy_free = 2 * member_bytes + live_bytes
+        roomy_free = 2 * member_bytes
         roomy_usage = SimpleNamespace(total=roomy_free * 4, used=roomy_free * 3, free=roomy_free)
         with (
             patch("history_service.system_backup.shutil.disk_usage", return_value=roomy_usage),
@@ -6580,7 +6579,7 @@ sys.stdout.flush()
                         artifact.cleanup()
 
     def test_sixteen_mib_file_import_stays_below_eight_mib_python_heap(self) -> None:
-        with sqlite3.connect(self.history_db_path) as connection:
+        with closing(sqlite3.connect(self.history_db_path)) as connection:
             connection.execute("CREATE TABLE qa_synthetic_filler (payload BLOB NOT NULL)")
             connection.execute(
                 "INSERT INTO qa_synthetic_filler(payload) VALUES (randomblob(?))",
@@ -7823,68 +7822,6 @@ sys.stdout.flush()
         finally:
             transaction._cleanup_sibling_artifacts()
             transaction._cleanup_root()
-
-    def test_history_rollback_uses_store_snapshot_and_clears_sidecars(self) -> None:
-        imported_source_dir = self.temp_dir / "imported-history-source"
-        imported_source = self.store.create_backup(imported_source_dir, retention_count=1)
-        self.assertIsNotNone(imported_source)
-        assert imported_source is not None
-        expected_counts = self.store.counts()
-        transaction = _ImportActivationTransaction({"history": imported_source.read_bytes()})
-
-        # The rollback snapshot is written by the store's private snapshot
-        # writer, which counts its over-long timestamps before publication.
-        with patch.object(
-            self.store,
-            "_create_rollback_snapshot",
-            wraps=self.store._create_rollback_snapshot,
-        ) as snapshot:
-            with patch.object(
-                self.store,
-                "restore_validated_member",
-                wraps=self.store.restore_validated_member,
-            ) as restore:
-                with patch.object(
-                    self.store,
-                    "_restore_rollback_snapshot",
-                    wraps=self.store._restore_rollback_snapshot,
-                ) as rollback_restore:
-                    with self.assertRaisesRegex(RuntimeError, "late failure"):
-                        with transaction:
-                            transaction.activate_history(self.store, "history")
-                            Path(f"{self.history_db_path}-wal").write_bytes(b"stale-wal")
-                            Path(f"{self.history_db_path}-shm").write_bytes(b"stale-shm")
-                            raise RuntimeError("late failure")
-
-        self.assertEqual(snapshot.call_count, 1)
-        # The incoming member goes through the validated-member restore
-        # (#1422); the rollback restores the store's own snapshot through the
-        # private path (#1292).
-        self.assertEqual(restore.call_count, 1)
-        self.assertEqual(rollback_restore.call_count, 1)
-        self.assertEqual(self.store.counts(), expected_counts)
-        self.assertFalse(Path(f"{self.history_db_path}-wal").exists())
-        self.assertFalse(Path(f"{self.history_db_path}-shm").exists())
-
-    def test_history_snapshot_fsyncs_rollback_directory_hierarchy(self) -> None:
-        imported_source_dir = self.temp_dir / "durable-history-source"
-        imported_source = self.store.create_backup(imported_source_dir, retention_count=1)
-        self.assertIsNotNone(imported_source)
-        assert imported_source is not None
-        transaction = _ImportActivationTransaction({"history": imported_source.read_bytes()})
-        real_fsync_directory = transaction._fsync_directory
-        fsynced_paths: list[Path] = []
-
-        def record_directory_fsync(path: Path) -> None:
-            fsynced_paths.append(path)
-            real_fsync_directory(path)
-
-        with patch.object(transaction, "_fsync_directory", side_effect=record_directory_fsync):
-            with transaction:
-                transaction.activate_history(self.store, "history")
-                transaction.commit()
-
-        self.assertIn(transaction.rollback_root, fsynced_paths)
 
     def test_directory_open_fsync_failure_fails_activation_and_restores_original(self) -> None:
         target_path = self.temp_dir / "fsync-live.txt"

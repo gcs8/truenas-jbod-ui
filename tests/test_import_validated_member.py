@@ -605,16 +605,14 @@ class PrivateCopySideFilesTests(_ImportRootCleanup):
         self._assert_refused_unchanged(refused, "-journal")
         self.assertNotIn(777, [row[2] for row in _metric_rows(self.live)])
 
-    def _assert_ignored(self, suffix: str) -> None:
-        self._import(after_open=suffix)
-        self.assertEqual(self.planted, [suffix], "the side file was never planted")
-        self.assertEqual(_metric_rows(self.live), self.IMPORTED_ROWS)
-
-    def test_write_ahead_log_appearing_after_the_first_read_is_ignored(self) -> None:
-        self._assert_ignored("-wal")
-
-    def test_rollback_journal_appearing_after_the_first_read_is_ignored(self) -> None:
-        self._assert_ignored("-journal")
+    def test_side_file_appearing_after_the_first_read_is_refused(self) -> None:
+        for suffix in ("-wal", "-journal"):
+            with self.subTest(suffix=suffix):
+                self.private.clear()
+                self.planted.clear()
+                with self.assertRaises(ValueError) as refused:
+                    self._import(after_open=suffix)
+                self._assert_refused_unchanged(refused, suffix)
 
 
 class SegmentedImportInstallsTheValidatedMembersTests(_ImportRootCleanup):

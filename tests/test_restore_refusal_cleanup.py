@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import patch
@@ -579,7 +579,7 @@ class RollbackSnapshotTimestampBoundTests(_ImportRootCleanup):
         target = self._service(self.root / "target", live)
         original_rows = _metric_rows(live)
         self.assertEqual(original_rows, [(self.OVERSIZED, 0, 30)])
-        original_dump = _dump(live)
+        original = live.read_bytes()
 
         activated: list[bool] = []
         real_activate = _ImportActivationTransaction.activate_history
@@ -604,11 +604,7 @@ class RollbackSnapshotTimestampBoundTests(_ImportRootCleanup):
         self.assertEqual(activated, [True])
         self.assertIn("injected settings reload failure", str(failed.exception))
         self.assertNotIn("Rollback failed", str(failed.exception))
-        # The rollback restores the original SQL contents (rows and full
-        # dump), not identical file bytes: the SQLite copy rewrites header
-        # fields such as the change counter, as it always has.
-        self.assertEqual(_metric_rows(live), original_rows)
-        self.assertEqual(_dump(live), original_dump)
+        self.assertEqual(live.read_bytes(), original)
         # The imported history was published and is now gone again.
         self.assertNotIn((self.ORDINARY, 0, 30), _metric_rows(live))
 
@@ -635,49 +631,6 @@ class RollbackSnapshotTimestampBoundTests(_ImportRootCleanup):
                 self.assertEqual(_dump(live), original_dump)
                 self.assertNotIn((self.OVERSIZED, 0, 30), _metric_rows(live))
 
-    def test_rollback_restore_only_accepts_the_snapshot_the_store_created(self) -> None:
-        (self.root / "live").mkdir()
-        live = _history_database(self.root / "live" / "history.sqlite3", [self.ORDINARY])
-        store = HistoryStore(str(live), recover_unreadable_database=False)
-        candidate = _history_database(
-            self.root / "candidate.sqlite3", [self.ORDINARY, self.OVERSIZED]
-        )
-        original_dump = _dump(live)
-        restore_snapshot: Callable[[Path], None] | None = getattr(
-            store, "_restore_rollback_snapshot", None
-        )
-        assert restore_snapshot is not None, "the store has no private rollback restore"
-        create_snapshot: Callable[[Path], Path] = getattr(store, "_create_rollback_snapshot")
-
-        # A backup the store did not create as a rollback snapshot is refused.
-        with self.assertRaises(ValueError):
-            restore_snapshot(candidate)
-        self.assertEqual(_dump(live), original_dump)
-
-        # An ordinary store backup is not a rollback snapshot either.
-        plain_backup = store.create_backup(self.root / "plain", retention_count=1)
-        assert plain_backup is not None
-        with self.assertRaises(ValueError):
-            restore_snapshot(plain_backup)
-
-        # A registered snapshot whose file was replaced is refused.
-        snapshot = create_snapshot(self.root / "rollback-a")
-        os.replace(candidate, snapshot)
-        with self.assertRaises(ValueError):
-            restore_snapshot(snapshot)
-        self.assertEqual(_dump(live), original_dump)
-        self.assertNotIn((self.OVERSIZED, 0, 30), _metric_rows(live))
-
-        # The store's own snapshot restores once, with its original contents.
-        snapshot = create_snapshot(self.root / "rollback-b")
-        replacement = _history_database(self.root / "replacement.sqlite3", [self.ORDINARY] * 3)
-        store.restore_backup(replacement)
-        self.assertEqual(len(_metric_rows(live)), 3)
-        restore_snapshot(snapshot)
-        self.assertEqual(_dump(live), original_dump)
-        with self.assertRaises(ValueError):
-            restore_snapshot(snapshot)
-
     def test_incoming_backup_with_an_oversized_timestamp_is_still_refused(self) -> None:
         live = self.root / "live" / "history.sqlite3"
         live.parent.mkdir()
@@ -692,236 +645,6 @@ class RollbackSnapshotTimestampBoundTests(_ImportRootCleanup):
         self.assertEqual(live.read_bytes(), before)
         with self.assertRaises(ValueError):
             SystemBackupService._validate_history_member(candidate)
-
-
-class RollbackSnapshotContentBoundTests(_ImportRootCleanup):
-    """#1292: a rollback restores only the over-long timestamps its snapshot held.
-
-    The allowance is counted on the store's private copy before the snapshot
-    is published and checked on the private restore copy before it is
-    published, so what the snapshot path later holds cannot widen it.
-    """
-
-    ORDINARY = RestoreTimestampSizeTests.ORDINARY
-    OVERSIZED = RollbackSnapshotTimestampBoundTests.OVERSIZED
-    # Same length as OVERSIZED, different content.
-    FOREIGN = "2024-01-01T00:00:00+00:00" + " " * 300
-
-    _service = RollbackSnapshotTimestampBoundTests._service
-    _artifact = RollbackSnapshotTimestampBoundTests._artifact
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.root = Path(self._directory.name)
-
-    def _store_with_snapshot(self) -> tuple[Path, HistoryStore, Path, list[str], list[str]]:
-        """A live history holding one over-long timestamp, its rollback
-        snapshot, then an imported history published over it."""
-        (self.root / "live").mkdir()
-        live = _history_database(self.root / "live" / "history.sqlite3", [self.OVERSIZED])
-        store = HistoryStore(str(live), recover_unreadable_database=False)
-        original_dump = _dump(live)
-        snapshot = store._create_rollback_snapshot(self.root / "rollback")
-        assert snapshot is not None
-        store.restore_backup(
-            _history_database(self.root / "imported.sqlite3", [self.ORDINARY, self.ORDINARY])
-        )
-        imported_dump = _dump(live)
-        self.assertNotEqual(imported_dump, original_dump)
-        return live, store, snapshot, original_dump, imported_dump
-
-    @contextmanager
-    def _inside_restore_lock(self, action: Callable[[], None]):
-        """Run ``action`` once, after the snapshot identity check, while the
-        rollback restore holds the real history write lock."""
-        real_lock = store_module.history_write_lock
-        armed = [True]
-
-        @contextmanager
-        def wrapped(file_path: Path, *, blocking: bool):
-            with real_lock(file_path, blocking=blocking):
-                if armed:
-                    armed.clear()
-                    action()
-                yield
-
-        with patch.object(store_module, "history_write_lock", wrapped):
-            yield
-        self.assertEqual(armed, [], "the rollback restore never took the lock")
-
-    def _assert_refused_and_unchanged(
-        self, refused: Any, live: Path, imported_dump: list[str]
-    ) -> None:
-        message = str(refused.exception)
-        self.assertIn("metric_samples.observed_at", message)
-        self.assertIn("that the snapshot did not hold", message)
-        self.assertEqual(_dump(live), imported_dump)
-        self.assertNotIn((self.FOREIGN, 0, 30), _metric_rows(live))
-
-    def test_untampered_snapshot_restores_its_over_long_timestamp(self) -> None:
-        live, store, snapshot, original_dump, _ = self._store_with_snapshot()
-        store._restore_rollback_snapshot(snapshot)
-        self.assertEqual(_dump(live), original_dump)
-        self.assertEqual(_metric_rows(live), [(self.OVERSIZED, 0, 30)])
-
-    def test_identical_copy_swapped_in_after_the_identity_check_restores(self) -> None:
-        # Control for the injector below: it reaches the restore, and only
-        # the content decides.
-        live, store, snapshot, original_dump, _ = self._store_with_snapshot()
-        copy = self.root / "copy.sqlite3"
-        shutil.copyfile(snapshot, copy)
-        with self._inside_restore_lock(lambda: os.replace(copy, snapshot)):
-            store._restore_rollback_snapshot(snapshot)
-        self.assertEqual(_dump(live), original_dump)
-
-    def test_snapshot_replaced_after_the_identity_check_is_refused(self) -> None:
-        live, store, snapshot, _, imported_dump = self._store_with_snapshot()
-        foreign = _history_database(self.root / "foreign.sqlite3", [self.FOREIGN])
-        with self._inside_restore_lock(lambda: os.replace(foreign, snapshot)):
-            with self.assertRaises(ValueError) as refused:
-                store._restore_rollback_snapshot(snapshot)
-        self._assert_refused_and_unchanged(refused, live, imported_dump)
-
-    def test_snapshot_rewritten_in_place_with_size_and_mtime_kept_is_refused(self) -> None:
-        live, store, snapshot, _, imported_dump = self._store_with_snapshot()
-        rewritten = self.root / "rewritten.sqlite3"
-        shutil.copyfile(snapshot, rewritten)
-        with closing(sqlite3.connect(rewritten)) as connection:
-            connection.execute("PRAGMA journal_mode=DELETE")
-            connection.execute(
-                "UPDATE metric_samples SET observed_at = ? WHERE observed_at = ?",
-                (self.FOREIGN, self.OVERSIZED),
-            )
-            connection.commit()
-        content = rewritten.read_bytes()
-        before = os.stat(snapshot)
-        self.assertEqual(len(content), before.st_size)
-        with open(snapshot, "r+b") as handle:
-            handle.write(content)
-            handle.truncate()
-        os.utime(snapshot, ns=(before.st_atime_ns, before.st_mtime_ns))
-        after = os.stat(snapshot)
-        self.assertEqual(
-            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns),
-            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns),
-        )
-        with self.assertRaises(ValueError) as refused:
-            store._restore_rollback_snapshot(snapshot)
-        self._assert_refused_and_unchanged(refused, live, imported_dump)
-
-    def _plant_wal(self, snapshot: Path) -> None:
-        """Leave a write-ahead log next to the snapshot that changes its rows."""
-        work = self.root / "wal-work"
-        work.mkdir()
-        copy = work / "copy.sqlite3"
-        shutil.copyfile(snapshot, copy)
-        connection = sqlite3.connect(copy)
-        try:
-            self.assertEqual(
-                connection.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal"
-            )
-            connection.execute("PRAGMA wal_autocheckpoint=0")
-            connection.execute(
-                "UPDATE metric_samples SET observed_at = ? WHERE observed_at = ?",
-                (self.FOREIGN, self.OVERSIZED),
-            )
-            connection.commit()
-            shutil.copyfile(f"{copy}-wal", f"{snapshot}-wal")
-        finally:
-            connection.close()
-
-    def test_planted_wal_sidecar_is_refused(self) -> None:
-        live, store, snapshot, _, imported_dump = self._store_with_snapshot()
-        self._plant_wal(snapshot)
-        with self.assertRaises(ValueError) as refused:
-            store._restore_rollback_snapshot(snapshot)
-        self._assert_refused_and_unchanged(refused, live, imported_dump)
-
-    def test_more_copies_of_the_held_value_than_the_snapshot_held_are_refused(self) -> None:
-        live, store, snapshot, _, imported_dump = self._store_with_snapshot()
-        repeated = _history_database(
-            self.root / "repeated.sqlite3", [self.OVERSIZED, self.OVERSIZED]
-        )
-        with self._inside_restore_lock(lambda: os.replace(repeated, snapshot)):
-            with self.assertRaises(ValueError) as refused:
-                store._restore_rollback_snapshot(snapshot)
-        self._assert_refused_and_unchanged(refused, live, imported_dump)
-        self.assertNotIn((self.OVERSIZED, 1, 31), _metric_rows(live))
-
-    def test_allowance_is_counted_before_the_snapshot_is_published(self) -> None:
-        (self.root / "live").mkdir()
-        live = _history_database(self.root / "live" / "history.sqlite3", [self.OVERSIZED])
-        store = HistoryStore(str(live), recover_unreadable_database=False)
-        rollback_dir = self.root / "rollback"
-        foreign = _history_database(self.root / "foreign.sqlite3", [self.FOREIGN])
-        real_publish = HistoryStore._publish_replacement
-
-        def publish_then_swap(
-            instance: HistoryStore, temp_path: Path, target_path: Path, **kwargs: Any
-        ) -> None:
-            real_publish(instance, temp_path, target_path, **kwargs)
-            if Path(target_path).parent == rollback_dir:
-                os.replace(foreign, target_path)
-
-        with patch.object(HistoryStore, "_publish_replacement", publish_then_swap):
-            snapshot = store._create_rollback_snapshot(rollback_dir)
-        assert snapshot is not None
-        self.assertFalse(foreign.exists(), "the swap after publication did not run")
-        store.restore_backup(_history_database(self.root / "imported.sqlite3", [self.ORDINARY]))
-        imported_dump = _dump(live)
-        with self.assertRaises(ValueError) as refused:
-            store._restore_rollback_snapshot(snapshot)
-        self._assert_refused_and_unchanged(refused, live, imported_dump)
-
-    def test_failed_import_with_a_changed_snapshot_fails_closed_and_keeps_it(self) -> None:
-        artifact = self._artifact()
-        live_dir = self.root / "live-history"
-        live_dir.mkdir()
-        live = _history_database(live_dir / "history.sqlite3", [self.OVERSIZED])
-        target = self._service(self.root / "target", live)
-        snapshots: list[Path] = []
-        real_create = HistoryStore._create_rollback_snapshot
-
-        def record_snapshot(store: HistoryStore, backup_dir: Path) -> Path | None:
-            snapshot = real_create(store, backup_dir)
-            if snapshot is not None:
-                snapshots.append(Path(snapshot))
-            return snapshot
-
-        activated_dumps: list[list[str]] = []
-        real_activate = _ImportActivationTransaction.activate_history
-
-        def activate_then_tamper(transaction, store, member_key):
-            real_activate(transaction, store, member_key)
-            self._plant_wal(snapshots[-1])
-            activated_dumps.append(_dump(live))
-
-        def fail_after_history_activation():
-            if activated_dumps:
-                raise RuntimeError("injected settings reload failure")
-            return target.app_settings
-
-        with patch.object(
-            HistoryStore, "_create_rollback_snapshot", record_snapshot
-        ), patch.object(
-            _ImportActivationTransaction, "activate_history", activate_then_tamper
-        ), patch.object(
-            target, "_load_app_settings", side_effect=fail_after_history_activation
-        ):
-            with self.assertRaises(RuntimeError) as failed:
-                target.import_bundle_from_file(artifact.path, passphrase=PASSPHRASE)
-
-        message = str(failed.exception)
-        self.assertIn("Import activation rollback is incomplete", message)
-        self.assertIn("that the snapshot did not hold", message)
-        self.assertEqual(len(snapshots), 1)
-        # The snapshot stays as recovery material and the history the import
-        # published is left as it was, without the snapshot's changed rows.
-        self.assertTrue(snapshots[0].is_file())
-        self.assertEqual(_dump(live), activated_dumps[0])
-        self.assertEqual(
-            _metric_rows(live), [(self.ORDINARY, 0, 30), (self.ORDINARY, 1, 31)]
-        )
 
 
 def _digest(path: Path) -> str:
@@ -992,12 +715,6 @@ with _ImportActivationTransaction({'history': incoming}) as tx:
             stream.seek((other - 1) * size)
             stream.write(b"\xff")
 
-    def test_ordinary_snapshot_can_enable_wal_before_finding_damage(self) -> None:
-        self.damage_delete_mode_database()
-        with patch.object(shutil, "copyfile", side_effect=OSError(errno.ENOSPC, "copy full")):
-            kept, = self._restore()
-        self.assertEqual(Path(kept).read_bytes()[18:20], b"\x02\x02")
-
     def test_ordinary_restore_allows_history_to_enable_wal_before_publication(self) -> None:
         self.damage_delete_mode_database()
         install = self.store.restore_validated_member
@@ -1032,7 +749,7 @@ os._exit(0)
         self.live.write_bytes(b"damaged history" * 20)
         self._crash(before=True)
         self.assertFalse(self.live.exists())
-        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        kept, = self.root.glob("live.db.before-restore-" + "[0-9a-f]" * 32)
         self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
         with self.assertRaisesRegex(store_module.HistoryStartupError, "recovery required") as caught:
             HistoryStore(str(self.live))
@@ -1044,8 +761,8 @@ os._exit(0)
             with patch.object(self.store, "_fsync_directory", side_effect=[OSError("sync failed"), None, None, None]):
                 tx.commit()
         self.assertFalse(self.live.exists())
-        # The message says to restore again. That works and names the first set.
-        self.assertIn(str(kept), self._restore())
+        # The message says to restore again. That works. In a real import the restore marker names the first set.
+        self._restore()
         self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
         HistoryStore(str(self.live))
 
@@ -1078,7 +795,7 @@ os._exit(0)
         self.live.chmod(0o660)
         before = self.live.stat()
         self._restore()
-        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        kept, = self.root.glob("live.db.before-restore-" + "[0-9a-f]" * 32)
         self.assertEqual(kept.read_bytes(), original)
         after = self.live.stat()
         self.assertEqual((after.st_uid, after.st_gid, after.st_mode),
@@ -1120,14 +837,14 @@ os._exit(0)
         self._restore()
         self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
 
-    def test_only_a_damaged_database_is_set_aside_with_its_journal(self) -> None:
+    def test_every_earlier_database_is_set_aside_with_its_journal(self) -> None:
         healthy = self.live.read_bytes()
         with closing(sqlite3.connect(self.live)) as db:
             # A page the interrupted write does not touch, so no journal repairs it.
             page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='slot_events'").fetchone()
         for mode in ("DELETE", "TRUNCATE", "PERSIST"):
             for finished in (True, False):
-                for state in ("sound", "damaged", "paused"):
+                for state in ("sound", "damaged"):
                     with self.subTest(mode=mode, finished=finished, state=state):
                         for sidecar in self.root.glob("live.db-*"):
                             sidecar.unlink()
@@ -1143,8 +860,6 @@ if sys.argv[3] == 'True':
     db.execute('COMMIT')
 os._exit(0)
 """, self.live, mode, str(finished)], check=True, timeout=30)
-                        if state == "paused":
-                            self.store.collection_pause_marker_path.touch()  # Without a time it can't be read, and counts.
                         if state == "damaged":
                             with self.live.open("r+b") as stream:
                                 stream.seek((page - 1) * 4096)
@@ -1152,20 +867,7 @@ os._exit(0)
                         files = [_digest(path) for path in (self.live, Path(f"{self.live}-journal")) if path.exists()]
                         self.assertEqual(len(files), 1 if mode == "DELETE" and finished else 2)
                         kept = self._restore()
-                        self.assertEqual([_digest(Path(path)) for path in kept], [] if state == "sound" else files)
-                        self.store.clear_collection_pause()
-
-    def test_without_space_for_the_check_an_open_log_is_set_aside_unopened(self) -> None:
-        for suffix, magic in (("-journal", b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"), ("-wal", b"\x37\x7f\x06\x82")):
-            with self.subTest(suffix=suffix):
-                Path(f"{self.live}-shm").unlink(missing_ok=True)
-                self.live.write_bytes(b"damaged history" * 20)
-                log = Path(f"{self.live}{suffix}")
-                log.write_bytes(magic + b"\0" * 508)
-                files = [_digest(self.live), _digest(log)]
-                with patch.object(shutil, "copyfile", side_effect=OSError(errno.ENOSPC, "No space left on device")):
-                    kept = self._restore()
-                self.assertEqual([_digest(Path(path)) for path in kept], files)
+                        self.assertEqual([_digest(Path(path)) for path in kept], files)
 
     def test_linked_sidecar_is_not_followed_or_moved(self) -> None:
         self.live.write_bytes(b"damaged history" * 20)
@@ -1173,19 +875,10 @@ os._exit(0)
         outside.write_bytes(b"outside file")
         link = Path(f"{self.live}-wal")
         link.symlink_to(outside)
-        with self.assertRaises(sqlite3.DatabaseError):
+        with self.assertRaisesRegex(ValueError, "live.db-wal is not a regular file"):
             self._restore()
         self.assertEqual((self.live.read_bytes(), link.readlink()), (b"damaged history" * 20, outside))
         self.assertEqual(outside.read_bytes(), b"outside file")
-
-    def test_damage_without_the_sqlite_heading_is_set_aside(self) -> None:
-        with closing(sqlite3.connect(self.live)) as db, db:
-            db.execute("PRAGMA writable_schema=1")
-            db.execute("UPDATE sqlite_master SET sql=replace(sql, 'value_integer INTEGER', "
-                       "'value_integer INTEGER CHECK (value_integer < 0)') WHERE name='metric_samples'")
-        with closing(sqlite3.connect(self.live)) as db:
-            self.assertRegex(db.execute("PRAGMA quick_check(1)").fetchone()[0], "^CHECK constraint failed")
-        self.assertTrue(self._restore())
 
     def test_log_without_a_database_is_kept_and_a_failed_restore_returns_it(self) -> None:
         self.live.unlink()
@@ -1210,7 +903,7 @@ os._exit(0)
                 os.replace(other, self.live)
                 raise RuntimeError("late failure")
         self.assertEqual(self.live.read_bytes(), original)
-        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        kept, = self.root.glob("live.db.before-restore-" + "[0-9a-f]" * 32)
         self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
 
 

@@ -82,7 +82,7 @@ def _require_unused(history: Path) -> None:
 
 
 def _copy_history_files(store: HistoryStore, seen: dict[Path, tuple[int, int, int]]) -> Path:
-    """Copy a History that can't be backed up. The restore sets its files aside only if it finds them damaged."""
+    """Copy a History that can't be backed up. The restore renames its files too, but can run again after that."""
     history, catalog = store.file_path, Path(store.segment_catalog_path or store.file_path)
     kept = history.parent / f"{KEPT}{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
     unfinished = kept.with_name(f".{kept.name}.tmp")

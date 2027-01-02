@@ -14,7 +14,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import Mock, MagicMock, PropertyMock, patch
 
 from admin_service.config import AdminSettings
 from admin_service.services.backup_receipts import BackupInspectionReceiptStore
@@ -593,20 +593,19 @@ class MaintenanceQuiesceTests(unittest.TestCase):
 
         before_import, late, imported = (f"2024-01-0{day}T00:00:00+00:00" for day in (1, 2, 3))
         rolled_back = "The restore was undone. Inspect the backup again."
-        undone = "History was busy and the restore was undone. Readings saved while it ran can be missing. Try again."
+        undone = "History was busy and the restore was undone. Try again."
         partial = "History was busy and the restore could not be fully undone."
-        # (lock taken after the rollback copy, lock free again for the rollback, error after the swap, answer)
+        # (lock taken before History's turn, error while the new database is prepared, undo works, answer)
         cases = (
-            (True, True, None, rolled_back),
-            (True, False, None, rolled_back),
-            (False, True, "database is locked", undone),
-            (False, False, "database is locked", partial),
-            (False, True, "disk I/O error", None),
-            (False, False, "disk I/O error", None),
+            (True, None, True, rolled_back),
+            (False, "database is locked", True, undone),
+            (False, "database is locked", False, partial),
+            (False, "disk I/O error", True, None),
+            (False, "disk I/O error", False, None),
         )
         build = RollbackSnapshotTimestampBoundTests()._service
         for case in cases:
-            hold_early, free_for_rollback, swap_error, answer = case
+            hold_early, prepare_error, undo_works, answer = case
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, ExitStack() as patches:
                 root = Path(directory)
                 services = {}
@@ -627,11 +626,11 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 )
                 live, config = target.store.file_path, Path(target.app_settings.config_file)
                 lock = patches.enter_context(ExitStack())
-                snapshot, rollback = HistoryStore._create_rollback_snapshot, _ImportActivationTransaction.rollback
+                record, rollback = _ImportActivationTransaction._record_history, _ImportActivationTransaction.rollback
                 during_rollback = []
 
-                def snapshot_then_save(store, *args):
-                    result = snapshot(store, *args)
+                def record_then_save(transaction, store):
+                    result = record(transaction, store)
                     self.assertIn("source", config.read_text(), "the settings are replaced before History")
                     if hold_early:
                         with closing(sqlite3.connect(live)) as writer, writer:
@@ -639,19 +638,17 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                         lock.enter_context(history_write_lock(live, blocking=False))
                     return result
 
-                def release_then_roll_back(transaction):
+                def roll_back(transaction):
                     during_rollback.append(True)
-                    if free_for_rollback:
-                        lock.close()
-                    elif not hold_early:
-                        lock.enter_context(history_write_lock(live, blocking=False))
+                    if not undo_works:
+                        transaction.damage.rollback = Mock(side_effect=RuntimeError("made up"))
                     rollback(transaction)
 
-                patches.enter_context(patch.object(HistoryStore, "_create_rollback_snapshot", snapshot_then_save))
-                patches.enter_context(patch.object(_ImportActivationTransaction, "rollback", release_then_roll_back))
-                if swap_error:
+                patches.enter_context(patch.object(_ImportActivationTransaction, "_record_history", record_then_save))
+                patches.enter_context(patch.object(_ImportActivationTransaction, "rollback", roll_back))
+                if prepare_error:
                     patches.enter_context(patch.object(
-                        HistoryStore, "_ensure_table_count_triggers", side_effect=sqlite3.OperationalError(swap_error),
+                        HistoryStore, "_ensure_table_count_triggers", side_effect=sqlite3.OperationalError(prepare_error),
                     ))
                 helper, runtime = AdminLifecycleOwnershipTests(), FakeRuntimeService([])
                 receipts = BackupInspectionReceiptStore(signing_key=b"s" * 32)
@@ -660,9 +657,8 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 temporary = root / "tmp"
                 temporary.mkdir()
                 patches.enter_context(patch.object(tempfile, "tempdir", str(temporary)))
-                undo_failed = not hold_early and not free_for_rollback
-                expected = HTTPException if answer else RuntimeError if undo_failed else sqlite3.OperationalError
-                logs = patches.enter_context(self.assertLogs("admin_service.routes", "ERROR")) if undo_failed else None
+                expected = HTTPException if answer else RuntimeError if not undo_works else sqlite3.OperationalError
+                logs = patches.enter_context(self.assertLogs("admin_service.routes", "ERROR")) if not undo_works else None
                 with self.assertRaises(expected) as refused:
                     asyncio.run(helper._maintenance("import", receipts, stop=False, content=content))
                 left = list(temporary.iterdir())
@@ -674,15 +670,14 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 self.assertIn("target", config.read_text())
                 if answer:
                     self.assertEqual(refused.exception.status_code, 409)
-                if undo_failed:
+                if not undo_works:
                     if answer:
                         self.assertIn(partial, refused.exception.detail)
                         self.assertIn(str(left[0]), refused.exception.detail)
-                    self.assertEqual(_metric_rows(live)[0][0], imported)
                 else:
                     self.assertEqual(getattr(refused.exception, "detail", None), answer)
                     self.assertEqual(left, [])
-                    self.assertEqual(_metric_rows(live)[0][0], late if hold_early else before_import)
+                self.assertEqual(_metric_rows(live)[0][0], late if hold_early else before_import)
 
     @nothing_answers
     def test_restore_requires_stopped_writers_even_without_automatic_pause(self):

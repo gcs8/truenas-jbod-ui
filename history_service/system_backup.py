@@ -124,7 +124,9 @@ from history_service.segmented_restore import (
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
-from history_service.restore_damaged_history import DamagedHistory, finish_pending, rollback_copy, segmented_damage
+from history_service.restore_damaged_history import (
+    DamagedHistory, earlier_history, finish_pending, kept_by, nobody_has_open, segmented_damage,
+)
 from history_service.restore_marker import (
     RestoreMarker, require_replaceable_targets, shared_backup_folder, sibling as restore_sibling,
 )
@@ -467,7 +469,6 @@ class _ImportRollbackEntry:
     kind: Literal["missing", "file", "directory", "history"]
     expected_kind: Literal["file", "directory"]
     backup_path: Path | None = None
-    history_store: HistoryStore | None = None
     mutated: bool = False
     # Recorded staging name of a journaled configuration target; rollback reuses
     # it so recovery can authenticate and remove a displaced candidate after
@@ -1714,16 +1715,11 @@ class _ImportActivationTransaction:
     def activate_history(self, store: HistoryStore, member_key: str) -> None:
         entry = self._record_history(store)
         self._ensure_parent_hierarchy(entry.target_path.parent)
-        before = entry.target_path.lstat() if entry.backup_path is not None else None
         entry.mutated = True
         try:
             self._install_history(store, entry, member_key)
-        except Exception as error:
-            # Refused before anything was replaced: History was busy (#1861), or the
-            # database is still the same file, for example because it is a mount (#1967).
-            entry.mutated = not isinstance(error, HistoryWriteLockBusy) and (
-                before is None or not os.path.samestat(before, entry.target_path.lstat())
-            )
+        except HistoryWriteLockBusy:
+            entry.mutated = False  # Refused before anything was replaced (#1861).
             raise
 
     def _install_history(self, store: HistoryStore, entry: _ImportRollbackEntry, member_key: str) -> None:
@@ -1740,9 +1736,6 @@ class _ImportActivationTransaction:
             member_check=SystemBackupService._check_history_structure,
             damaged=self.damage,
         )
-        if self.damage is None:
-            self._fsync_file(entry.target_path)
-            self._fsync_directory(entry.target_path.parent)
 
     def rollback(self) -> None:
         failures: list[tuple[str, Exception]] = []
@@ -1849,15 +1842,9 @@ class _ImportActivationTransaction:
         return entry
 
     def _record_history(self, store: HistoryStore) -> _ImportRollbackEntry:
-        backup_dir = self.rollback_root / f"history-{len(self._journal_order):04d}"
         entry = self._record_target(store.file_path, expected_kind="file", allow_history=True)
         entry.kind = "history"
-        entry.history_store = store
-        entry.backup_path, self.damage = rollback_copy(store, backup_dir)
-        if entry.backup_path is not None:
-            self._fsync_file(entry.backup_path)
-            self._fsync_directory(backup_dir)
-            self._fsync_directory(self.rollback_root)
+        self.damage = earlier_history(store, self.restore_id)
         return entry
 
     def _restore_target(self, entry: _ImportRollbackEntry) -> None:
@@ -1944,28 +1931,9 @@ class _ImportActivationTransaction:
     def _rollback_history(self, entry: _ImportRollbackEntry) -> None:
         if not entry.mutated:
             return
-        if entry.history_store is None:
-            raise RuntimeError("Rollback history store is missing.")
-        if self.damage is not None:
-            self.damage.rollback()
-        elif entry.backup_path is None:
-            failures: list[tuple[str, Exception]] = []
-            for suffix in ("", "-shm", "-wal"):
-                sidecar_path = Path(f"{entry.target_path}{suffix}")
-                try:
-                    sidecar_path.unlink(missing_ok=True)
-                except Exception as unlink_error:
-                    failures.append((str(sidecar_path), unlink_error))
-            try:
-                self._fsync_directory(entry.target_path.parent)
-            except Exception as fsync_error:
-                failures.append((str(entry.target_path.parent), fsync_error))
-            if failures:
-                raise RuntimeError(self._failure_summary(failures))
-        else:
-            entry.history_store._restore_rollback_snapshot(entry.backup_path)
-            self._fsync_file(entry.target_path)
-            self._fsync_directory(entry.target_path.parent)
+        if self.damage is None:
+            raise RuntimeError("The earlier History to put back is missing.")
+        self.damage.rollback()
         entry.mutated = False
 
     def _park_original(self, entry: _ImportRollbackEntry) -> None:
@@ -3487,8 +3455,8 @@ class SystemBackupService:
                     lock_context,
                 ):
                     if restoring_history and not segmented_restore and self.store.file_path.parent.exists():
-                        with patient_history_write_lock(self.store.file_path):
-                            pass
+                        with patient_history_write_lock(self.store.file_path), nobody_has_open(self.store.file_path):
+                            pass  # Refused before anything changes. Checked again when its turn comes.
                     transaction = _ImportActivationTransaction(
                         extracted, history_store=self.store, validated_members=validated_members, restore_id=notice.id
                     )
@@ -3565,6 +3533,10 @@ class SystemBackupService:
                         else:
                             result["set_aside_history_files"] = finish_pending(self.store.file_path)
                         result["set_aside_history_files"] = [*result["set_aside_history_files"], *transaction.kept_history]
+                    if restoring_history:
+                        result["set_aside_history_files"] = list(dict.fromkeys(
+                            [*result["set_aside_history_files"], *kept_by(notice.earlier, self.store.file_path)]
+                        ))
                     notice.finished()
                     return result
             except Exception:
@@ -4362,18 +4334,13 @@ class SystemBackupService:
             content = extracted_members.get(str(entry.get("key")))
             if content is not None:
                 member_bytes += self._extracted_member_size(content)
-        live_bytes = 0
-        if manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION:
-            try:
-                live_bytes = self.store.file_path.stat().st_size
-            except OSError:
-                live_bytes = 0
         # A restore holds two staged copies at once: the import transaction stages every
         # history member under the temp folder, and activation stages the hot database and
         # segment tree beside the live files. Folders that share a filesystem therefore have
-        # to satisfy both requirements together.
+        # to satisfy both requirements together. The earlier History is renamed, so keeping it
+        # needs no more than it already takes.
         requirements = (
-            (Path(tempfile.gettempdir()), member_bytes + live_bytes),
+            (Path(tempfile.gettempdir()), member_bytes),
             (self.store.file_path.parent, member_bytes),
         )
         checks: list[tuple[Path, int]] = []
