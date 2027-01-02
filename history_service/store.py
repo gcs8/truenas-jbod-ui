@@ -4038,6 +4038,7 @@ class HistoryStore:
                         AND hourly.system_id = daily.system_id
                         AND hourly.enclosure_key = daily.enclosure_key
                         AND hourly.slot = daily.slot
+                        AND hourly.metric_name = daily.metric_name
                         AND hourly.bucket_seconds = 3600 {other_clause}
                         AND substr(hourly.bucket_start, 1, 10) = substr(daily.bucket_start, 1, 10)
                   )

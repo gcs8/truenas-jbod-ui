@@ -1352,8 +1352,8 @@ class SegmentedHistoryReader:
                   AND bucket_seconds = 86400
                   {rollup_since_clause}
                   -- Not correlated, so the hourly rows are read once, not once per day (#864).
-                  AND (system_id, enclosure_key, slot, substr(bucket_start, 1, 10)) NOT IN (
-                      SELECT system_id, enclosure_key, slot, substr(bucket_start, 1, 10)
+                  AND (system_id, enclosure_key, slot, metric_name, substr(bucket_start, 1, 10)) NOT IN (
+                      SELECT system_id, enclosure_key, slot, metric_name, substr(bucket_start, 1, 10)
                       FROM metric_rollups
                       WHERE disk_identity_key = ?
                         AND bucket_seconds = 3600 {other_clause}
