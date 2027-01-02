@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import math
@@ -2876,9 +2877,15 @@ class HistoryCollector(EventIndexMixin, IndexBuildMixin):
                 f"{method} {url} timed out after {request_timeout_seconds}s",
                 timeout_seconds=request_timeout_seconds,
             ) from exc
+        except (http.client.HTTPException, ConnectionError) as exc:
+            raise HistorySourceError.unreachable(f"{method} {url} failed: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise HistorySourceError.bad_payload(
                 f"{method} {url} returned invalid JSON: {exc}"
+            ) from exc
+        except ValueError as exc:
+            raise HistorySourceError.bad_payload(
+                f"{method} {url} returned an invalid response: {exc}"
             ) from exc
 
         if isinstance(payload, dict) and payload.get("ok") is False:

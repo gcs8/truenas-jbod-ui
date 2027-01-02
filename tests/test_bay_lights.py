@@ -889,6 +889,58 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.commands(0, actions=[LedAction.identify]), [(2, BMC_INDEX, True)])
                 self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(2, BMC_INDEX, False)])
 
+    async def test_identify_refuses_a_shared_bmc_position_across_shelves_and_clear_stays(self) -> None:
+        from app.services.inventory import InventoryService
+
+        correlate = InventoryService._correlate
+        for case, extra, refused in (
+            ("same controller and bay on another shelf", BMCDriveRecord(controller_id=2, physical_index=19, slot_number=0, enclosure_id="252", serial="SER-X"), True),
+            ("same controller and index on another shelf", BMCDriveRecord(controller_id=2, physical_index=BMC_INDEX, slot_number=1, enclosure_id="253", serial="SER-X"), True),
+            ("other shelf with its own enclosure id", BMCDriveRecord(controller_id=2, physical_index=19, slot_number=0, enclosure_id="253", serial="SER-X"), False),
+            ("second controller with same bay", BMCDriveRecord(controller_id=3, physical_index=BMC_INDEX, slot_number=0, enclosure_id="252", serial="SER-X"), False),
+        ):
+            def with_extra(service, raw, data, *args, **kwargs):
+                kwargs["bmc_inventory"].drives.append(extra)
+                return correlate(service, raw, data, *args, **kwargs)
+
+            for platform in ("core", "scale", "quantastor"):
+                with self.subTest(case=case, platform=platform), patch.object(InventoryService, "_correlate", with_extra):
+                    slot = self.bays(platform)[0]
+                    self.assertEqual((slot.led_supported, slot.led_backend), (True, "supermicro_bmc"))
+                    self.assertNotIn("shared_bmc_position", slot.model_dump())
+                    if refused:
+                        with self.assertRaisesRegex(TrueNASAPIError, "same position for two disks, so no light was turned on") as caught:
+                            await self.commands(0, actions=[LedAction.identify])
+                        self.assertTrue(caught.exception.not_dispatched)
+                        self.service.bmc_service.set_drive_identify.assert_not_called()
+                    else:
+                        self.assertEqual(await self.commands(0, actions=[LedAction.identify]), [(2, BMC_INDEX, True)])
+                    self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(2, BMC_INDEX, False)])
+
+        # Direct-attach drives without bay numbers on one controller keep their own lights.
+        def no_slot_numbers(service, raw, data, *args, **kwargs):
+            for drive in kwargs["bmc_inventory"].drives:
+                drive.slot_number = None
+                drive.enclosure_id = None
+            return correlate(service, raw, data, *args, **kwargs)
+
+        with patch.object(InventoryService, "_correlate", no_slot_numbers):
+            self.bays("core")
+            self.assertEqual(await self.commands(0), [(2, BMC_INDEX, True), (2, BMC_INDEX, False)])
+
+        # An unread bay using its saved assignment also refuses Identify when another shelf shares its BMC position.
+        def with_shared_assigned(service, raw, data, *args, **kwargs):
+            kwargs["bmc_inventory"].drives.append(BMCDriveRecord(controller_id=2, physical_index=19, slot_number=0, enclosure_id="252", serial="SER-X"))
+            return correlate(service, raw, data, *args, **kwargs)
+
+        with patch.object(InventoryService, "_correlate", with_shared_assigned):
+            slot = self.bays("quantastor", {0: "SER-A"}, ses="", ssh=False)[0]
+            self.assertEqual(slot.led_backend, "supermicro_bmc")
+            with self.assertRaisesRegex(TrueNASAPIError, "same position for two disks, so no light was turned on") as caught:
+                await self.commands(0, actions=[LedAction.identify])
+            self.assertTrue(caught.exception.not_dispatched)
+            self.assertEqual(await self.commands(0, actions=[LedAction.clear]), [(2, BMC_INDEX, False)])
+
     def test_the_page_shows_the_light_of_the_bay_not_of_the_assigned_disk(self) -> None:
         for platform in ("core", "scale", "quantastor"):
             for lit, expected in (("A", [True, False]), ("B", [False, True])):
