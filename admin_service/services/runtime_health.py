@@ -79,11 +79,13 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY, explain: bool = 
     deadline = started + timeout
     try:
         endpoint = urlsplit(url)
+        port = endpoint.port
         if (
             endpoint.scheme not in {"http", "https"}
             or not endpoint.hostname
             or endpoint.username is not None
             or endpoint.fragment
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in url)
         ):
             return {"status_text": "Check the configured health URL."}
         client = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
@@ -91,7 +93,14 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY, explain: bool = 
         if endpoint.query:
             path += "?" + endpoint.query
         # Direct connection: no environment proxies, credentials or redirect handler.
-        with closing(client(endpoint.hostname, endpoint.port, timeout=_remaining(deadline))) as connection:
+        connection = client(endpoint.hostname, port, timeout=_remaining(deadline))
+    except TimeoutError:
+        return {"status_text": _TIMEOUT}
+    except (ValueError, OverflowError):
+        return {"status_text": "Check the configured health URL."}
+
+    try:
+        with closing(connection):
             connection.response_class = partial(_DeadlineResponse, deadline=deadline)
             connection.connect()
             connection.sock.settimeout(_remaining(deadline))
@@ -108,9 +117,7 @@ def _probe(url: str, timeout: float, max_body: int = _MAX_BODY, explain: bool = 
                     return {"status_text": "Health response was incomplete."}
     except TimeoutError:
         return {"status_text": _TIMEOUT}
-    except (ValueError, OverflowError):
-        return {"status_text": "Check the configured health URL."}
-    except (http.client.HTTPException, OSError):
+    except (http.client.HTTPException, OSError, ValueError):
         return {"status_text": "Could not reach the health endpoint or read its response."}
 
     result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}

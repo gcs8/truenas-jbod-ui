@@ -2260,17 +2260,20 @@
       return {
         meta: "HBA controllers not reported",
         message: "Controller data did not say whether it was read whole. Check the SSH setup for this system in the admin console.",
+        inventoryNotice: "Not attached to a controller. Whether the controller data was read whole was not reported, so these come from the inventory.",
       };
     }
     if (sasFabricCountPhrase(fabric, "controllers", 0, "controller") !== "0 controllers") {
       return {
         meta: "HBA controllers not read",
         message: "Controller data could not be read. Check the SSH setup for this system in the admin console.",
+        inventoryNotice: "Not attached to a controller. Controller data could not be read, so these come from the inventory.",
       };
     }
     return {
       meta: "No HBA controllers reported",
       message: "No controllers were reported. Check the SSH setup for this system in the admin console.",
+      inventoryNotice: "Not attached to a controller. No controllers were reported, so these come from the inventory.",
     };
   }
 
@@ -2679,13 +2682,13 @@
     // claims them (same rule as the Storage Fabric page).
     const coreInventory = !storagePayload && fabric.platform === "core";
     if (!controllerRecords.length) {
-      const { meta, message } = sasFabricNoControllerText(fabric, storagePayload);
+      const { meta, message, inventoryNotice } = sasFabricNoControllerText(fabric, storagePayload);
       const inventorySlots = coreInventory ? sasFabricInventoryBaySlots(fabric) : [];
       return `
         ${scopeNote}
         <div class="sas-fabric-host-row">${renderSasFabricNodeButton(hostNode, { meta })}</div>
         <div class="warning-item muted compact">${message}</div>
-        ${inventorySlots.length ? `<div class="sas-fabric-lane-grid">${renderSasFabricInventoryGroup(inventorySlots, "Not attached to a controller. Controller data could not be read, so these come from the inventory.")}</div>` : ""}
+        ${inventorySlots.length ? `<div class="sas-fabric-lane-grid">${renderSasFabricInventoryGroup(inventorySlots, inventoryNotice)}</div>` : ""}
       `;
     }
     const claimedSlots = new Set();
@@ -6683,12 +6686,17 @@
   // self reference adds the location prefix without duplicating the bay text.
   // Keep health and tooltip details in the description, not the spoken label.
   function bayName(tile, detail, lead = tile.dataset.lead) {
+    const previousId = tile.id;
     tile.id = `grid-bay-${tile.dataset.slot}`;
-    tile.dataset.lead = lead;
+    tile.dataset.lead = lead || "";
     const context = (part, text) => {
-      if (!text) return null;
       const id = `${tile.id}-${part}`;
+      if (previousId && previousId !== tile.id) tile.querySelector(`#${previousId}-${part}`)?.remove?.();
       let label = tile.querySelector(`#${id}`);
+      if (!text) {
+        label?.remove?.();
+        return null;
+      }
       if (!label) {
         label = document.createElement("span");
         label.id = id;
@@ -7332,6 +7340,11 @@
     // The bay keeps its height; the badge and the labels stay in its content
     // box (the padding holds the latch, LED and chip), the labels at full
     // height.
+    const lineVisible = (line) => {
+      if (typeof line.checkVisibility === "function") return line.checkVisibility({ visibilityProperty: true });
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(line) : null;
+      return !(style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse");
+    };
     const within = (box, area) => box.left >= area.left - 1 && box.top >= area.top - 1
       && box.right <= area.right + 1 && box.bottom <= area.bottom + 1;
     const fits = (member) => {
@@ -7353,7 +7366,7 @@
         return false;
       }
       for (const line of lines) {
-        if (!line.checkVisibility({ visibilityProperty: true })) {
+        if (!lineVisible(line)) {
           continue;
         }
         if (line.scrollHeight > line.clientHeight + 1 || !within(line.getBoundingClientRect(), content)) {
@@ -9373,7 +9386,13 @@
 
   function renderLiveSlotDetail(slot, options = {}) {
     const detailTitle = options.detailTitle || slotLocationLabel(slot);
-    const smartEntry = options.smartEntry || getSmartSummaryEntry(slot);
+    if (typeof options.ensureSmart === "function") {
+      void options.ensureSmart();
+    } else {
+      void ensureSmartSummary(slot);
+    }
+    const smartEntry = (typeof options.getSmartEntry === "function" ? options.getSmartEntry() : options.smartEntry)
+      || getSmartSummaryEntry(slot);
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
     const showQuantastorContext = currentPlatform() === "quantastor";
@@ -9485,11 +9504,6 @@
     if (state.history.panelOpen && isHistoryAvailable()) {
       void loadHistoryForSelectedSlot(false);
     }
-    if (typeof options.ensureSmart === "function") {
-      void options.ensureSmart();
-      return;
-    }
-    void ensureSmartSummary(slot);
   }
 
   function renderDetail() {
@@ -9511,7 +9525,7 @@
       if (liveBackedSlot) {
         renderLiveSlotDetail(liveBackedSlot, {
           detailTitle: `Slot ${storageViewSlot.slot_label}`,
-          smartEntry: getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot) || getSmartSummaryEntry(liveBackedSlot),
+          getSmartEntry: () => getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot) || getSmartSummaryEntry(liveBackedSlot),
           ensureSmart: () => getStorageViewSmartCacheKey(selectedStorageView, storageViewSlot)
             ? ensureStorageViewSmartSummary(selectedStorageView, storageViewSlot)
             : ensureSmartSummary(liveBackedSlot),
@@ -9523,10 +9537,10 @@
         return;
       }
 
-      const smartEntry = getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot);
       if (!state.snapshotMode) {
         void ensureStorageViewSmartSummary(selectedStorageView, storageViewSlot);
       }
+      const smartEntry = getStorageViewSmartSummaryEntry(selectedStorageView, storageViewSlot);
 
       detailEmpty.classList.add("hidden");
       detailContent.classList.remove("hidden");
@@ -12703,8 +12717,7 @@
       resetHeatmapHistoryCache();
       resetSasFabricData();
       clearSelectedSlot();
-      applyReusableSnapshot(state.selectedSystemId, null);
-      renderAll();
+      if (!applyReusableSnapshot(state.selectedSystemId, null)) renderAll();
       await refreshSnapshot(false, "system-switch");
       queueIdentifyVerify("system-switch");
     });
@@ -12769,8 +12782,7 @@
       state.storageViewsRuntimeError = null;
       state.storageViewsRuntimeLoading = true;
       resetSasFabricData();
-      applyReusableSnapshot(state.selectedSystemId, state.selectedEnclosureId);
-      renderAll();
+      if (!applyReusableSnapshot(state.selectedSystemId, state.selectedEnclosureId)) renderAll();
       await refreshSnapshot(false, "enclosure-switch");
       queueIdentifyVerify("enclosure-switch");
     });

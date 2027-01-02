@@ -1018,7 +1018,7 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
         commands = [c.args[0] for c in run.call_args_list]
         # Playwright treats file arguments as filters. One matching spec can
         # conceal the absence of its sibling, so each must pass on its own.
-        self.assertEqual(commands[:-2], [["npx", "playwright", "test", spec] for spec in
+        self.assertEqual(commands[:-2], [["npx", "playwright", "test", "--reporter=list,json", spec] for spec in
                                          ("qa/private-restore.spec.js", "qa/admin-operations.spec.js")])
         history, ui = commands[-2:]
         self.assertEqual(history[1:4], ["scripts/run_history_perf_harness.py", "--base-url", "http://127.0.0.1:19081"])
@@ -1030,6 +1030,59 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
         env = run.call_args_list[0].kwargs["env"]
         self.assertNotIn("PLAYWRIGHT_LIVE_APPLIANCE_QA", env)
         self.assertEqual(env["PLAYWRIGHT_ADMIN_BASE_URL"], "http://127.0.0.1:19082")
+        self.assertTrue(env["PLAYWRIGHT_JSON_OUTPUT_FILE"].endswith("browser-offline-report.json"))
+
+    def test_failed_browser_test_names_print_only_in_fixture_runs(self) -> None:
+        from scripts import run_compose_runtime_matrix as matrix
+        from scripts import run_private_qa_restore as restore
+
+        report = {
+            "suites": [{
+                "title": "private-restore.spec.js",
+                "file": "private-restore.spec.js",
+                "suites": [{
+                    "title": "private restored QA stack",
+                    "specs": [
+                        {"title": "passing", "ok": True, "line": 10},
+                        {"title": "failing\nline", "ok": False, "line": 25},
+                    ],
+                }],
+            }],
+        }
+
+        def fail_fixture(command, **kwargs):
+            Path(kwargs["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"]).write_text(json.dumps(report), encoding="utf-8")
+            raise restore.QaRestoreError("command failed with exit code 1")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture_err = io.StringIO()
+            with patch("scripts.run_private_qa_restore._run", side_effect=fail_fixture), contextlib.redirect_stderr(fixture_err):
+                with self.assertRaisesRegex(restore.QaRestoreError, r"^command failed with exit code 1$"):
+                    matrix._run_release_fixture_checks(root, matrix.Ports(19080, 19081, 19082))
+            self.assertEqual(
+                fixture_err.getvalue().splitlines(),
+                ["fixture_browser_failure: private-restore.spec.js:25 private restored QA stack > failing line"],
+            )
+
+            private_raw = root / "raw-private"
+            private_raw.mkdir(mode=0o700)
+            private_out, private_err = io.StringIO(), io.StringIO()
+            seen: list[tuple[list[str], dict[str, str]]] = []
+
+            def fail_private(command, **kwargs):
+                seen.append((list(command), dict(kwargs["env"])))
+                raise self.module.QaRestoreError("command failed with exit code 1")
+
+            with patch.object(self.module, "_run", side_effect=fail_private), \
+                    contextlib.redirect_stdout(private_out), contextlib.redirect_stderr(private_err):
+                with self.assertRaisesRegex(self.module.QaRestoreError, r"^command failed with exit code 1$"):
+                    self.module._run_browser_and_perf(
+                        ROOT, (28080, 28081, 28082), "qa-user", "qa-password", private_raw, live_read_only=False,
+                    )
+            self.assertEqual((private_out.getvalue(), private_err.getvalue()), ("", ""))
+            self.assertEqual(seen[0][0], ["npx", "playwright", "test", "qa/private-restore.spec.js", "qa/admin-operations.spec.js"])
+            self.assertNotIn("PLAYWRIGHT_JSON_OUTPUT_FILE", seen[0][1])
 
     def test_live_checks_start_only_after_a_completed_full_history_pass(self) -> None:
         for live in (True, False):
