@@ -1255,6 +1255,7 @@ class StorageViewRuntimePayload(BaseModel):
     views: list[StorageViewRuntimeView] = Field(default_factory=list)
     view_order: list[str] = Field(default_factory=list)
     default_selection: str | None = None
+    warnings: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class HANodeRequest(BaseModel):

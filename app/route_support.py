@@ -512,6 +512,7 @@ def _filter_storage_view_runtime(
         views=views,
         view_order=view_order,
         default_selection=default_selection,
+        warnings=list(runtime.warnings),
     )
 
 
@@ -840,6 +841,10 @@ def build_index_context(
         else request.url_for("sas_fabric_view").path
     )
     write_policy = resolve_read_ui_write_policy(request)
+    if storage_view_runtime.warnings:
+        snapshot = snapshot.model_copy(
+            update={"warnings": list(dict.fromkeys([*snapshot.warnings, *storage_view_runtime.warnings]))}
+        )
     return {
         "request": request,
         "snapshot": snapshot,
