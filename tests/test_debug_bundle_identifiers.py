@@ -770,6 +770,25 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     self.assertEqual(scrubber.sweep(f"removed {disk_id}"), f"removed {event}")
                     self.assertNotIn(disk_id, str(scrubber.sweep({"transport_address": f"0x{disk_id}"})))
 
+    def test_an_event_with_a_shelf_id_makes_that_id_searched_in_notes(self) -> None:
+        shelf_id = "50030480" + "11223344"
+        plain = DebugScrubber()
+        plain.scrub_payload({"enclosure_identifier": shelf_id, "identifiers": [shelf_id]})
+        self.assertEqual(plain.sweep(f"shelf {shelf_id}"), f"shelf {shelf_id}")
+        for value in (shelf_id, f"0x{shelf_id}", f"naa.{shelf_id}"):
+            for event_first in (True, False):
+                with self.subTest(value, event_first=event_first):
+                    scrubber = DebugScrubber()
+                    learn = [
+                        lambda: scrubber._event_value("slot_identity_changed", value, scrubber._learn, learning=True),
+                        lambda: scrubber.scrub_payload({"enclosure_identifier": shelf_id, "identifiers": [shelf_id]}),
+                    ]
+                    for step in learn if event_first else reversed(learn):
+                        step()
+                    event = scrubber._scrub_event("slot_identity_changed", value)
+                    self.assertNotIn(shelf_id, event)
+                    self.assertEqual(scrubber.sweep(f"removed {shelf_id}"), f"removed {event}")
+
     def test_file_names_and_files_that_are_not_utf8(self) -> None:
         if shutil.which("7z") is None:
             self.skipTest("7z is not installed")

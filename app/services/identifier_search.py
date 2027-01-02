@@ -132,9 +132,12 @@ class IdentifierSearch:
         fields = sorted(self._fields)
         self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
         # What only an event names is a serial number, too, also when a field that no text is searched for has it.
+        shelf_ids = {self._unwrapped(name) for name in self._shelf_names}
         held = {
             form for kind, text in fields
-            if kind not in _ONLY_IN_ITS_FIELD | {"event"} and not _WRAPPED_SERIAL.fullmatch(text)
+            if kind not in _ONLY_IN_ITS_FIELD | {"event"}
+            and not (kind == "identifier" and self._unwrapped(text) in shelf_ids)
+            and not _WRAPPED_SERIAL.fullmatch(text)
             for form in (_lower(text), self._unwrapped(text))
         }
         fields = sorted(
@@ -151,6 +154,7 @@ class IdentifierSearch:
             for left, whole in ((plain, _lower(text)), (_ungrouped(plain), plain)):
                 if whole in self._whole and left not in self._whole:
                     self._same.setdefault(left, whole)
+        self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
         self._spellings = {}
         self._upper = set()
         # What an event names depends on all the others.
@@ -173,7 +177,6 @@ class IdentifierSearch:
                         self._upper |= keys | extra
                     spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
                     self._spellings.setdefault(spelling, plain)
-        self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
         self._named_only = self._from_names - self._direct_serials - {
             self._plain(kind, text) for kind, text in fields if kind not in _ONLY_IN_ITS_FIELD | {"serial"}
         }
@@ -385,6 +388,6 @@ class IdentifierSearch:
         """The event doesn't say which field of the disk this is. A wrapped value is no serial number."""
         key = self._key("identifier", value)
         kind = self._known[key][2] if key in self._known else None
-        if kind is None or kind in _ONLY_IN_ITS_FIELD:
+        if kind is None or kind in _ONLY_IN_ITS_FIELD or (kind == "identifier" and key in self._shelves):
             kind = "device" if _KERNEL_NAME.fullmatch(key) else "serial"
         return "gptid" if kind == "serial" and key != _lower(value.strip()) else kind
