@@ -124,7 +124,9 @@ from history_service.segmented_restore import (
     write_restore_journal,
 )
 from history_service.restore_damaged_history import DamagedHistory, finish_pending, rollback_copy, segmented_damage
-from history_service.restore_marker import RestoreMarker, require_replaceable_targets, sibling as restore_sibling
+from history_service.restore_marker import (
+    RestoreMarker, require_replaceable_targets, shared_backup_folder, sibling as restore_sibling,
+)
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     CURRENT_SCHEMA_VERSION,
@@ -2364,8 +2366,12 @@ class SystemBackupService:
         history_settings: HistorySettings,
         store: HistoryStore,
         app_settings: Settings | None = None,
+        *,
+        backup_folders: Mapping[str, str | None] | None = None,
     ) -> None:
+        """``backup_folders``, by setting, must not share the segments folder that a restore replaces."""
         self.history_settings = history_settings
+        self.backup_folders = backup_folders or {}
         self.store = store
         self.app_settings = app_settings
         self._captured_config_files: Mapping[Path, bytes | None] = {}
@@ -3655,6 +3661,9 @@ class SystemBackupService:
             catalog_path = self.store.segment_catalog_path
             if catalog_path is None:
                 raise ValueError(SEGMENTED_CATALOG_NOT_SET_MESSAGE)
+            for setting, folder in self.backup_folders.items():
+                if folder and (shared := shared_backup_folder(catalog_path.parent, Path(folder), setting)):
+                    raise ValueError(shared)
             segmented_destination = _ImportRestoreDestination(
                 SEGMENTED_CATALOG_STAGING_KEY,
                 catalog_path.parent,

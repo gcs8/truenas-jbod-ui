@@ -120,6 +120,13 @@ large as your history, so delete it yourself when you no longer need it.
 Check the backup again before you retry. After a refused restore the page reads
 the container state again and offers what works now.
 
+**With segmented History, keep every backup folder apart from the segments folder.** A
+restore replaces the whole segments folder. Admin refuses a backup with History, when
+you check it and when you restore it, if `HISTORY_BACKUP_DIR`,
+`HISTORY_LONG_TERM_BACKUP_DIR` or `SCHEDULED_BACKUP_DIR` lies in that folder or the
+other way round. It names both folders and the setting to change. It can't notice one
+folder that is mounted under two paths.
+
 **If a restore is interrupted** (a power cut, or Admin is killed), settings and
 history can be a mix of old and new. Admin, the main page and History then say
 so, name the earlier files that were kept, and say what to do. History stays

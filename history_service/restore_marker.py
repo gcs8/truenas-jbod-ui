@@ -92,6 +92,15 @@ def require_replaceable_targets(targets: Iterable[tuple[Path, str, str]], *, fol
         raise ValueError(f"{mounted} is mounted on its own and can't be replaced. {advice}, {next_step}. Nothing was changed.")
 
 
+def shared_backup_folder(segments: Path, folder: Path, setting: str) -> str | None:
+    """Why this restore could delete backups. It replaces the segments folder with everything in it (#2310)."""
+    backups, replaced = folder.resolve(), segments.resolve()
+    if not backups.is_relative_to(replaced) and not replaced.is_relative_to(backups):
+        return None
+    return (f"The backup folder {folder} and {segments} are not separate, and the restore replaces everything in the second one. "
+            f"Move the backups to a folder of their own and set {setting} to it, then try again. Nothing was changed.")
+
+
 class RestoreRunning(ValueError):
     """Another process holds the marker, so its restore has not ended."""
 

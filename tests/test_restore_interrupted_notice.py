@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
+from admin_service import route_support
 from admin_service.services.maintenance import AdminMaintenanceService
 from app.config import Settings
 from history_service import restore_marker, restore_recovery, store_backup, work_folders
@@ -490,6 +491,30 @@ os._exit(0)
                 self.assertCountEqual(result["set_aside_history_files"], [f"{kept}{s}" for s in suffixes])
                 self.assertEqual({s: Path(f"{kept}{s}").read_bytes() for s in suffixes}, before)
                 self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_admin_refuses_a_restore_that_would_delete_backups(self) -> None:
+        target = self.install("segmented")
+        inside, link = target.segments / "backups", target.root / "link"
+        inside.mkdir()
+        (inside / "earlier.enc").write_bytes(b"backup")
+        link.symlink_to(inside)
+        caches = (get_history_settings, route_support.get_history_store, route_support.get_backup_service)
+        for cached in caches:
+            self.addCleanup(cached.cache_clear)
+        for setting, folder in (
+            ("SCHEDULED_BACKUP_DIR", inside), ("SCHEDULED_BACKUP_DIR", link), ("SCHEDULED_BACKUP_DIR", os.path.relpath(inside)),
+            ("SCHEDULED_BACKUP_DIR", target.history), ("HISTORY_BACKUP_DIR", inside), ("HISTORY_LONG_TERM_BACKUP_DIR", inside),
+        ):
+            with self.subTest(setting=setting, folder=folder), patch.dict(os.environ, {setting: str(folder)}):
+                for cached in caches:
+                    cached.cache_clear()
+                service = AdminMaintenanceService(route_support.get_backup_service(), Mock(), clean_backup_targets=())
+                before = contents(target.root)
+                with self.assertRaises(ValueError) as refused:
+                    service.import_bundle_from_file(self.archives["segmented"], passphrase=PASSPHRASE)
+                for named in (f"{folder} and {target.segments} ", setting, "Nothing was changed"):
+                    self.assertIn(named, str(refused.exception))
+                self.assertEqual(contents(target.root), before)
 
     def test_segmented_rollback_recovers_the_last_write_from_the_wal(self) -> None:
         target = self.install("segmented")

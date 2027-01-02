@@ -44,15 +44,14 @@ START_AGAIN = "Start the app again (--replicas=1), then turn the backup job and 
 
 
 def _would_be_lost(store: HistoryStore, folder: Path, archive: Path) -> str | None:
-    """Why this restore could delete what it has to keep. It replaces the segments folder with everything in it."""
+    """Why this restore could delete what it has to keep."""
     if store.segment_catalog_path is None:
         return None
     segments = Path(store.segment_catalog_path).parent
     replaced = segments.resolve()
-    if folder.resolve().is_relative_to(replaced) or replaced.is_relative_to(folder.resolve()):
-        what = f"The backup folder {folder} and {segments} are not separate, and the restore replaces everything in the second one"
-        fix = "Move the backups to a folder of their own and set SCHEDULED_BACKUP_DIR to it"
-    elif archive.resolve().is_relative_to(replaced):
+    if shared := restore_marker.shared_backup_folder(segments, folder, "SCHEDULED_BACKUP_DIR"):
+        return shared
+    if archive.resolve().is_relative_to(replaced):
         what = f"The backup {archive} lies in {segments}, which the restore replaces"
         fix = "Move it to the folder set in SCHEDULED_BACKUP_DIR"
     elif store.file_path.parent.resolve().is_relative_to(replaced):
