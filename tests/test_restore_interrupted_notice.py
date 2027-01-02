@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import json
 import os
 import re
@@ -798,6 +799,30 @@ os._exit(0)
             self.assertIn("A restore was interrupted", notice or "")
         self.check_next_start(target, "segmented", "first restore")
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+    def test_ordinary_restore_works_where_the_database_cannot_be_locked(self) -> None:
+        """A file that this user can't write, and a share without locks. Renaming needs neither."""
+        for case, error in (("read-only file", PermissionError(errno.EACCES, "made up")), ("no locks", OSError(errno.ENOLCK, "made up"))):
+            with self.subTest(case=case):
+                target = self.install("ordinary")
+                before = target.database.read_bytes()
+                opened, locked = os.open, fcntl.lockf
+
+                def refuse_open(path, flags, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+                    if flags & os.O_RDWR and Path(path) == target.database:
+                        raise error
+                    return opened(path, flags, *args, **kwargs)
+
+                def refuse_lock(descriptor, command, *args):  # noqa: ANN001, ANN002, ANN202
+                    if args:  # Only the check of the database locks a range of bytes.
+                        raise error
+                    return locked(descriptor, command, *args)
+
+                refused = patch.object(os, "open", refuse_open) if case == "read-only file" else patch.object(fcntl, "lockf", refuse_lock)
+                with refused:
+                    kept, = self.restore(target, "ordinary")["set_aside_history_files"]
+                self.assertEqual(Path(kept).read_bytes(), before)
+                self.assertEqual(target.history_label(), "new")
 
     def test_ordinary_restore_refuses_a_history_that_is_still_open(self) -> None:
         hold = """

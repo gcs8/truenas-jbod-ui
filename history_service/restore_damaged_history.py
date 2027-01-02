@@ -274,6 +274,8 @@ def nobody_has_open(main: Path) -> Iterator[None]:
     """Hold SQLite's own lock on the database, so that its files can be renamed together. Writes nothing.
 
     A program that has it open would go on with a log whose name by then belongs to another database.
+    Renaming needs only the folder. So where the lock can't be had at all, because the file is read-only for
+    this user or the share has no locks, the restore goes on without this check.
     """
     import fcntl
 
@@ -293,10 +295,11 @@ def nobody_has_open(main: Path) -> Iterator[None]:
         time.sleep(0.02)
     try:
         descriptor = os.open(main, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except PermissionError as error:
-        raise ValueError(
-            f"No write access to {main.name}. Check its owner and permissions, then restore the backup again."
-        ) from error
+    except PermissionError:
+        descriptor = None
+    if descriptor is None:
+        yield
+        return
     try:
         while True:
             try:
@@ -306,6 +309,10 @@ def nobody_has_open(main: Path) -> Iterator[None]:
                 if time.monotonic() >= deadline:
                     raise ValueError(_IN_USE) from error
                 time.sleep(0.02)
+            except OSError as error:
+                if error.errno not in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+                    raise
+                break
         yield
     finally:
         os.close(descriptor)
@@ -439,7 +446,8 @@ class DamagedHistory:
         prior = self.checked or self._prior_metadata()
         owner = prior or self.main.parent.stat()
         os.fchown(descriptor, *owner_for_new_file(owner))
-        os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else 0o600)
+        new_mode = store.shared_file_mode if store.permission_repair_enabled else 0o600
+        os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else new_mode)
         prepared = store._hash_private_publication_descriptor(descriptor)
         self.set_aside(os.fstat(descriptor), lambda: store._publish_replacement(
             path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared, keep_mode=True,
