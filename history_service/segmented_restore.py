@@ -7,12 +7,14 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Sequence
 
-from history_service import restore_remainders
+from history_service import lost_history, restore_remainders
+from history_service.config import get_history_settings
 from history_service.rename_noreplace import rename_noreplace_in
 from history_service.restore_damaged_history import finish_pending, opens_alone
 from history_service.restore_marker import sibling as restore_sibling
@@ -28,6 +30,7 @@ from history_service.segment_catalog import (
     unlisted_segment_files,
 )
 from history_service.segment_reader import SegmentedHistoryReader
+from history_service.startup import HistoryStartupError
 
 ACTIVATION_JOURNAL_VERSION = 1
 # A segmented restore that also activates configuration files records every
@@ -1303,17 +1306,39 @@ def _earlier_history_opens(hot: Path, segments: Path) -> bool:
     return opens_alone(hot)
 
 
-def _earlier_history_is_damaged(source: Path, hot: Path, segments: Path) -> bool:
-    """Also if collection is paused for damage, or a segment file is not in the catalogue. Neither stops an undo."""
+def _app_reported_a_problem(source: Path, hot: Path, segments: Path) -> bool:
+    """Whether the app called this History paused, damaged, lost or in need of recovery, and nobody has decided since.
+
+    The database has moved to ``hot``. What was noted beside it is still beside ``source``.
+    """
     from history_service.store import HistoryStore
 
-    if HistoryStore(str(source), initialize=False).read_collection_pause()[0]:
+    live = HistoryStore(str(source), initialize=False)
+    earlier = HistoryStore(str(hot), segment_catalog_path=segments / "catalog.json", initialize=False)
+    if live.read_collection_pause()[0]:
         return True
+    live._require_no_pending_quarantine_intent(restoring=True)
+    with lost_history._look(hot) as connection:  # Leaves no file beside it.
+        if live.read_quarantine_recovery(archived=connection) is not None:
+            return True
+    state = lost_history.live_history(earlier)
+    if state.kind == "fine" and state.started_at is None:
+        return False
+    settings = get_history_settings()  # Says which backups are known, for the database it names.
+    return Path(settings.sqlite_path).absolute() == source.absolute() and lost_history.find_loss(
+        earlier, state, lost_history.recorded_backups(settings), lost_history._own_copies(settings),
+    ) is not None
+
+
+def _earlier_history_is_damaged(source: Path, hot: Path, segments: Path) -> bool:
+    """Also if the app said so, or a segment file is not in the catalogue. Neither stops an undo. Not knowing counts as yes."""
     try:
+        if _app_reported_a_problem(source, hot, segments):
+            return True
         _, listed, _ = SegmentedHistoryReader.load_catalog_metadata(hot_path=hot, catalog_path=segments / "catalog.json")
         if unlisted_segment_files(segments, [segment.path for segment in listed], hot):
             return True
-    except (OSError, ValueError):
+    except (HistoryStartupError, OSError, ValueError, sqlite3.Error):
         return True
     return not _earlier_history_opens(hot, segments)
 
@@ -1322,8 +1347,8 @@ def keep_damaged_history(source: Path, segments_directory: Path, journal: dict[s
     """Before the earlier History is deleted: if any part of it is damaged, rename what is left of it (#2307).
 
     Returns what is kept. The database goes first, as it does when a sound History is
-    deleted. After a kill, its new name says that the segments are to be kept too. The
-    pause for damage ends only after the journal is gone, so until then the answer is the same.
+    deleted. After a kill, its new name says that the segments are to be kept too. Before
+    that the answer is the same each time: the pause and the notices end only after the journal is gone.
     """
     attempt = journal["transaction_id"]
     moves = [

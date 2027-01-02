@@ -261,8 +261,9 @@ checks the hot database in place unless a journal or nonempty WAL needs a
 private copy. If space runs out for that copy, Admin logs a warning and tries
 the usual checkpoint instead. When Admin detects damage, it keeps and lists
 the database and its logs as `*.damaged-before-restore-*`. If the database, the
-catalogue or a segment can't be read, if collection is paused for damage, or if the folder
-holds a segment that the catalogue doesn't name, it also keeps the whole earlier segments folder
+catalogue or a segment can't be read, if the app says that History is paused, lost or
+needs recovery and nobody has acknowledged it, or if the folder holds a segment that the
+catalogue doesn't name, it also keeps the whole earlier segments folder
 as `segments.damaged-before-restore-*`, and the database even if nothing is
 wrong with the database itself. It renames them, so this needs no extra space during the restore,
 but they use their space until you delete them. The same clean-up rule applies. After an interruption,
