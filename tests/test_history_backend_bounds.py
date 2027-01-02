@@ -13,22 +13,36 @@ from app.services.history_backend import (
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
     HistoryBackendResponseError,
+    HistoryBackendStorageUnavailableError,
 )
 
 
 class HistoryBackendBoundsTests(unittest.IsolatedAsyncioTestCase):
     def test_http_503_maps_to_dedicated_busy_error(self) -> None:
         client = HistoryBackendClient(HistoryConfig(service_url="http://history-backend:8001"))
-        error = urllib.error.HTTPError(
+        busy_error = urllib.error.HTTPError(
             "http://history-backend:8001/api/history/scopes/bundle",
             503,
             "busy",
-            {},
+            {"Retry-After": "1", "X-History-Read-Busy": "1"},
             io.BytesIO(b"busy"),
         )
-        with patch("urllib.request.OpenerDirector.open", side_effect=error):
+        with patch("urllib.request.OpenerDirector.open", side_effect=busy_error):
             with self.assertRaises(HistoryBackendBusyError):
                 client._request_bytes_sync("/api/history/scopes/bundle")
+
+        unavailable_error = urllib.error.HTTPError(
+            "http://history-backend:8001/api/history/scopes/bundle",
+            503,
+            "unavailable",
+            {},
+            io.BytesIO(b"secret-upstream-trace"),
+        )
+        with patch("urllib.request.OpenerDirector.open", side_effect=unavailable_error):
+            with self.assertRaises(HistoryBackendStorageUnavailableError) as caught:
+                client._request_bytes_sync("/api/history/scopes/bundle")
+        self.assertNotIsInstance(caught.exception, HistoryBackendBusyError)
+        self.assertNotIn("secret-upstream-trace", str(caught.exception))
 
     async def test_multi_scope_uses_one_strict_json_request_with_internal_bearer(self) -> None:
         client = HistoryBackendClient(

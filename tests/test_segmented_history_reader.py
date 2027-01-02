@@ -2373,7 +2373,7 @@ class SegmentedHistoryReaderCliTests(unittest.TestCase):
             )
             rollup_statements = [query for query in statements if "candidates AS (" in query]
             self.assertEqual(len(rollup_statements), 2)
-            self.assertEqual([query.count("?") for query in rollup_statements], [18, 18])
+            self.assertEqual([query.count("?") for query in rollup_statements], [11, 11])
 
     def test_scope_history_high_cardinality_retained_keys_stay_bounded(self) -> None:
         slot_count = 114
@@ -2470,7 +2470,7 @@ class SegmentedHistoryReaderCliTests(unittest.TestCase):
             self.assertEqual(len(rollup_placeholder_counts), 2)
             self.assertEqual(
                 rollup_placeholder_counts,
-                [4 * slot_count + 10, 4 * slot_count + 10],
+                [11, 11],
             )
             self.assertLess(max(rollup_placeholder_counts), runtime_variable_limit)
 
