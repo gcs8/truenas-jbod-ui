@@ -47,6 +47,7 @@ from app.history_routes import (
 from app.models.domain import (
     DiskInventorySyncRequest,
     InventoryReadResponse,
+    InventorySnapshot,
     LedAction,
     LedRequest,
     ImportedMappingBundle,
@@ -1497,9 +1498,16 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         before_change = service.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
         if cleared:
+            clear_enclosure_id = enclosure_id
+            if not clear_enclosure_id and isinstance(before_change, InventorySnapshot):
+                slot_view = next((item for item in before_change.slots if item.slot == slot), None)
+                clear_enclosure_id = (
+                    (slot_view.enclosure_id if slot_view is not None else None)
+                    or before_change.selected_enclosure_id
+                )
             service.invalidate_physical_enclosure_snapshot_cache(
                 reason="route.clear_mapping",
-                enclosure_id=enclosure_id,
+                enclosure_id=clear_enclosure_id,
             )
         snapshot, readback_warning = await readback_after_write(
             service,

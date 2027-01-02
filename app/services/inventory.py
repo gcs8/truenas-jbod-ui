@@ -4982,12 +4982,13 @@ class InventoryService(
         enclosure_id: str | None,
         invalidate_source_bundle: bool = False,
     ) -> None:
-        if not enclosure_id:
+        effective_enclosure_id = enclosure_id or self._canonical_default_enclosure_id
+        if not effective_enclosure_id:
             cache_keys: set[str | None] = {None}
         else:
-            base_enclosure_id = resolve_physical_mapping_scope(enclosure_id)
+            base_enclosure_id = resolve_physical_mapping_scope(effective_enclosure_id)
             # A combined "A+B" view shows the bays of each shelf in its ID.
-            shelves = {resolve_physical_mapping_scope(part) for part in enclosure_id.split("+")}
+            shelves = {resolve_physical_mapping_scope(part) for part in effective_enclosure_id.split("+")}
             known_enclosure_keys = (
                 self._snapshot_state_keys()
                 | set(self._smart_cache_enclosure_generations)
@@ -5004,7 +5005,7 @@ class InventoryService(
                 if key and key != SNAPSHOT_NO_ENCLOSURE_KEY
                 and not shelves.isdisjoint(resolve_physical_mapping_scope(part) for part in key.split("+"))
             }
-            cache_keys.update({base_enclosure_id, enclosure_id, UNSCOPED_KEY})
+            cache_keys.update({base_enclosure_id, effective_enclosure_id, UNSCOPED_KEY})
         self.invalidate_snapshot_cache(
             reason=reason,
             cache_keys=cache_keys,
