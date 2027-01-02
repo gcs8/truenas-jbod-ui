@@ -179,6 +179,30 @@ class UncertainPublicationRecordsItsProviderTests(backup_fixtures.SchedulerTestB
                         scheduler.verify(quarantined.artifact_id)
                     self.assertFalse(scheduler.catalog.get(quarantined.artifact_id).verified)
 
+    def test_a_failed_look_at_the_list_of_one_target_does_not_stop_the_next(self) -> None:
+        from unittest.mock import patch
+
+        second = {**backup_fixtures.TARGET, "target_id": "offsite", "label": "Offsite", "root": "/unused-two"}
+        scheduler = self.make({"full": {"enabled": True}, "targets": [backup_fixtures.TARGET, second]})
+        self.addCleanup(scheduler.close)
+        scheduler._open_target = lambda settings: contextlib.nullcontext(LocalDirectoryTarget(self.remote_root / "offsite"))
+        listed, ship, results = scheduler.catalog.list, scheduler._ship, []
+
+        def broken(**wanted):
+            if wanted.get("location") == "nas":
+                raise RuntimeError("synthetic catalogue fault")
+            return listed(**wanted)
+
+        def ship_with_fault(record):
+            with patch.object(scheduler.catalog, "list", side_effect=broken), \
+                    patch.object(scheduler, "_record_target", side_effect=lambda target, _class, run: results.append((target, run.ok))):
+                return ship(record)
+
+        with patch.object(scheduler, "_ship", side_effect=ship_with_fault):
+            record = scheduler.run_now("full")
+        self.assertEqual(results, [("nas", False), ("offsite", True)])
+        self.assertTrue((self.remote_root / "offsite" / record.name).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

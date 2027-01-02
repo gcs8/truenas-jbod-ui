@@ -1547,9 +1547,9 @@ class BackupScheduler:
         local_path = self._local_path(record)
         for target in self.policy.enabled_targets():
             at = _iso(self._clock()) or ""
-            existing = any(item.name == record.name for item in self.catalog.list(location=target.target_id))
             try:
                 self._target_disks().require(target)
+                existing = any(item.name == record.name for item in self.catalog.list(location=target.target_id))
                 with self._open_configured_target(target) as remote:
                     stored = remote.put(local_path, record.name)
                     mismatch = stored.size != record.size or stored.sha256 != record.sha256
