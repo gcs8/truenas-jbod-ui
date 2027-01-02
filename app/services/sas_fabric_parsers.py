@@ -157,6 +157,97 @@ _MPR_DEVICES_HEADING = re.compile(r"^\s*B_*T?\s+SAS Address\s+Handle\s+Parent\s+
 # `Unk` or `???` it prints for a rate it has no name for.
 _MPR_DEVICE_RATE = re.compile(r"\d+(?:\.\d+)?")
 _MPR_DEVICE_SPEED = re.compile(r"\d+(?:\.\d+)?|Unk|\?\?\?")
+# Fixed-column prefixes for FreeBSD `usr.sbin/mpsutil/mps_show.c` `show_devices()`:
+#   printf("%-10s", bt);  # "       " or "%02d   %02d" (touches SAS Address when len >= 10)
+#   printf("%-17s", sas); printf("%-8s", handle); printf("%-10s", parent);
+#   printf("%-14s%-6s%-5s%-6s%d\n", type, speed, enchandle, slot, width);
+_MPR_FIXED_PREFIX_BLANK = re.compile(r"^\s*([0-9a-fA-F]{16}) ")
+_MPR_FIXED_PREFIX_BT = re.compile(r"^\s*(\d+)\s+(\d+)\s+([0-9a-fA-F]{16}) ")
+_MPR_FIXED_PREFIX_TOUCHING = re.compile(r"^([0-9]{2,5})   ([0-9]{2,5})([0-9a-fA-F]{16}) ")
+_MPR_TOUCHING_SAS_ROW = re.compile(r"^\s*\d+\s+\d+[0-9a-fA-F]{16}(?:\s|$)")
+_MPR_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
+_MPR_FIXED_SPEED = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|Unk|\?\?\?) +")
+_MPR_FIXED_SLOT = re.compile(r"[0-9]+ +")
+_MPR_FIXED_WIDTH = re.compile(r"[0-9]+\s*")
+
+
+def _parse_mpr_fixed_device_row(line: str) -> dict[str, str | None] | None:
+    """Parse one fixed-column `mprutil show devices` row by its printed column offsets.
+
+    Accepts exact `mps_show.c` column positions only: blank Speed (`""`),
+    blank Enc+Slot together (`EnclosureHandle == 0`), 14-char Device types
+    (`SATA Initiator`, `Unknown Device`) touching Speed, and wide `B____T`
+    touching SAS Address. Never shifts a column into its neighbour's place.
+    """
+    bus: str | None = None
+    target: str | None = None
+    if match := _MPR_FIXED_PREFIX_BLANK.match(line):
+        sas_pos = match.start(1)
+    elif match := _MPR_FIXED_PREFIX_BT.match(line):
+        bus, target, sas_pos = match.group(1), match.group(2), match.start(3)
+    elif match := _MPR_FIXED_PREFIX_TOUCHING.match(line):
+        bus, target, sas_pos = match.group(1), match.group(2), match.start(3)
+        if len(bus) + 3 + len(target) < 10 or int(bus, 10) > 65534 or int(target, 10) > 65534:
+            return None
+    else:
+        return None
+    if len(line) < sas_pos + 67:
+        return None
+    sas = line[sas_pos : sas_pos + 16]
+    handle_field = line[sas_pos + 17 : sas_pos + 25]
+    parent_field = line[sas_pos + 25 : sas_pos + 35]
+    device_field = line[sas_pos + 35 : sas_pos + 49]
+    speed_field = line[sas_pos + 49 : sas_pos + 55]
+    enc_field = line[sas_pos + 55 : sas_pos + 60]
+    slot_field = line[sas_pos + 60 : sas_pos + 66]
+    width_field = line[sas_pos + 66 :]
+
+    handle = handle_field[:4]
+    parent = parent_field[:4]
+    if (
+        handle_field[4:] != "    "
+        or parent_field[4:] != "      "
+        or not _MPR_HEX4.fullmatch(handle)
+        or not _MPR_HEX4.fullmatch(parent)
+    ):
+        return None
+    if device_field.startswith(" "):
+        return None
+    device = device_field.rstrip(" ")
+    if device not in MPR_DEVICE_TYPES:
+        return None
+    if speed_field == "      ":
+        speed: str | None = None
+    elif _MPR_FIXED_SPEED.fullmatch(speed_field):
+        speed = speed_field.rstrip(" ")
+    else:
+        return None
+    if enc_field == "     " and slot_field == "      ":
+        enclosure_handle: str | None = None
+        slot: str | None = None
+    elif (
+        enc_field[4:] == " "
+        and _MPR_HEX4.fullmatch(enc_field[:4])
+        and _MPR_FIXED_SLOT.fullmatch(slot_field)
+    ):
+        enclosure_handle = enc_field[:4]
+        slot = slot_field.rstrip(" ")
+    else:
+        return None
+    if not _MPR_FIXED_WIDTH.fullmatch(width_field):
+        return None
+    return {
+        "sas_address": sas,
+        "handle": handle,
+        "parent": parent,
+        "device": device,
+        "device_type": device,
+        "speed": speed,
+        "enclosure_handle": enclosure_handle,
+        "slot": slot,
+        "bus": bus,
+        "target": target,
+    }
 
 
 def parse_mpr_device_list(text: str) -> tuple[list[dict[str, str | None]], int]:
@@ -171,10 +262,17 @@ def parse_mpr_device_list(text: str) -> tuple[list[dict[str, str | None]], int]:
     rejected = 0
     printed_heading = any(_MPR_DEVICES_HEADING.match(line) for line in text.splitlines())
     for line in text.splitlines():
+        if printed_heading:
+            fixed = _parse_mpr_fixed_device_row(line)
+            if fixed is not None:
+                rows.append(fixed)
+                continue
         stripped = line.strip()
         parts = stripped.split()
         sas_index = next((index for index, part in enumerate(parts) if re.fullmatch(r"[0-9a-fA-F]{16}", part)), None)
         if sas_index is None:
+            if printed_heading and _MPR_TOUCHING_SAS_ROW.match(line):
+                rejected += 1
             continue
         if len(parts) <= sas_index + 6:
             rejected += 1

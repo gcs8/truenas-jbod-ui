@@ -328,3 +328,41 @@ test("a far row that names another device or PHY is no lane of the cable, though
     assert.match(textOf(lanes), mode === "far handle" ? /device handle 000a is not mpr0's own/ : /names remote PHY 2, not PHY 0/, `${mode}: ${textOf(lanes)}`);
   }
 });
+
+test("HBA and cable cards say why an unread mprutil list was not read, without an address", () => {
+  const cases = [
+    [{ reason: "not_allowed" }, "not allowed"],
+    [{ reason: "failed" }, "command failed"],
+    [{ reason: "rejected_rows", rejected_rows: 1 }, "1 row was not understood"],
+    [{ reason: "rejected_rows", rejected_rows: 3 }, "3 rows were not understood"],
+    [{ reason: "unreadable" }, "reply was not understood"],
+  ];
+  for (const [detail, expected] of cases) {
+    const data = core();
+    controllerOf(data).mpr_lists.devices = detail.reason === "rejected_rows" || detail.reason === "unreadable" ? "unreadable" : "not_read";
+    controllerOf(data).mpr_list_reasons = { devices: detail };
+    data.fabric.raw.controller_read.lists.mpr0.devices = controllerOf(data).mpr_lists.devices;
+    data.fabric.raw.controller_read.list_reasons = { mpr0: { devices: detail } };
+    const built = coreModel(data);
+    const cable = built.links.find((entry) => entry.source === MPR0 && entry.lanes);
+    const hbaInView = cardRows(built, { kind: "node", id: MPR0 }).find((entry) => entry.label === "In this view")?.value || "";
+    const cableLanes = cardRows(built, { kind: "link", id: cable.id }).find((entry) => entry.label === "Lanes")?.value || "";
+    assert.ok(hbaInView.includes(`mpr0's devices list was not read (${expected})`), `${expected}: ${hbaInView}`);
+    assert.ok(cableLanes.includes(`mpr0's devices list was not read (${expected})`), `${expected}: ${cableLanes}`);
+    assert.match(textOf(cable.labelLines), /rate not read/, expected);
+    assert.match(textOf(cable.labelLines), /membership not read/, expected);
+    assert.doesNotMatch(expected, /[0-9a-f]{16}/i, expected);
+    assert.doesNotMatch(cableLanes, /[0-9a-f]{16}/i, expected);
+  }
+  // An unrecognized or address-bearing reason string is never reflected.
+  const fakeAddr = `5${"0".repeat(14)}1`;
+  const hostile = core();
+  controllerOf(hostile).mpr_lists.devices = "not_read";
+  controllerOf(hostile).mpr_list_reasons = { devices: { reason: fakeAddr } };
+  hostile.fabric.raw.controller_read.lists.mpr0.devices = "not_read";
+  hostile.fabric.raw.controller_read.list_reasons = { mpr0: { devices: { reason: fakeAddr } } };
+  const builtHostile = coreModel(hostile);
+  const hbaHostile = cardRows(builtHostile, { kind: "node", id: MPR0 }).find((entry) => entry.label === "In this view")?.value || "";
+  assert.ok(!hbaHostile.includes(fakeAddr), hbaHostile);
+  assert.match(hbaHostile, /mpr0's devices list was not read, so/, hbaHostile);
+});

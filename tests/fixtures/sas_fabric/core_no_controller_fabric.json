@@ -11268,6 +11268,14 @@
           "firmware": "1.2.3",
           "id": "controller:mpr0",
           "iocfacts": {},
+          "mpr_list_reasons": {
+            "enclosures": {
+              "reason": "unreadable"
+            },
+            "expanders": {
+              "reason": "unreadable"
+            }
+          },
           "mpr_lists": {
             "devices": "not_read",
             "enclosures": "unreadable",
@@ -11471,6 +11479,16 @@
             "enclosures": "partial",
             "expanders": "partial",
             "paths": "complete"
+          },
+          "list_reasons": {
+            "mpr0": {
+              "enclosures": {
+                "reason": "unreadable"
+              },
+              "expanders": {
+                "reason": "unreadable"
+              }
+            }
           },
           "lists": {
             "mpr0": {

@@ -670,11 +670,13 @@ function sasIndex(fabric) {
     // as the payload's list states give them by the HBA's own name (never its
     // label). A list is read only where every source that reports it says so.
     const listed = isRecord(fabric?.raw?.controller_read?.lists) ? fabric.raw.controller_read.lists : {};
+    const listedReasons = isRecord(fabric?.raw?.controller_read?.list_reasons) ? fabric.raw.controller_read.list_reasons : {};
     for (const group of endpointGroups(fabric?.controllers)) {
       const record = controllers.get(group[0].id);
       const sources = group.map((item) => [item.mpr_lists, listed[text(item.name)]].filter(isRecord));
       const keys = [...new Set(sources.flat().flatMap(Object.keys))].sort();
       record.lists = keys.length ? Object.fromEntries(keys.map((key) => [key, sources.every((pair) => pair.some((source) => key in source) && pair.every((source) => !(key in source) || ["read", "empty"].includes(source[key]))) ? "read" : "not_read"])) : null;
+      record.listReasons = context.mergeListReasons(group, listedReasons, sources, keys);
       record.ambiguousHandles = new Set(group.flatMap((item) => list(item.ambiguous_device_handles)).map(text).filter(Boolean));
     }
     return { expanders, controllers, seps };
