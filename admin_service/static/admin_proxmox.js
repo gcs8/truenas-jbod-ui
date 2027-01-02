@@ -20,7 +20,11 @@ window.AdminProxmox = {
 
   // The saved token file belongs to one address, token ID and fingerprint.
   tokenChanged(elements, system, apiEndpointIdentity) {
-    return apiEndpointIdentity(elements.setupTruenasHost?.value) !== apiEndpointIdentity(system.truenas_host)
+    const endpoint = (value) => {
+      const text = String(value || "").trim();
+      return apiEndpointIdentity(/^https:\/\/([^/?#:[\]]+|\[[^\]]*\]):?\/?$/i.test(text) ? `${text.replace(/:?\/?$/, "")}:8006` : text);
+    };
+    return endpoint(elements.setupTruenasHost?.value) !== endpoint(system.truenas_host)
       || elements.setupProxmoxToken?.value.trim() !== system.token_id
       || elements.setupProxmoxPin?.value.trim().replace(/:/g, "").toLowerCase() !== system.tls_leaf_sha256;
   },

@@ -35,7 +35,9 @@ from app.services.history_backend import (
     HistoryBackendClient,
     HistoryBackendError,
 )
+from app.services.profile_registry import ProfileRegistry
 from app.services.storage_view_bays import storage_view_history_bay
+from app.services.storage_views import number_history_homes, printed_bay_of_shelf
 from app.services.snapshot_redaction import (
     FQDN_CONTINUATION_PATTERN as FQDN_CONTINUATION_PATTERN,
     IP_ADDRESS_PATTERN as IP_ADDRESS_PATTERN,
@@ -389,12 +391,14 @@ class SnapshotExportService:
         work_coordinator: SnapshotExportWorkCoordinator | None = None,
         embed_all_images: bool = False,
         demo_systems_json: str | None = None,
+        printed_bay: Callable[[str, int, str], str | None] | None = None,
     ) -> None:
         self.settings = settings
         self.history_backend = history_backend
         self.templates = templates
         self.size_limit_bytes = size_limit_bytes
         self.metrics_service_name = metrics_service_name
+        self._printed_bay = printed_bay
         # Public-demo source parity requires all declared image substitutions.
         # Ordinary exports retain hardware-selective embedding.
         self._embed_all_images = embed_all_images
@@ -1086,6 +1090,8 @@ class SnapshotExportService:
             history_window_hours=normalized_window_hours,
             reference_time=generated_at,
         )
+        printed_bay = self._printed_bay_resolver((snapshot, *live_enclosure_snapshots_for_render.values()))
+        base_history_cache = {k: number_history_homes(entry, printed_bay) for k, entry in base_history_cache.items()}
         if redactor is not None:
             base_history_cache = redactor.redact_history_cache(base_history_cache)
             base_history_cache, sample_timestamps_by_key = self._rekey_history_cache_with_timestamps(
@@ -1303,6 +1309,17 @@ class SnapshotExportService:
             for name, samples in metrics.items()
         }
         return exported
+
+    def _printed_bay_resolver(self, snapshots: Iterable[InventorySnapshot]) -> Callable[[str, int, str], str | None]:
+        if self._printed_bay is not None:
+            return self._printed_bay
+        profiles = ProfileRegistry(self.settings)
+        systems = {system.id: system for system in self.settings.systems}
+        options: dict[str, dict[str, Any]] = {}
+        for item in snapshots:
+            if item.selected_system_id:
+                options.setdefault(item.selected_system_id, {}).update({enc.id: enc for enc in item.enclosures})
+        return lambda sid, slot, enc: printed_bay_of_shelf(profiles, systems[sid], slot, enc, options.get(sid, {})) if sid in systems else None
 
     def _prepare_base_history_cache_for_export(
         self,
