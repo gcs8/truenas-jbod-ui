@@ -10,7 +10,7 @@ position, counting the positions that discovery messages hold (#1282).
 
 import unittest
 
-from app.services.sas_fabric_parsers import parse_mpr_adapter_detail, parse_mpr_devices
+from app.services.sas_fabric_parsers import parse_mpr_adapter_detail, parse_mpr_device_list, parse_mpr_devices
 from tests.test_core_fabric_legacy_controller import (
     DEVICE_ADDRESS,
     DEVICES_HEADING,
@@ -195,6 +195,69 @@ class CoreAdapterPhyOrderTests(unittest.TestCase):
                 self.assertEqual((detail["phy_table"], detail["phy_count"], detail["linked_phy_count"]), ("read", *counts))
                 fabric = _fabric({**_healthy_unit(), "mprutil -u 0 show adapter": _adapter(rows)})
                 self.assertEqual(fabric.warnings, [])
+
+
+class CoreMprutilFixedColumnAndReasonTests(unittest.TestCase):
+    """#2337: real FreeBSD mps_show.c fixed-column rows and unread-list reasons."""
+
+    def test_real_mpsutil_fixed_column_row_shapes_are_accepted_without_shifting(self) -> None:
+        # Exact `printf("%-10s%-17s%-8s%-10s%-14s%-6s%-5s%-6s%d\n", ...)` rows from mps_show.c.
+        def row(bt: str, n: int, h: str, p: str, dev: str, spd: str, enc: str, slt: str, wdt: int) -> str:
+            return f"{bt:<10}{f'5{n:015x}':<17}{h:<8}{p:<10}{dev:<14}{spd:<6}{enc:<5}{slt:<6}{wdt}\n"
+
+        cases = [
+            ("blank enc and slot", row("", 10, "0009", "0001", "SMP Target", "12 ", "    ", "  ", 4),
+             (None, None, f"5{10:015x}", "0009", "0001", "SMP Target", "12", None, None)),
+            ("blank speed with enc and slot", row("", 11, "000a", "0009", "SEP Target", "", "0010", "00", 1),
+             (None, None, f"5{11:015x}", "000a", "0009", "SEP Target", None, "0010", "00")),
+            ("blank speed and blank enc and slot", row("", 12, "000c", "0009", "SEP Target", "", "    ", "  ", 1),
+             (None, None, f"5{12:015x}", "000c", "0009", "SEP Target", None, None, None)),
+            ("SATA Initiator touching speed", row("00   01", 13, "000d", "0009", "SATA Initiator", "6.0", "0010", "01", 1),
+             ("00", "01", f"5{13:015x}", "000d", "0009", "SATA Initiator", "6.0", "0010", "01")),
+            ("Unknown Device touching unknown speed", row("00   02", 14, "000e", "0009", "Unknown Device", "???", "0010", "02", 1),
+             ("00", "02", f"5{14:015x}", "000e", "0009", "Unknown Device", "???", "0010", "02")),
+        ]
+        for name, line, expected in cases:
+            with self.subTest(name):
+                rows, rejected = parse_mpr_device_list(DEVICES_HEADING + line)
+                self.assertEqual((rejected, len(rows)), (0, 1))
+                r = rows[0]
+                self.assertEqual(
+                    (r["bus"], r["target"], r["sas_address"], r["handle"], r["parent"],
+                     r["device_type"], r["speed"], r["enclosure_handle"], r["slot"]),
+                    expected,
+                )
+        fabric = _fabric({**_healthy_unit(), "mprutil -u 0 show devices": DEVICES_HEADING + _device_row("SAS Target") + "".join(c[1] for c in cases)})
+        self.assertEqual(fabric.raw["controller_read"]["lists"]["mpr0"]["devices"], "read")
+        self.assertNotIn("mpr_list_reasons", fabric.controllers[0])
+
+    def test_partial_blank_or_malformed_touching_rows_stay_rejected(self) -> None:
+        addr = f"5{20:015x}"
+        for name, bad_row in {
+            "blank enc with non-blank slot": f"00   01   {addr} 000c    0009      SAS Target    12          01    1\n",
+            "non-blank enc with blank slot": f"00   01   {addr} 000c    0009      SAS Target    12    0010       1\n",
+            "target touching the address": f"00   10000{addr} 000c    0009      SAS Target    12    0010 01    1\n",
+        }.items():
+            with self.subTest(name):
+                rows, rejected = parse_mpr_device_list(DEVICES_HEADING + _device_row("SAS Target") + bad_row)
+                self.assertEqual((len(rows), rejected), (1, 1))
+
+    def test_unread_devices_list_reports_reason_without_address(self) -> None:
+        addr = f"5{25:015x}"
+        bad = f"00   01   {addr} 000c    0009      Mystery Thing 12    0010 01    1\n"
+        no_dev = {k: v for k, v in _healthy_unit().items() if k != "mprutil -u 0 show devices"}
+        cases = [
+            ("not allowed via sudo", no_dev, [{"context": "sas_fabric_mprutil_devices", "controller": "mpr0", "reason": "sudo_password_required"}], {"reason": "not_allowed"}),
+            ("failed via ssh", no_dev, [{"context": "sas_fabric_mprutil_devices", "controller": "mpr0", "reason": "ssh_command_failed"}], {"reason": "failed"}),
+            ("failed via utility error", {**_healthy_unit(), "mprutil -u 0 show devices": DEVICE_ERROR}, None, {"reason": "failed"}),
+            ("two rejected rows", {**_healthy_unit(), "mprutil -u 0 show devices": DEVICES_HEADING + _device_row("SAS Target") + bad * 2}, None, {"reason": "rejected_rows", "rejected_rows": 2}),
+            ("unreadable reply", {**_healthy_unit(), "mprutil -u 0 show devices": "unexpected text only\n"}, None, {"reason": "unreadable"}),
+        ]
+        for name, outputs, failures, expected in cases:
+            with self.subTest(name):
+                fabric = _core_fabric(outputs, slots=[_inventory_slot()], selected=SELECTED_ENCLOSURE, command_failures=failures)
+                self.assertEqual(fabric.controllers[0]["mpr_list_reasons"]["devices"], expected)
+                self.assertNotIn(addr, str(fabric.controllers[0]["mpr_list_reasons"]))
 
 
 if __name__ == "__main__":

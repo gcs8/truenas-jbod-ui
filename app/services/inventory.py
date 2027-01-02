@@ -1727,6 +1727,7 @@ class InventoryService(
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
     _smp_counter_checked_at = 0.0
+    _guessed_bmc_layout: str | None = None
 
     def __init__(
         self,
@@ -1753,6 +1754,8 @@ class InventoryService(
         self.sas_fabric_alias_store = sas_fabric_alias_store
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
+        # The layout last guessed from the BMC, kept while the BMC can't be read (#1979).
+        self._guessed_bmc_layout = None
         self._cache: dict[str, InventorySnapshot] = {}
         self._retained_reads: dict[str, InventoryReadOutcome] = {}
         self._cache_until: dict[str, datetime] = {}
@@ -1934,6 +1937,7 @@ class InventoryService(
         """
         if _system_without_display_fields(previous.system) != _system_without_display_fields(self.system):
             return
+        self._guessed_bmc_layout = previous._guessed_bmc_layout
         # Expiry times were computed from the old TTLs; never keep an entry
         # longer than the new TTL allows, so a lowered TTL applies at once.
         now = utcnow()
@@ -6150,7 +6154,9 @@ class InventoryService(
             raise self._led_pre_dispatch_error(refusal)
 
         # Compared now: a newer reading can arrive while the command runs.
-        disk_notice = self.changed_disk_notice(slot_view, shown_serial)
+        disk_notice = self.changed_disk_notice(slot_view, shown_serial, action=action)
+        if disk_notice and action != LedAction.clear:
+            raise self._led_pre_dispatch_error(disk_notice)
 
         async def dispatch_sudo_led() -> dict[str, Any]:
             if action != LedAction.clear:
@@ -6270,6 +6276,8 @@ class InventoryService(
                 invalidate_source_bundle=True,
             )
         notice = slot_view.led_notices.get(reading or "") if requested_active else None
+        if disk_notice:  # Only Clear gets here.
+            confirmation.update(confirmed=False, identify_active=None)
         warning = " ".join(filter(None, (notice or confirmation.get("warning"), disk_notice)))
         return {
             "slot": slot_view.slot,
@@ -9637,10 +9645,7 @@ class InventoryService(
     ) -> tuple[list[SlotView], list[EnclosureOption], dict[str, str | None], list[list[int | None]], int, int]:
         available_enclosures = (
             self._build_bmc_enclosure_options(bmc_inventory)
-            if bmc_inventory is not None and (
-                self.system.default_profile_id
-                or self._infer_bmc_profile_id(bmc_inventory) == SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID
-            )
+            if (bmc_inventory is not None if self.system.default_profile_id else self._infer_bmc_profile_id(bmc_inventory))
             else self._build_esxi_enclosure_options()
         )
         frame = self._resolve_layout_frame(
@@ -13901,7 +13906,7 @@ class InventoryService(
 
     def _infer_bmc_profile_id(self, bmc_inventory: BMCInventory | None) -> str | None:
         if bmc_inventory is None:
-            return None
+            return self._guessed_bmc_layout
         model_text = " ".join(
             filter(
                 None,
@@ -13921,8 +13926,12 @@ class InventoryService(
             or "fat twin" in model_text
             or discovered_slots.issuperset({0, 1, 2, 3, 4, 5, 6, 7})
         ):
-            return SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID
-        return None
+            self._guessed_bmc_layout = SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID
+        elif bmc_inventory.system_model and not bmc_inventory.drive_list_gap:
+            self._guessed_bmc_layout = None  # Only a complete answer shows that it is another chassis.
+        elif any(not drive.serial for drive in bmc_inventory.drives):
+            return None  # To History, disks without a serial would look like other disks.
+        return self._guessed_bmc_layout
 
     def _build_bmc_disk_records(self, bmc_inventory: BMCInventory | None) -> list[DiskRecord]:
         if bmc_inventory is None:

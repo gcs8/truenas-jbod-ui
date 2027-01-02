@@ -675,6 +675,7 @@ function sasIndex(fabric) {
       const sources = group.map((item) => [item.mpr_lists, listed[text(item.name)]].filter(isRecord));
       const keys = [...new Set(sources.flat().flatMap(Object.keys))].sort();
       record.lists = keys.length ? Object.fromEntries(keys.map((key) => [key, sources.every((pair) => pair.some((source) => key in source) && pair.every((source) => !(key in source) || ["read", "empty"].includes(source[key]))) ? "read" : "not_read"])) : null;
+      record.listReasons = context.mergeListReasons(group, sources, keys);
       record.ambiguousHandles = new Set(group.flatMap((item) => list(item.ambiguous_device_handles)).map(text).filter(Boolean));
     }
     return { expanders, controllers, seps };

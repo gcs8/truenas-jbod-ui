@@ -185,19 +185,54 @@ function handleDevices(model, id, handle) {
 // What the builder's state for a handle says the one device is.
 const HANDLE_KINDS = { end_device: "disk", sep: "sep", other_device: "other" };
 
+// Short plain words for why a CORE mprutil list was not read, from the
+// backend's fixed reason vocabulary only (never raw text or SAS addresses).
+function listReasonWords(entry) {
+    if (!context.isRecord(entry)) return "";
+    if (entry.reason === "not_allowed") return "not allowed";
+    if (entry.reason === "failed") return "command failed";
+    if (entry.reason === "rejected_rows" && Number.isSafeInteger(entry.rejected_rows) && entry.rejected_rows > 0) {
+      return entry.rejected_rows === 1 ? "1 row was not understood" : `${entry.rejected_rows} rows were not understood`;
+    }
+    if (entry.reason === "unreadable") return "reply was not understood";
+    return "";
+  }
+
+// Merge per-list unread reasons across an HBA's records.
+// Only an agreed, recognized reason where no source reported the list as read
+// is kept.
+function mergeListReasons(group, sources, keys) {
+    const reasonSources = group.map((item) => item.mpr_list_reasons).filter(context.isRecord);
+    if (!reasonSources.length || !keys.length) return {};
+    const flat = sources.flat();
+    return Object.fromEntries(keys.map((key) => {
+      if (flat.some((source) => key in source && ["read", "empty"].includes(source[key]))) return [key, ""];
+      const present = reasonSources.filter((source) => key in source);
+      if (!present.length) return [key, ""];
+      const words = [...new Set(present.map((source) => listReasonWords(source[key])))];
+      return [key, words.length === 1 && words[0] ? words[0] : ""];
+    }).filter(([, value]) => value));
+  }
+
 // Which of a CORE HBA's lists were read, decided before any of its handles
 // names anything: a list the payload does not say was read could carry a
 // second device with any handle, so with one unread, or with no list states
 // reported at all, no handle of that HBA names one device or none.
 function listCoverage(model, id, handle) {
-    const lists = model.sas.controllers.get(id)?.lists;
+    const controller = model.sas.controllers.get(id);
+    const lists = controller?.lists;
     const name = nodeName(model, id);
     if (!lists) return { summary: "HBA list coverage was not reported", why: `the payload does not say which lists of ${name} were read, so what device handle ${handle} names is ${NOT_READ}` };
     const unread = ["expanders", "devices", "enclosures"].filter((key) => lists[key] !== "read");
-    return unread.length ? {
-      summary: `the HBA ${unread.map((key) => key.slice(0, -1)).join(" and ")} ${unread.length === 1 ? "list was" : "lists were"} not read`,
-      why: `${name}'s ${unread.join(" and ")} ${unread.length === 1 ? "list was" : "lists were"} not read, so what device handle ${handle} names is ${NOT_READ}`,
-    } : null;
+    if (!unread.length) return null;
+    const reasons = controller?.listReasons || {};
+    const single = unread.length === 1;
+    const reason = single && reasons[unread[0]] ? ` (${reasons[unread[0]]})` : "";
+    const each = (label) => unread.map((key) => `${label(key)}${!single && reasons[key] ? ` (${reasons[key]})` : ""}`).join(" and ");
+    return {
+      summary: `the HBA ${each((key) => key.slice(0, -1))} ${single ? "list was" : "lists were"} not read${reason}`,
+      why: `${name}'s ${each((key) => key)} ${single ? "list was" : "lists were"} not read${reason}, so what device handle ${handle} names is ${NOT_READ}`,
+    };
   }
 
 // What a CORE HBA row's device handle names, over every record of the
@@ -1063,6 +1098,8 @@ function portBrief(port, model = null) {
     targetWords: { configurable: true, get: () => targetWords },
     handleDevices: { configurable: true, get: () => handleDevices },
     HANDLE_KINDS: { configurable: true, get: () => HANDLE_KINDS },
+    listReasonWords: { configurable: true, get: () => listReasonWords },
+    mergeListReasons: { configurable: true, get: () => mergeListReasons },
     listCoverage: { configurable: true, get: () => listCoverage },
     handleTarget: { configurable: true, get: () => handleTarget },
     handleClash: { configurable: true, get: () => handleClash },
