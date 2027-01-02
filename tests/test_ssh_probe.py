@@ -1737,6 +1737,67 @@ class SSHCommandLifetimeTests(unittest.TestCase):
             with self.assertRaises(paramiko.ChannelException):  # The planned reads retry this type only.
                 transport.open_session(timeout=5)
 
+    def test_refusal_while_closing_sessions_drain_retries_without_losing_replies(self):
+        # A server that still counts a closed session briefly after CLOSE can
+        # refuse an open even when no other channel is active locally (#2134).
+        from paramiko.common import MSG_CHANNEL_CLOSE, OPEN_FAILED_RESOURCE_SHORTAGE
+
+        state = {"refuse_next": False, "permanent": False, "refusals": 0}
+
+        class LingeringPeer(paramiko.ServerInterface):
+            def check_auth_none(self, username):
+                return paramiko.AUTH_SUCCESSFUL
+
+            def check_channel_request(self, kind, chanid):
+                if state["permanent"] or state["refuse_next"]:
+                    state["refuse_next"] = False
+                    state["refusals"] += 1
+                    return OPEN_FAILED_RESOURCE_SHORTAGE
+                return paramiko.OPEN_SUCCEEDED
+
+            def check_channel_exec_request(self, channel, command):
+                if command == b"four":
+                    state["permanent"] = True
+                channel.sendall(command)
+                channel.send_exit_status(0)
+                channel.shutdown_write()
+                return True
+
+        def close_with_linger(channel, message):
+            state["refuse_next"] = True
+            paramiko.Channel._handle_close(channel, message)
+
+        left, right = socket.socketpair()
+        with left, right, paramiko.Transport(left) as server, ssh_probe._ProbeTransport(right) as transport:
+            server._channel_handler_table = {**server._channel_handler_table, MSG_CHANNEL_CLOSE: close_with_linger}
+            server.add_server_key(paramiko.ECDSAKey.generate())
+            server.start_server(event=threading.Event(), server=LingeringPeer())
+            transport.start_client(timeout=5)
+            transport.auth_none("fixture")
+            client = RealSSHClient()
+            client._transport = transport
+            probe = SSHProbe(self.probe.config, idle_seconds=60)
+            self.addCleanup(probe.close_idle)
+            with (
+                patch.object(probe, "_client", return_value=client),
+                patch.object(ssh_probe, "CHANNEL_CLOSE_RETRY_DELAYS", (0.01, 0.01)),
+            ):
+                results = probe._run_planned_commands_sync(
+                    lambda _: [], ["one", "two", "three"], max_parallel_channels=1,
+                )
+                self.assertEqual([row.ok for row in results], [True, True, True])
+                self.assertEqual([row.stdout for row in results], ["one", "two", "three"])
+                self.assertEqual(state["refusals"], 2)
+
+                # Reused connection recovers from a lingering close on "four", then a
+                # permanent refusal mid-session still fails after the bounded retries.
+                state["refusals"] = 0
+                mixed = probe._run_planned_commands_sync(
+                    lambda _: [], ["four", "five", "six"], max_parallel_channels=1,
+                )
+                self.assertEqual([row.ok for row in mixed], [True, False, False])
+                self.assertEqual(state["refusals"], 5)
+
     def test_group_gate_does_not_release_a_channel_whose_close_failed(self):
         def respond(channel, command):
             MemorySSHWire.feed(channel, b"ok", eof=True, status=0)

@@ -101,6 +101,9 @@ MAX_SSH_OUTPUT_BYTES = 4 * 1024 * 1024
 # _ChannelGate still backs off on servers with a smaller limit.
 MAX_PARALLEL_CHANNELS_PER_CONNECTION = 6
 CHANNEL_CLOSE_WAIT_SECONDS = 0.25
+# Bounded pauses when a server still counting recently closed sessions refuses
+# the only active channel open on this connection.
+CHANNEL_CLOSE_RETRY_DELAYS = (0.05, 0.1, 0.15)
 # Default channel concurrency for a single read-only planned SSH session
 # (inventory probes, SES/SMP discovery, and single-bay SMART enrichment).
 # Conservative relative to OpenSSH's default MaxSessions=10; _ChannelGate
@@ -146,22 +149,28 @@ SSH_CONNECTION_MAX_AGE_SECONDS = 300.0
 class _ChannelGate:
     """Bound the channels open at once on one connection, lowering it on refusal."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, had_close: bool = False) -> None:
         self.limit = max(1, limit)
         self.active = 0
         self._stopped = False
         self.awaits_close = True
+        self._had_close = had_close
+        self._drain_refusals = 0
+        self._pause_until = 0.0
         self._condition = threading.Condition()
 
     def acquire(self, cancellation: _WorkerCancellation) -> None:
         with self._condition:
             cancellation.check()
-            while self.active >= self.limit and not self._stopped:
-                self._condition.wait(0.05)
+            while not self._stopped:
+                remaining = self._pause_until - time.monotonic()
+                if self.active < self.limit and remaining <= 0:
+                    self.active += 1
+                    return
+                wait = 0.05 if self.active >= self.limit else min(0.05, remaining)
+                self._condition.wait(wait)
                 cancellation.check()
-            if self._stopped:
-                raise RuntimeError("SSH channel cleanup was not confirmed; session stopped.")
-            self.active += 1
+            raise RuntimeError("SSH channel cleanup was not confirmed; session stopped.")
 
     def stop(self) -> None:
         with self._condition:
@@ -175,6 +184,9 @@ class _ChannelGate:
     def release(self) -> None:
         with self._condition:
             self.active -= 1
+            if not self._stopped:
+                self._had_close = True
+                self._drain_refusals = 0
             self._condition.notify_all()
 
     def refused(self) -> bool:
@@ -182,16 +194,27 @@ class _ChannelGate:
 
         Returns True when other channels are open, so the refusal is a
         per-connection session limit: the limit drops to the channels that did
-        open and the caller retries once one closes. Returns False when this
-        was the only channel, so retrying cannot help.
+        open and the caller retries once one closes. When this was the only
+        channel, pause briefly and retry only if an earlier channel already
+        closed on this connection (the server may still be reaping it);
+        otherwise return False so a permanent refusal fails without looping.
         """
         with self._condition:
             self.active -= 1
             others = self.active
             if others >= 1:
                 self.limit = min(self.limit, others)
+                self._condition.notify_all()
+                return True
+            if self._had_close and self._drain_refusals < len(CHANNEL_CLOSE_RETRY_DELAYS):
+                self.limit = 1
+                delay = CHANNEL_CLOSE_RETRY_DELAYS[self._drain_refusals]
+                self._drain_refusals += 1
+                self._pause_until = max(self._pause_until, time.monotonic() + delay)
+                self._condition.notify_all()
+                return True
             self._condition.notify_all()
-            return others >= 1
+            return False
 
 SENSITIVE_OPTION_NAMES = {
     "--api-key",
@@ -1532,7 +1555,7 @@ class SSHProbe:
         channel_limit = max(1, int(max_parallel_channels))
         single_group = len(pending) == 1
         width = channel_limit if single_group else max(1, min(channel_limit, len(pending)))
-        gate = _ChannelGate(width)
+        gate = _ChannelGate(width, had_close=reused)
         refusals = [0]
         logged_width = [1 if single_group else width]
         root_error: list[Exception | None] = [None]
