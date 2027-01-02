@@ -138,7 +138,8 @@ before, again for each restore, and nothing deletes them. They are in no later b
 Delete them when you have checked that the restored History is right.
 
 Stop every other program that has `history.db` open, for example a database viewer.
-Otherwise Admin refuses the restore before it changes anything.
+If Admin sees one, it refuses the restore before it changes anything. It can't see every
+one, for example on a share without file locks.
 
 **If a restore is interrupted** (a power cut, or Admin is killed), settings and
 history can be a mix of old and new. Admin, the main page and History then say

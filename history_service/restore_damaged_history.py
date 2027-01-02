@@ -446,8 +446,7 @@ class DamagedHistory:
         prior = self.checked or self._prior_metadata()
         owner = prior or self.main.parent.stat()
         os.fchown(descriptor, *owner_for_new_file(owner))
-        new_mode = store.shared_file_mode if store.permission_repair_enabled else 0o600
-        os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else new_mode)
+        os.fchmod(descriptor, stat.S_IMODE(prior.st_mode) if prior is not None else 0o600)
         prepared = store._hash_private_publication_descriptor(descriptor)
         self.set_aside(os.fstat(descriptor), lambda: store._publish_replacement(
             path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared, keep_mode=True,
