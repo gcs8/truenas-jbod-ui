@@ -104,6 +104,8 @@ class IdentifierSearch:
         self._same: dict[str, str] = {}  # What is left of a wrapped value -> the serial number that is written like it.
         self._spellings: dict[str, str] = {}  # Lower case, without the path -> plain spelling.
         self._from_names: set[str] = set()  # Serial numbers read from the end of a longer name.
+        self._direct_serials: set[str] = set()
+        self._named_only: set[str] = set()
         self._read: set[str] = set()
         self._systems: set[str] = set()
         self._models: set[str] = set()
@@ -165,6 +167,9 @@ class IdentifierSearch:
                     spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
                     self._spellings.setdefault(spelling, plain)
         self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
+        self._named_only = self._from_names - self._direct_serials - {
+            self._plain(kind, text) for kind, text in fields if kind not in _ONLY_IN_ITS_FIELD | {"serial"}
+        }
         return known
 
     def _is_a_new_serial(self, text: str, held: set[str]) -> bool:
@@ -200,9 +205,16 @@ class IdentifierSearch:
         match = _OTHER_HEX.fullmatch(name)
         return match[1] if match else name
 
-    def _learn(self, kind: str, value: Any) -> None:
+    def _learn(self, kind: str, value: Any, *, from_name: bool = False) -> None:
         text = str(value or "").strip()
-        if not text or (kind, text) in self._fields:
+        if not text:
+            return
+        if kind == "serial" and not from_name:
+            lowered = _lower(text)
+            if lowered not in self._direct_serials:
+                self._direct_serials.add(lowered)
+                self._values = None
+        if (kind, text) in self._fields:
             return
         if kind == "device" and ", " in text:
             for name in text.split(", "):
@@ -219,7 +231,7 @@ class IdentifierSearch:
             self._learn("logical_unit_id", match[2])
         elif match := _SERIAL_AT_END.fullmatch(text):
             self._from_names.add(_lower(match[1]))
-            self._learn("serial", match[1])
+            self._learn("serial", match[1], from_name=True)
         self._fields.add((kind, text))
         self._values = None
 
@@ -234,7 +246,7 @@ class IdentifierSearch:
                 self._learn("lunid", match[2])
             elif match := _SERIAL_AT_END.fullmatch(name):
                 self._from_names.add(_lower(match[1]))
-                self._learn("serial", match[1])
+                self._learn("serial", match[1], from_name=True)
             elif (match := _WRAPPED_SERIAL.fullmatch(name)) and not (match["geom"] and _BETWEEN_NAMES.search(name)):
                 self._learn("serial", match["serial"])  # GEOM writes no spaces: what follows one is the rest of the text.
             elif (match := _WRAPPED_ID.fullmatch(name)) and match["wrapper"] or (match := _SCSI_ID.fullmatch(name)):
@@ -268,7 +280,7 @@ class IdentifierSearch:
             or (kind == "identifier" and plain in self._shelves)
             # A WWN or UUID is never taken for a name.
             or (plain in self._systems | self._models and not _HEX_ID.fullmatch(plain))
-            or (plain in self._from_names and any(plain in model for model in self._models))
+            or (plain in self._named_only and any(plain in model for model in self._models))
         ):
             return None
         if core.isalpha():

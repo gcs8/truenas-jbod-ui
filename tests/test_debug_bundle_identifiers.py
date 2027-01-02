@@ -661,6 +661,17 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 scrubber = DebugScrubber()
                 scrubber.scrub_payload({"device_name": name, "model": model})
                 self.assertEqual(scrubber.sweep(note), note)
+        for event_first in (True, False):
+            with self.subTest(known_serial_with_model=event_first):
+                scrubber = DebugScrubber()
+                learn = [
+                    lambda: scrubber.scrub_payload({"serial": "SYNZL003", "model": "Model SYNZL003"}),
+                    lambda: scrubber._event_value("slot_identity_changed", "ata-Fake_SYNZL003", scrubber._learn, learning=True),
+                ]
+                for step in reversed(learn) if event_first else learn:
+                    step()
+                alias = scrubber.sweep({"serial": "SYNZL003"})["serial"]
+                self.assertEqual(scrubber.sweep("bay 1: SYNZL003 failed"), f"bay 1: {alias} failed")
 
     def test_the_order_of_reading_changes_nothing(self) -> None:
         """Also when a serial number is written like a wrapped ID: a note with the plain form gets the same alias."""
