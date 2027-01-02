@@ -7,6 +7,7 @@ History comes here only if its database is damaged.
 
 from __future__ import annotations
 
+import ast
 import errno
 import logging
 import os
@@ -230,10 +231,28 @@ def _is_recorded(record: Path, info: os.stat_result) -> bool:
 
 
 def _set_without_its_database(main: Path, checked: os.stat_result | None) -> Path | None:
-    """The set of a restore killed between the log and the database, if the live file is that database."""
+    """The set of a restore killed between the log and the database, if the live file is that database.
+
+    The folder can have moved to other storage since, so only the size and time count, which a copy keeps.
+    A log without its database loses readings. So if it isn't certain, nothing is restored.
+    """
     stem = _unfinished(main)
-    if stem is None or checked is None or not _is_recorded(Path(f"{stem}.pending"), checked):
+    if stem is None or checked is None:
         return None
+    try:
+        with open_regular_file(Path(f"{stem}.pending"), invalid="Invalid restore record") as (descriptor, _):
+            recorded = ast.literal_eval(os.read(descriptor, 4096).decode())
+        if recorded is None:
+            return None  # There was no database, only its log.
+        same = tuple(recorded[6:8]) == (checked.st_size, checked.st_mtime_ns)
+    except (OSError, ValueError, SyntaxError, TypeError):
+        same = False
+    if not same:
+        raise ValueError(
+            f"An interrupted restore renamed the log of {main.name} to {stem.name}-*, and it isn't certain that the two "
+            f"still belong together. Nothing was restored. If you didn't replace {main.name} since, rename those files back "
+            f"to {main.name}-*. Otherwise move them to another folder. Then restore the backup again."
+        )
     taken = any(path_entry_exists(f"{stem}{suffix}") and path_entry_exists(f"{main}{suffix}") for suffix in _SUFFIXES)
     return None if taken else stem
 
@@ -324,7 +343,7 @@ def earlier_history(store: HistoryStore, attempt_id: str) -> DamagedHistory:
     checked = main.lstat() if path_entry_exists(main) else None
     damage = DamagedHistory(store, checked, attempt_id)
     if stem := _set_without_its_database(main, checked):
-        damage.stem = str(stem)  # Its log has moved already. The two stay one set.
+        damage.unfinished = stem
     return damage
 
 
@@ -400,6 +419,7 @@ class DamagedHistory:
         self.candidate: os.stat_result | None = None
         self.moved: dict[Path, os.stat_result] = {}
         self.cleared = False
+        self.unfinished: Path | None = None
         self.earlier: list[Path] = []
         self.kept: list[str] = []
         self.locks = ExitStack()
@@ -470,6 +490,13 @@ class DamagedHistory:
         try:
             # A stopped segmented History has no other reader, and its restore holds its own records.
             with nullcontext() if self.segmented else nobody_has_open(self.main):
+                if self.unfinished:
+                    # Its log goes back first, so that a stop or a failure at any later step finds one set.
+                    for path in _present(self.unfinished):
+                        back = self.main.with_name(self.main.name + path.name[len(self.unfinished.name):])
+                        store._rename_at2(path, back, flags=RENAME_NOREPLACE)
+                    store._fsync_directory(self.main.parent)
+                    self.kept = _pending_files(self.earlier)
                 self._record_intent()
                 for live in reversed(_present(self.main)):
                     info = live.lstat()

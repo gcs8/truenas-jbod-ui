@@ -472,6 +472,10 @@ os._exit(0)
                 self.assertTrue(Path(f"{stem}{suffix}").exists())
                 self.assertEqual(target.database.read_bytes(), before["history.db"])
                 result = self.restore(target, kind)
+                if kind == "ordinary":  # The log goes back first, then the whole set gets the name of this restore.
+                    main, = (p for p in result["set_aside_history_files"] if Path(p).read_bytes() == before["history.db"])
+                    self.assertFalse(list(target.history.glob(f"{stem.name}*")))
+                    stem = Path(main)
                 expected = {p.replace("history.db", str(stem)): data for p, data in before.items()}
                 self.assertCountEqual([p for p in result["set_aside_history_files"] if p.startswith(str(stem))], expected)
                 for path, data in expected.items():
@@ -799,6 +803,47 @@ os._exit(0)
             self.assertIn("A restore was interrupted", notice or "")
         self.check_next_start(target, "segmented", "first restore")
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+
+    def test_an_interrupted_set_is_joined_after_a_move_or_refused(self) -> None:
+        """Killed between the log and the database. Apart, the log's last readings would be lost (#2322)."""
+        for case in ("moved", "retry fails at its last step", "replaced", "unreadable"):
+            with self.subTest(case=case):
+                target = self.install("ordinary")
+                self.leave_wal(target)
+                before = {s: Path(f"{target.database}{s}").read_bytes() for s in ("", "-wal")}
+                self.assertIsNotNone(self.killed(target, "ordinary", target.database))
+                record, = target.history.glob("history.db.before-restore-*.pending")
+                stem = record.with_suffix("")
+                self.assertTrue(Path(f"{stem}-wal").exists())
+                if case == "moved":  # New inodes, and the times stay.
+                    shutil.copytree(target.history, target.root / "other")
+                    shutil.rmtree(target.history)
+                    (target.root / "other").rename(target.history)
+                elif case.startswith("retry"):
+                    unlink = Path.unlink
+
+                    def fail_late(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+                        if path.suffix == ".pending" and path != record:
+                            raise OSError(errno.EIO, "made up")
+                        return unlink(path, *args, **kwargs)
+
+                    with self.assertRaises(Exception), patch.object(Path, "unlink", fail_late):
+                        self.restore(target, "ordinary")
+                elif case == "replaced":
+                    os.utime(target.database, ns=(1, 1))
+                else:
+                    record.write_bytes(b"(")
+                if case in ("replaced", "unreadable"):
+                    found = {p.name: p.read_bytes() for p in target.history.glob("history.db*")}
+                    with self.assertRaisesRegex(ValueError, "Nothing was restored. If you didn't replace history.db"):
+                        self.restore(target, "ordinary")
+                    self.assertEqual({p.name: p.read_bytes() for p in target.history.glob("history.db*")}, found)
+                    for log in target.history.glob(f"{stem.name}-*"):  # As the message says.
+                        log.rename(f"{target.database}{log.name.removeprefix(stem.name)}")
+                said = self.restore(target, "ordinary")["set_aside_history_files"]
+                kept, = (path for path in said if Path(path).read_bytes() == before[""])
+                self.assertEqual(Path(f"{kept}-wal").read_bytes(), before["-wal"])
+                self.assertEqual(target.history_label(), "new")
 
     def test_ordinary_restore_works_where_the_database_cannot_be_locked(self) -> None:
         """A file that this user can't write, and a share without locks. Renaming needs neither."""

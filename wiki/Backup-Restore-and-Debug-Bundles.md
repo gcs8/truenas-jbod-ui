@@ -579,7 +579,8 @@ does not remove address overrides and bay assignments that the restored backup
 brought and that did not exist before. Existing keys and certificates are never
 replaced, as in Admin.
 
-If the settings can't be backed up, or History is still in use, nothing is restored.
+If the settings can't be backed up, or the command sees that History is still in use,
+nothing is restored.
 If only History can't be backed up, whatever the reason, the command copies its files
 to `history-before-restore-<time>` in the history folder and prints the name. This
 needs as much free space as History itself. Without it, nothing is restored.
