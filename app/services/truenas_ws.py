@@ -1615,6 +1615,8 @@ class TrueNASWebsocketClient:
         for method in methods:
             try:
                 result = await call_method(method, [])
+            except TrueNASAPIBusyError:
+                raise
             except TrueNASAPIError as exc:
                 if first_error is None:
                     first_error = exc
@@ -1627,6 +1629,8 @@ class TrueNASWebsocketClient:
     async def _fetch_disks(self, call_method: MethodCaller) -> list[dict[str, Any]]:
         try:
             query_payload = await call_method("disk.query", [[], {"extra": {"pools": True}}])
+        except TrueNASAPIBusyError:
+            raise
         except TrueNASAPIError:
             logger.warning("disk.query with extra.pools failed; retrying without extra options.")
             query_payload = await call_method("disk.query", [[]])
@@ -1673,7 +1677,7 @@ class TrueNASWebsocketClient:
             return {
                 str(key): value
                 for key, value in temperatures.items()
-                if isinstance(value, int) and not (self.config.platform == "core" and isinstance(value, bool))
+                if isinstance(value, int) and not isinstance(value, bool)
             }
         return {}
 
@@ -1709,20 +1713,22 @@ class TrueNASWebsocketClient:
         return normalize_disk_inventory_rows(payload, source="disk.details")
 
     @staticmethod
-    def _disk_lookup_keys(disk: dict[str, Any]) -> set[str]:
+    def _disk_lookup_keys(disk: dict[str, Any]) -> tuple[str, ...]:
         values = (
             disk.get("name"),
             disk.get("devname"),
             disk.get("identifier"),
-            disk.get("serial"),
-            disk.get("serial_lunid"),
             disk.get("lunid"),
+            disk.get("serial_lunid"),
+            disk.get("serial"),
         )
-        return {
-            str(value).strip().lower()
-            for value in values
-            if value is not None and str(value).strip()
-        }
+        return tuple(
+            dict.fromkeys(
+                cleaned
+                for value in values
+                if value is not None and (cleaned := str(value).strip().lower())
+            )
+        )
 
     @asynccontextmanager
     async def _session(self):

@@ -74,7 +74,7 @@ from app.metrics import (
     observe_smart_summary_request,
 )
 from app.perf import add_perf_metadata, perf_stage
-from app.services.bootstrap_grants import BootstrapWritesUnavailable, configured_url_hostname, write_capability
+from app.services.bootstrap_grants import BootstrapWritesUnavailable, configured_url_hostname, normalize_ssh_host, write_capability
 from app.services.credential_authority import (
     credential_authorities_are_approved,
     ssh_credential_authorities,
@@ -280,7 +280,7 @@ from app.services.inventory_records import (
     _QuantastorCliDiskHints,
     _read_capacity_bytes,
     build_lunid_alias_tiers,
-    build_lunid_aliases,
+    build_lunid_aliases as build_lunid_aliases,
     lunid_alias_tier_sets,
     parse_size_to_bytes,
     resolve_persistent_id,
@@ -3453,10 +3453,7 @@ class InventoryService(
             if cleared:
                 self._invalidate_sas_fabric_cache()
             if cleared and kind_name == "enclosure":
-                self.invalidate_physical_enclosure_snapshot_cache(
-                    reason="save_enclosure_alias",
-                    enclosure_id=object_text,
-                )
+                self.invalidate_snapshot_cache(reason="save_enclosure_alias")
             return {"ok": cleared, "cleared": cleared, "alias": None}
 
         alias = self.sas_fabric_alias_store.save_alias(
@@ -3477,10 +3474,7 @@ class InventoryService(
         )
         self._invalidate_sas_fabric_cache()
         if kind_name == "enclosure":
-            self.invalidate_physical_enclosure_snapshot_cache(
-                reason="save_enclosure_alias",
-                enclosure_id=object_text,
-            )
+            self.invalidate_snapshot_cache(reason="save_enclosure_alias")
         return {"ok": True, "cleared": False, "alias": alias.model_dump(mode="json")}
 
     async def get_storage_view_candidates(
@@ -4287,10 +4281,8 @@ class InventoryService(
                             summary.unavailable_reason = "unavailable"
                             return slot_index, summary
                         log_failure(logger, "Storage-view SMART collection", exc)
-                        summary = self._fallback_smart_summary(
-                            slot_view,
-                            public_smart_failure_message(exc),
-                        )
+                        summary = self._fallback_smart_summary(slot_view, public_smart_failure_message(exc))
+                        summary.unavailable_reason = smart_failure_reason(exc)
                 return slot_index, summary
 
             for slot_index, summary in await asyncio.gather(*(load(slot_index) for slot_index in synthetic)):
@@ -6429,6 +6421,7 @@ class InventoryService(
                     notice = f"The previous disk sync job {active_job_id}'s state is unknown. "
                 elif previous.state in {"FAILED", "ABORTED"}:
                     notice = previous.message + (f" {previous.error}" if previous.error else "") + " "
+                    self._disk_inventory_sync_active_job_id = None  # Told once. A finished sync stays: its page still asks.
             if mode == DiskInventorySyncMode.full:
                 prerequisite = self._disk_sync_multipath_prerequisite()
                 if prerequisite:
@@ -6890,25 +6883,25 @@ class InventoryService(
         if loaded_slot_entries is None and self.slot_detail_store is not None:
             loaded_slot_entries = self.slot_detail_store.load_all()
 
-        resolved_enclosure_id = normalize_text(selected_enclosure_id)
+        resolved_enclosure_id = resolve_physical_mapping_scope(normalize_text(selected_enclosure_id))
         # Route tests build this service without __init__, so the snapshot
         # cache may be absent here.
         snapshots = getattr(self, "_cache", {})
         default_key = getattr(self, "_canonical_default_enclosure_id", None) or SNAPSHOT_NO_ENCLOSURE_KEY
         default_snapshot = snapshots.get(default_key)
         if resolved_enclosure_id is None and default_snapshot is not None:
-            resolved_enclosure_id = normalize_text(default_snapshot.selected_enclosure_id)
+            resolved_enclosure_id = resolve_physical_mapping_scope(normalize_text(default_snapshot.selected_enclosure_id))
 
         candidate_enclosure_ids = {
             enclosure_id
             for snapshot in snapshots.values()
-            if (enclosure_id := normalize_text(snapshot.selected_enclosure_id)) is not None
+            if (enclosure_id := resolve_physical_mapping_scope(normalize_text(snapshot.selected_enclosure_id))) is not None
         }
         cache_candidates: dict[tuple[str, int], SmartCacheKey] = {}
         for cache_key in self._smart_cache:
             if cache_key[0] != self.system.id or cache_key[1] != self.system.truenas.platform:
                 continue
-            enclosure_id = normalize_text(cache_key[2])
+            enclosure_id = resolve_physical_mapping_scope(normalize_text(cache_key[2]))
             if enclosure_id is None or enclosure_id == UNSCOPED_KEY:
                 continue
             candidate_enclosure_ids.add(enclosure_id)
@@ -6934,11 +6927,14 @@ class InventoryService(
             # appliance's observation (#1207).
             if not self._slot_detail_entry_is_bound_here(entry, binding=binding):
                 continue
-            enclosure_id = normalize_text(entry.enclosure_id)
+            raw_enclosure_id = normalize_text(entry.enclosure_id)
+            enclosure_id = resolve_physical_mapping_scope(raw_enclosure_id)
             if enclosure_id is None or enclosure_id == UNSCOPED_KEY:
                 continue
             candidate_enclosure_ids.add(enclosure_id)
-            if entry.slot in requested_slots:
+            if entry.slot in requested_slots and (
+                (enclosure_id, entry.slot) not in persisted_candidates or raw_enclosure_id == enclosure_id
+            ):
                 persisted_candidates[(enclosure_id, entry.slot)] = entry
 
         if resolved_enclosure_id is None and len(candidate_enclosure_ids) == 1:
@@ -7710,7 +7706,7 @@ class InventoryService(
         try:
             entries = await detail_batch.entries()
             selected = [item for item in cohort if not (
-                allow_stale_cache and self._build_persisted_smart_summary(item[0], loaded_entries=entries) is not None
+                allow_stale_cache and (persisted := self._build_persisted_smart_summary(item[0], loaded_entries=entries)) is not None and persisted.available is not False
             )]
             if selected:
                 await self._wait_for_overview()
@@ -13743,7 +13739,7 @@ class InventoryService(
                             continue  # "00" is no bay in either form.
                         return numeric - 1
                     return numeric
-            if isinstance(value, int) and value >= 0:
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 return value
         return None
 
@@ -13751,7 +13747,7 @@ class InventoryService(
     def _extract_quantastor_int(payload: dict[str, Any], *keys: str) -> int | None:
         for key in keys:
             value = payload.get(key)
-            if isinstance(value, int):
+            if isinstance(value, int) and not isinstance(value, bool):
                 return value
             if isinstance(value, float):
                 return int(value)
@@ -13806,7 +13802,7 @@ class InventoryService(
 
     @staticmethod
     def _extract_quantastor_temperature(value: Any) -> int | None:
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool):
             return value
         if isinstance(value, str):
             match = re.search(r"(-?\d+)", value)
@@ -13818,7 +13814,7 @@ class InventoryService(
     def _extract_quantastor_bytes(payload: dict[str, Any], *keys: str) -> int | None:
         for key in keys:
             value = payload.get(key)
-            if isinstance(value, int):
+            if isinstance(value, int) and not isinstance(value, bool):
                 return value
             if isinstance(value, float):
                 return int(value)
@@ -15539,36 +15535,32 @@ class InventoryService(
             )
             pool_name = self._extract_pool_name(disk)
             enclosure_id, slot = self._extract_enclosure_slot(disk)
-            lookup_keys = set()
+            exact_lunid, shifted_lunids = build_lunid_alias_tiers(disk.get("lunid"), self.system.truenas.platform)
+            exact_keys: dict[str, None] = {}
             for value in (
                 device_name,
                 path_device_name,
                 multipath_member,
-                serial,
-                model,
-                identifier,
-                disk.get("zfs_guid"),
                 disk.get("name"),
                 disk.get("devname"),
                 disk.get("multipath_name"),
                 disk.get("multipath_member"),
+                f"multipath/{multipath_name}" if multipath_name else None,
             ):
-                lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
-
-            if multipath_name:
-                lookup_keys.update(normalize_lookup_keys(f"multipath/{multipath_name}"))
-
+                exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(str(value) if value is not None else None))))
+            if exact_lunid:
+                exact_keys[exact_lunid] = None
+            for value in (serial, identifier, disk.get("zfs_guid"), model):
+                exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(str(value) if value is not None else None))))
             if device_name:
                 for gptid in self._gpt_labels_for_device(device_name, ssh_data):
-                    lookup_keys.update(normalize_lookup_keys(gptid))
-
+                    exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(gptid))))
             for candidate in dict.fromkeys(filter(None, [path_device_name, multipath_member, device_name])):
                 for peer in ssh_data.camcontrol_peer_devices.get(candidate.lower(), []):
-                    lookup_keys.update(normalize_lookup_keys(peer))
+                    exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(peer))))
+            shifted_keys = sorted(shifted_lunids)
 
-            lookup_keys.update(build_lunid_aliases(disk.get("lunid"), self.system.truenas.platform))
-
-            linux_blockdevice = self._lookup_index_by_keys(linux_block_index, lookup_keys)
+            linux_blockdevice = self._lookup_index_by_keys(linux_block_index, (*exact_keys, *shifted_keys))
             if linux_blockdevice is not None:
                 for value in (
                     linux_blockdevice.get("name"),
@@ -15578,14 +15570,10 @@ class InventoryService(
                     linux_blockdevice.get("serial"),
                     linux_blockdevice.get("wwn"),
                 ):
-                    lookup_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
+                    exact_keys.update(dict.fromkeys(sorted(normalize_lookup_keys(str(value) if value is not None else None))))
 
-            linux_scsi_device = self._lookup_index_by_keys(linux_scsi_index, lookup_keys)
-            if linux_scsi_device is None and linux_blockdevice is not None:
-                linux_scsi_device = self._lookup_index_by_keys(
-                    linux_scsi_index,
-                    normalize_lookup_keys(str(linux_blockdevice.get("hctl")) if linux_blockdevice.get("hctl") is not None else None),
-                )
+            linux_scsi_device = self._lookup_index_by_keys(linux_scsi_index, (*exact_keys, *shifted_keys))
+            lookup_keys = set(exact_keys) | shifted_lunids
             if linux_scsi_device is not None:
                 for value in (
                     getattr(linux_scsi_device, "hctl", None),
@@ -16223,7 +16211,9 @@ class InventoryService(
             # Keep the shelf the device reported at discovery for the locate
             # session's shelf check (#926).
             target_shelf = normalize_text(item.get("enclosure_id"))
-            if target_shelf:
+            if item.get("enclosure_id_conflict"):
+                target_payload["enclosure_id_conflict"] = True
+            elif target_shelf:
                 target_payload["enclosure_id"] = target_shelf
             ses_targets.append(target_payload)
         raw_control_slot = raw_slot_status.get("ses_slot_number")
@@ -16259,7 +16249,7 @@ class InventoryService(
             device_enclosure_ids = self._core_ses_device_enclosure_ids(ssh_data)
             for target in ses_targets:
                 target_enclosure_id = device_enclosure_ids.get((normalize_text(target.get("ssh_host")), target["ses_device"]))
-                if target_enclosure_id:
+                if target_enclosure_id and not target.get("enclosure_id_conflict"):
                     target["enclosure_id"] = target_enclosure_id
         core_ses_target_invalid = bool(
             self.system.truenas.platform == "core"
@@ -16605,7 +16595,7 @@ class InventoryService(
             reported = parse_sesutil_map_enclosure_ids(preflight.stdout)
             # The device must still be listed and report the shelf it was found
             # on (or, for a shelf with no ID, still report none).
-            if target_device not in reported or reported[target_device] != expected_shelf:
+            if action_target.get("enclosure_id_conflict") or target_device not in reported or reported[target_device] != expected_shelf:
                 raise self._led_target_moved(slot_view, not_dispatched=True)
             return [action_command, readback_command]
 
@@ -16640,7 +16630,7 @@ class InventoryService(
             enclosure = enclosure_by_device.get(device)
             observed = None
             # A path counts only while its device reports the target's shelf.
-            if enclosure is not None and reported_shelves.get(device) == normalize_text(target.get("enclosure_id")):
+            if not target.get("enclosure_id_conflict") and enclosure is not None and reported_shelves.get(device) == normalize_text(target.get("enclosure_id")):
                 # Match the element id only. enclosure.slots is keyed by the
                 # bay number parsed from each description, so indexing it by
                 # element id would read another bay's LED when the target
@@ -16735,7 +16725,7 @@ class InventoryService(
                             preflight,
                             not_dispatched=not locate_attempted,
                         )
-                    if parse_sg_ses_enclosure_logical_id(preflight.stdout) != normalize_text(target.get("enclosure_id")):
+                    if target.get("enclosure_id_conflict") or parse_sg_ses_enclosure_logical_id(preflight.stdout) != normalize_text(target.get("enclosure_id")):
                         raise self._led_target_moved(slot_view, not_dispatched=not locate_attempted)
                 return commands
 
@@ -16963,7 +16953,7 @@ class InventoryService(
             return self._ssh_destination_refusal_results([command], host)[0]
         ssh_probe: Any = self.ssh_probe
         session = _ssh_command_session.get()
-        if session is not None and (not normalize_text(host) or normalize_text(host) == normalize_text(self.system.ssh.host)):
+        if session is not None and (not (target := normalize_ssh_host(host) or normalize_text(host)) or target == (normalize_ssh_host(self.system.ssh.host) or normalize_text(self.system.ssh.host))):
             async with self._ssh_session_lock_for_host(host):
                 return await session.run_command_owned(command, timeout_seconds=timeout_seconds)
         if isinstance(ssh_probe, SSHProbe):
@@ -17044,11 +17034,11 @@ class InventoryService(
 
     def _ssh_probe_for_host(self, target_host: str | None) -> SSHProbe:
         """The system's probe for its own host; one kept probe for each other host."""
-        if not target_host or target_host == normalize_text(self.system.ssh.host):
+        key = normalize_ssh_host(target_host) or normalize_text(target_host)
+        if not key or key == (normalize_ssh_host(self.system.ssh.host) or normalize_text(self.system.ssh.host)):
             return self.ssh_probe
-        probe = self._ssh_host_probes.get(target_host)
-        if probe is None:
-            probe = self._ssh_host_probes[target_host] = SSHProbe(
+        if (probe := self._ssh_host_probes.get(key)) is None:
+            probe = self._ssh_host_probes[key] = SSHProbe(
                 self.system.ssh.model_copy(update={"host": target_host}),
                 idle_seconds=getattr(self.ssh_probe, "idle_seconds", 0.0),
                 budget=getattr(self.ssh_probe, "budget", None),

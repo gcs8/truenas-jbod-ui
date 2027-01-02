@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from app.config import TrueNASConfig
 from app.services.truenas_ws import (
     INVENTORY_DEADLINE_MULTIPLIER,
+    TrueNASAPIBusyError,
     TrueNASAPIError,
     TrueNASWebsocketClient,
     _MiddlewareCallDispatcher,
@@ -104,6 +105,17 @@ class TrueNASWebsocketClientTests(unittest.IsolatedAsyncioTestCase):
         enclosures = await client._fetch_enclosures(call_method)
 
         self.assertEqual(enclosures, [{"id": "enc-1"}])
+
+    async def test_busy_required_reads_skip_compatibility_fallback(self) -> None:
+        client = TrueNASWebsocketClient(TrueNASConfig(api_key="token", platform="core"))
+        for fetch, expected_call in (
+            (client._fetch_disks, ("disk.query", [[], {"extra": {"pools": True}}])),
+            (client._fetch_enclosures, ("enclosure.query", [])),
+        ):
+            call_method = AsyncMock(side_effect=TrueNASAPIBusyError("middleware busy"))
+            with self.assertRaises(TrueNASAPIBusyError):
+                await fetch(call_method)
+            call_method.assert_awaited_once_with(*expected_call)
 
     async def test_dispatcher_cancellation_during_send_retires_pending_future(self) -> None:
         class BlockingSendWS:
@@ -1827,7 +1839,12 @@ class CompletedReplyChecks:
 
 
 class CompletedReplyTests(CompletedReplyChecks, unittest.IsolatedAsyncioTestCase):
-    pass
+    async def test_fetch_disk_temperatures_rejects_booleans_on_core_and_scale(self) -> None:
+        for platform in ("core", "scale"):
+            client = TrueNASWebsocketClient(TrueNASConfig(platform=platform, api_key="token"))
+            async def call(_method, _params):
+                return {"da0": True, "da1": False, "da2": 0, "da3": 34}
+            self.assertEqual(await client._fetch_disk_temperatures(call), {"da2": 0, "da3": 34})
 
 
 if __name__ == "__main__":

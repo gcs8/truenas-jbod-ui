@@ -394,6 +394,29 @@ class LoaderPersistedUnreadMarkerTests(unittest.TestCase):
 
 
 class CoreSmartFailureReasonTests(unittest.TestCase):
+    def test_core_smart_batch_includes_unread_only_bay_and_skips_usable_neighbor(self) -> None:
+        from app.services.truenas_ws import TrueNASWebsocketClient
+
+        with tempfile.TemporaryDirectory() as directory:
+            client = AsyncMock(spec=TrueNASWebsocketClient)
+            client.smartctl_batch = AsyncMock(return_value=[json.dumps({"rotation_rate": 7200})])
+            client.fetch_disk_smartctl = AsyncMock(return_value="")
+            service = build_inventory_service(Settings(), SystemConfig(id="synthetic"), client, AsyncMock(), directory)
+            unread_slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                                   serial=SERIAL, enclosure_id="enc-1", device_name="da0")
+            usable_slot = SlotView(slot=1, slot_label="01", row_index=0, column_index=1, present=True,
+                                   serial="SANITIZED-CORE-02", enclosure_id="enc-1", device_name="da1")
+            service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+                slots=[unread_slot, usable_slot], refresh_interval_seconds=30, selected_enclosure_id="enc-1"))
+            service.slot_detail_store.save_entries([
+                service._build_slot_detail_entry(unread_slot, smart_summary=SmartSummaryView(available=False, unread_fields=["rotation_rate_rpm"])),
+                service._build_slot_detail_entry(usable_slot, smart_summary=SmartSummaryView(available=True, rotation_rate_rpm=5400)),
+            ])
+            with patch.object(service, "_schedule_background_smart_refresh"):
+                items = asyncio.run(service.get_slot_smart_summaries([0, 1], "enc-1", allow_stale_cache=True))
+            self.assertEqual(client.smartctl_batch.await_args_list[0].args[0], ["da0"])
+            self.assertFalse(any(call.args[1] == ["-a", "-j"] for call in client.fetch_disk_smartctl.await_args_list))
+            self.assertEqual([item.summary.rotation_rate_rpm for item in items], [7200, 5400])
     def test_api_failure_uses_structured_evidence_and_does_not_inherit_unread_fields(self) -> None:
         for category, errname, expected in (("timeout", None, "unavailable"),
                                            ("authentication_failed", None, "refused"),

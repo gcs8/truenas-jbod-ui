@@ -455,7 +455,7 @@ class InventorySourceCollectionMixin:
 
         for enclosure in ssh_data.ses_enclosures:
             enclosure.ssh_host = tagged_host
-            for slot in enclosure.slots.values():
+            for slot in (*enclosure.slots.values(), *enclosure.unmapped_slots):
                 tagged_targets: list[dict[str, Any]] = []
                 for item in slot.control_targets:
                     if not isinstance(item, dict):
@@ -527,10 +527,21 @@ class InventorySourceCollectionMixin:
                 for payload, other_enclosure in matching_overlays:
                     if not _facade._ses_enclosures_share_identity(primary_enclosure, other_enclosure):
                         continue
-                    supplemental_candidates[slot] = {
-                        "ses_targets": payload.get("ses_targets", []),
-                        "identify_active": payload.get("identify_active", False),
-                    }
+                    incoming_targets = payload.get("ses_targets") or []
+                    incoming_active = bool(payload.get("identify_active", False))
+                    existing = supplemental_candidates.get(slot)
+                    if existing is None:
+                        supplemental_candidates[slot] = {
+                            "ses_targets": list(incoming_targets),
+                            "identify_active": incoming_active,
+                        }
+                    else:
+                        existing["ses_targets"] = _facade._merge_control_targets(
+                            existing["ses_targets"],
+                            incoming_targets,
+                            strict=False,
+                        )
+                        existing["identify_active"] = bool(existing["identify_active"]) or incoming_active
             if supplemental_candidates:
                 authoritative.ses_slot_candidates = _facade.merge_slot_candidate_maps(
                     authoritative.ses_slot_candidates,
@@ -1044,7 +1055,6 @@ class InventorySourceCollectionMixin:
 
         commands: list[str] = []
         commands.extend(self._core_zpool_by_device_probe_commands(command_results))
-        commands.extend(self._core_mpr_dmesg_probe_commands(command_results))
         commands.extend(self._core_pci_slot_probe_commands(command_results))
         commands.extend(self._core_expander_counter_probe_commands(command_results))
         if self._should_probe_unifi_gpio_debug(command_results):
@@ -1052,9 +1062,11 @@ class InventorySourceCollectionMixin:
         commands.extend(self._esxi_controller_diagnostic_commands(command_results))
         if any(result.ok for result in command_results):
             commands.extend(self._linux_storage_enrichment_probe_commands(command_results))
-        # A fallback shares its parser key with the read it replaces, so it skips the canonical dedupe.
-        return self._esxi_storcli_fallback_commands(command_results) + self._dedupe_unseen_ssh_commands(
-            commands, command_results
+        # A fallback or richer replacement shares its parser key with the read it replaces, so it skips the canonical dedupe.
+        return (
+            self._esxi_storcli_fallback_commands(command_results)
+            + self._core_mpr_dmesg_probe_commands(command_results)
+            + self._dedupe_unseen_ssh_commands(commands, command_results)
         )
 
     @staticmethod
@@ -1845,14 +1857,17 @@ class InventorySourceCollectionMixin:
             if scale_ses_loaded:
                 warnings, ssh_failures = self._suppress_scale_configured_sg_ses_failures(warnings, ssh_failures)
             if scale_ses_loaded or scale_ses_failures:
+                scale_ok = not ssh_failures and not scale_ses_failures
+                command_required_ok = not ssh_failures or sources["ssh"].required_ok is True
                 sources["ssh"] = SourceStatus(
                     enabled=True,
-                    ok=not ssh_failures and not scale_ses_failures,
+                    ok=scale_ok,
                     message=(
                         "SSH probe and SCALE SES rediscovery completed."
-                        if not ssh_failures and not scale_ses_failures
+                        if scale_ok
                         else "SCALE SES rediscovery completed with some failures."
                     ),
+                    required_ok=command_required_ok and not scale_ses_failures,
                 )
 
         if self.system.truenas.platform == "quantastor" and ssh_collected:
@@ -1894,6 +1909,7 @@ class InventorySourceCollectionMixin:
             # Reported node addresses that were not used are shown as counts, never echoed.
             warnings.extend(self._quantastor_reported_host_warnings(raw_data))
 
+            command_required_ok = not ssh_failures or sources["ssh"].required_ok is True
             # Failed attempts matter even when they contributed no overlay rows.
             if quantastor_cli_failures or quantastor_ses_failures:
                 sources["ssh"] = SourceStatus(
@@ -1901,29 +1917,33 @@ class InventorySourceCollectionMixin:
                     ok=False,
                     message="Quantastor CLI/SES enrichment completed with some failures.",
                     # Another node gave the bays, so the read is partial (#1985).
-                    required_ok=True if quantastor_ses_loaded and not quantastor_cli_failures and not ssh_failures else None,
+                    required_ok=bool(
+                        command_required_ok and quantastor_ses_loaded and not quantastor_cli_failures
+                    ),
                 )
             elif quantastor_cli_loaded:
                 sources["ssh"] = SourceStatus(
                     enabled=True,
-                    ok=not ssh_failures and not quantastor_cli_failures and not quantastor_ses_failures,
+                    ok=not ssh_failures,
                     message=(
                         "SSH probe, Quantastor CLI enrichment, and SES overlay completed."
-                        if quantastor_ses_loaded and not ssh_failures and not quantastor_cli_failures and not quantastor_ses_failures
+                        if quantastor_ses_loaded and not ssh_failures
                         else "SSH probe and Quantastor CLI enrichment completed."
-                        if not ssh_failures and not quantastor_cli_failures and not quantastor_ses_failures
+                        if not ssh_failures
                         else "Quantastor CLI/SES enrichment completed with some failures."
                     ),
+                    required_ok=command_required_ok,
                 )
             elif quantastor_ses_loaded:
                 sources["ssh"] = SourceStatus(
                     enabled=True,
-                    ok=not ssh_failures and not quantastor_ses_failures,
+                    ok=not ssh_failures,
                     message=(
                         "SSH probe and Quantastor SES overlay completed."
-                        if not ssh_failures and not quantastor_ses_failures
+                        if not ssh_failures
                         else "Quantastor SES overlay completed with some failures."
                     ),
+                    required_ok=command_required_ok,
                 )
             if quantastor_ses_data.ses_notes:
                 sources["ssh"].message = " ".join([sources["ssh"].message or "", *quantastor_ses_data.ses_notes]).strip()

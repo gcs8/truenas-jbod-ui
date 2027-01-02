@@ -43,9 +43,11 @@ from app.services.history_backend import (
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
     HistoryBackendResponseError,
+    HistoryBackendStorageUnavailableError,
     HistoryBackendUnavailableError,
 )
 from app.services.storage_view_bays import storage_view_history_bay
+from app.services.storage_views import number_history_homes
 from app.services.truenas_ws import TrueNASAPIError
 from history_service.operation_bounds import (
     HistoryBudgetExceeded,
@@ -54,22 +56,8 @@ from history_service.operation_bounds import (
 
 
 def _number_history_homes(payload: dict[str, Any], registry: Any) -> dict[str, Any]:
-    """Name the bays a followed disk was in by the numbers they print now (#2061).
-
-    History keeps the number a bay printed when the row was written, and that
-    row stays as it is. A shelf whose own layout isn't known keeps the stored one.
-    """
-    disk_history = payload.get("disk_history")
-    if not isinstance(disk_history, dict):
-        return payload
-    homes = disk_history.get("homes")
-    for home in [*(homes if isinstance(homes, list) else []), disk_history.get("current_home")]:
-        if not isinstance(home, dict) or not home.get("enclosure_id") or not isinstance(home.get("slot"), int):
-            continue
-        printed = registry.printed_bay(str(home.get("system_id")), home["slot"], home["enclosure_id"])
-        if printed is not None:
-            home["slot_label"] = printed
-    return payload
+    """Name the bays a followed disk was in by the numbers they print now (#2061)."""
+    return number_history_homes(payload, registry.printed_bay)
 
 
 def _history_service_refusal_detail(slot_count: int) -> str:
@@ -141,6 +129,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
         history_backend = routes.get_history_backend()
         try:
             result = await history_backend.refresh(payload.mode)
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(status_code=exc.status_code, detail="The history service refused this request. Check the history service log.") from exc
         except HistoryBackendBusyError as exc:
@@ -202,6 +192,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             )
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(status_code=exc.status_code, detail="The history service refused this request. Check the history service log.") from exc
         except (HistoryRequestShapeError, HistoryBudgetExceeded, ValueError) as exc:
@@ -305,6 +297,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             )
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(
                 status_code=exc.status_code,
@@ -393,6 +387,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             ) if scopes else {}
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(
                 status_code=exc.status_code,

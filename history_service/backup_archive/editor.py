@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, get_args
 
 import yaml
+from pydantic import ValidationError
 
 from app.compose_profiles import kubernetes_runtime
 from app.config import open_config_fd, validate_settings_document
@@ -210,6 +211,32 @@ def load_editor_view(config_path: str | Path, environ: Mapping[str, str]) -> dic
     }
 
 
+_CLASS_MODELS = {"config": ConfigClassPolicy, "full": FullClassPolicy}
+
+
+def _parse_class_field(class_name: str, key: str, value: Any) -> tuple[bool, Any]:
+    if isinstance(value, bool) and key != "enabled":
+        return False, None
+    payload = {key: value}
+    if class_name == "config":
+        if key == "debounce_seconds":
+            payload["max_delay_seconds"] = 604_800
+        elif key == "max_delay_seconds":
+            payload["debounce_seconds"] = 0
+    try:
+        return True, getattr(_CLASS_MODELS[class_name].model_validate(payload), key)
+    except ValidationError:
+        return False, None
+
+
+def _locked_value_matches(class_name: str, key: str, value: Any, env_name: str, environ: Mapping[str, str]) -> bool:
+    env_ok, env_parsed = _parse_class_field(class_name, key, env_policy_value(environ, env_name))
+    val_ok, val_parsed = _parse_class_field(class_name, key, value)
+    if env_ok and val_ok:
+        return type(val_parsed) is type(env_parsed) and val_parsed == env_parsed
+    return str(value).strip().lower() == str(environ.get(env_name, "")).strip().lower()
+
+
 def _merge_class(
     class_name: str,
     incoming: Any,
@@ -232,8 +259,7 @@ def _merge_class(
         if key in locked:
             # Sending back the value on screen (the stored one or the
             # environment's) is not an edit.
-            shown = str(environ.get(locked[key], "")).strip()
-            if stored.get(key) != value and str(value).strip().lower() != shown.lower():
+            if stored.get(key) != value and not _locked_value_matches(class_name, key, value, locked[key], environ):
                 problems.append(
                     f"backups.{class_name}.{key} is set by {locked[key]} in the environment; change it there."
                 )

@@ -118,6 +118,7 @@ from app.services.bootstrap_grants import BootstrapWritesUnavailable
 from app.services.disk_health import health_words
 from app.services.history_backend import (
     HISTORY_BACKEND_DEGRADED_DETAIL,  # noqa: F401  (kept importable here)
+    HISTORY_BACKEND_FAILURE_DETAIL,
     HistoryBackendBusyError,  # noqa: F401  (kept importable here)
     HistoryBackendPolicyError,  # noqa: F401  (kept importable here)
 )
@@ -205,6 +206,10 @@ def _history_read_busy_response() -> JSONResponse:
     return error_reply(
         HISTORY_READ_BUSY_DETAIL, 503, headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)}
     )
+
+
+def _history_unavailable_response() -> JSONResponse:
+    return error_reply(HISTORY_BACKEND_FAILURE_DETAIL, 503)
 
 
 def _is_json_media_type(content_type: str | None) -> bool:

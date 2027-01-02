@@ -19,6 +19,7 @@ from app.services.history_status import project_public_collector_status
 from app.services.tls_context import urlopen_with_tls_config
 from history_service.operation_bounds import (
     ALLOWED_HISTORY_METRICS,
+    HISTORY_READ_BUSY_HEADER,
     MAX_REQUEST_BYTES,
     HistoryBudgetExceeded,
     HistoryRequestShapeError,
@@ -70,6 +71,24 @@ class HistoryBackendBusyError(HistoryBackendResponseError):
 
     def __init__(self) -> None:
         super().__init__(503)
+
+
+class HistoryBackendStorageUnavailableError(HistoryBackendResponseError):
+    """The history service answered 503 because its storage is unavailable."""
+
+    def __init__(self) -> None:
+        super().__init__(503)
+
+
+def _is_history_read_busy(exc: urllib.error.HTTPError) -> bool:
+    headers = exc.headers
+    if headers is None:
+        return False
+    busy = headers.get(HISTORY_READ_BUSY_HEADER)
+    if isinstance(busy, str) and busy.strip() == "1":
+        return True
+    retry_after = headers.get("Retry-After")
+    return isinstance(retry_after, str) and retry_after.strip().isdigit() and int(retry_after.strip()) > 0
 
 
 class HistoryBackendPolicyError(HistoryBackendResponseError):
@@ -595,7 +614,9 @@ class HistoryBackendClient:
             raise HistoryBackendResponseError(502, "History backend returned an invalid response.") from exc
         except urllib.error.HTTPError as exc:
             if exc.code == 503:
-                raise HistoryBackendBusyError() from exc
+                if _is_history_read_busy(exc):
+                    raise HistoryBackendBusyError() from exc
+                raise HistoryBackendStorageUnavailableError() from exc
             if exc.code in {401, 403, 413, 422, 429}:
                 raise HistoryBackendPolicyError(exc.code) from exc
             raise HistoryBackendResponseError(exc.code) from exc
