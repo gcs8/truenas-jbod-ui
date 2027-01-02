@@ -127,7 +127,11 @@ class SegmentCatalogMissingError(HistoryStorageUnavailableError):
 def metric_sample_identity(item: dict[str, Any]) -> tuple[Any, ...]:
     """Deduplicate repeated fetches, not equal aggregate measurements."""
     if item.get("id") is not None:
-        return ("id", item["id"])
+        return (
+            "id", item["id"], item.get("observed_at"),
+            item.get("system_id"), item.get("enclosure_key"), item.get("slot"),
+            item.get("metric_name"), item.get("disk_identity_key") or "",
+        )
     return (
         "rollup", item.get("rollup_seconds"), item.get("bucket_start"),
         item.get("system_id"), item.get("enclosure_key"), item.get("slot"),
