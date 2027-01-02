@@ -90,7 +90,7 @@
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/bmc-bays","class":"appliance-load","why":"Reads BMC disk numbers with the credentials entered in the new system form.","fingerprint":"d99632f6ecc9a392a25456fd"},
     {"service":"admin","method":"POST","path":"/api/admin/system-setup","class":"forbidden","why":"Saves a system configuration that reaches appliances.","fingerprint":"22cf821b4a0172c5b8a84330"},
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/demo","class":"forbidden","why":"Creates a demo system.","fingerprint":"97d6176d095be1e5401014dc"},
-    {"service":"admin","method":"DELETE","path":"/api/admin/system-setup/{system_id}","class":"forbidden","why":"Deletes a system (optionally its history).","fingerprint":"5287c5109a984c3e0caca7cc"},
+    {"service":"admin","method":"DELETE","path":"/api/admin/system-setup/{system_id}","class":"forbidden","why":"Deletes a system (optionally its history).","fingerprint":"a2aee2f0adb32b6839fbbbc5"},
     {"service":"admin","method":"POST","path":"/api/admin/history/purge-orphaned","class":"forbidden","why":"Purges history.","fingerprint":"37d49c28d98cd7887f45c7c5"},
     {"service":"admin","method":"POST","path":"/api/admin/history/start-over","class":"forbidden","why":"Goes on without the earlier History; its backups can then be deleted by the usual limits.","fingerprint":"1c03d6a9874c663dfd6b1664"},
     {"service":"admin","method":"POST","path":"/api/admin/restore/interrupted/check","class":"read-post","why":"Compares the whole History with the records of an interrupted restore; changes nothing.","fingerprint":"7efb7ec499bf481c4c8a2810"},

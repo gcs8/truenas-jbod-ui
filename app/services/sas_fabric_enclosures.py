@@ -28,6 +28,7 @@ def project_enclosures(
     """
     by_id: dict[str, SasFabricNode] = {}
     replacements: dict[str, str] = {}
+    observed_aliases: dict[str, set[str]] = defaultdict(set)
     ses_ids: dict[str, set[str]] = defaultdict(set)
 
     def board(identity: str) -> SasFabricNode:
@@ -53,9 +54,8 @@ def project_enclosures(
                                              "metrics": dict(node.metrics)})
         physical.raw["legacy_alias_ids"].append(node.id)
         physical.evidence = list(dict.fromkeys([*physical.evidence, *node.evidence]))
-        if node.alias and physical.alias is None:
-            physical.alias = node.alias
-            physical.display_label = node.display_label
+        if node.alias:
+            observed_aliases[physical.id].add(node.alias)
         node.raw["physical_enclosure_id"] = physical.id
         link_id = f"enclosure-observation:{physical.id}->{node.id}"
         links[link_id] = SasFabricLink(id=link_id, source=physical.id, target=node.id,
@@ -105,6 +105,11 @@ def project_enclosures(
     # once per HBA. Individual route measurements remain in observations.
     for physical in by_id.values():
         physical.related_slots = sorted(slots_by_board[physical.id])
+        inherited_aliases = observed_aliases.get(physical.id, set())
+        if len(inherited_aliases) == 1:
+            inherited = next(iter(inherited_aliases))
+            physical.alias = inherited
+            physical.display_label = inherited
         observed = physical.raw["observations"]
         unread = {key for row in observed for key in row["metrics"].get("not_read", [])}
         for key in {key for row in observed for key in row["metrics"]} - {"not_read"}:

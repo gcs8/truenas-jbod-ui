@@ -173,6 +173,9 @@ class BackupSchedulerClient:
                 connection.request(method, path, body=data, headers=headers)
                 response = _getresponse(connection)
                 raw = response.read(MAX_JSON_BYTES + 1)
+                # Bounded HTTPResponse reads leave the missing byte count at EOF.
+                if len(raw) <= MAX_JSON_BYTES and response.length:
+                    raise http.client.IncompleteRead(raw, response.length)
             except TimeoutError as exc:
                 raise SchedulerTimeoutError("The backup scheduler did not answer in time.") from exc
             except (OSError, http.client.HTTPException) as exc:

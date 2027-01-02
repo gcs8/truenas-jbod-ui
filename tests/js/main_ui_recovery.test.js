@@ -387,9 +387,13 @@ test("a bay references its own rendered label plus its location and current heal
   const tile = {
     dataset: { slot: "7" },
     querySelector: (selector) => parts.get(selector.slice(1)),
-    appendChild: (node) => parts.set(node.id, node),
+    appendChild: (node) => {
+      node.remove = () => parts.delete(node.id);
+      parts.set(node.id, node);
+    },
     getAttribute(name) { return this[name]; },
     setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
     "aria-describedby": "slot-tooltip",
   };
   const { bayName } = loadFunctions(["bayName"], { document: { createElement: () => ({}) } });
@@ -401,6 +405,13 @@ test("a bay references its own rendered label plus its location and current heal
   bayName(tile, "online, Locate light on");
   assert.equal(parts.size, 2);
   assert.equal(parts.get("grid-bay-7-detail").textContent, "online, Locate light on");
+  bayName(tile, "");
+  assert.equal(tile["aria-describedby"], "slot-tooltip");
+  assert.equal(parts.has("grid-bay-7-detail"), false);
+  bayName(tile, "fault");
+  assert.equal(tile["aria-describedby"], "grid-bay-7-detail slot-tooltip");
+  assert.equal(parts.size, 2);
+  assert.equal(parts.get("grid-bay-7-detail").textContent, "fault");
 });
 
 test("arrow keys move by row across the bay layout", () => {

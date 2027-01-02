@@ -1679,6 +1679,26 @@ def _capture_compose_logs(
         raise QaRestoreError("compose log command label drifted")
 
 
+def _failed_playwright_tests(report_path: Path) -> list[str]:
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    failed: list[str] = []
+    def walk(suites: list[dict[str, Any]], ancestors: tuple[str, ...] = (), file: str = "") -> None:
+        for suite in suites:
+            suite_file = suite.get("file") or file
+            title = " ".join((suite.get("title") or "").split())
+            parts = (*ancestors, title) if title and (ancestors or title != suite_file) else ancestors
+            for spec in suite.get("specs") or ():
+                if spec.get("ok") is False:
+                    name = " > ".join(p for p in (*parts, " ".join((spec.get("title") or "").split())) if p)
+                    failed.append(f"{spec.get('file') or suite_file}:{spec.get('line') or 0} {name}".rstrip())
+            walk(suite.get("suites") or [], parts, suite_file)
+    walk(report.get("suites") or [])
+    return failed
+
+
 def _run_browser_and_perf(
     repo_root: Path,
     ports: tuple[int, int, int],
@@ -1739,19 +1759,23 @@ def _run_browser_and_perf(
             # A collector still owing its first full pass retries every 30 s with
             # forced inventory, which races every timed check on slow appliances.
             _run_full_history_pass(ports[1], username, password)
+        report_path = raw_dir / "browser-offline-report.json" if fixture_app_perf and not live_read_only else None
         offline_specs = ("qa/private-restore.spec.js", "qa/admin-operations.spec.js")
         # In fixture CI each spec must discover tests independently: Playwright
         # accepts a missing file filter when another filter still matches tests.
         selections = [(spec,) for spec in offline_specs] if fixture_app_perf else [offline_specs]
         for specs in selections:
-            _run(
-                ["npx", "playwright", "test", *specs],
-                cwd=repo_root,
-                log_path=raw_dir / "browser-offline.log",
-                timeout=900,
-                env=env,
-                umask=PLAYWRIGHT_UMASK,
-            )
+            command = ["npx", "playwright", "test", *(["--reporter=list,json"] if report_path else []), *specs]
+            spec_env = {**env, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report_path.resolve())} if report_path else env
+            if report_path is not None:
+                report_path.unlink(missing_ok=True)
+            try:
+                _run(command, cwd=repo_root, log_path=raw_dir / "browser-offline.log", timeout=900,
+                     env=spec_env, umask=PLAYWRIGHT_UMASK)
+            except QaRestoreError:
+                for failed in (_failed_playwright_tests(report_path) if report_path else ()):
+                    print(f"fixture_browser_failure: {failed}", file=sys.stderr, flush=True)
+                raise
         _run(
             [
                 sys.executable,

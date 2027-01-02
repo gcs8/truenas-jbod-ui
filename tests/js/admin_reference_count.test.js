@@ -59,7 +59,11 @@ test("every admin.js request has a timeout; backup transfers get the long one", 
   for (const route of ["/api/admin/backup/export", "/api/admin/debug/export", "/api/admin/backup/inspect", "/api/admin/backup/import"]) {
     const at = code.indexOf(route);
     assert.ok(at > 0, `${route} must be requested`);
-    const callStart = Math.max(code.lastIndexOf("fetchWithTimeout(", at), code.lastIndexOf("fetchBackupRestore(", at));
+    const callStart = Math.max(
+      code.lastIndexOf("fetchWithTimeout(", at),
+      code.lastIndexOf("fetchOrReportStopped(", at),
+      code.lastIndexOf("fetchBackupRestore(", at)
+    );
     const call = code.slice(callStart, at + 400);
     assert.match(call, /timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS/, `${route} needs the long transfer timeout`);
   }
