@@ -124,10 +124,30 @@ class SegmentCatalogMissingError(HistoryStorageUnavailableError):
     """
 
 
+_ROLLUP_COUNTER_METRICS = frozenset({"bytes_read", "bytes_written", "power_on_hours"})
+LATEST_SCOPES_CTE = """
+WITH latest AS (
+    SELECT
+        system_id, system_label, enclosure_id, enclosure_label,
+        enclosure_key, last_seen_at,
+        COUNT(*) OVER (PARTITION BY system_id, enclosure_key) AS tracked_slots,
+        ROW_NUMBER() OVER (
+            PARTITION BY system_id, enclosure_key
+            ORDER BY julianday(last_seen_at) DESC, slot DESC
+        ) AS row_number
+    FROM slot_state_current
+)
+"""
+
+
 def metric_sample_identity(item: dict[str, Any]) -> tuple[Any, ...]:
     """Deduplicate repeated fetches, not equal aggregate measurements."""
     if item.get("id") is not None:
-        return ("id", item["id"])
+        return (
+            "id", item["id"], item.get("observed_at"),
+            item.get("system_id"), item.get("enclosure_key"), item.get("slot"),
+            item.get("metric_name"), item.get("disk_identity_key") or "",
+        )
     return (
         "rollup", item.get("rollup_seconds"), item.get("bucket_start"),
         item.get("system_id"), item.get("enclosure_key"), item.get("slot"),
@@ -934,15 +954,12 @@ class SegmentedHistoryReader:
     def list_scopes(self, *, include_activity_counts: bool = True) -> list[dict[str, Any]]:
         with self._read_only_connection(self.hot_path) as connection:
             rows = connection.execute(
-                """
+                f"""{LATEST_SCOPES_CTE}
                 SELECT
                     system_id, system_label, enclosure_id, enclosure_label,
-                    enclosure_key, COUNT(*) AS tracked_slots,
-                    MAX(last_seen_at) AS last_seen_at
-                FROM slot_state_current
-                GROUP BY
-                    system_id, system_label, enclosure_id,
-                    enclosure_label, enclosure_key
+                    enclosure_key, tracked_slots, last_seen_at
+                FROM latest
+                WHERE row_number = 1
                 ORDER BY system_label, enclosure_label
                 """
             ).fetchall()
@@ -1034,9 +1051,9 @@ class SegmentedHistoryReader:
                         connection, path, opened_identity=opened_identity,
                     )
                     table_rows = tuple(
-                        (key, {"system_id": system_id, "system_label": label, "row_count": count})
+                        (key, {"system_id": system_id, "system_label": label, "row_count": count, "label_time": seen})
                         for table_name, key in SUMMARY_TABLE_KEYS
-                        for system_id, (count, label, _seen) in sorted(
+                        for system_id, (count, label, seen) in sorted(
                             hot_table_counts[table_name].items(),
                             key=lambda item: sqlite_order(item[0]),
                         )
@@ -1078,10 +1095,9 @@ class SegmentedHistoryReader:
                             "metric_rollup_count": 0,
                         },
                     )
-                    # Hot counts visit current slots first, then historical
-                    # tables. Never replace their label with a sealed one.
+                    # Hot current slots are visited first, so they win a tie.
                     if row["system_label"]:
-                        stamp = float("inf") if path == self.hot_path else row["label_time"] or 0
+                        stamp = row["label_time"] or 0
                         if stamp > label_times.get(system_id, float("-inf")):
                             label_times[system_id] = stamp
                             summary["system_label"] = row["system_label"]
@@ -1335,8 +1351,8 @@ class SegmentedHistoryReader:
                   AND bucket_seconds = 86400
                   {rollup_since_clause}
                   -- Not correlated, so the hourly rows are read once, not once per day (#864).
-                  AND (system_id, enclosure_key, slot, substr(bucket_start, 1, 10)) NOT IN (
-                      SELECT system_id, enclosure_key, slot, substr(bucket_start, 1, 10)
+                  AND (system_id, enclosure_key, slot, metric_name, substr(bucket_start, 1, 10)) NOT IN (
+                      SELECT system_id, enclosure_key, slot, metric_name, substr(bucket_start, 1, 10)
                       FROM metric_rollups
                       WHERE disk_identity_key = ?
                         AND bucket_seconds = 3600 {other_clause}
@@ -1583,9 +1599,8 @@ class SegmentedHistoryReader:
         metric_limits = metric_limits or {}
         for limit in metric_limits.values():
             self._require_limit(limit)
-        placeholders = ", ".join("?" for _ in slot_numbers)
-        where_clauses = ["system_id = ?", "enclosure_key = ?", f"slot IN ({placeholders})"]
-        parameters: list[Any] = [system_id, enclosure_key, *slot_numbers]
+        where_clauses = ["system_id = ?", "enclosure_key = ?", "slot IN (SELECT value FROM json_each(?))"]
+        parameters: list[Any] = [system_id, enclosure_key, json.dumps(slot_numbers, separators=(",", ":"))]
         newest_events = _NewestRows(event_limit)
         newest_raw = {metric_name: _NewestRows(limit) for metric_name, limit in metric_limits.items()}
         rollups_by_metric_interval_slot: dict[str, dict[int, dict[int, list[dict[str, Any]]]]] = {
@@ -1641,12 +1656,13 @@ class SegmentedHistoryReader:
                 for metric_name, raw_quotas in raw_quotas_by_metric.items():
                     if not raw_quotas:
                         continue
-                    quota_values = ", ".join("(?, ?)" for _ in raw_quotas)
-                    quota_parameters = [value for quota in raw_quotas for value in quota]
                     metric_where = [
                         "system_id = ?", "enclosure_key = ?", "slot = quotas.slot_number", "metric_name = ?",
                     ]
-                    metric_parameters = [*quota_parameters, system_id, enclosure_key, metric_name]
+                    metric_parameters = [
+                        json.dumps(raw_quotas, separators=(",", ":")),
+                        system_id, enclosure_key, metric_name,
+                    ]
                     if since:
                         metric_where.append("julianday(observed_at) >= julianday(?)")
                         metric_parameters.append(since)
@@ -1655,8 +1671,11 @@ class SegmentedHistoryReader:
                     # alone reads every matching row once per bay (#864).
                     rows = connection.execute(
                         f"""
-                        WITH quotas(slot_number, remaining) AS (
-                            VALUES {quota_values}
+                        WITH quotas AS (
+                            SELECT
+                                CAST(json_extract(value, '$[0]') AS INTEGER) AS slot_number,
+                                CAST(json_extract(value, '$[1]') AS INTEGER) AS remaining
+                            FROM json_each(?)
                         )
                         SELECT * FROM (
                             SELECT metric_samples.*, quotas.remaining,
@@ -1758,8 +1777,10 @@ class SegmentedHistoryReader:
                     if not quotas:
                         break
 
-                    quota_values = ", ".join("(?, ?, ?, ?)" for _ in quotas)
-                    quota_parameters = [value for quota in quotas for value in quota]
+                    quota_json = json.dumps(quotas, separators=(",", ":"))
+                    boundary_column = (
+                        "last_observed_at" if metric_name in _ROLLUP_COUNTER_METRICS else "bucket_start"
+                    )
                     rollup_where = [
                         "system_id = ?",
                         "enclosure_key = ?",
@@ -1799,8 +1820,13 @@ class SegmentedHistoryReader:
                             )
                         rows = connection.execute(
                             f"""
-                            WITH bays(slot_number, remaining, boundary, oldest_kept) AS (
-                                VALUES {quota_values}
+                            WITH bays AS (
+                                SELECT
+                                    CAST(json_extract(value, '$[0]') AS INTEGER) AS slot_number,
+                                    CAST(json_extract(value, '$[1]') AS INTEGER) AS remaining,
+                                    json_extract(value, '$[2]') AS boundary,
+                                    json_extract(value, '$[3]') AS oldest_kept
+                                FROM json_each(?)
                             ),
                             -- A bucket before the floor has enough newer ones here to miss the limit.
                             -- Without it, the window carries a bay's whole history (#864).
@@ -1808,7 +1834,7 @@ class SegmentedHistoryReader:
                                 SELECT quotas.*, (
                                     SELECT julianday(bucket_start) FROM metric_rollups
                                     WHERE {' AND '.join(rollup_where)}
-                                      AND (boundary IS NULL OR julianday(bucket_start) < julianday(boundary))
+                                      AND (boundary IS NULL OR julianday({boundary_column}) < julianday(boundary))
                                     ORDER BY julianday(bucket_start) DESC
                                     LIMIT 1 OFFSET {limit + most_retained - 1}
                                 ) AS floor
@@ -1848,13 +1874,13 @@ class SegmentedHistoryReader:
                                 SELECT candidates.*,
                                        SUM(CASE WHEN retained = 0 THEN 1 ELSE 0 END) OVER (
                                            PARTITION BY slot, metric_name
-                                           ORDER BY julianday(_bucket_start) DESC
+                                           ORDER BY julianday(observed_at) DESC, julianday(_bucket_start) DESC
                                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                                        ) AS new_row_number
                                 FROM candidates
                                 WHERE retained = 1
                                    OR boundary IS NULL
-                                   OR julianday(_bucket_start) < julianday(boundary)
+                                   OR julianday(observed_at) < julianday(boundary)
                             )
                             SELECT * FROM ranked
                             WHERE retained = 1 OR new_row_number <= remaining
@@ -1865,7 +1891,7 @@ class SegmentedHistoryReader:
                                )
                             """,
                             [
-                                *quota_parameters,
+                                quota_json,
                                 *rollup_parameters,
                                 *rollup_parameters,
                             ],
@@ -1907,14 +1933,14 @@ class SegmentedHistoryReader:
                         self._merge_rollup_rows(
                             rollups_by_metric_interval_slot[metric_name][bucket_seconds].get(slot, [])
                         ),
-                        key=lambda item: _parse_catalog_timestamp(item["_bucket_start"]),
+                        key=lambda item: _parse_catalog_timestamp(item["observed_at"]),
                         reverse=True,
                     )
                     additions = [
                         item
                         for item in candidates
                         if boundary is None
-                        or _parse_catalog_timestamp(item["_bucket_start"])
+                        or _parse_catalog_timestamp(item["observed_at"])
                         < _parse_catalog_timestamp(boundary)
                     ][: max(0, limit - len(samples))]
                     for item in additions:
@@ -1971,7 +1997,10 @@ class SegmentedHistoryReader:
                     if bucket_seconds == 86400 and hourly_rollup_added
                     else before
                 )
-                rollup_where.append("julianday(bucket_start) < julianday(?)")
+                rollup_where.append(
+                    "julianday(CASE WHEN metric_name IN ('bytes_read', 'bytes_written', 'power_on_hours')"
+                    " THEN last_observed_at ELSE bucket_start END) < julianday(?)"
+                )
                 rollup_parameters.append(boundary)
             paths = (self.hot_path, *self._selected_segment_paths(since=since))
             # Select logical points before hydrating fragments. As in the scope
@@ -2094,8 +2123,14 @@ class SegmentedHistoryReader:
                         ).fetchall()
                         rollups.extend(dict(row) for row in rows)
             rollups = self._merge_rollup_rows(rollups)
+            if before:
+                boundary_dt = _parse_catalog_timestamp(boundary)
+                rollups = [
+                    row for row in rollups
+                    if _parse_catalog_timestamp(row["observed_at"]) < boundary_dt
+                ]
             rollups.sort(
-                key=lambda row: _parse_catalog_timestamp(row["_bucket_start"]),
+                key=lambda row: _parse_catalog_timestamp(row["observed_at"]),
                 reverse=True,
             )
             rollups = rollups[:remaining]

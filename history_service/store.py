@@ -53,6 +53,7 @@ from history_service.segment_catalog import (
     require_unchanged,
 )
 from history_service.segment_reader import (
+    LATEST_SCOPES_CTE,
     MAX_HISTORY_QUERY_LIMIT,
     HistoryStorageUnavailableError,
     SegmentCatalogMissingError,
@@ -3929,7 +3930,10 @@ class HistoryStore:
                     if bucket_seconds == 86400 and hourly_rollup_added
                     else before
                 )
-                rollup_where.append("bucket_start < ?")
+                rollup_where.append(
+                    f"CASE WHEN metric_name IN ({_ROLLUP_COUNTER_METRICS_SQL})"
+                    " THEN last_observed_at ELSE bucket_start END < ?"
+                )
                 rollup_parameters.append(boundary)
             rollup_parameters.append(remaining)
             rows = connection.execute(
@@ -3939,7 +3943,7 @@ class HistoryStore:
 {ROLLUP_TO_SAMPLE_PROJECTION}
                 FROM metric_rollups
                 WHERE {' AND '.join(rollup_where)}
-                ORDER BY bucket_start DESC
+                ORDER BY bucket_start DESC, observed_at DESC
                 LIMIT ?
                 """,
                 rollup_parameters,
@@ -4034,6 +4038,7 @@ class HistoryStore:
                         AND hourly.system_id = daily.system_id
                         AND hourly.enclosure_key = daily.enclosure_key
                         AND hourly.slot = daily.slot
+                        AND hourly.metric_name = daily.metric_name
                         AND hourly.bucket_seconds = 3600 {other_clause}
                         AND substr(hourly.bucket_start, 1, 10) = substr(daily.bucket_start, 1, 10)
                   )
@@ -4487,41 +4492,36 @@ class HistoryStore:
         with closing(self._connect()) as connection:
             if not include_activity_counts:
                 rows = connection.execute(
-                    """
+                    f"""{LATEST_SCOPES_CTE}
                     SELECT
                         current.system_id,
                         current.system_label,
                         current.enclosure_id,
                         current.enclosure_label,
                         current.enclosure_key,
-                        COUNT(*) AS tracked_slots,
-                        MAX(current.last_seen_at) AS last_seen_at,
+                        current.tracked_slots,
+                        current.last_seen_at,
                         NULL AS event_count,
                         NULL AS metric_sample_count,
                         NULL AS metric_rollup_count,
                         1 AS activity_counts_deferred
-                    FROM slot_state_current current
-                    GROUP BY
-                        current.system_id,
-                        current.system_label,
-                        current.enclosure_id,
-                        current.enclosure_label,
-                        current.enclosure_key
+                    FROM latest current
+                    WHERE current.row_number = 1
                     ORDER BY current.system_label, current.enclosure_label
                     """
                 ).fetchall()
                 return [dict(row) for row in rows]
 
             rows = connection.execute(
-                """
+                f"""{LATEST_SCOPES_CTE}
                 SELECT
                     current.system_id,
                     current.system_label,
                     current.enclosure_id,
                     current.enclosure_label,
                     current.enclosure_key,
-                    COUNT(*) AS tracked_slots,
-                    MAX(current.last_seen_at) AS last_seen_at,
+                    current.tracked_slots,
+                    current.last_seen_at,
                     (
                         SELECT COUNT(*)
                         FROM slot_events events
@@ -4540,13 +4540,8 @@ class HistoryStore:
                         WHERE rollups.system_id = current.system_id
                           AND rollups.enclosure_key = current.enclosure_key
                     ) AS metric_rollup_count
-                FROM slot_state_current current
-                GROUP BY
-                    current.system_id,
-                    current.system_label,
-                    current.enclosure_id,
-                    current.enclosure_label,
-                    current.enclosure_key
+                FROM latest current
+                WHERE current.row_number = 1
                 ORDER BY current.system_label, current.enclosure_label
                 """
             ).fetchall()
@@ -4782,6 +4777,15 @@ class HistoryStore:
                     (normalized_source_id,),
                 ).fetchone()[0]
             )
+            if metric_rollup_count and connection.execute(
+                """
+                SELECT 1 FROM metric_rollups
+                WHERE system_id IN (?, ?) AND julianday(last_observed_at) IS NULL
+                LIMIT 1
+                """,
+                (normalized_source_id, normalized_target_id),
+            ).fetchone():
+                raise ValueError("Cannot adopt metric rollups with unsupported timestamp format.")
             connection.execute(
                 """
                 INSERT INTO metric_rollups (
@@ -4805,20 +4809,21 @@ class HistoryStore:
                     bucket_seconds, bucket_start, system_id, enclosure_key,
                     slot, metric_name, disk_identity_key
                 ) DO UPDATE SET
-                    system_label = excluded.system_label,
+                    system_label = COALESCE(excluded.system_label, metric_rollups.system_label),
                     sample_count = metric_rollups.sample_count + excluded.sample_count,
                     value_sum = metric_rollups.value_sum + excluded.value_sum,
                     value_min = MIN(metric_rollups.value_min, excluded.value_min),
                     value_max = MAX(metric_rollups.value_max, excluded.value_max),
                     last_value = CASE
-                        WHEN excluded.last_observed_at >= metric_rollups.last_observed_at
+                        WHEN julianday(excluded.last_observed_at) >= julianday(metric_rollups.last_observed_at)
                         THEN excluded.last_value
                         ELSE metric_rollups.last_value
                     END,
-                    last_observed_at = MAX(
-                        metric_rollups.last_observed_at,
-                        excluded.last_observed_at
-                    )
+                    last_observed_at = CASE
+                        WHEN julianday(excluded.last_observed_at) >= julianday(metric_rollups.last_observed_at)
+                        THEN excluded.last_observed_at
+                        ELSE metric_rollups.last_observed_at
+                    END
                 """,
                 (
                     normalized_target_id,

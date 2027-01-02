@@ -1055,7 +1055,6 @@ class InventorySourceCollectionMixin:
 
         commands: list[str] = []
         commands.extend(self._core_zpool_by_device_probe_commands(command_results))
-        commands.extend(self._core_mpr_dmesg_probe_commands(command_results))
         commands.extend(self._core_pci_slot_probe_commands(command_results))
         commands.extend(self._core_expander_counter_probe_commands(command_results))
         if self._should_probe_unifi_gpio_debug(command_results):
@@ -1063,9 +1062,11 @@ class InventorySourceCollectionMixin:
         commands.extend(self._esxi_controller_diagnostic_commands(command_results))
         if any(result.ok for result in command_results):
             commands.extend(self._linux_storage_enrichment_probe_commands(command_results))
-        # A fallback shares its parser key with the read it replaces, so it skips the canonical dedupe.
-        return self._esxi_storcli_fallback_commands(command_results) + self._dedupe_unseen_ssh_commands(
-            commands, command_results
+        # A fallback or richer replacement shares its parser key with the read it replaces, so it skips the canonical dedupe.
+        return (
+            self._esxi_storcli_fallback_commands(command_results)
+            + self._core_mpr_dmesg_probe_commands(command_results)
+            + self._dedupe_unseen_ssh_commands(commands, command_results)
         )
 
     @staticmethod

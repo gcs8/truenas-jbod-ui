@@ -4323,6 +4323,14 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         self.assertEqual(InventoryService._extract_quantastor_slot({"slot": "0"}), 0)
         self.assertEqual(InventoryService._extract_quantastor_slot({"slot": "2"}), 2)
         self.assertEqual(InventoryService._extract_quantastor_slot({"slot": "12"}), 12)
+        self.assertIsNone(InventoryService._extract_quantastor_slot({"slot": True}))
+        self.assertIsNone(InventoryService._extract_quantastor_slot({"slot": False}))
+        self.assertIsNone(InventoryService._extract_quantastor_int({"temperature": True}, "temperature"))
+        self.assertEqual(InventoryService._extract_quantastor_int({"temperature": 0}, "temperature"), 0)
+        self.assertIsNone(InventoryService._extract_quantastor_temperature(False))
+        self.assertEqual(InventoryService._extract_quantastor_temperature(0), 0)
+        self.assertIsNone(InventoryService._extract_quantastor_bytes({"bytesRead": True}, "bytesRead"))
+        self.assertEqual(InventoryService._extract_quantastor_bytes({"bytesRead": 0}, "bytesRead"), 0)
 
     def test_status_contains_ignores_nested_key_names_when_value_is_false(self) -> None:
         raw_status = {
@@ -20456,6 +20464,9 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(parse_size_to_bytes("1 GB"), 1000**3)
         self.assertEqual(parse_size_to_bytes("3.5 TiB"), int(3.5 * 1024**4))
         self.assertEqual(parse_size_to_bytes("512"), 512)
+        self.assertEqual(parse_size_to_bytes(0), 0)
+        self.assertIsNone(parse_size_to_bytes(True))
+        self.assertIsNone(parse_size_to_bytes(False))
 
     def test_profile_registry_uses_fallback_geometry_without_enclosure(self) -> None:
         from app.services.profile_registry import ProfileRegistry

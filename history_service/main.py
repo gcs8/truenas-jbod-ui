@@ -43,6 +43,7 @@ from history_service.domain import isoformat_utc, utcnow
 from history_service.failed_disks import old_failures_notice
 from history_service.operation_bounds import (
     HISTORY_READ_BUSY_DETAIL,
+    HISTORY_READ_BUSY_HEADER,
     HISTORY_READ_RETRY_AFTER_SECONDS,
     MAX_CONCURRENT_BULK_HISTORY_READS,
     MAX_REQUEST_BYTES,
@@ -391,7 +392,12 @@ def _finish_bulk_history_operation(operation: asyncio.Task[Response]) -> None:
 
 def _history_read_busy_response() -> JSONResponse:
     return error_reply(
-        HISTORY_READ_BUSY_DETAIL, 503, headers={"Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS)}
+        HISTORY_READ_BUSY_DETAIL,
+        503,
+        headers={
+            "Retry-After": str(HISTORY_READ_RETRY_AFTER_SECONDS),
+            HISTORY_READ_BUSY_HEADER: "1",
+        },
     )
 
 

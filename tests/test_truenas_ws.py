@@ -1839,7 +1839,12 @@ class CompletedReplyChecks:
 
 
 class CompletedReplyTests(CompletedReplyChecks, unittest.IsolatedAsyncioTestCase):
-    pass
+    async def test_fetch_disk_temperatures_rejects_booleans_on_core_and_scale(self) -> None:
+        for platform in ("core", "scale"):
+            client = TrueNASWebsocketClient(TrueNASConfig(platform=platform, api_key="token"))
+            async def call(_method, _params):
+                return {"da0": True, "da1": False, "da2": 0, "da3": 34}
+            self.assertEqual(await client._fetch_disk_temperatures(call), {"da2": 0, "da3": 34})
 
 
 if __name__ == "__main__":

@@ -219,6 +219,7 @@ class EnclosureAliasOptionLabelTests(unittest.TestCase):
             service = object.__new__(InventoryService)
             service.system = SystemConfig(id="system-a", truenas=TrueNASConfig(platform="core"))
             service.sas_fabric_alias_store = store
+            service.invalidate_snapshot_cache = Mock()
             service.invalidate_physical_enclosure_snapshot_cache = Mock()
 
             with self.assertRaisesRegex(ValueError, "physical enclosures"):
@@ -231,6 +232,7 @@ class EnclosureAliasOptionLabelTests(unittest.TestCase):
                 )
 
             self.assertEqual(store.list_aliases("system-a"), [])
+            service.invalidate_snapshot_cache.assert_not_called()
             service.invalidate_physical_enclosure_snapshot_cache.assert_not_called()
 
     def test_unreadable_alias_store_falls_back_to_inferred_labels_and_tails(self) -> None:
@@ -335,8 +337,8 @@ class EnclosureAliasOptionLabelTests(unittest.TestCase):
                 selected_enclosure_id=drawer_top,
                 scope="system",
             )
-            self.assertEqual(set(service._cache), {"enc-other"})
-            self.assertEqual(set(service._cache_until), {"enc-other"})
+            self.assertEqual(set(service._cache), set())
+            self.assertEqual(set(service._cache_until), set())
 
             seed_cache()
             service.save_sas_fabric_alias(
@@ -346,8 +348,8 @@ class EnclosureAliasOptionLabelTests(unittest.TestCase):
                 selected_enclosure_id=drawer_bottom,
                 scope="system",
             )
-            self.assertEqual(set(service._cache), {"enc-other"})
-            self.assertEqual(set(service._cache_until), {"enc-other"})
+            self.assertEqual(set(service._cache), set())
+            self.assertEqual(set(service._cache_until), set())
 
     def test_linux_esxi_and_bmc_builders_restore_persisted_aliases(self) -> None:
         cases = [
