@@ -149,7 +149,7 @@ def sibling(target: Path, kind: Literal["previous", "restore", "mismatch"], atte
 
 
 def before_restore(target: Path, attempt_id: str) -> Path:
-    """Where the earlier segmented History stays after the restore ``attempt_id``. Nothing removes it.
+    """Where the earlier History stays after the restore ``attempt_id``. Nothing removes it.
 
     A very long folder name is cut, because a file name can have 255 bytes.
     """
@@ -230,7 +230,7 @@ def _examine(folder: Path) -> tuple[Attempt, ...] | None:
 def _history_copies(attempt: Attempt) -> list[Path]:
     # A finished copy has its final name; an unfinished one starts with a dot.
     copies = [path for path in attempt.work_folder.glob("rollback/history-*/*") if not path.name.startswith(".")]
-    for record in attempt.history.parent.glob(f"{attempt.history.name}.damaged-before-restore-*.pending"):
+    for record in attempt.history.parent.glob(f"{attempt.history.name}.*before-restore-*.pending"):
         stem = record.name.removesuffix(".pending")
         copies += [path for path in record.parent.glob(f"{stem}*") if path != record]
     return sorted(copies)
@@ -247,8 +247,9 @@ def earlier_files(attempts: Iterable[Attempt]) -> list[Path]:
         for target in attempt.targets:
             with suppress(OSError):
                 for previous in (sibling(target, "previous", attempt.id), before_restore(target, attempt.id)):
-                    if path_entry_exists(previous):
-                        kept.setdefault(target, [previous])
+                    files = [Path(f"{previous}{suffix}") for suffix in ("", "-journal", "-wal", "-shm")]
+                    if files := [path for path in files if path_entry_exists(path)]:
+                        kept.setdefault(target, files)
         with suppress(OSError):
             if attempt.history in attempt.targets and (copies := _history_copies(attempt)):
                 kept.setdefault(attempt.history, copies)

@@ -805,13 +805,10 @@ def build_router(admin_settings: Any) -> APIRouter:
                     if not _is_history_busy_error(exc):
                         raise
                     # A held lock refuses before History is touched. SQLite can also be busy
-                    # after the swap; then the copy made just before it was put back.
+                    # while the new database is prepared; the earlier one is then still there.
                     detail = "History was busy, nothing was changed. Try again."
                     if not isinstance(exc, HistoryWriteLockBusy):
-                        detail = (
-                            "History was busy and the restore was undone. "
-                            "Readings saved while it ran can be missing. Try again."
-                        )
+                        detail = "History was busy and the restore was undone. Try again."
                     raise HTTPException(status_code=409, detail=detail) from exc
                 except ImportRollbackIncompleteError as exc:
                     # Log formats leave out exception text, and only this names the folder with the earlier files.

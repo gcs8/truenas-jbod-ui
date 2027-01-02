@@ -7,7 +7,7 @@ import os
 import sqlite3
 from contextlib import closing, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from history_service.segment_catalog import activation_pending_path, path_entry_exists
 
@@ -123,22 +123,19 @@ def has_history(store: HistoryStore) -> bool:
     return False
 
 
-def copy_history(store: HistoryStore, target: str, *, count_oversized: bool) -> tuple[tuple[int, int] | None, Any]:
-    """Copy for ``HistoryStore._write_backup``: the identity of the copied file and any over-long fields.
+def copy_history(store: HistoryStore, target: str) -> tuple[int, int] | None:
+    """Copy for ``HistoryStore._write_backup``: the identity of the copied file.
 
-    History's own copies and the rollback copy of a restore (``count_oversized``)
-    use the ordinary open, which folds the log into the database when it closes.
+    History's own copies use the ordinary open, which folds the log into the database when it closes.
     """
-    from history_service.store import count_oversized_restored_timestamps
-
-    if not store._initialize_enabled and not count_oversized:
-        return copy_snapshot(store, target), None
+    if not store._initialize_enabled:
+        return copy_snapshot(store, target)
     identity = store._database_file_identity()
     with closing(store._connect()) as source, closing(sqlite3.connect(target)) as copy:
         copy.execute("PRAGMA journal_mode=MEMORY")
         source.backup(copy)
         copy.commit()
-        return identity, count_oversized_restored_timestamps(copy) if count_oversized else None
+        return identity
 
 
 def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = False) -> tuple[int, int] | None:

@@ -16,6 +16,7 @@ from typing import Callable
 from unittest.mock import patch
 
 from history_service import store as store_module
+from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service.store import HistoryStore, VALIDATED_MEMBER_CHANGED_MESSAGE
 from history_service.system_backup import SystemBackupService
 from tests import test_import_validated_member as validated
@@ -132,7 +133,9 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         self.assertTrue(self.publication_seen)
         self.assertEqual(refusal._metric_rows(self.live), self.IMPORTED_ROWS)
         recount.assert_not_called()
-        self.assertEqual(observations, [(True, digest), (True, digest)])  # Before and after rename.
+        self.assertEqual(observations[0], (False, digest))
+        prepared = observations[1][1]  # With the triggers that keep its counts right.
+        self.assertEqual(observations[1:], [(False, prepared), (True, prepared), (True, prepared)])  # Also after the rename.
 
     def test_full_export_before_counter_initialization_round_trips(self) -> None:
         source = refusal._history_database(self.root / "unseeded.sqlite3", [self.ORDINARY] * 2)
@@ -564,13 +567,15 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
                 "_hash_private_publication_descriptor",
                 staticmethod(hash_then_swap_path),
             ),
-            self.assertRaises(ValueError) as refused,
+            self.assertRaisesRegex(ImportRollbackIncompleteError, "Unexpected History file during restore") as refused,
         ):
             self._import(None)
         self.assertTrue(swapped, "the live-path swap hook did not run")
-        self.assertEqual(str(refused.exception), VALIDATED_MEMBER_CHANGED_MESSAGE)
-        self.assertEqual(refusal._dump(self.live), self.original_dump)
-        self.assertEqual(refusal._metric_rows(self.live), self.original_rows)
+        self.assertEqual(str(refused.exception.__cause__), VALIDATED_MEMBER_CHANGED_MESSAGE)
+        # Nobody knows whose file took its place, so that stays, and the earlier History is beside it.
+        kept, = self.live.parent.glob("*.before-restore-" + "[0-9a-f]" * 32)
+        for path in (self.live, kept):
+            self.assertEqual(refusal._dump(path), self.original_dump)
 
     def test_absent_live_file_rewritten_after_rename_is_removed(self) -> None:
         self.live.unlink()

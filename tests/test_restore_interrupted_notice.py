@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import json
 import os
 import re
@@ -438,7 +439,7 @@ os._exit(0)
                 target.database.write_bytes(b"damaged history" * 20)
                 self.assertIsNotNone(self.killed(target, "ordinary", renames, calls=()))
                 self.assertEqual(target.database.exists(), not moved)
-                record, = target.history.glob("*.damaged-before-restore-*.pending")
+                record, = target.history.glob("*.before-restore-*.pending")
                 notes = sorted((record.name, restore_marker.NAME))
                 for first in notes:
                     def ordered(path: Any, first: str = first) -> Any:
@@ -447,7 +448,7 @@ os._exit(0)
 
                     with self.subTest(moved=moved, first=first), patch("history_service.store.os.scandir", ordered):
                         said = self.notices(target)["history"] or ""
-                        self.assertEqual(".damaged-before-restore-" in said, moved, said)
+                        self.assertEqual(".before-restore-" in said, moved, said)
                         for export in (target.service().export_bundle, target.service().export_debug_bundle):
                             with self.assertRaises(HistoryBackupError) as raised:
                                 export(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
@@ -457,22 +458,26 @@ os._exit(0)
                     target.service().export_bundle(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
                 self.assertEqual(str(raised.exception), store_backup.RESTORE_AGAIN)
 
-    def test_segmented_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
-        for suffix in ("-wal", "-journal"):
-            with self.subTest(suffix=suffix):
-                target = self.install("segmented")
+    def test_a_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
+        for kind, suffix in (("segmented", "-wal"), ("segmented", "-journal"), ("ordinary", "-wal"), ("ordinary", "-journal")):
+            with self.subTest(kind=kind, suffix=suffix):
+                target = self.install(kind)
                 self.damage_log_only(target, suffix)
                 before = {p.name: p.read_bytes() for p in target.history.glob("history.db*")
                           if p.name.endswith((".db", "-wal", "-shm", "-journal"))}
                 # Only count the evidence renames. The main file moves last.
-                self.assertIsNotNone(self.killed(target, "segmented", len(before), calls=()))
-                record, = target.history.glob("*.damaged-before-restore-*.pending")
+                self.assertIsNotNone(self.killed(target, kind, len(before), calls=()))
+                record, = target.history.glob("history.db.*before-restore-*.pending")
                 stem = record.with_suffix("")
                 self.assertTrue(Path(f"{stem}{suffix}").exists())
                 self.assertEqual(target.database.read_bytes(), before["history.db"])
-                result = self.restore(target, "segmented")
+                result = self.restore(target, kind)
+                if kind == "ordinary":  # The log goes back first, then the whole set gets the name of this restore.
+                    main, = (p for p in result["set_aside_history_files"] if Path(p).read_bytes() == before["history.db"])
+                    self.assertFalse(list(target.history.glob(f"{stem.name}*")))
+                    stem = Path(main)
                 expected = {p.replace("history.db", str(stem)): data for p, data in before.items()}
-                self.assertCountEqual(damaged_files(result), expected)
+                self.assertCountEqual([p for p in result["set_aside_history_files"] if p.startswith(str(stem))], expected)
                 for path, data in expected.items():
                     self.assertEqual(Path(path).read_bytes(), data)
                 self.assertEqual(target.history_label(), "new")
@@ -496,6 +501,35 @@ os._exit(0)
                 self.assertCountEqual(damaged_files(result), [f"{kept}{s}" for s in suffixes])
                 self.assertEqual({s: Path(f"{kept}{s}").read_bytes() for s in suffixes}, before)
                 self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_ordinary_restore_always_keeps_the_earlier_history(self) -> None:
+        for state, change in (
+            ("sound", lambda target: None),
+            ("open log", self.leave_wal),
+            ("paused", lambda target: target.store().record_collection_pause(datetime.now(timezone.utc))),
+        ):
+            for step in (None, self.base / "app/history/history.db", ".pending"):  # Its rename, and the last step.
+                with self.subTest(state=state, step=step):
+                    target = self.install("ordinary")
+                    change(target)
+                    suffixes = [s for s in ("", "-wal") if Path(f"{target.database}{s}").exists()]
+                    before = [Path(f"{target.database}{s}").read_bytes() for s in suffixes]
+                    with self.assertRaisesRegex(RuntimeError, "made up"), patch.object(
+                        _ImportActivationTransaction, "commit", side_effect=RuntimeError("made up")
+                    ):
+                        self.restore(target, "ordinary")
+                    self.assertEqual([Path(f"{target.database}{s}").read_bytes() for s in suffixes], before)
+                    if step is not None:  # Killed there. Then the same backup again, as Admin says.
+                        self.assertIsNotNone(self.killed(target, "ordinary", step, calls=("unlink",)))
+                    said = self.restore(target, "ordinary")["set_aside_history_files"]
+                    self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
+                    kept, = (path for path in said if Path(path).read_bytes() == before[0])  # Named, also after the kill.
+                    self.assertRegex(kept, r"/history\.db\.before-restore-[0-9a-f]{32}$")
+                    self.assertLessEqual({f"{kept}{s}" for s in suffixes}, set(said))
+                    again = self.restore(target, "ordinary")["set_aside_history_files"]
+                    self.assertEqual(set(said) & set(again), set())
+                    self.assertEqual([Path(f"{kept}{s}").read_bytes() for s in suffixes], before)
+                    self.assertEqual(set(self.notices(target).values()), {None})
 
     def test_segmented_restore_always_keeps_the_earlier_history(self) -> None:
         def recovery_notice(target: Deployment, at: str) -> None:
@@ -724,7 +758,7 @@ os._exit(0)
     def test_every_change_of_the_restore_after_an_interrupted_one(self) -> None:
         # The first one stopped with new settings and the old history.
         first = self.install("ordinary")
-        self.assertIsNotNone(self.killed(first, "ordinary", "history-directory-"))
+        self.assertIsNotNone(self.killed(first, "ordinary", first.database))
         shutil.rmtree(self.base / "first", ignore_errors=True)
         shutil.copytree(first.root, self.base / "first")
         for step in range(1, 1000):
@@ -745,7 +779,7 @@ os._exit(0)
 
     def test_a_failed_or_smaller_second_restore_keeps_the_marker(self) -> None:
         target = self.install("ordinary")
-        self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+        self.assertIsNotNone(self.killed(target, "ordinary", target.database))
         said = self.notices(target)
         self.assertIsNotNone(said["admin"])
         with patch.object(_ImportActivationTransaction, "commit", side_effect=RuntimeError("made up")):
@@ -770,28 +804,100 @@ os._exit(0)
         self.check_next_start(target, "segmented", "first restore")
         self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
 
-    def test_a_writer_that_has_history_open_during_the_kill(self) -> None:
-        # Before its log is removed, and right after the new database took the old one's place.
-        for change, found in (("history.db-shm", "old"), ("unlink .history.db.", "new")):
-            with self.subTest(found=found):
+    def test_an_interrupted_set_is_joined_after_a_move_or_refused(self) -> None:
+        """Killed between the log and the database. Apart, the log's last readings would be lost (#2322)."""
+        for case in ("moved", "retry fails at its last step", "replaced", "opened", "unreadable"):
+            with self.subTest(case=case):
                 target = self.install("ordinary")
-                with (closing(sqlite3.connect(target.database)) as writer,
-                      closing(sqlite3.connect(target.database)) as reader):
-                    writer.execute("PRAGMA journal_mode=WAL")
-                    reader.execute("SELECT count(*) FROM slot_events").fetchone()
-                    writer.execute("CREATE TABLE made_up (value TEXT)")
-                    for _ in range(50):
-                        writer.execute("INSERT INTO made_up VALUES (hex(randomblob(2000)))")
-                    writer.execute("UPDATE slot_events SET slot_label = 'last write'")
-                    writer.commit()
-                    self.assertIsNotNone(self.killed(target, "ordinary", change, calls=("unlink",)))
-                    self.assertEqual(target.history_label(), found)
-                self.assertIn("A restore was interrupted", self.notices(target)["history"] or "")
-                self.assertEqual(self.follow(target, "ordinary", self.notices(target)["admin"] or ""), "restored again")
-                self.assertEqual((target.settings_label(), target.history_label()), ("new", "new"))
-                with closing(sqlite3.connect(target.database)) as connection:
-                    self.assertEqual(connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
-                self.assertEqual(set(self.notices(target).values()), {None})
+                self.leave_wal(target)
+                before = {s: Path(f"{target.database}{s}").read_bytes() for s in ("", "-wal")}
+                self.assertIsNotNone(self.killed(target, "ordinary", target.database))
+                record, = target.history.glob("history.db.before-restore-*.pending")
+                stem = record.with_suffix("")
+                self.assertTrue(Path(f"{stem}-wal").exists())
+                if case == "moved":  # New inodes, and the times stay.
+                    shutil.copytree(target.history, target.root / "other")
+                    shutil.rmtree(target.history)
+                    (target.root / "other").rename(target.history)
+                elif case.startswith("retry"):
+                    unlink = Path.unlink
+
+                    def fail_late(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+                        if path.suffix == ".pending" and path != record:
+                            raise OSError(errno.EIO, "made up")
+                        return unlink(path, *args, **kwargs)
+
+                    with self.assertRaises(Exception), patch.object(Path, "unlink", fail_late):
+                        self.restore(target, "ordinary")
+                elif case == "replaced":
+                    os.utime(target.database, ns=(1, 1))
+                elif case == "opened":
+                    Path(f"{target.database}-wal").touch()
+                else:
+                    record.write_bytes(b"(")
+                if case in ("replaced", "opened", "unreadable"):
+                    found = {p.name: p.read_bytes() for p in target.history.glob("history.db*")}
+                    with self.assertRaisesRegex(ValueError, "Nothing was restored. Copy the History folder first"):
+                        self.restore(target, "ordinary")
+                    self.assertEqual({p.name: p.read_bytes() for p in target.history.glob("history.db*")}, found)
+                    for log in target.history.glob(f"{stem.name}-*"):  # As the message says.
+                        log.rename(f"{target.database}{log.name.removeprefix(stem.name)}")
+                said = self.restore(target, "ordinary")["set_aside_history_files"]
+                kept, = (path for path in said if Path(path).read_bytes() == before[""])
+                self.assertEqual(Path(f"{kept}-wal").read_bytes(), before["-wal"])
+                self.assertEqual(target.history_label(), "new")
+
+    def test_ordinary_restore_works_where_the_database_cannot_be_locked(self) -> None:
+        """A file that this user can't write, and a share without locks. Renaming needs neither."""
+        for case, error in (("read-only file", PermissionError(errno.EACCES, "made up")), ("no locks", OSError(errno.ENOLCK, "made up"))):
+            with self.subTest(case=case):
+                target = self.install("ordinary")
+                before = target.database.read_bytes()
+                opened, locked = os.open, fcntl.lockf
+
+                def refuse_open(path, flags, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+                    if flags & os.O_RDWR and Path(path) == target.database:
+                        raise error
+                    return opened(path, flags, *args, **kwargs)
+
+                def refuse_lock(descriptor, command, *args):  # noqa: ANN001, ANN002, ANN202
+                    if args:  # Only the check of the database locks a range of bytes.
+                        raise error
+                    return locked(descriptor, command, *args)
+
+                refused = patch.object(os, "open", refuse_open) if case == "read-only file" else patch.object(fcntl, "lockf", refuse_lock)
+                with refused:
+                    kept, = self.restore(target, "ordinary")["set_aside_history_files"]
+                self.assertEqual(Path(kept).read_bytes(), before)
+                self.assertEqual(target.history_label(), "new")
+
+    def test_ordinary_restore_refuses_a_history_that_is_still_open(self) -> None:
+        hold = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("UPDATE slot_events SET event_type='last write'")
+print("open", flush=True)
+sys.stdin.read()
+"""
+        target = self.install("ordinary")
+        with subprocess.Popen(
+            [sys.executable, "-c", hold, target.database], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as other, patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0):
+            assert other.stdin and other.stdout
+            self.assertEqual(other.stdout.readline(), "open\n")
+            before = contents(target.root)
+            with self.assertRaisesRegex(ValueError, "Another program is still reading History"):
+                self.restore(target, "ordinary")
+            self.assertEqual(contents(target.root), before)
+            other.stdin.close()
+        with closing(sqlite3.connect(target.database)) as own, patch.object(store_module, "WRITE_LOCK_PATIENCE_SECONDS", 0):
+            own.execute("SELECT count(*) FROM slot_events").fetchone()
+            with self.assertRaisesRegex(ValueError, "Another program is still reading History"):
+                self.restore(target, "ordinary")
+        self.assertEqual(set(rows(target.database)), {"last write"})
+        self.restore(target, "ordinary")
+        self.assertEqual(target.history_label(), "new")
 
     def test_a_target_that_cannot_be_replaced_leaves_everything_as_it_was(self) -> None:
         # A file or folder that is itself a mount can be neither renamed nor replaced.
@@ -1271,7 +1377,7 @@ os._exit(0)
             with closing(build_scheduler(load_backup_policy(target.config / "config.yaml", os.environ))) as scheduler:
                 scheduler.run_now("full")
                 # Interrupt a restore and simulate history.db being absent mid-restore.
-                self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+                self.assertIsNotNone(self.killed(target, "ordinary", target.database))
                 for suffix in ("", "-wal", "-shm"):
                     Path(f"{target.database}{suffix}").unlink(missing_ok=True)
 
@@ -1387,7 +1493,7 @@ os._exit(0)
                 paused = datetime(2025, 1, 3, tzinfo=timezone.utc)
                 if first == "pause":
                     store.record_collection_pause(paused)
-                self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+                self.assertIsNotNone(self.killed(target, "ordinary", ".runtime-overrides.yaml.restore-"))
                 if first == "interruption":
                     store.record_collection_pause(paused)
                 self.assertTrue(store.read_collection_pause()[0])

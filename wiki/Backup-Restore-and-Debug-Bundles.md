@@ -100,13 +100,13 @@ while the app is stopped, see [Backups on Kubernetes](#backups-on-kubernetes).
 
 - `History was busy, nothing was changed. Try again.` Settings that were already
   replaced are back, History was not touched, and saved readings are still there.
-- `History was busy and the restore was undone.` If the new history was already
-  in place, the copy made just before is back, so readings saved during the
-  restore can be missing.
+- `History was busy and the restore was undone.` The earlier settings and History
+  are back.
 - `History was busy and the restore could not be fully undone.` Settings and
-  history may not match. The message names the folder in the Admin container
-  that keeps the earlier files; the Backups page hides the path, so look in the
-  Admin log there. Copy the folder before you recreate the container. If a
+  history may not match. The earlier History is in the history folder as
+  `history.db.before-restore-<id>`. The message names the folder in the Admin
+  container that keeps the other earlier files; the Backups page hides the path,
+  so look in the Admin log there. Copy the folder before you recreate the container. If a
   restore fails for another reason and can't be undone, the Admin log names the
   folder too. From then on it counts as an interrupted restore, see below.
 
@@ -127,13 +127,19 @@ you check it and when you restore it, if `HISTORY_BACKUP_DIR`,
 other way round. It names both folders and the setting to change. It can't notice one
 folder that is mounted under two paths.
 
-**With segmented History, the earlier History is always kept,** whatever state it is in.
-After a restore it lies in the history folder as `history.db.before-restore-<id>` and
-`segments.before-restore-<id>`, and Admin names both. A database that SQLite can't read
-is called `history.db.damaged-before-restore-<time>` instead. The files are renamed, so the
+**The earlier History is always kept,** whatever state it is in. After a restore it lies
+in the history folder as `history.db.before-restore-<id>`, and Admin names it. If it had
+log files (`-wal`, `-shm` or `-journal`), they lie beside it under the same name. Keep them
+together: the log can hold the last readings. With segmented History there is also
+`segments.before-restore-<id>`, and a database that SQLite can't read is called
+`history.db.damaged-before-restore-<time>` instead. The files are renamed, so the
 restore needs no extra space for them. But they take as much space as your History did
 before, again for each restore, and nothing deletes them. They are in no later backup.
 Delete them when you have checked that the restored History is right.
+
+Stop every other program that has `history.db` open, for example a database viewer.
+If Admin sees one, it refuses the restore before it changes anything. It can't see every
+one, for example on a share without file locks.
 
 **If a restore is interrupted** (a power cut, or Admin is killed), settings and
 history can be a mix of old and new. Admin, the main page and History then say
@@ -141,8 +147,8 @@ so, name the earlier files that were kept, and say what to do. History stays
 closed, so nothing is added to the mix. It ends when you follow the advice:
 
 - Usually: restore the same backup again in Admin. Another backup works too if
-  it contains at least the same parts. Admin then removes the kept files, except an
-  earlier segmented History (`*.before-restore-<id>`).
+  it contains at least the same parts. Admin then removes the kept files, except the
+  earlier History (`*.before-restore-<id>`).
 - With segmented History, if the restore had already begun to replace files:
   press **Finish or undo** in the notice at the top of the Admin page. Admin
   compares all files with what the restore recorded, says how far it got, and
@@ -573,19 +579,17 @@ does not remove address overrides and bay assignments that the restored backup
 brought and that did not exist before. Existing keys and certificates are never
 replaced, as in Admin.
 
-If the settings can't be backed up, or History is still in use, nothing is restored.
+If the settings can't be backed up, or the command sees that History is still in use,
+nothing is restored.
 If only History can't be backed up, whatever the reason, the command copies its files
 to `history-before-restore-<time>` in the history folder and prints the name. This
-needs as much free space as History itself. Without it, nothing is restored. If History is
-really damaged, the restore also keeps the damaged database as
-`history.db.damaged-before-restore-<time>`, so there can be two copies. Remove both
-when you no longer need them.
+needs as much free space as History itself. Without it, nothing is restored.
 
 After an interrupted restore, the next run makes no new copy, because the files can be
 a mix. The copies of the first run stay. A restore that Admin started makes none.
 
-With segmented History, each run also keeps the earlier History under another name, as
-Admin does, and prints the names. So the volume needs room for both until you delete it.
+Each run also keeps the earlier History under another name, as Admin does, and prints the
+names. So the volume needs room for both until you delete what you no longer need.
 
 **Keep the backup folder apart from the History segments.** A restore replaces the
 whole segments folder. The command refuses to restore if the two lie in one another.

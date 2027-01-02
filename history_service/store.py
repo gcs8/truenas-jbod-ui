@@ -13,7 +13,6 @@ import stat
 import sys
 import threading
 import time
-from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -359,45 +358,6 @@ def require_bounded_restored_timestamps(connection: sqlite3.Connection) -> None:
                 "restored and the current history was not changed."
             )
     require_orderable_restored_timestamps(connection, _history_utc_instant)
-
-
-def count_oversized_restored_timestamps(
-    connection: sqlite3.Connection,
-) -> Counter[tuple[str, str, str]]:
-    """Count over-long timestamp fields by (table, column, sha256 of the stored value)."""
-    counts: Counter[tuple[str, str, str]] = Counter()
-    for table_name, column_name in RESTORED_TIMESTAMP_COLUMNS:
-        present = connection.execute(
-            "SELECT 1 FROM pragma_table_info(?) WHERE name = ?",
-            (table_name, column_name),
-        ).fetchone()
-        if present is None:
-            continue
-        for (value,) in connection.execute(
-            f'SELECT CAST("{column_name}" AS BLOB) FROM "{table_name}" '
-            f'WHERE length(CAST("{column_name}" AS BLOB)) > ?',
-            (MAX_RESTORED_TIMESTAMP_BYTES,),
-        ):
-            counts[(table_name, column_name, hashlib.sha256(value).hexdigest())] += 1
-    return counts
-
-
-def require_restored_timestamps_within(
-    connection: sqlite3.Connection, allowance: Counter[tuple[str, str, str]]
-) -> None:
-    """Refuse over-long timestamp fields beyond those a rollback snapshot held.
-
-    Each over-long field must match one the snapshot held, by table, column
-    and content, and no value may appear more often than it did there.
-    """
-    beyond = count_oversized_restored_timestamps(connection) - allowance
-    if beyond:
-        table_name, column_name, _ = min(beyond)
-        raise ValueError(
-            f"The rollback copy has a {table_name}.{column_name} timestamp longer than "
-            f"{MAX_RESTORED_TIMESTAMP_BYTES} bytes that the snapshot did not hold when "
-            "it was taken. Nothing was restored and the current history was not changed."
-        )
 
 
 def history_write_lock(file_path: Path, *, blocking: bool):
@@ -912,12 +872,6 @@ class HistoryStore:
         self._segment_reader_cache: SegmentedHistoryReader | None = None
         # Exact per-system hot counts, kept current without full rescans (#664).
         self._hot_summary_counts = HotSystemSummaryCounts()
-        # Rollback snapshots this store wrote for an import, by path: the file
-        # identity (a one-use tripwire) and the over-long timestamp fields the
-        # snapshot held, the only ones its restore may bring back (#1292).
-        self._rollback_snapshots: dict[
-            Path, tuple[tuple[int, int, int, int], Counter[tuple[str, str, str]]]
-        ] = {}
         # Deferred index builds and exact-count scans do not overlap (#1092).
         self._index_maintenance_condition = threading.Condition()
         self._index_maintenance_depth = 0
@@ -2639,16 +2593,14 @@ class HistoryStore:
     ) -> Path | None:
         if not self._initialize_enabled and not store_backup.has_history(self):
             return None
-        final_path, _ = self._write_backup(
+        return self._write_backup(
             backup_dir,
             snapshot_label=snapshot_label,
             retention_count=retention_count,
             long_term_backup_dir=long_term_backup_dir,
             weekly_retention_count=weekly_retention_count,
             monthly_retention_count=monthly_retention_count,
-            count_oversized_timestamps=False,
         )
-        return final_path
 
     def _write_backup(
         self,
@@ -2659,13 +2611,8 @@ class HistoryStore:
         long_term_backup_dir: str | Path | None,
         weekly_retention_count: int,
         monthly_retention_count: int,
-        count_oversized_timestamps: bool,
-    ) -> tuple[Path, Counter[tuple[str, str, str]] | None]:
-        """Copy, publish and rotate one backup.
-
-        With ``count_oversized_timestamps`` the over-long timestamp fields are
-        counted on the private copy before it is published (#1292).
-        """
+    ) -> Path:
+        """Copy, publish and rotate one backup."""
         self._require_unsegmented_operation("v1 backup")
         backup_root = Path(backup_dir)
         self._ensure_backup_directory(backup_root)
@@ -2687,9 +2634,7 @@ class HistoryStore:
             # hot file meanwhile, so the source identity is recorded first and
             # re-checked under the publication lock; a copy of a replaced file is
             # discarded instead of published as a current backup.
-            source_identity, oversized_timestamps = store_backup.copy_history(
-                self, f"/proc/self/fd/{temp_fd}", count_oversized=count_oversized_timestamps
-            )
+            source_identity = store_backup.copy_history(self, f"/proc/self/fd/{temp_fd}")
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
@@ -2720,7 +2665,7 @@ class HistoryStore:
                 os.close(temp_fd)
             self._discard_owned_path(temp_path, temp_metadata)
 
-        return final_path, oversized_timestamps
+        return final_path
 
     def _database_file_identity(self) -> tuple[int, int] | None:
         try:
@@ -2802,70 +2747,10 @@ class HistoryStore:
         ]
         return max((t for t in mtimes if t <= cutoff), default=None)
 
-    @staticmethod
-    def _snapshot_identity(path: Path) -> tuple[int, int, int, int] | None:
-        try:
-            metadata = os.lstat(path)
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISREG(metadata.st_mode):
-            return None
-        return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
-
-    def _create_rollback_snapshot(self, backup_dir: str | Path) -> Path | None:
-        """Write an import rollback snapshot and remember exactly that file.
-
-        The over-long timestamp fields are counted on the store's private copy
-        before it is published, never by reopening the published path.
-        """
-        snapshot, allowance = self._write_backup(
-            backup_dir,
-            snapshot_label=None,
-            retention_count=1,
-            long_term_backup_dir=None,
-            weekly_retention_count=0,
-            monthly_retention_count=0,
-            count_oversized_timestamps=True,
-        )
-        if allowance is None:
-            raise ValueError("The rollback snapshot was not counted.")
-        identity = self._snapshot_identity(snapshot)
-        if identity is None:
-            raise ValueError("The rollback snapshot is not a regular file.")
-        with self._lock:
-            self._rollback_snapshots = {
-                path: known
-                for path, known in self._rollback_snapshots.items()
-                if self._snapshot_identity(path) == known[0]
-            }
-            self._rollback_snapshots[snapshot] = (identity, allowance)
-        return snapshot
-
-    def _restore_rollback_snapshot(self, snapshot_path: str | Path) -> None:
-        """Restore a snapshot from ``_create_rollback_snapshot``, once.
-
-        The live history can already hold timestamp text that earlier versions
-        admitted. This restore may bring back exactly the over-long timestamp
-        fields the snapshot held when it was written, checked on the private
-        restore copy; any other over-long field refuses it (#1292).
-        """
-        snapshot = Path(snapshot_path)
-        with self._lock:
-            known = self._rollback_snapshots.pop(snapshot, None)
-        if known is None or self._snapshot_identity(snapshot) != known[0]:
-            raise ValueError(f"{snapshot} is not a rollback snapshot this history store wrote.")
-        self._require_unsegmented_operation("v1 restore")
-        try:
-            with history_write_lock(self.file_path, blocking=False):
-                self._restore_backup_locked(snapshot, rollback_allowance=known[1])
-        finally:
-            self._hot_summary_counts.clear()
-
     def _restore_backup_locked(
         self,
         source_path: str | Path,
         *,
-        rollback_allowance: Counter[tuple[str, str, str]] | None = None,
         member_check: Callable[[sqlite3.Connection], None] | None = None,
         validated_content: tuple[int, str] | None = None,
         import_seeds: tuple[tuple[str, int], ...] | None = None,
@@ -2935,20 +2820,12 @@ class HistoryStore:
                     # runs once.
                     if member_check is not None:
                         member_check(restore_connection)
-                    elif rollback_allowance is None:
+                    else:
                         # Direct restores do not carry SystemBackupService's
                         # member check, so apply the same observation admission
                         # before the private copy can replace live history.
                         require_valid_metric_observations(restore_connection)
-                    # Incoming backups get the bound. Only
-                    # _restore_rollback_snapshot passes an allowance: the
-                    # over-long fields its snapshot held, no others (#1292).
-                    if rollback_allowance is None:
-                        require_bounded_restored_timestamps(restore_connection)
-                    else:
-                        require_restored_timestamps_within(
-                            restore_connection, rollback_allowance
-                        )
+                    require_bounded_restored_timestamps(restore_connection)
                     if validated_content is None:
                         # The backup's counters are outside input that sizes
                         # index builds; replace them with real counts (#1093).
@@ -2959,7 +2836,7 @@ class HistoryStore:
                     damaged.publish(temp_path, temp_fd, validated_content, import_seeds)
                     return
                 os.fchown(temp_fd, *owner_for_new_file(ownership_metadata))
-                restore_damaged_history.fold_log(self, undoing=rollback_allowance is not None)
+                restore_damaged_history.fold_log(self)
                 publish_descriptor = temp_fd
                 temp_fd = None
                 if validated_content is None:
