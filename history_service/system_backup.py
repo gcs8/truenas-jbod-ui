@@ -98,6 +98,7 @@ from history_service.segment_catalog import (
     open_regular_file,
     path_entry_exists,
     require_unchanged,
+    unlisted_segment_files,
     validate_segmented_manifest,
 )
 from history_service.migration_lock import HistoryWriteLockBusy, RestoreUndone, history_snapshot_lock
@@ -4727,17 +4728,8 @@ class SystemBackupService:
                 catalog = dict(raw_catalog)
                 if not restore_file_matches(catalog_path, catalog_record):
                     raise ValueError("Segmented history export catalog changed during verification.")
-                referenced_segments = {segment.path.absolute() for segment in catalog_segments}
-                live_hot_path = self.store.file_path.absolute()
-                unreferenced_segments = [
-                    path
-                    for path in catalog_path.parent.iterdir()
-                    if path.name.endswith(".sqlite3")
-                    and not path.name.startswith(".")
-                    and path.absolute() != live_hot_path
-                    and path.absolute() not in referenced_segments
-                ]
-                if unreferenced_segments:
+                listed = [segment.path for segment in catalog_segments]
+                if unlisted_segment_files(catalog_path.parent, listed, self.store.file_path):
                     raise ValueError("Segmented history export contains an unreferenced segment file.")
         for segment in catalog_segments:
             target_segment = segment_root / segment.path.name

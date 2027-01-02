@@ -25,6 +25,7 @@ from history_service.segment_catalog import (
     read_descriptor,
     require_unchanged,
     scan_folder,
+    unlisted_segment_files,
 )
 from history_service.segment_reader import SegmentedHistoryReader
 
@@ -1302,22 +1303,41 @@ def _earlier_history_opens(hot: Path, segments: Path) -> bool:
     return opens_alone(hot)
 
 
-def keep_damaged_history(source: Path, segments_directory: Path, journal: dict[str, Any]) -> list[str]:
-    """Before the earlier History is deleted: if any part of it can't be read, rename what is left of it (#2307).
+def _earlier_history_is_damaged(source: Path, hot: Path, segments: Path) -> bool:
+    """Also if collection is paused for damage, or a segment file is not in the catalogue. Neither stops an undo."""
+    from history_service.store import HistoryStore
 
-    Returns what is kept. Can be repeated after a kill. The segments go first, so a
-    database without them is kept too. A sound History loses its database first, so
-    segments without one are kept only if the restore did not find one either.
+    if HistoryStore(str(source), initialize=False).read_collection_pause()[0]:
+        return True
+    try:
+        _, listed, _ = SegmentedHistoryReader.load_catalog_metadata(hot_path=hot, catalog_path=segments / "catalog.json")
+        if unlisted_segment_files(segments, [segment.path for segment in listed], hot):
+            return True
+    except (OSError, ValueError):
+        return True
+    return not _earlier_history_opens(hot, segments)
+
+
+def keep_damaged_history(source: Path, segments_directory: Path, journal: dict[str, Any]) -> list[str]:
+    """Before the earlier History is deleted: if any part of it is damaged, rename what is left of it (#2307).
+
+    Returns what is kept. The database goes first, as it does when a sound History is
+    deleted. After a kill, its new name says that the segments are to be kept too. The
+    pause for damage ends only after the journal is gone, so until then the answer is the same.
     """
     attempt = journal["transaction_id"]
-    hot, segments = (restore_sibling(live, "previous", attempt) for live in (source, segments_directory))
+    moves = [
+        (restore_sibling(live, "previous", attempt), live.with_name(f"{live.name}.damaged-before-restore-{attempt}"))
+        for live in (source, segments_directory)
+    ]
+    (hot, kept_hot), (segments, _) = moves
     if path_entry_exists(hot):
-        damaged = not _earlier_history_opens(hot, segments)
+        damaged = _earlier_history_is_damaged(source, hot, segments)
     else:
-        damaged = journal["hot"]["prior"]["kind"] == "missing" and bool(journal["segments"]["prior"].get("files"))
+        damaged = path_entry_exists(kept_hot) or (
+            journal["hot"]["prior"]["kind"] == "missing" and bool(journal["segments"]["prior"].get("files")))
     kept = []
-    for earlier, live in ((segments, segments_directory), (hot, source)):
-        target = live.with_name(f"{live.name}.damaged-before-restore-{attempt}")
+    for earlier, target in moves:
         if damaged and path_entry_exists(earlier):
             os.replace(earlier, target)
             _fsync_directory(target.parent)

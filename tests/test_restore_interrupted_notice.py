@@ -498,16 +498,21 @@ os._exit(0)
                 self.assertEqual(set(self.notices(target).values()), {None})
 
     def test_segmented_restore_keeps_every_part_of_a_damaged_history(self) -> None:
-        # Killed before the segments, before the database and not at all. The other parts can be fine.
-        for damaged in ("history.db", "segments/catalog.json", "segments/segment-0001.sqlite3"):
+        # Killed before the database, before the segments and not at all. The other parts can be fine.
+        # The last two: collection is paused for damage, and a segment that the catalogue doesn't name.
+        for damaged in (
+            "history.db", "segments/catalog.json", "segments/segment-0001.sqlite3",
+            "history.db.collection-paused", "segments/segment-0002.sqlite3",
+        ):
             for step in ("/.segments.previous-", "/.history.db.previous-", None):
                 if damaged == "history.db" and step == "/.history.db.previous-":
                     continue  # It was set aside before.
                 with self.subTest(damaged=damaged, step=step):
                     target = self.install("segmented")
-                    (target.history / damaged).chmod(0o600)
+                    (target.history / damaged).unlink(missing_ok=True)
                     (target.history / damaged).write_bytes(b"damaged history" * 20)
                     before = contents(target.history)
+                    before.pop("history.db.collection-paused", None)  # The restore ends the pause.
                     if step is None:
                         said = str(self.restore(target, "segmented")["set_aside_history_files"])
                     else:
