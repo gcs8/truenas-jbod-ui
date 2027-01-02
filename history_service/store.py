@@ -4776,6 +4776,15 @@ class HistoryStore:
                     (normalized_source_id,),
                 ).fetchone()[0]
             )
+            if metric_rollup_count and connection.execute(
+                """
+                SELECT 1 FROM metric_rollups
+                WHERE system_id IN (?, ?) AND julianday(last_observed_at) IS NULL
+                LIMIT 1
+                """,
+                (normalized_source_id, normalized_target_id),
+            ).fetchone():
+                raise ValueError("Cannot adopt metric rollups with unsupported timestamp format.")
             connection.execute(
                 """
                 INSERT INTO metric_rollups (
@@ -4799,20 +4808,21 @@ class HistoryStore:
                     bucket_seconds, bucket_start, system_id, enclosure_key,
                     slot, metric_name, disk_identity_key
                 ) DO UPDATE SET
-                    system_label = excluded.system_label,
+                    system_label = COALESCE(excluded.system_label, metric_rollups.system_label),
                     sample_count = metric_rollups.sample_count + excluded.sample_count,
                     value_sum = metric_rollups.value_sum + excluded.value_sum,
                     value_min = MIN(metric_rollups.value_min, excluded.value_min),
                     value_max = MAX(metric_rollups.value_max, excluded.value_max),
                     last_value = CASE
-                        WHEN excluded.last_observed_at >= metric_rollups.last_observed_at
+                        WHEN julianday(excluded.last_observed_at) >= julianday(metric_rollups.last_observed_at)
                         THEN excluded.last_value
                         ELSE metric_rollups.last_value
                     END,
-                    last_observed_at = MAX(
-                        metric_rollups.last_observed_at,
-                        excluded.last_observed_at
-                    )
+                    last_observed_at = CASE
+                        WHEN julianday(excluded.last_observed_at) >= julianday(metric_rollups.last_observed_at)
+                        THEN excluded.last_observed_at
+                        ELSE metric_rollups.last_observed_at
+                    END
                 """,
                 (
                     normalized_target_id,
