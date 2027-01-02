@@ -7,17 +7,15 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Sequence
 
-from history_service import lost_history, restore_remainders
-from history_service.config import get_history_settings
+from history_service import restore_remainders
 from history_service.rename_noreplace import rename_noreplace_in
 from history_service.restore_damaged_history import finish_pending, opens_alone
-from history_service.restore_marker import sibling as restore_sibling
+from history_service.restore_marker import before_restore, sibling as restore_sibling
 from history_service.segment_catalog import (
     PublicationLink,
     hash_descriptor,
@@ -27,10 +25,8 @@ from history_service.segment_catalog import (
     read_descriptor,
     require_unchanged,
     scan_folder,
-    unlisted_segment_files,
 )
 from history_service.segment_reader import SegmentedHistoryReader
-from history_service.startup import HistoryStartupError
 
 ACTIVATION_JOURNAL_VERSION = 1
 # A segmented restore that also activates configuration files records every
@@ -1292,82 +1288,38 @@ def _can_undo_finished(
     Undoing it deletes the restored copy, so the earlier History must also
     open. The caller has compared every earlier copy that exists with its record.
     """
-    return _earlier_history_opens(paths["previous_hot_path"], paths["previous_segments_path"]) and all(
-        target["prior"].get("kind") == "missing" or path_entry_exists(target["previous"])
+    previous_hot, previous_segments = paths["previous_hot_path"], paths["previous_segments_path"]
+    if not (path_entry_exists(previous_hot) and path_entry_exists(previous_segments)) or any(
+        target["prior"].get("kind") != "missing" and not path_entry_exists(target["previous"])
         for target in configuration_targets
-    )
-
-
-def _earlier_history_opens(hot: Path, segments: Path) -> bool:
+    ):
+        return False
     try:
-        SegmentedHistoryReader.from_catalog(hot_path=hot, catalog_path=segments / "catalog.json").verify_catalog_segments()
+        SegmentedHistoryReader.from_catalog(
+            hot_path=previous_hot, catalog_path=previous_segments / "catalog.json",
+        ).verify_catalog_segments()
     except ValueError:
         return False
-    return opens_alone(hot)
+    return opens_alone(previous_hot)
 
 
-def _app_reported_a_problem(source: Path, hot: Path, segments: Path) -> bool:
-    """Whether the app called this History paused, damaged, lost or in need of recovery, and nobody has decided since.
+def keep_earlier_history(source: Path, segments_directory: Path, attempt_id: str) -> list[str]:
+    """Rename the earlier History instead of deleting it, whatever state it is in (#2307).
 
-    The database has moved to ``hot``. What was noted beside it is still beside ``source``.
+    Returns what is kept, also if a killed run had renamed it already.
     """
-    from history_service.store import HistoryStore
-
-    live = HistoryStore(str(source), initialize=False)
-    earlier = HistoryStore(str(hot), segment_catalog_path=segments / "catalog.json", initialize=False)
-    if live.read_collection_pause()[0]:
-        return True
-    live._require_no_pending_quarantine_intent(restoring=True)
-    with lost_history._look(hot) as connection:  # Leaves no file beside it.
-        if live.read_quarantine_recovery(archived=connection) is not None:
-            return True
-    state = lost_history.live_history(earlier)
-    if state.kind == "fine" and state.started_at is None:
-        return False
-    settings = get_history_settings()  # Says which backups are known, for the database it names.
-    return Path(settings.sqlite_path).absolute() == source.absolute() and lost_history.find_loss(
-        earlier, state, lost_history.recorded_backups(settings), lost_history._own_copies(settings),
-    ) is not None
-
-
-def _earlier_history_is_damaged(source: Path, hot: Path, segments: Path) -> bool:
-    """Also if the app said so, or a segment file is not in the catalogue. Neither stops an undo. Not knowing counts as yes."""
-    try:
-        if _app_reported_a_problem(source, hot, segments):
-            return True
-        _, listed, _ = SegmentedHistoryReader.load_catalog_metadata(hot_path=hot, catalog_path=segments / "catalog.json")
-        if unlisted_segment_files(segments, [segment.path for segment in listed], hot):
-            return True
-    except (HistoryStartupError, OSError, ValueError, sqlite3.Error):
-        return True
-    return not _earlier_history_opens(hot, segments)
-
-
-def keep_damaged_history(source: Path, segments_directory: Path, journal: dict[str, Any]) -> list[str]:
-    """Before the earlier History is deleted: if any part of it is damaged, rename what is left of it (#2307).
-
-    Returns what is kept. The database goes first, as it does when a sound History is
-    deleted. After a kill, its new name says that the segments are to be kept too. Before
-    that the answer is the same each time: the pause and the notices end only after the journal is gone.
-    """
-    attempt = journal["transaction_id"]
-    moves = [
-        (restore_sibling(live, "previous", attempt), live.with_name(f"{live.name}.damaged-before-restore-{attempt}"))
-        for live in (source, segments_directory)
-    ]
-    (hot, kept_hot), (segments, _) = moves
-    if path_entry_exists(hot):
-        damaged = _earlier_history_is_damaged(source, hot, segments)
-    else:
-        damaged = path_entry_exists(kept_hot) or (
-            journal["hot"]["prior"]["kind"] == "missing" and bool(journal["segments"]["prior"].get("files")))
     kept = []
-    for earlier, target in moves:
-        if damaged and path_entry_exists(earlier):
+    for live in (source, segments_directory):
+        earlier, target = restore_sibling(live, "previous", attempt_id), before_restore(live, attempt_id)
+        if path_entry_exists(earlier):
+            if path_entry_exists(target):
+                raise ValueError(f"{target} exists already. Move it to another folder, then try again.")
             os.replace(earlier, target)
-            _fsync_directory(target.parent)
         if path_entry_exists(target):
+            _fsync_directory(target.parent)
             kept.append(str(target))
+    if kept:
+        logger.info("The earlier History is kept: %s", ", ".join(kept))
     return kept
 
 
@@ -1556,19 +1508,7 @@ def recover_segmented_restore(
                 "recovery_state": "candidate-ready-to-finalize",
                 "undo_possible": _can_undo_finished(paths, configuration_targets),
             }
-        damaged_history = keep_damaged_history(source, segments_directory, journal)
-        _remove_if_present(
-            previous_hot,
-            matcher=file_matches,
-            record=prior_hot,
-            label="prior hot database",
-        )
-        _remove_if_present(
-            previous_segments,
-            matcher=tree_matches,
-            record=prior_segments,
-            label="prior segment tree",
-        )
+        kept_history = keep_earlier_history(source, segments_directory, journal["transaction_id"])
         _remove_if_present(
             staged_hot,
             matcher=file_matches,
@@ -1602,10 +1542,10 @@ def recover_segmented_restore(
             label="activation journal",
         )
         _remove_import_seals(folder_records, journal["transaction_id"])
-        damaged_history += finish_pending(source, recovering=True)
+        kept_history += finish_pending(source, recovering=True)
         return {
             **remainder_report,
-            **({"damaged_history": damaged_history} if damaged_history else {}),
+            "kept_history": kept_history,
             "apply": True,
             "phase": journal["phase"],
             "recovery_state": "candidate-finalized",

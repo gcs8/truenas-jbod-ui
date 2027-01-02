@@ -304,6 +304,32 @@ class InventoryQualifiedAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(candidate["identify_active"])
                 self.assertEqual(candidate["ses_slot_number"], 0)
 
+    def test_redundant_peer_preserves_all_agreeing_targets_and_unmapped_host(self):
+        unmapped = SESMapSlot(slot_number=-1, element_id=7, ses_device="/dev/sg2",
+                              control_targets=[{"ses_device": "/dev/sg2", "ses_element_id": 7, "ses_slot_number": None}])
+        enc = SESMapEnclosure(enclosure_id="shelf-a", ses_device="/dev/sg2", slots={}, unmapped_slots=[unmapped])
+        InventoryService._tag_ses_overlay(ParsedSSHData(ses_enclosures=[enc]), "node-b.example.test")
+        self.assertEqual(unmapped.control_targets[0]["ssh_host"], "node-b.example.test")
+        for order in ((("/dev/sg2", True), ("/dev/sg3", False)), (("/dev/sg3", False), ("/dev/sg2", True))):
+            first = self.overlay("node-a.example.test", "shelf-a", "/dev/sg1")
+            other = ParsedSSHData(
+                ses_enclosures=[SESMapEnclosure(enclosure_id="shelf-a", ses_device=dev, slots={}) for dev, _ in order]
+                + [SESMapEnclosure(enclosure_id="shelf-b", ses_device="/dev/sg9", slots={})],
+                ses_slot_candidates={
+                    **{idx: {"enclosure_id": "shelf-a", "ses_device": dev, "ses_slot_number": 0, "identify_active": act,
+                             "ses_targets": [{"ssh_host": "node-b.example.test", "ses_device": dev,
+                                              "ses_element_id": 0, "ses_slot_number": 0, "enclosure_id": "shelf-a"}]}
+                       for idx, (dev, act) in enumerate(order)},
+                    9: {"enclosure_id": "shelf-b", "ses_device": "/dev/sg9", "ses_slot_number": 0, "identify_active": True,
+                        "ses_targets": [{"ssh_host": "node-b.example.test", "ses_device": "/dev/sg9",
+                                         "ses_element_id": 0, "ses_slot_number": 0, "enclosure_id": "shelf-b"}]},
+                },
+            )
+            merged = InventoryService._augment_ses_targets_from_redundant_hosts(first, [first, other])
+            candidate = merged.ses_slot_candidates[0]
+            self.assertEqual({t["ses_device"] for t in candidate["ses_targets"]}, {"/dev/sg1", "/dev/sg2", "/dev/sg3"})
+            self.assertTrue(candidate["identify_active"])
+
     def test_redundant_ses_merged_paths_keep_identity_and_bay_gates(self):
         for kind in ("conflicting-identity", "duplicate-local-labels", "mismatched-bay"):
             with self.subTest(kind=kind):
@@ -4297,6 +4323,14 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         self.assertEqual(InventoryService._extract_quantastor_slot({"slot": "0"}), 0)
         self.assertEqual(InventoryService._extract_quantastor_slot({"slot": "2"}), 2)
         self.assertEqual(InventoryService._extract_quantastor_slot({"slot": "12"}), 12)
+        self.assertIsNone(InventoryService._extract_quantastor_slot({"slot": True}))
+        self.assertIsNone(InventoryService._extract_quantastor_slot({"slot": False}))
+        self.assertIsNone(InventoryService._extract_quantastor_int({"temperature": True}, "temperature"))
+        self.assertEqual(InventoryService._extract_quantastor_int({"temperature": 0}, "temperature"), 0)
+        self.assertIsNone(InventoryService._extract_quantastor_temperature(False))
+        self.assertEqual(InventoryService._extract_quantastor_temperature(0), 0)
+        self.assertIsNone(InventoryService._extract_quantastor_bytes({"bytesRead": True}, "bytesRead"))
+        self.assertEqual(InventoryService._extract_quantastor_bytes({"bytesRead": 0}, "bytesRead"), 0)
 
     def test_status_contains_ignores_nested_key_names_when_value_is_false(self) -> None:
         raw_status = {
@@ -20430,6 +20464,9 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(parse_size_to_bytes("1 GB"), 1000**3)
         self.assertEqual(parse_size_to_bytes("3.5 TiB"), int(3.5 * 1024**4))
         self.assertEqual(parse_size_to_bytes("512"), 512)
+        self.assertEqual(parse_size_to_bytes(0), 0)
+        self.assertIsNone(parse_size_to_bytes(True))
+        self.assertIsNone(parse_size_to_bytes(False))
 
     def test_profile_registry_uses_fallback_geometry_without_enclosure(self) -> None:
         from app.services.profile_registry import ProfileRegistry

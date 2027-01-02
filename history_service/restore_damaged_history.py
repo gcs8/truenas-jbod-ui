@@ -265,6 +265,7 @@ def finish_pending(main: Path, *, recovering: bool = False) -> list[str]:
     ):
         return []  # Never clear an incomplete recovery's startup fence.
     kept = _pending_files(records)
+    logging.getLogger(__name__).info("Damaged History files are kept: %s", ", ".join(kept))
     for record in records:
         record.unlink()
     restore_marker._fsync_directory(main.parent)
@@ -486,6 +487,7 @@ class DamagedHistory:
             if not _same(self.main, self.candidate):
                 raise ValueError(f"History file changed during restore: {self.main.name}.")
             self._require_kept()
+            logging.getLogger(__name__).info("Damaged History files are kept: %s", ", ".join(self.kept))
             self._clear(*self.earlier)
 
     def rollback(self) -> None:

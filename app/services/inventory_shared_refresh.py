@@ -53,6 +53,8 @@ class SharedRefreshMixin:
         since it began. Otherwise it is one that has yet to clear the SG device
         cache, so a read already running without doing so does not count.
         """
+        if self.system.truenas.platform == "proxmox":
+            return SourcePublication(sequence=self._source_bundle_published_sequence + 1)
         shares_running_read = self._forced_read_began_after == self._changes_so_far()
         return SourcePublication(
             sequence=self._source_bundle_published_sequence + 1,

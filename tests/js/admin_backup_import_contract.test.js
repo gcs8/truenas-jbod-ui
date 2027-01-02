@@ -237,11 +237,11 @@ test("restore reports set-aside damaged history files in result and banner", asy
   await fixture.api.runImportBackup();
   assert.match(
     fixture.elements.backupImportResult.textContent,
-    /Set aside damaged history files: \/synthetic\/history\.db\.damaged-before-restore-/,
+    /The earlier History is kept: \/synthetic\/history\.db\.damaged-before-restore-/,
   );
   assert.match(
     fixture.banners.at(-1).message,
-    /Set aside damaged history files: \/synthetic\/history\.db\.damaged-before-restore-/,
+    /The earlier History is kept: \/synthetic\/history\.db\.damaged-before-restore-/,
   );
   assert.equal(fixture.banners.at(-1).tone, "info");
 });

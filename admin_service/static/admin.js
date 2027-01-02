@@ -6603,7 +6603,7 @@
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
       if (generation === state.setupEditorGeneration) state.setupBaseline = before;
       const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
-      const detail = [kept.length && `Set aside damaged history files: ${kept.join(", ")}.`, payload.history_follow_up, payload.key_notice].filter(Boolean).map((note) => ` ${note}`).join("");
+      const detail = [kept.length && `The earlier History is kept: ${kept.join(", ")}. It takes as much space as before. Delete it when the restored History is right.`, payload.history_follow_up, payload.key_notice].filter(Boolean).map((note) => ` ${note}`).join("");
       return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.

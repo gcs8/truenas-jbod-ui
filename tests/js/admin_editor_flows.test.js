@@ -808,6 +808,32 @@ test("Proxmox enrollment sends only token-file credentials and no chassis or SSH
   assert.deepEqual(payload.storage_views, []);
 });
 
+test("Proxmox tokenChanged treats omitted port and :8006 as the same endpoint", () => {
+  const proxmoxCtx = vm.createContext({ window: {} });
+  vm.runInContext(
+    fs.readFileSync(path.resolve(__dirname, "../../admin_service/static/admin_proxmox.js"), "utf8"),
+    proxmoxCtx,
+  );
+  const { AdminProxmox } = proxmoxCtx.window;
+  const { apiEndpointIdentity } = loadFunctions(
+    [sourceBetween("  function apiEndpointIdentity(", "\n  // Mirrors the server's API credential authority")],
+    ["apiEndpointIdentity"],
+  );
+  const pin = "ab".repeat(32);
+  const system = { truenas_host: "https://pve.example.test", token_id: "viewer@pve!inventory", tls_leaf_sha256: pin };
+  const check = (host, saved = system) => AdminProxmox.tokenChanged(
+    { setupTruenasHost: { value: host }, setupProxmoxToken: { value: saved.token_id }, setupProxmoxPin: { value: pin } },
+    saved,
+    apiEndpointIdentity,
+  );
+  assert.equal(check("https://pve.example.test:8006"), false);
+  assert.equal(check("https://PVE.example.test:8006/"), false);
+  assert.equal(check("https://pve.example.test", { ...system, truenas_host: "https://pve.example.test:8006" }), false);
+  assert.equal(check("https://[2001:db8::1]:8006", { ...system, truenas_host: "https://[2001:db8::1]" }), false);
+  assert.equal(check("https://pve.example.test:443"), true);
+  assert.equal(check("https://pve.example.test:8007"), true);
+});
+
 test("saving an untouched generated Primary Chassis sends no storage views", () => {
   const payload = collectPayloadFor(generatedViewState());
 

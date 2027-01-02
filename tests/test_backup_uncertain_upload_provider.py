@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import unittest
+from pathlib import Path
 
 from history_service.backup_archive.transport import LocalDirectoryTarget
 
@@ -128,6 +130,78 @@ class UncertainPublicationRecordsItsProviderTests(backup_fixtures.SchedulerTestB
         for name, view in self._views(scheduler, copy.artifact_id).items():
             with self.subTest(view=name):
                 self.assertEqual(view["upload_check"], "provider_checksum_or_readback")
+
+    def test_mismatched_remote_upload_is_cleaned_quarantined_or_preserves_existing_copy(self) -> None:
+        from dataclasses import replace
+
+        for mode in ("clean", "refuse-delete", "keep-existing"):
+            with self.subTest(mode=mode):
+                deletes: list[str] = []
+                remote_dir = self.remote_root / f"nas-{mode}"
+
+                class MismatchTarget(LocalDirectoryTarget):
+                    def put(self, local_path, name):
+                        stored = super().put(local_path, name)
+                        damaged = Path(remote_dir / name)
+                        damaged.write_bytes(b"x" + damaged.read_bytes()[1:])
+                        return replace(stored, sha256=hashlib.sha256(damaged.read_bytes()).hexdigest())
+
+                    def delete(self, name):
+                        deletes.append(name)
+                        if mode == "refuse-delete":
+                            raise PermissionError("cleanup refused")
+                        return super().delete(name)
+
+                scheduler = self.make({"full": {"enabled": True}, "targets": [backup_fixtures.TARGET]})
+                self.addCleanup(scheduler.close)
+                scheduler._open_target = lambda _s, d=remote_dir: contextlib.nullcontext(MismatchTarget(d))
+                record = scheduler.run_now("full")
+                if mode == "keep-existing":
+                    scheduler.catalog.add(replace(record, artifact_id="good-remote", location="nas"))
+                    deletes.clear()
+                    (remote_dir / record.name).parent.mkdir(parents=True, exist_ok=True)
+                    (remote_dir / record.name).write_bytes(b"good")
+                    self.assertEqual(scheduler._ship(record), ["nas"])
+                    self.assertEqual(deletes, [])
+                    self.assertTrue((remote_dir / record.name).exists())
+                elif mode == "clean":
+                    self.assertEqual(deletes, [record.name])
+                    self.assertFalse((remote_dir / record.name).exists())
+                    self.assertEqual(scheduler.catalog.list(location="nas"), [])
+                else:
+                    self.assertEqual(deletes, [record.name])
+                    self.assertTrue((remote_dir / record.name).exists())
+                    (quarantined,) = scheduler.catalog.list(location="nas")
+                    self.assertFalse(quarantined.verified)
+                    self.assertEqual((quarantined.size, quarantined.sha256), (record.size, record.sha256))
+                    # A later check reads the copy itself and must not call it good: clean-up would keep it for a good one.
+                    with contextlib.suppress(Exception):
+                        scheduler.verify(quarantined.artifact_id)
+                    self.assertFalse(scheduler.catalog.get(quarantined.artifact_id).verified)
+
+    def test_a_failed_look_at_the_list_of_one_target_does_not_stop_the_next(self) -> None:
+        from unittest.mock import patch
+
+        second = {**backup_fixtures.TARGET, "target_id": "offsite", "label": "Offsite", "root": "/unused-two"}
+        scheduler = self.make({"full": {"enabled": True}, "targets": [backup_fixtures.TARGET, second]})
+        self.addCleanup(scheduler.close)
+        scheduler._open_target = lambda settings: contextlib.nullcontext(LocalDirectoryTarget(self.remote_root / "offsite"))
+        listed, ship, results = scheduler.catalog.list, scheduler._ship, []
+
+        def broken(**wanted):
+            if wanted.get("location") == "nas":
+                raise RuntimeError("synthetic catalogue fault")
+            return listed(**wanted)
+
+        def ship_with_fault(record):
+            with patch.object(scheduler.catalog, "list", side_effect=broken), \
+                    patch.object(scheduler, "_record_target", side_effect=lambda target, _class, run: results.append((target, run.ok))):
+                return ship(record)
+
+        with patch.object(scheduler, "_ship", side_effect=ship_with_fault):
+            record = scheduler.run_now("full")
+        self.assertEqual(results, [("nas", False), ("offsite", True)])
+        self.assertTrue((self.remote_root / "offsite" / record.name).exists())
 
 
 if __name__ == "__main__":

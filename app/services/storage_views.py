@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from app.config import (
@@ -247,6 +247,29 @@ def printed_bay_of_shelf(
     return printed_bay_number(
         slot, profile.slot_number_base if profile else None, profile_registry.settings.layout.slot_number_base
     )
+
+
+def number_history_homes(
+    payload: dict[str, Any],
+    printed_bay: Callable[[str, int, str], str | None],
+) -> dict[str, Any]:
+    """Name a followed disk's bays by the numbers they print now (#2061, #2007); unknown shelves keep stored labels."""
+    disk_history = payload.get("disk_history")
+    if not isinstance(disk_history, dict):
+        return payload
+
+    def renumber(home: Any) -> Any:
+        if not isinstance(home, dict) or not home.get("enclosure_id") or type(home.get("slot")) is not int:
+            return home
+        printed = printed_bay(str(home.get("system_id")), home["slot"], home["enclosure_id"])
+        return {**home, "slot_label": printed} if printed is not None else home
+
+    homes, current = disk_history.get("homes"), disk_history.get("current_home")
+    return {**payload, "disk_history": {
+        **disk_history,
+        **({"homes": [renumber(h) for h in homes]} if isinstance(homes, list) else {}),
+        **({"current_home": renumber(current)} if isinstance(current, dict) else {}),
+    }}
 
 
 def storage_view_slot_label(

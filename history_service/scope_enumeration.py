@@ -223,6 +223,11 @@ def build_storage_view_scopes(
             )
         if not slot_payloads:
             continue
+        layout_rows = [
+            [slot for slot in row if isinstance(slot, int) and not isinstance(slot, bool)]
+            for row in (view_payload.get("slot_layout") or [])
+            if isinstance(row, list)
+        ]
         scopes.append(
             ScopeSnapshot(
                 system_id=system_id,
@@ -241,6 +246,7 @@ def build_storage_view_scopes(
                     "storage_view_backing_enclosure_id": normalize_text(view_payload.get("backing_enclosure_id")),
                     "sources": sources,
                     "platform_context": system_snapshot.get("platform_context"),
+                    **({"layout_rows": layout_rows} if any(layout_rows) else {}),
                     "slots": slot_payloads,
                 },
             )

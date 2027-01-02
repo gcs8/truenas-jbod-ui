@@ -127,13 +127,22 @@ you check it and when you restore it, if `HISTORY_BACKUP_DIR`,
 other way round. It names both folders and the setting to change. It can't notice one
 folder that is mounted under two paths.
 
+**With segmented History, the earlier History is always kept,** whatever state it is in.
+After a restore it lies in the history folder as `history.db.before-restore-<id>` and
+`segments.before-restore-<id>`, and Admin names both. A database that SQLite can't read
+is called `history.db.damaged-before-restore-<time>` instead. The files are renamed, so the
+restore needs no extra space for them. But they take as much space as your History did
+before, again for each restore, and nothing deletes them. They are in no later backup.
+Delete them when you have checked that the restored History is right.
+
 **If a restore is interrupted** (a power cut, or Admin is killed), settings and
 history can be a mix of old and new. Admin, the main page and History then say
 so, name the earlier files that were kept, and say what to do. History stays
 closed, so nothing is added to the mix. It ends when you follow the advice:
 
 - Usually: restore the same backup again in Admin. Another backup works too if
-  it contains at least the same parts. Admin then removes the kept files.
+  it contains at least the same parts. Admin then removes the kept files, except an
+  earlier segmented History (`*.before-restore-<id>`).
 - With segmented History, if the restore had already begun to replace files:
   press **Finish or undo** in the notice at the top of the Admin page. Admin
   compares all files with what the restore recorded, says how far it got, and
@@ -143,7 +152,7 @@ closed, so nothing is added to the mix. It ends when you follow the advice:
     stopped before it was complete. If you want the backup, undo first, then
     restore the same backup again.
   - **Finish the restore** keeps the restored files and deletes the earlier ones.
-    If the earlier History is damaged, it is kept and Admin names it.
+    The earlier History is kept under another name, see above.
     It is offered when all files of the backup are in place. Undo is offered too
     then, as long as the complete earlier History is still there and can be read.
 
@@ -574,6 +583,9 @@ when you no longer need them.
 
 After an interrupted restore, the next run makes no new copy, because the files can be
 a mix. The copies of the first run stay. A restore that Admin started makes none.
+
+With segmented History, each run also keeps the earlier History under another name, as
+Admin does, and prints the names. So the volume needs room for both until you delete it.
 
 **Keep the backup folder apart from the History segments.** A restore replaces the
 whole segments folder. The command refuses to restore if the two lie in one another.

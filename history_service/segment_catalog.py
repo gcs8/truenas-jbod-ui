@@ -5,7 +5,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -41,15 +41,6 @@ def path_entry_exists(path: str | os.PathLike[str]) -> bool:
     except FileNotFoundError:
         return False
     return True
-
-
-def unlisted_segment_files(folder: Path, listed: Iterable[Path], hot: Path) -> list[Path]:
-    """Segment files in ``folder`` that its catalogue does not name. ``hot`` can lie there too."""
-    known = {hot.absolute(), *(path.absolute() for path in listed)}
-    return [
-        path for path in folder.iterdir()
-        if path.name.endswith(".sqlite3") and not path.name.startswith(".") and path.absolute() not in known
-    ]
 
 
 @contextmanager
