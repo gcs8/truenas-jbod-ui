@@ -966,6 +966,7 @@ def build_router() -> APIRouter:
         )
         fabric = await service.get_sas_fabric_snapshot(
             selected_enclosure_id=snapshot.selected_enclosure_id or enclosure_id,
+            copy_result=False,
         )
         snapshot = inventory_reply(service, snapshot)
         bootstrap = {
@@ -1072,6 +1073,7 @@ def build_router() -> APIRouter:
             fabric = await service.get_sas_fabric_snapshot(
                 force_refresh=force,
                 selected_enclosure_id=enclosure_id,
+                copy_result=False,
             )
         return await model_etag_response(request, fabric)
 

@@ -3259,6 +3259,7 @@ class InventoryService(
         *,
         force_refresh: bool = False,
         selected_enclosure_id: str | None = None,
+        copy_result: bool = True,
     ) -> SasFabricSnapshot:
         snapshot_result = await self._get_snapshot_result(
             force_refresh=force_refresh,
@@ -3287,11 +3288,8 @@ class InventoryService(
             if cached is not None and cached[0] == cache_key and cached[1] is snapshot and cached[2] is source_bundle:
                 cache.move_to_end(view_key)
                 return cached[3].model_copy(
-                    deep=True,
-                    update={
-                        "snapshot_cache_state": snapshot_result.cache_state,
-                        "source_cache_state": source_bundle_result.cache_state,
-                    },
+                    deep=copy_result,
+                    update={"snapshot_cache_state": snapshot_result.cache_state, "source_cache_state": source_bundle_result.cache_state},
                 )
         inflight = self._sas_fabric_inflight
         inflight_key = (cache_key, id(snapshot), id(source_bundle)) if cache_key is not None else None
@@ -3326,16 +3324,13 @@ class InventoryService(
                 expander_counter_reads=self.expander_counter_reads(),
             )
             if after_key == cache_key:
-                cache[view_key] = (cache_key, snapshot, source_bundle, fabric.model_copy(deep=True))
+                cache[view_key] = (cache_key, snapshot, source_bundle, fabric)
                 cache.move_to_end(view_key)
                 while len(cache) > SNAPSHOT_STATE_MAX_ENTRIES:
                     cache.popitem(last=False)
         return fabric.model_copy(
-            deep=True,
-            update={
-                "snapshot_cache_state": snapshot_result.cache_state,
-                "source_cache_state": source_bundle_result.cache_state,
-            },
+            deep=copy_result,
+            update={"snapshot_cache_state": snapshot_result.cache_state, "source_cache_state": source_bundle_result.cache_state},
         )
 
     def _sas_fabric_alias_observation(self) -> tuple[Any, list[InventorySnapshot], set[str]]:
