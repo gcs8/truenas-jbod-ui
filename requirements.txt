@@ -1,4 +1,4 @@
-fastapi==0.168.5
+fastapi==0.170.9
 # Pin until FastAPI's ASGI telemetry supports opentelemetry-api 1.46 (Refs #1693).
 opentelemetry-api==1.46.2
 uvicorn==0.58.0
