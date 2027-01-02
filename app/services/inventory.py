@@ -6892,25 +6892,25 @@ class InventoryService(
         if loaded_slot_entries is None and self.slot_detail_store is not None:
             loaded_slot_entries = self.slot_detail_store.load_all()
 
-        resolved_enclosure_id = normalize_text(selected_enclosure_id)
+        resolved_enclosure_id = resolve_physical_mapping_scope(normalize_text(selected_enclosure_id))
         # Route tests build this service without __init__, so the snapshot
         # cache may be absent here.
         snapshots = getattr(self, "_cache", {})
         default_key = getattr(self, "_canonical_default_enclosure_id", None) or SNAPSHOT_NO_ENCLOSURE_KEY
         default_snapshot = snapshots.get(default_key)
         if resolved_enclosure_id is None and default_snapshot is not None:
-            resolved_enclosure_id = normalize_text(default_snapshot.selected_enclosure_id)
+            resolved_enclosure_id = resolve_physical_mapping_scope(normalize_text(default_snapshot.selected_enclosure_id))
 
         candidate_enclosure_ids = {
             enclosure_id
             for snapshot in snapshots.values()
-            if (enclosure_id := normalize_text(snapshot.selected_enclosure_id)) is not None
+            if (enclosure_id := resolve_physical_mapping_scope(normalize_text(snapshot.selected_enclosure_id))) is not None
         }
         cache_candidates: dict[tuple[str, int], SmartCacheKey] = {}
         for cache_key in self._smart_cache:
             if cache_key[0] != self.system.id or cache_key[1] != self.system.truenas.platform:
                 continue
-            enclosure_id = normalize_text(cache_key[2])
+            enclosure_id = resolve_physical_mapping_scope(normalize_text(cache_key[2]))
             if enclosure_id is None or enclosure_id == UNSCOPED_KEY:
                 continue
             candidate_enclosure_ids.add(enclosure_id)
@@ -6936,11 +6936,14 @@ class InventoryService(
             # appliance's observation (#1207).
             if not self._slot_detail_entry_is_bound_here(entry, binding=binding):
                 continue
-            enclosure_id = normalize_text(entry.enclosure_id)
+            raw_enclosure_id = normalize_text(entry.enclosure_id)
+            enclosure_id = resolve_physical_mapping_scope(raw_enclosure_id)
             if enclosure_id is None or enclosure_id == UNSCOPED_KEY:
                 continue
             candidate_enclosure_ids.add(enclosure_id)
-            if entry.slot in requested_slots:
+            if entry.slot in requested_slots and (
+                (enclosure_id, entry.slot) not in persisted_candidates or raw_enclosure_id == enclosure_id
+            ):
                 persisted_candidates[(enclosure_id, entry.slot)] = entry
 
         if resolved_enclosure_id is None and len(candidate_enclosure_ids) == 1:
