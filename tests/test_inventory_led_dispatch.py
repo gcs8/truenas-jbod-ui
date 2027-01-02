@@ -157,3 +157,104 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
                 reply = await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False, shown_serial=shown)
                 self.assertIn(warning or "", reply.get("warning", ""))
                 self.assertNotIn("SER-C", str(reply))
+
+    async def test_cold_start_locate_bounds_only_new_named_read_and_fills_cache(self) -> None:
+        import asyncio
+        import tempfile
+        from app.config import Settings, SystemConfig, TrueNASConfig
+        from app.models.domain import EnclosureOption, InventorySnapshot, SourceStatus
+        from app.services import inventory_led_dispatch as dispatch
+        from tests.inventory_fixtures import build_inventory_service
+
+        def shelf_snap(shelf_id: str, **slot_updates: object) -> InventorySnapshot:
+            bay = SlotView(
+                slot=0, slot_label="00", row_index=0, column_index=0,
+                enclosure_id=shelf_id, led_supported=True, led_backend="api", **slot_updates,
+            )
+            return InventorySnapshot(
+                slots=[bay], refresh_interval_seconds=30, selected_enclosure_id=shelf_id,
+                enclosures=[EnclosureOption(id=shelf_id, label=shelf_id)],
+                sources={"api": SourceStatus(enabled=True, ok=True)},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Cold start with named shelf reads inventory and lights the bay.
+            service = build_inventory_service(Settings(), SystemConfig(id="cold", truenas=TrueNASConfig(platform="core")), AsyncMock(), AsyncMock(), tmp)
+            service._build_snapshot = AsyncMock(return_value=shelf_snap("shelf-a"))
+            await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+            service.truenas_client.set_slot_status.assert_awaited_once_with("shelf-a", 1, "IDENTIFY")
+
+            # 2. Cold start when shelf-a is gone refuses and never lights shelf-b.
+            gone = build_inventory_service(Settings(), SystemConfig(id="gone", truenas=TrueNASConfig(platform="core")), AsyncMock(), AsyncMock(), tmp)
+            gone._build_snapshot = AsyncMock(return_value=shelf_snap("shelf-b"))
+            with self.assertRaises(TrueNASAPIError) as refused:
+                await gone.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+            self.assertTrue(refused.exception.not_dispatched)
+            gone.truenas_client.set_slot_status.assert_not_awaited()
+
+            # 3. Timeout refuses cleanly, leaves the read filling the cache, lights nothing later, and next press works.
+            slow = build_inventory_service(Settings(), SystemConfig(id="slow", truenas=TrueNASConfig(platform="core")), AsyncMock(), AsyncMock(), tmp)
+            release = asyncio.Event()
+
+            async def delayed_build(**_kwargs):
+                await release.wait()
+                return shelf_snap("shelf-a")
+
+            slow._build_snapshot = AsyncMock(side_effect=delayed_build)
+            with patch.object(dispatch, "LED_COLD_START_READ_TIMEOUT_SECONDS", 0.05):
+                with self.assertRaisesRegex(TrueNASAPIError, "Timed out") as timed_out:
+                    await slow.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+            self.assertTrue(timed_out.exception.not_dispatched)
+            release.set()
+            await asyncio.gather(*list(slow._cold_led_reads.values()))
+            slow.truenas_client.set_slot_status.assert_not_awaited()
+            await slow.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+            slow.truenas_client.set_slot_status.assert_awaited_once_with("shelf-a", 1, "IDENTIFY")
+            self.assertEqual(slow._build_snapshot.await_count, 1)
+
+            # 3b. A press arriving while the timed-out read is still running joins it and succeeds once ready.
+            joining = build_inventory_service(Settings(), SystemConfig(id="join", truenas=TrueNASConfig(platform="core")), AsyncMock(), AsyncMock(), tmp)
+            release_join = asyncio.Event()
+
+            async def delayed_join(**_kwargs):
+                await release_join.wait()
+                return shelf_snap("shelf-a")
+
+            joining._build_snapshot = AsyncMock(side_effect=delayed_join)
+            with patch.object(dispatch, "LED_COLD_START_READ_TIMEOUT_SECONDS", 0.05):
+                with self.assertRaisesRegex(TrueNASAPIError, "Timed out"):
+                    await joining.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+            second_press = asyncio.create_task(joining.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False))
+            await asyncio.wait({second_press}, timeout=0)
+            release_join.set()
+            await second_press
+            joining.truenas_client.set_slot_status.assert_awaited_once_with("shelf-a", 1, "IDENTIFY")
+            self.assertEqual(joining._build_snapshot.await_count, 1)
+
+            # 4. Existing main reads (default shelf and remembered target needing reread) have no cold-start timeout.
+            for label, enc_id, seed_reread in (("default-shelf", None, False), ("remembered-reread", "shelf-a", True)):
+                with self.subTest(case=label):
+                    existing = build_inventory_service(Settings(), SystemConfig(id=label, truenas=TrueNASConfig(platform="core")), AsyncMock(), AsyncMock(), tmp)
+                    if seed_reread:
+                        reread_snap = shelf_snap("shelf-a", ssh_ses_device="/dev/ses0", ssh_ses_element_id=0)
+                        existing._remember_led_snapshot("shelf-a", reread_snap)
+                    ready = asyncio.Event()
+
+                    async def slow_existing(**_kwargs):
+                        asyncio.get_running_loop().call_later(0.05, ready.set)
+                        await ready.wait()
+                        return shelf_snap("shelf-a")
+
+                    existing._build_snapshot = AsyncMock(side_effect=slow_existing)
+                    with patch.object(dispatch, "LED_COLD_START_READ_TIMEOUT_SECONDS", 0.01):
+                        await existing.set_slot_led(0, LedAction.identify, enc_id, invalidate_snapshot=False)
+                    existing.truenas_client.set_slot_status.assert_awaited_once_with("shelf-a", 1, "IDENTIFY")
+
+            # 5. Lease requests stay cache-only and never call get_snapshot.
+            leased = build_inventory_service(Settings(), SystemConfig(id="lease", truenas=TrueNASConfig(platform="core")), AsyncMock(), AsyncMock(), tmp)
+            leased.get_snapshot = AsyncMock(side_effect=AssertionError("lease must stay cache-only"))
+            for enc_id in ("shelf-a", None):
+                with self.subTest(lease_enclosure=enc_id), dispatch.led_cache_only(True), self.assertRaises(TrueNASAPIError) as lease_err:
+                    await leased.set_slot_led(0, LedAction.clear, enc_id, invalidate_snapshot=False)
+                self.assertTrue(lease_err.exception.not_dispatched)
+            leased.get_snapshot.assert_not_awaited()

@@ -115,6 +115,7 @@ from app.services import upgrade_notice
 from app.services.backup_health import backup_archive_problems
 from app.services.bootstrap_grants import BootstrapWritesUnavailable
 from app.services.disk_health import health_words
+from app.services.inventory_led_dispatch import led_cache_only
 from app.services.history_backend import (
     HISTORY_BACKEND_DEGRADED_DETAIL,  # noqa: F401  (kept importable here)
     HISTORY_BACKEND_FAILURE_DETAIL,
@@ -1228,13 +1229,14 @@ def build_router() -> APIRouter:
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
 
         async def apply_led_action() -> dict[str, Any]:
-            return await service.set_slot_led(
-                slot,
-                payload.action,
-                selected_enclosure_id=enclosure_id,
-                invalidate_snapshot=False,
-                **({"shown_serial": payload.shown_serial} if payload.shown_serial else {}),
-            )
+            with led_cache_only(generation_bound):
+                return await service.set_slot_led(
+                    slot,
+                    payload.action,
+                    selected_enclosure_id=enclosure_id,
+                    invalidate_snapshot=False,
+                    **({"shown_serial": payload.shown_serial} if payload.shown_serial else {}),
+                )
 
         caller = request.client.host if request.client else ""
         if payload.action == LedAction.issue:

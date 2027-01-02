@@ -6,14 +6,33 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 
-from app.models.domain import InventorySnapshot, SlotView, slot_occupancy
+from app.models.domain import InventorySnapshot, LedAction, SlotView, slot_occupancy
 from app.services.bay_lights import _other_serial, _plain, _says_nothing, _short
-from app.services.inventory_snapshot_reads import SNAPSHOT_NO_ENCLOSURE_KEY
+from app.services.inventory_refresh_waits import SnapshotStateBusyError, _await_retained
+from app.services.inventory_snapshot_reads import (
+    InventoryDiscoveryUnavailable,
+    SNAPSHOT_NO_ENCLOSURE_KEY,
+    discovery_failure_reason,
+)
 from app.services.parsers import normalize_text
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
 from app.services.truenas_ws import TrueNASAPIError, bounded_remote_reason
+
+LED_COLD_START_READ_TIMEOUT_SECONDS = 30.0
+_LED_CACHE_ONLY: ContextVar[bool] = ContextVar("_led_cache_only", default=False)
+
+
+@contextmanager
+def led_cache_only(active: bool = True):
+    token = _LED_CACHE_ONLY.set(True) if active else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _LED_CACHE_ONLY.reset(token)
 
 
 class InventoryLedDispatchMixin:
@@ -269,3 +288,77 @@ class InventoryLedDispatchMixin:
     def _forget_led_target(self, slot: int, selected_enclosure_id: str | None) -> None:
         request_scope = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         self._led_slot_targets.pop((request_scope, slot), None)
+
+    async def _read_led_slot(
+        self,
+        slot: int,
+        action: LedAction,
+        selected_enclosure_id: str | None,
+        *,
+        unknown_error: type[BaseException],
+        read_context: Callable[[], AbstractContextManager[object]] = nullcontext,
+    ) -> SlotView:
+        slot_view = self._resolve_led_slot(slot, selected_enclosure_id)
+        cold_named = (
+            slot_view is None and selected_enclosure_id is not None and not _LED_CACHE_ONLY.get()
+            and self.peek_cached_snapshot(selected_enclosure_id=selected_enclosure_id, exact=True) is None
+        )
+        cold_default = (
+            slot_view is None and selected_enclosure_id is None and not _LED_CACHE_ONLY.get()
+            and self.peek_cached_snapshot(exact=True) is None
+        )
+        if cold_named:
+            reads = self.__dict__.setdefault("_cold_led_reads", {})
+            read = reads.get(selected_enclosure_id)
+            if read is None or read.done():
+                with read_context():
+                    read = asyncio.create_task(self.get_snapshot(selected_enclosure_id=selected_enclosure_id))
+                reads[selected_enclosure_id] = read
+                read.add_done_callback(lambda done, key=selected_enclosure_id: (
+                    reads.pop(key, None) if reads.get(key) is done else None,
+                    None if done.cancelled() else done.exception(),
+                ))
+            timeout = asyncio.timeout(LED_COLD_START_READ_TIMEOUT_SECONDS)
+            try:
+                async with timeout:
+                    snapshot = await _await_retained(read)
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+                raise self._led_pre_dispatch_error(
+                    "Timed out reading the inventory for this bay. No light was changed; refresh and try again."
+                ) from None
+            except (InventoryDiscoveryUnavailable, SnapshotStateBusyError):
+                raise self._led_pre_dispatch_error("This shelf couldn't be read just now. Refresh and try again.") from None
+            except BaseException as exc:
+                if isinstance(exc, unknown_error):
+                    raise self._led_pre_dispatch_error(
+                        f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot."
+                    ) from None
+                raise
+        elif cold_default or (slot_view is not None and self._led_target_needs_snapshot_reread(slot_view)):
+            # A remembered target is used without a snapshot read only when the
+            # press itself can confirm it reaches this bay. Otherwise read the
+            # current snapshot first, as before #926.
+            snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
+        else:
+            snapshot = None
+
+        if snapshot is not None:
+            shelf = selected_enclosure_id or self._canonical_default_enclosure_id
+            if (cold_named and (snapshot.selected_enclosure_id != selected_enclosure_id or discovery_failure_reason(snapshot))) or (
+                shelf and snapshot.selected_enclosure_id not in (None, shelf)
+            ):
+                raise self._led_pre_dispatch_error("This shelf couldn't be read just now. Refresh and try again.")
+            slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
+            if (
+                slot_view and slot_view.led_backend == "supermicro_bmc" and action != LedAction.clear
+                and self._snapshot_has_trusted_topology(snapshot) and self._read_failure(snapshot)
+            ):
+                # The BMC names no bay for this drive, so only a new list can say where it is.
+                raise self._led_pre_dispatch_error(
+                    "The disk list couldn't be read just now, and an older one could light another bay. Refresh and try again."
+                )
+        if not slot_view:
+            raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
+        return slot_view
