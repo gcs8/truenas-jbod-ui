@@ -104,6 +104,9 @@ class IdentifierSearch:
         self._same: dict[str, str] = {}  # What is left of a wrapped value -> the serial number that is written like it.
         self._spellings: dict[str, str] = {}  # Lower case, without the path -> plain spelling.
         self._from_names: set[str] = set()  # Serial numbers read from the end of a longer name.
+        self._direct_serials: set[str] = set()
+        self._named_only: set[str] = set()
+        self._upper: set[str] = set()
         self._read: set[str] = set()
         self._systems: set[str] = set()
         self._models: set[str] = set()
@@ -129,8 +132,14 @@ class IdentifierSearch:
         fields = sorted(self._fields)
         self._serials = {_lower(text): text for kind, text in reversed(fields) if kind == "serial"}
         # What only an event names is a serial number, too, also when a field that no text is searched for has it.
-        held = {form for kind, text in fields if kind not in _ONLY_IN_ITS_FIELD | {"event"}
-                for form in (_lower(text), self._unwrapped(text))}
+        shelf_ids = {self._unwrapped(name) for name in self._shelf_names}
+        held = {
+            form for kind, text in fields
+            if kind not in _ONLY_IN_ITS_FIELD | {"event"}
+            and not (kind == "identifier" and self._unwrapped(text) in shelf_ids)
+            and not _WRAPPED_SERIAL.fullmatch(text)
+            for form in (_lower(text), self._unwrapped(text))
+        }
         fields = sorted(
             ("serial" if kind == "event" and self._is_a_new_serial(text, held) else kind, text) for kind, text in fields
         )
@@ -145,7 +154,9 @@ class IdentifierSearch:
             for left, whole in ((plain, _lower(text)), (_ungrouped(plain), plain)):
                 if whole in self._whole and left not in self._whole:
                     self._same.setdefault(left, whole)
+        self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
         self._spellings = {}
+        self._upper = set()
         # What an event names depends on all the others.
         for event in (False, True):
             for kind, text in fields:
@@ -155,13 +166,20 @@ class IdentifierSearch:
                     # The smallest spelling, so that every bundle has the same alias.
                     entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
                     keys = {plain}
+                    extra: set[str] = set()
                     if event or kind != "serial":
-                        keys |= {self._unwrapped(text), _ungrouped(self._unwrapped(text)), self._key(kind, text)}
+                        unwrapped = self._unwrapped(text)
+                        extra = {unwrapped, _ungrouped(unwrapped)}
+                        keys |= {key for key in extra if key not in self._serials} | {self._key(kind, text)}
                     for key in keys:
                         known[key] = min(known.get(key, entry), entry)
+                    if kind != "device" and text.isupper():
+                        self._upper |= keys | extra
                     spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)
                     self._spellings.setdefault(spelling, plain)
-        self._shelves = {self._plain("identifier", name) for name in self._shelf_names}
+        self._named_only = self._from_names - self._direct_serials - {
+            self._plain(kind, text) for kind, text in fields if kind not in _ONLY_IN_ITS_FIELD | {"serial"}
+        }
         return known
 
     def _is_a_new_serial(self, text: str, held: set[str]) -> bool:
@@ -197,9 +215,16 @@ class IdentifierSearch:
         match = _OTHER_HEX.fullmatch(name)
         return match[1] if match else name
 
-    def _learn(self, kind: str, value: Any) -> None:
+    def _learn(self, kind: str, value: Any, *, from_name: bool = False) -> None:
         text = str(value or "").strip()
-        if not text or (kind, text) in self._fields:
+        if not text:
+            return
+        if kind == "serial" and not from_name:
+            lowered = _lower(text)
+            if lowered not in self._direct_serials:
+                self._direct_serials.add(lowered)
+                self._values = None
+        if (kind, text) in self._fields:
             return
         if kind == "device" and ", " in text:
             for name in text.split(", "):
@@ -216,7 +241,9 @@ class IdentifierSearch:
             self._learn("logical_unit_id", match[2])
         elif match := _SERIAL_AT_END.fullmatch(text):
             self._from_names.add(_lower(match[1]))
-            self._learn("serial", match[1])
+            self._learn("serial", match[1], from_name=True)
+        elif (match := _WRAPPED_SERIAL.fullmatch(text)) and not match["geom"]:
+            self._learn("serial", match["serial"])
         self._fields.add((kind, text))
         self._values = None
 
@@ -231,7 +258,7 @@ class IdentifierSearch:
                 self._learn("lunid", match[2])
             elif match := _SERIAL_AT_END.fullmatch(name):
                 self._from_names.add(_lower(match[1]))
-                self._learn("serial", match[1])
+                self._learn("serial", match[1], from_name=True)
             elif (match := _WRAPPED_SERIAL.fullmatch(name)) and not (match["geom"] and _BETWEEN_NAMES.search(name)):
                 self._learn("serial", match["serial"])  # GEOM writes no spaces: what follows one is the rest of the text.
             elif (match := _WRAPPED_ID.fullmatch(name)) and match["wrapper"] or (match := _SCSI_ID.fullmatch(name)):
@@ -254,6 +281,10 @@ class IdentifierSearch:
     def _how_to_find(self, plain: str) -> bool | None:
         """None: too ordinary to search for. True: also inside a longer word."""
         _, spelling, kind = self._known[plain]
+        if (kind in _ONLY_IN_ITS_FIELD or (kind == "identifier" and plain in self._shelves)) and (
+            whole := self._same.get(plain)
+        ) in self._known:
+            _, spelling, kind = self._known[whole]
         core = _NOT_ALNUM.sub("", plain)
         if (
             kind in _ONLY_IN_ITS_FIELD
@@ -265,11 +296,11 @@ class IdentifierSearch:
             or (kind == "identifier" and plain in self._shelves)
             # A WWN or UUID is never taken for a name.
             or (plain in self._systems | self._models and not _HEX_ID.fullmatch(plain))
-            or (plain in self._from_names and any(plain in model for model in self._models))
+            or (plain in self._named_only and any(plain in model for model in self._models))
         ):
             return None
         if core.isalpha():
-            return False if kind != "device" and len(core) >= 8 and spelling.isupper() else None
+            return False if kind != "device" and len(core) >= 8 and (spelling.isupper() or plain in self._upper) else None
         if core.isdigit():
             return None if len(core) < 8 else len(core) >= 12
         return len(core) >= 8
@@ -361,6 +392,6 @@ class IdentifierSearch:
         """The event doesn't say which field of the disk this is. A wrapped value is no serial number."""
         key = self._key("identifier", value)
         kind = self._known[key][2] if key in self._known else None
-        if kind is None or kind in _ONLY_IN_ITS_FIELD:
+        if kind is None or kind in _ONLY_IN_ITS_FIELD or (kind == "identifier" and key in self._shelves):
             kind = "device" if _KERNEL_NAME.fullmatch(key) else "serial"
         return "gptid" if kind == "serial" and key != _lower(value.strip()) else kind
