@@ -98,7 +98,6 @@ from history_service.segment_catalog import (
     open_regular_file,
     path_entry_exists,
     require_unchanged,
-    unlisted_segment_files,
     validate_segmented_manifest,
 )
 from history_service.migration_lock import HistoryWriteLockBusy, RestoreUndone, history_snapshot_lock
@@ -113,7 +112,7 @@ from history_service.segmented_restore import (
     file_matches as restore_file_matches,
     import_seal_path,
     journaled_restore_integrity_message as _journaled_restore_integrity_message,
-    keep_damaged_history,
+    keep_earlier_history,
     record_file as record_restore_file,
     record_optional_file as record_optional_restore_file,
     record_optional_tree as record_optional_restore_tree,
@@ -759,7 +758,7 @@ class _ImportActivationTransaction:
         self._created_parents: list[Path] = []
         self._sibling_artifacts: dict[Path, Literal["file", "directory"]] = {}
         self.damage: DamagedHistory | None = None
-        self.keeps_damaged_history = True
+        self.keeps_history = True
         self.kept_history: list[str] = []
         self._protected_history_keys = (
             self._history_artifact_keys(history_store) if history_store is not None else frozenset()
@@ -2071,9 +2070,9 @@ class _ImportActivationTransaction:
                 segments["prior"],
             ):
                 raise ValueError(_segmented_integrity_message("prior segment tree"))
-            if self.keeps_damaged_history:
-                self.kept_history = keep_damaged_history(
-                    prepared.hot_entry.target_path, prepared.segments_entry.target_path, prepared.journal_payload
+            if self.keeps_history:
+                self.kept_history = keep_earlier_history(
+                    prepared.hot_entry.target_path, prepared.segments_entry.target_path, self.restore_id
                 )
             if hot["prior"].get("kind") != "missing":
                 remove_recorded_restore_file(
@@ -3420,7 +3419,7 @@ class SystemBackupService:
 
         ``keep_earlier_state`` runs when no other restore can start any more and before
         the first change. It is told whether an earlier restore was interrupted. If it
-        returns True, it has taken care of a damaged History, and the restore need not keep it.
+        returns True, it has saved the earlier History, and the restore deletes it.
 
         ``preflighted_archive_sha256`` is the digest returned by
         ``preflight_import_bundle_file`` for the same staged file. When the bytes
@@ -3496,7 +3495,7 @@ class SystemBackupService:
                     transaction = _ImportActivationTransaction(
                         extracted, history_store=self.store, validated_members=validated_members, restore_id=notice.id
                     )
-                    transaction.keeps_damaged_history = not already_kept
+                    transaction.keeps_history = not already_kept
                     try:
                         with transaction:
                             if starting_callback is not None:
@@ -4728,8 +4727,17 @@ class SystemBackupService:
                 catalog = dict(raw_catalog)
                 if not restore_file_matches(catalog_path, catalog_record):
                     raise ValueError("Segmented history export catalog changed during verification.")
-                listed = [segment.path for segment in catalog_segments]
-                if unlisted_segment_files(catalog_path.parent, listed, self.store.file_path):
+                referenced_segments = {segment.path.absolute() for segment in catalog_segments}
+                live_hot_path = self.store.file_path.absolute()
+                unreferenced_segments = [
+                    path
+                    for path in catalog_path.parent.iterdir()
+                    if path.name.endswith(".sqlite3")
+                    and not path.name.startswith(".")
+                    and path.absolute() != live_hot_path
+                    and path.absolute() not in referenced_segments
+                ]
+                if unreferenced_segments:
                     raise ValueError("Segmented history export contains an unreferenced segment file.")
         for segment in catalog_segments:
             target_segment = segment_root / segment.path.name

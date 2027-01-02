@@ -188,7 +188,7 @@ def restore(backup: str | None, *, apply: bool) -> None:
     def keep_earlier_state(interrupted: bool) -> bool:
         restore_marker.remove_unneeded_work_folders(*folders)
         _keep_current_state(service, settings, interrupted)
-        return True
+        return not interrupted
 
     restore_marker.require_none_running(*folders)
     digest = service.preflight_import_bundle_file(archive, passphrase=passphrase, expected_encrypted=True)
@@ -197,7 +197,7 @@ def restore(backup: str | None, *, apply: bool) -> None:
         keep_earlier_state=keep_earlier_state,
     )
     print(f"Restored {archive}")
-    for label, lines in (("Kept damaged files: ", result["set_aside_history_files"]), ("", [result["key_notice"]])):
+    for label, lines in (("Kept earlier files: ", result["set_aside_history_files"]), ("", [result["key_notice"]])):
         for line in filter(None, lines):
             print(f"{label}{line}")
     print(START_AGAIN)

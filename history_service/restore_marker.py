@@ -148,6 +148,11 @@ def sibling(target: Path, kind: Literal["previous", "restore", "mismatch"], atte
     return target.with_name(f".{target.name}.{kind}-{attempt_id}")
 
 
+def before_restore(target: Path, attempt_id: str) -> Path:
+    """Where the earlier segmented History stays after the restore ``attempt_id``. Nothing removes it."""
+    return target.with_name(f"{target.name}.before-restore-{attempt_id}")
+
+
 def _fsync_directory(folder: Path) -> None:
     descriptor = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
@@ -235,8 +240,9 @@ def earlier_files(attempts: Iterable[Attempt]) -> list[Path]:
     for attempt in attempts:
         for target in attempt.targets:
             with suppress(OSError):
-                if path_entry_exists(previous := sibling(target, "previous", attempt.id)):
-                    kept.setdefault(target, [previous])
+                for previous in (sibling(target, "previous", attempt.id), before_restore(target, attempt.id)):
+                    if path_entry_exists(previous):
+                        kept.setdefault(target, [previous])
         with suppress(OSError):
             if attempt.history in attempt.targets and (copies := _history_copies(attempt)):
                 kept.setdefault(attempt.history, copies)
@@ -294,7 +300,7 @@ def describe(
     if role != "admin":
         files = f"Earlier files are kept: {listed}. Admin lists all of them." if kept else "Admin lists the earlier files."
     elif kept:
-        files = f"Earlier files are kept until then: {listed}."
+        files = f"Earlier files are kept: {listed}."
     else:
         files = "That restore had not set aside any earlier file." if attempts else "Which earlier files were kept is not known."
     return f"{SUMMARY}{when}. Settings and history can be a mix of old and new. {steps} {files}"
