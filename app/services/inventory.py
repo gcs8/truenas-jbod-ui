@@ -6154,7 +6154,9 @@ class InventoryService(
             raise self._led_pre_dispatch_error(refusal)
 
         # Compared now: a newer reading can arrive while the command runs.
-        disk_notice = self.changed_disk_notice(slot_view, shown_serial)
+        disk_notice = self.changed_disk_notice(slot_view, shown_serial, action=action)
+        if disk_notice and action != LedAction.clear:
+            raise self._led_pre_dispatch_error(disk_notice)
 
         async def dispatch_sudo_led() -> dict[str, Any]:
             if action != LedAction.clear:
@@ -6274,6 +6276,8 @@ class InventoryService(
                 invalidate_source_bundle=True,
             )
         notice = slot_view.led_notices.get(reading or "") if requested_active else None
+        if disk_notice:  # Only Clear gets here.
+            confirmation.update(confirmed=False, identify_active=None)
         warning = " ".join(filter(None, (notice or confirmation.get("warning"), disk_notice)))
         return {
             "slot": slot_view.slot,
