@@ -457,7 +457,7 @@ os._exit(0)
                     target.service().export_bundle(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
                 self.assertEqual(str(raised.exception), store_backup.RESTORE_AGAIN)
 
-    def test_a_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
+    def test_segmented_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
         for kind, suffix in (("segmented", "-wal"), ("segmented", "-journal"), ("ordinary", "-wal"), ("ordinary", "-journal")):
             with self.subTest(kind=kind, suffix=suffix):
                 target = self.install(kind)

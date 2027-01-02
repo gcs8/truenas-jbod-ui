@@ -1120,7 +1120,7 @@ os._exit(0)
         self._restore()
         self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
 
-    def test_only_a_damaged_or_paused_database_is_set_aside_with_its_journal(self) -> None:
+    def test_only_a_damaged_database_is_set_aside_with_its_journal(self) -> None:
         healthy = self.live.read_bytes()
         with closing(sqlite3.connect(self.live)) as db:
             # A page the interrupted write does not touch, so no journal repairs it.
