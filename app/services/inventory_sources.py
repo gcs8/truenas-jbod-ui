@@ -1845,14 +1845,17 @@ class InventorySourceCollectionMixin:
             if scale_ses_loaded:
                 warnings, ssh_failures = self._suppress_scale_configured_sg_ses_failures(warnings, ssh_failures)
             if scale_ses_loaded or scale_ses_failures:
+                scale_ok = not ssh_failures and not scale_ses_failures
+                command_required_ok = not ssh_failures or sources["ssh"].required_ok is True
                 sources["ssh"] = SourceStatus(
                     enabled=True,
-                    ok=not ssh_failures and not scale_ses_failures,
+                    ok=scale_ok,
                     message=(
                         "SSH probe and SCALE SES rediscovery completed."
-                        if not ssh_failures and not scale_ses_failures
+                        if scale_ok
                         else "SCALE SES rediscovery completed with some failures."
                     ),
+                    required_ok=command_required_ok and not scale_ses_failures,
                 )
 
         if self.system.truenas.platform == "quantastor" and ssh_collected:
@@ -1894,6 +1897,7 @@ class InventorySourceCollectionMixin:
             # Reported node addresses that were not used are shown as counts, never echoed.
             warnings.extend(self._quantastor_reported_host_warnings(raw_data))
 
+            command_required_ok = not ssh_failures or sources["ssh"].required_ok is True
             # Failed attempts matter even when they contributed no overlay rows.
             if quantastor_cli_failures or quantastor_ses_failures:
                 sources["ssh"] = SourceStatus(
@@ -1901,29 +1905,33 @@ class InventorySourceCollectionMixin:
                     ok=False,
                     message="Quantastor CLI/SES enrichment completed with some failures.",
                     # Another node gave the bays, so the read is partial (#1985).
-                    required_ok=True if quantastor_ses_loaded and not quantastor_cli_failures and not ssh_failures else None,
+                    required_ok=bool(
+                        command_required_ok and quantastor_ses_loaded and not quantastor_cli_failures
+                    ),
                 )
             elif quantastor_cli_loaded:
                 sources["ssh"] = SourceStatus(
                     enabled=True,
-                    ok=not ssh_failures and not quantastor_cli_failures and not quantastor_ses_failures,
+                    ok=not ssh_failures,
                     message=(
                         "SSH probe, Quantastor CLI enrichment, and SES overlay completed."
-                        if quantastor_ses_loaded and not ssh_failures and not quantastor_cli_failures and not quantastor_ses_failures
+                        if quantastor_ses_loaded and not ssh_failures
                         else "SSH probe and Quantastor CLI enrichment completed."
-                        if not ssh_failures and not quantastor_cli_failures and not quantastor_ses_failures
+                        if not ssh_failures
                         else "Quantastor CLI/SES enrichment completed with some failures."
                     ),
+                    required_ok=command_required_ok,
                 )
             elif quantastor_ses_loaded:
                 sources["ssh"] = SourceStatus(
                     enabled=True,
-                    ok=not ssh_failures and not quantastor_ses_failures,
+                    ok=not ssh_failures,
                     message=(
                         "SSH probe and Quantastor SES overlay completed."
-                        if not ssh_failures and not quantastor_ses_failures
+                        if not ssh_failures
                         else "Quantastor SES overlay completed with some failures."
                     ),
+                    required_ok=command_required_ok,
                 )
             if quantastor_ses_data.ses_notes:
                 sources["ssh"].message = " ".join([sources["ssh"].message or "", *quantastor_ses_data.ses_notes]).strip()
