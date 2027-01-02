@@ -1587,9 +1587,8 @@ class SegmentedHistoryReader:
         metric_limits = metric_limits or {}
         for limit in metric_limits.values():
             self._require_limit(limit)
-        placeholders = ", ".join("?" for _ in slot_numbers)
-        where_clauses = ["system_id = ?", "enclosure_key = ?", f"slot IN ({placeholders})"]
-        parameters: list[Any] = [system_id, enclosure_key, *slot_numbers]
+        where_clauses = ["system_id = ?", "enclosure_key = ?", "slot IN (SELECT value FROM json_each(?))"]
+        parameters: list[Any] = [system_id, enclosure_key, json.dumps(slot_numbers, separators=(",", ":"))]
         newest_events = _NewestRows(event_limit)
         newest_raw = {metric_name: _NewestRows(limit) for metric_name, limit in metric_limits.items()}
         rollups_by_metric_interval_slot: dict[str, dict[int, dict[int, list[dict[str, Any]]]]] = {
@@ -1645,12 +1644,13 @@ class SegmentedHistoryReader:
                 for metric_name, raw_quotas in raw_quotas_by_metric.items():
                     if not raw_quotas:
                         continue
-                    quota_values = ", ".join("(?, ?)" for _ in raw_quotas)
-                    quota_parameters = [value for quota in raw_quotas for value in quota]
                     metric_where = [
                         "system_id = ?", "enclosure_key = ?", "slot = quotas.slot_number", "metric_name = ?",
                     ]
-                    metric_parameters = [*quota_parameters, system_id, enclosure_key, metric_name]
+                    metric_parameters = [
+                        json.dumps(raw_quotas, separators=(",", ":")),
+                        system_id, enclosure_key, metric_name,
+                    ]
                     if since:
                         metric_where.append("julianday(observed_at) >= julianday(?)")
                         metric_parameters.append(since)
@@ -1659,8 +1659,11 @@ class SegmentedHistoryReader:
                     # alone reads every matching row once per bay (#864).
                     rows = connection.execute(
                         f"""
-                        WITH quotas(slot_number, remaining) AS (
-                            VALUES {quota_values}
+                        WITH quotas AS (
+                            SELECT
+                                CAST(json_extract(value, '$[0]') AS INTEGER) AS slot_number,
+                                CAST(json_extract(value, '$[1]') AS INTEGER) AS remaining
+                            FROM json_each(?)
                         )
                         SELECT * FROM (
                             SELECT metric_samples.*, quotas.remaining,
@@ -1762,8 +1765,7 @@ class SegmentedHistoryReader:
                     if not quotas:
                         break
 
-                    quota_values = ", ".join("(?, ?, ?, ?)" for _ in quotas)
-                    quota_parameters = [value for quota in quotas for value in quota]
+                    quota_json = json.dumps(quotas, separators=(",", ":"))
                     rollup_where = [
                         "system_id = ?",
                         "enclosure_key = ?",
@@ -1803,8 +1805,13 @@ class SegmentedHistoryReader:
                             )
                         rows = connection.execute(
                             f"""
-                            WITH bays(slot_number, remaining, boundary, oldest_kept) AS (
-                                VALUES {quota_values}
+                            WITH bays AS (
+                                SELECT
+                                    CAST(json_extract(value, '$[0]') AS INTEGER) AS slot_number,
+                                    CAST(json_extract(value, '$[1]') AS INTEGER) AS remaining,
+                                    json_extract(value, '$[2]') AS boundary,
+                                    json_extract(value, '$[3]') AS oldest_kept
+                                FROM json_each(?)
                             ),
                             -- A bucket before the floor has enough newer ones here to miss the limit.
                             -- Without it, the window carries a bay's whole history (#864).
@@ -1869,7 +1876,7 @@ class SegmentedHistoryReader:
                                )
                             """,
                             [
-                                *quota_parameters,
+                                quota_json,
                                 *rollup_parameters,
                                 *rollup_parameters,
                             ],
