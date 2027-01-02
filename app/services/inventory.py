@@ -4292,10 +4292,8 @@ class InventoryService(
                             summary.unavailable_reason = "unavailable"
                             return slot_index, summary
                         log_failure(logger, "Storage-view SMART collection", exc)
-                        summary = self._fallback_smart_summary(
-                            slot_view,
-                            public_smart_failure_message(exc),
-                        )
+                        summary = self._fallback_smart_summary(slot_view, public_smart_failure_message(exc))
+                        summary.unavailable_reason = smart_failure_reason(exc)
                 return slot_index, summary
 
             for slot_index, summary in await asyncio.gather(*(load(slot_index) for slot_index in synthetic)):

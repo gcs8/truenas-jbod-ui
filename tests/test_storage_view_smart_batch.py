@@ -136,16 +136,27 @@ class InventoryStorageViewBatchTests(unittest.TestCase):
             asyncio.run(service.get_storage_view_slot_smart_summaries("missing", [0]))
 
     def test_a_failing_direct_slot_gets_a_fallback_summary_not_a_failed_batch(self) -> None:
-        service = _inventory_service(_runtime(2))
-        service._get_slot_smart_summary_for_slot_view = AsyncMock(  # type: ignore[method-assign]
-            side_effect=TrueNASAPIError("synthetic remote detail")
-        )
+        for error, expected_reason, expected_message in (
+            (TrueNASAPIError("synthetic remote detail"), "unavailable", "SMART data collection failed."),
+            (TrueNASAPIError("synthetic denied", category="remote_error", errname="EACCES"), "refused", "SMART data collection failed."),
+            (TrueNASAPIError("synthetic auth", category="authentication_failed"), "refused", "SMART data authentication failed."),
+        ):
+            with self.subTest(expected_reason=expected_reason, category=error.category):
+                runtime = _runtime(2)
+                runtime.views[0].slots[1].temperature_c = 33
+                service = _inventory_service(runtime)
+                service._get_slot_smart_summary_for_slot_view = AsyncMock(  # type: ignore[method-assign]
+                    side_effect=error
+                )
 
-        items = asyncio.run(service.get_storage_view_slot_smart_summaries(VIEW_ID, [0, 1]))
+                items = asyncio.run(service.get_storage_view_slot_smart_summaries(VIEW_ID, [0, 1]))
 
-        self.assertEqual([item.slot for item in items], [0, 1])
-        self.assertEqual(items[1].summary.message, "SMART data collection failed.")
-        self.assertNotIn("synthetic remote detail", items[1].summary.model_dump_json())
+                self.assertEqual([item.slot for item in items], [0, 1])
+                self.assertEqual(items[0].summary.temperature_c, 100)
+                self.assertEqual(items[1].summary.unavailable_reason, expected_reason)
+                self.assertEqual(items[1].summary.message, expected_message)
+                self.assertEqual(items[1].summary.temperature_c, 33)
+                self.assertNotIn("synthetic ", items[1].summary.model_dump_json())
 
 
 class StorageViewBatchRouteTests(unittest.TestCase):
