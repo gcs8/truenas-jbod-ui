@@ -1563,7 +1563,10 @@ class BackupScheduler:
                                 logger.warning("Rejected remote backup copy on %s could not be removed.", target.target_id)
                         if not cleaned and not existing:
                             try:
-                                quarantined = self._remote_record(record, target, replace(stored, verified=False))
+                                # What it should hold, not what it holds: a later check must fail it, or clean-up keeps it for a good one.
+                                quarantined = self._remote_record(
+                                    record, target, replace(stored, size=record.size, sha256=record.sha256, verified=False)
+                                )
                                 self._catalog_remote(
                                     record, quarantined, upload_check=stored.upload_check,
                                     upload_provider=target.settings.provider,

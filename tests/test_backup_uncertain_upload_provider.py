@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import unittest
+from pathlib import Path
 
 from history_service.backup_archive.transport import LocalDirectoryTarget
 
@@ -140,7 +142,9 @@ class UncertainPublicationRecordsItsProviderTests(backup_fixtures.SchedulerTestB
                 class MismatchTarget(LocalDirectoryTarget):
                     def put(self, local_path, name):
                         stored = super().put(local_path, name)
-                        return replace(stored, sha256="0" * 64)
+                        damaged = Path(remote_dir / name)
+                        damaged.write_bytes(b"x" + damaged.read_bytes()[1:])
+                        return replace(stored, sha256=hashlib.sha256(damaged.read_bytes()).hexdigest())
 
                     def delete(self, name):
                         deletes.append(name)
@@ -169,7 +173,11 @@ class UncertainPublicationRecordsItsProviderTests(backup_fixtures.SchedulerTestB
                     self.assertTrue((remote_dir / record.name).exists())
                     (quarantined,) = scheduler.catalog.list(location="nas")
                     self.assertFalse(quarantined.verified)
-                    self.assertEqual(quarantined.sha256, "0" * 64)
+                    self.assertEqual((quarantined.size, quarantined.sha256), (record.size, record.sha256))
+                    # A later check reads the copy itself and must not call it good: clean-up would keep it for a good one.
+                    with contextlib.suppress(Exception):
+                        scheduler.verify(quarantined.artifact_id)
+                    self.assertFalse(scheduler.catalog.get(quarantined.artifact_id).verified)
 
 
 if __name__ == "__main__":
