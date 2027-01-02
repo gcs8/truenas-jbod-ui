@@ -2318,8 +2318,7 @@ def _apply_inferred_ses_profile(enclosure: SESMapEnclosure) -> None:
         enclosure,
         slot_count,
     )
-    if enclosure.profile_id or slot_count not in {30, 60}:
-        enclosure.enclosure_label = inferred_label
+    enclosure.enclosure_label = inferred_label if enclosure.profile_id or slot_count not in {30, 60} else None
 
 
 def _infer_scale_enclosure_profile(
@@ -4320,6 +4319,7 @@ def parse_ssh_outputs(
     selected_enclosure_id: str | None = None,
     *,
     enclosure_sysfs_slots: dict[str, dict[int, list[str]]] | None = None,
+    zero_based_enclosures: set[str] | frozenset[str] = frozenset(),
 ) -> ParsedSSHData:
     """Parse one set of SSH command outputs.
 
@@ -4468,6 +4468,9 @@ def parse_ssh_outputs(
             _apply_enclosure_sysfs_device_names(parsed.ses_enclosures, enclosure_sysfs_slots)
         for enclosure in parsed.ses_enclosures:
             _flag_degraded_ses_sas_addresses(enclosure)
+            if enclosure.slots and 0 not in enclosure.slots and normalize_text(enclosure.enclosure_id) in zero_based_enclosures:
+                enclosure.slot_base = 0
+                _apply_inferred_ses_profile(enclosure)
     if parsed.ses_enclosures or ses_map_output or ses_show_output:
         ses_candidates, ses_meta = build_slot_candidates_from_ses_enclosures(
             parsed.ses_enclosures,
