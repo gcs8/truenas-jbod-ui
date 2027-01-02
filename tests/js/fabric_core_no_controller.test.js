@@ -257,6 +257,7 @@ test("main page topology summary uses the same not-read rule", () => {
   assert.deepEqual({ ...noController(CASES.no_controller_bays.fabric, false) }, {
     meta: "HBA controllers not read",
     message: "Controller data could not be read. Check the SSH setup for this system in the admin console.",
+    inventoryNotice: "Not attached to a controller. Controller data could not be read, so these come from the inventory.",
   });
   const { controller_read: _ignored, ...raw } = CASES.no_controller_bays.fabric.raw;
   // A CORE read that does not report its controller completeness is not a

@@ -113,7 +113,7 @@ textarea {
 }
 
 .enclosure-alias-edit-button {
-  border: 1px solid var(--line);
+  border: 1px solid var(--panel-border);
   border-radius: 8px;
   background: transparent;
   color: var(--muted);
@@ -3530,7 +3530,7 @@ button.fabric-trace-crumb:hover {
   background: rgba(4, 8, 12, 0.82);
   color: #f0f7ff;
   padding: 8px 9px;
-  font: 0.82rem var(--font);
+  font: 0.82rem var(--sans);
 }
 
 .fabric-alias-editor input:focus {

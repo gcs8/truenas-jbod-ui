@@ -983,6 +983,35 @@ class SmartMetricFailureTests(unittest.TestCase):
         self.assertIsNone(self._bay_debts())
         self.assertIsNone(self.collector.degraded_reason())
 
+    def test_bay_removed_from_saved_storage_view_owes_nothing(self) -> None:
+        from app.models.domain import slot_occupancy
+        from history_service.scope_enumeration import build_storage_view_scopes
+
+        def view_scope(layout: list[int], slots: list[int]) -> ScopeSnapshot:
+            return build_storage_view_scopes(
+                "failing-system",
+                {"selected_system_label": "Failing", "selected_system_platform": "scale"},
+                {"views": [{
+                    "id": "card", "label": "Card", "source": "inventory_binding",
+                    "slot_layout": [layout],
+                    "slots": [{"slot_index": i, "present": True, "serial": f"SANITIZED-{i}"} for i in slots],
+                }]},
+                slot_occupancy_fn=slot_occupancy,
+            )[0]
+
+        started = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy, view_scope([0, 1], [0, 1])])  # type: ignore[method-assign]
+        self.collector._fetch_smart_summaries = AsyncMock(side_effect=self._two_bay_smart_side_effect({"failing-system"}))  # type: ignore[method-assign]
+        with patch("history_service.collector.utcnow", return_value=started):
+            asyncio.run(self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+        key = ("failing-system", "storage-view:card")
+        self.assertEqual(self.collector._pending_smart_metric_bays[key], {0: self.BOTH_KINDS, 1: self.BOTH_KINDS})
+        self._pass([self.healthy, view_scope([0, 1], [0])], seconds=1)
+        self.assertEqual(self.collector._pending_smart_metric_bays[key], {1: self.BOTH_KINDS})
+        self._pass([self.healthy, view_scope([0], [0])], seconds=2)
+        self.assertNotIn(key, self.collector._pending_smart_metric_bays)
+        self.assertIsNone(self.collector.degraded_reason())
+
     def test_quick_refresh_of_one_view_does_not_delay_the_other_systems(self) -> None:
         self._pass([self.healthy, self.failing], seconds=0)
         interval = self.collector.settings.fast_interval_seconds
