@@ -459,8 +459,13 @@ class InventoryKeepsOneProbePerHostTests(unittest.IsolatedAsyncioTestCase):
         other = service._ssh_probe_for_host(OTHER_HOST)
 
         self.assertIs(service._ssh_probe_for_host(HOST), service.ssh_probe)
+        self.assertIs(service._ssh_probe_for_host(HOST.upper()), service.ssh_probe)
+        self.assertIs(service._ssh_probe_for_host(f"ssh://{HOST}"), service.ssh_probe)
+        self.assertIsNot(service._ssh_probe_for_host(f"{HOST}."), service.ssh_probe)
         self.assertIs(service._ssh_probe_for_host(None), service.ssh_probe)
         self.assertIs(service._ssh_probe_for_host(OTHER_HOST), other)
+        self.assertIs(service._ssh_probe_for_host(OTHER_HOST.upper()), other)
+        self.assertIs(service._ssh_probe_for_host("[2001:db8::1]"), service._ssh_probe_for_host("2001:DB8::1"))
         self.assertEqual(other.config.host, OTHER_HOST)
         self.assertEqual(other.idle_seconds, SSH_CONNECTION_IDLE_SECONDS)
 

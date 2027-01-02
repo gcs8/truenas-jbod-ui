@@ -74,7 +74,7 @@ from app.metrics import (
     observe_smart_summary_request,
 )
 from app.perf import add_perf_metadata, perf_stage
-from app.services.bootstrap_grants import BootstrapWritesUnavailable, configured_url_hostname, write_capability
+from app.services.bootstrap_grants import BootstrapWritesUnavailable, configured_url_hostname, normalize_ssh_host, write_capability
 from app.services.credential_authority import (
     credential_authorities_are_approved,
     ssh_credential_authorities,
@@ -16961,7 +16961,7 @@ class InventoryService(
             return self._ssh_destination_refusal_results([command], host)[0]
         ssh_probe: Any = self.ssh_probe
         session = _ssh_command_session.get()
-        if session is not None and (not normalize_text(host) or normalize_text(host) == normalize_text(self.system.ssh.host)):
+        if session is not None and (not (target := normalize_ssh_host(host) or normalize_text(host)) or target == (normalize_ssh_host(self.system.ssh.host) or normalize_text(self.system.ssh.host))):
             async with self._ssh_session_lock_for_host(host):
                 return await session.run_command_owned(command, timeout_seconds=timeout_seconds)
         if isinstance(ssh_probe, SSHProbe):
@@ -17042,11 +17042,11 @@ class InventoryService(
 
     def _ssh_probe_for_host(self, target_host: str | None) -> SSHProbe:
         """The system's probe for its own host; one kept probe for each other host."""
-        if not target_host or target_host == normalize_text(self.system.ssh.host):
+        key = normalize_ssh_host(target_host) or normalize_text(target_host)
+        if not key or key == (normalize_ssh_host(self.system.ssh.host) or normalize_text(self.system.ssh.host)):
             return self.ssh_probe
-        probe = self._ssh_host_probes.get(target_host)
-        if probe is None:
-            probe = self._ssh_host_probes[target_host] = SSHProbe(
+        if (probe := self._ssh_host_probes.get(key)) is None:
+            probe = self._ssh_host_probes[key] = SSHProbe(
                 self.system.ssh.model_copy(update={"host": target_host}),
                 idle_seconds=getattr(self.ssh_probe, "idle_seconds", 0.0),
                 budget=getattr(self.ssh_probe, "budget", None),
