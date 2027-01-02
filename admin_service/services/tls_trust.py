@@ -31,6 +31,14 @@ PEM_CERT_PATTERN = re.compile(
 )
 
 
+class TLSRemoteLookupError(RuntimeError):
+    """Remote host could not be reached or failed TLS handshake."""
+
+    def __init__(self, message: str, *, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class TLSTrustStoreService:
     def __init__(self, config_path: str) -> None:
         self.config_path = Path(config_path)
@@ -50,14 +58,25 @@ class TLSTrustStoreService:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
 
-        with socket.create_connection((connect_host, port), timeout=timeout_seconds) as raw_socket:
-            with context.wrap_socket(raw_socket, server_hostname=negotiated_server_name) as tls_socket:
-                chain_getter = getattr(tls_socket, "get_unverified_chain", None)
-                chain_der = list(chain_getter() or []) if callable(chain_getter) else []
-                if not chain_der:
-                    leaf_der = tls_socket.getpeercert(binary_form=True)
-                    if leaf_der:
-                        chain_der = [leaf_der]
+        try:
+            with socket.create_connection((connect_host, port), timeout=timeout_seconds) as raw_socket:
+                with context.wrap_socket(raw_socket, server_hostname=negotiated_server_name) as tls_socket:
+                    chain_getter = getattr(tls_socket, "get_unverified_chain", None)
+                    chain_der = list(chain_getter() or []) if callable(chain_getter) else []
+                    if not chain_der:
+                        leaf_der = tls_socket.getpeercert(binary_form=True)
+                        if leaf_der:
+                            chain_der = [leaf_der]
+        except socket.gaierror as exc:
+            raise TLSRemoteLookupError(f"Could not resolve {connect_host}. Check the hostname or IP address.") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise TLSRemoteLookupError(f"Timed out connecting to {connect_host}:{port} for TLS inspection. Check the address, port, and firewall.", status_code=504) from exc
+        except ConnectionRefusedError as exc:
+            raise TLSRemoteLookupError(f"Connection refused by {connect_host}:{port}. Check that HTTPS is listening on that port.") from exc
+        except ssl.SSLError as exc:
+            raise TLSRemoteLookupError(f"TLS handshake failed with {connect_host}:{port}. Check that the port serves HTTPS (TLS 1.2 or newer).") from exc
+        except OSError as exc:
+            raise TLSRemoteLookupError(f"Could not reach {connect_host}:{port} for TLS inspection. Check the address, port, and network.") from exc
 
         if not chain_der:
             raise ValueError("The remote host did not present a TLS certificate chain.")
