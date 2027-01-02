@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import uuid
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from .policy import ArchiveTarget
 logger = logging.getLogger(__name__)
 
 MAX_RECORD_BYTES = 1024 * 1024
+# Settings and full backups run in threads of one process.
+_SAVE_LOCK = threading.Lock()
 
 
 class BackupDiskNotMounted(ConnectionError):
@@ -63,7 +66,7 @@ class TargetDisks:
         previous = seen.get(target_id)
         known = isinstance(previous, str) and Path(previous.strip()) == Path(root)
         if own_disk and not known:
-            self._save({**seen, target_id: root})
+            self._save(target_id, root)
         elif known and not own_disk:
             if job:
                 raise BackupDiskNotMounted(BackupDiskNotMounted.job_message)
@@ -82,15 +85,17 @@ class TargetDisks:
             return {}
         return seen if isinstance(seen, dict) else {}
 
-    def _save(self, seen: dict[str, str]) -> None:
+    def _save(self, target_id: str, root: str) -> None:
         temporary = self._path.with_name(f".{self._path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(seen, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self._path)
+            with _SAVE_LOCK:
+                seen = self._load()  # another target may have been saved meanwhile
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    json.dump({**seen, target_id: root}, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self._path)
         except OSError as exc:  # the backup matters more than this record
             logger.warning("The disk of a backup target could not be recorded (%s).", type(exc).__name__)
         finally:

@@ -282,7 +282,7 @@ test("a ticked pause box that managed settings hide is not sent with an export (
         elements: { [toggle]: { checked: true } },
         getBackupExportPolicy: () => ({ allowed: true }), getDebugExportPolicy: () => ({ allowed: true }),
         readOptionalSecretValue: () => null, BACKUP_TRANSFER_TIMEOUT_MS: 1, readDownloadOrError() {},
-        fetchWithTimeout: async (url) => { urls.push(url); throw new Error("stop here"); },
+        fetchOrReportStopped: async (url) => { urls.push(url); throw new Error("stop here"); },
         setBanner() {}, syncBackupControls() {}, describeRequestError: String, describeApiError: String,
       })[name];
       await run();

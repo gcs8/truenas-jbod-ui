@@ -29,7 +29,7 @@ RUN apt-get update \
     # and hash, so the image never resolves a dependency at build time. It is
     # generated from requirements.txt (CONTRIBUTING.md, "Things that must move
     # together").
-    && pip install --no-cache-dir --require-hashes -r /app/requirements.lock
+    && env -u PYTHONDONTWRITEBYTECODE pip install --no-cache-dir --require-hashes -r /app/requirements.lock
 
 COPY app /app/app
 COPY history_service /app/history_service
@@ -44,6 +44,7 @@ COPY config/config.example.yaml /app/config/config.example.yaml
 # shipped files, not runtime state, secrets, or the deployment's fence mount.
 RUN groupadd --gid "$APP_GID" app \
     && useradd --uid "$APP_UID" --gid app --no-create-home --shell /usr/sbin/nologin app \
+    && python -m compileall -q /app/app /app/admin_service /app/history_service /app/scripts \
     && chmod -R u=rwX,go=rX app admin_service history_service scripts \
         config/config.example.yaml requirements.txt requirements.lock \
     && mkdir -p /app/config /app/data /app/history /app/logs /run/ssh \

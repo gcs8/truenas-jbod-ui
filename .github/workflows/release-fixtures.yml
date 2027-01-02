@@ -104,8 +104,8 @@ jobs:
             :
           else
             rc=$?
-            # Show the fixture assertion and traceback locations, not Docker logs or argv.
-            grep -E '^  File ".*/scripts/[a-z_]+\.py", line [0-9]+, in [a-z_]+$|^(RuntimeError|ValueError|QaRestoreError|scripts\.run_private_qa_restore\.QaRestoreError):' "$QA_SCRATCH/matrix.log" >&2 || :
+            # Show the fixture assertion, failed browser test names, and traceback locations, not Docker logs or argv.
+            grep -E '^  File ".*/scripts/[a-z_]+\.py", line [0-9]+, in [a-z_]+$|^(RuntimeError|ValueError|QaRestoreError|scripts\.run_private_qa_restore\.QaRestoreError|fixture_browser_failure):' "$QA_SCRATCH/matrix.log" >&2 || :
             exit "$rc"
           fi
           grep -F 'compose_runtime_matrix=ok variants=8 ' "$QA_SCRATCH/matrix.log"
