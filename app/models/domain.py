@@ -484,6 +484,8 @@ class SlotView(BaseModel):
     led_notices: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     # Another bay or shelf reads the disk of this light. Identify is refused, and Clear stays available.
     lights_other_bay: bool = Field(default=False, exclude=True, repr=False)
+    # The BMC reports this light's position for more than one disk. Identify is refused, and Clear stays available.
+    shared_bmc_position: bool = Field(default=False, exclude=True, repr=False)
     ssh_ses_device: str | None = None
     ssh_ses_element_id: int | None = None
     ssh_ses_targets: list[dict[str, Any]] = Field(default_factory=list)

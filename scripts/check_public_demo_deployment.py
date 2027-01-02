@@ -67,14 +67,14 @@ def require_exact_bytes(url: str, artifact: bytes, *, name: str, content_type: s
             published = read_bounded(
                 url, content_type=content_type, max_bytes=args.max_bytes, timeout_seconds=args.timeout_seconds
             )
+            if published != artifact:
+                raise ValueError(f"{name} bytes do not match the checked artifact")
+            return
         except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
             last_error = exc
             if attempt + 1 < args.max_attempts:
                 time.sleep(args.retry_delay_seconds)
             continue
-        if published != artifact:
-            raise ValueError(f"{name} bytes do not match the checked artifact")
-        return
     raise ValueError(f"{name} readback failed after {args.max_attempts} attempt(s): {last_error}")
 
 

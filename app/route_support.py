@@ -1422,7 +1422,7 @@ def history_service_problem(settings: Settings) -> str | None:
 HEALTH_SUMMARY_ALL_OK = "All sources OK"
 HEALTH_SUMMARY_WAITING = "Waiting for the first inventory"
 HEALTH_SOURCE_LABELS = {"api": "TrueNAS API", "ssh": "SSH", "bmc": "BMC/IPMI"}
-HEALTH_API_LABELS = {"quantastor": "QuantaStor API", "esxi": "ESXi API"}
+HEALTH_API_LABELS = {"quantastor": "QuantaStor API", "esxi": "ESXi API", "proxmox": "Proxmox API"}
 
 
 def health_api_label(platform: str | None) -> str:

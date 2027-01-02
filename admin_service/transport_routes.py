@@ -26,6 +26,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 
+from admin_service.services.tls_trust import TLSRemoteLookupError
 from app.services.ssh_key_manager import list_keys_with_warnings
 from app.services.ssh_probe import TrustGroupReadError
 from app.models.domain import (
@@ -105,6 +106,8 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TLSRemoteLookupError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         return JSONResponse({"ok": True, "inspection": inspection})
 
     @router.post("/api/admin/tls/import")
@@ -178,6 +181,8 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TLSRemoteLookupError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         return JSONResponse({"ok": True, **trusted})
 
     @router.get("/api/admin/tls/saved-status")
