@@ -298,6 +298,7 @@ def _build_snapshot_export_service(generation: SettingsGeneration) -> SnapshotEx
         generation.settings,
         generation.component("history_backend", _build_history_backend),
         templates,
+        printed_bay=generation.component("inventory_registry", _build_inventory_registry).printed_bay,
     )
 
 

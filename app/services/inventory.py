@@ -3458,10 +3458,7 @@ class InventoryService(
             if cleared:
                 self._invalidate_sas_fabric_cache()
             if cleared and kind_name == "enclosure":
-                self.invalidate_physical_enclosure_snapshot_cache(
-                    reason="save_enclosure_alias",
-                    enclosure_id=object_text,
-                )
+                self.invalidate_snapshot_cache(reason="save_enclosure_alias")
             return {"ok": cleared, "cleared": cleared, "alias": None}
 
         alias = self.sas_fabric_alias_store.save_alias(
@@ -3482,10 +3479,7 @@ class InventoryService(
         )
         self._invalidate_sas_fabric_cache()
         if kind_name == "enclosure":
-            self.invalidate_physical_enclosure_snapshot_cache(
-                reason="save_enclosure_alias",
-                enclosure_id=object_text,
-            )
+            self.invalidate_snapshot_cache(reason="save_enclosure_alias")
         return {"ok": True, "cleared": False, "alias": alias.model_dump(mode="json")}
 
     async def get_storage_view_candidates(
@@ -6419,6 +6413,8 @@ class InventoryService(
             started = self._disk_inventory_sync_clock()
             midclt = DISK_INVENTORY_SYNC_MIDCLT_BY_PLATFORM[self.system.truenas.platform]
             notice = ""
+            # First: a finished job clears the sources that this looks at.
+            prerequisite = self._disk_sync_multipath_prerequisite() if mode == DiskInventorySyncMode.full else None
             active_job_id = self._disk_inventory_sync_active_job_id
             if mode == DiskInventorySyncMode.full and active_job_id is not None:
                 previous = await self._disk_sync_status_result(
@@ -6431,10 +6427,8 @@ class InventoryService(
                     notice = f"The previous disk sync job {active_job_id}'s state is unknown. "
                 elif previous.state in {"FAILED", "ABORTED"}:
                     notice = previous.message + (f" {previous.error}" if previous.error else "") + " "
-            if mode == DiskInventorySyncMode.full:
-                prerequisite = self._disk_sync_multipath_prerequisite()
-                if prerequisite:
-                    return DiskInventorySyncResult(mode=mode, state="MULTIPATH_REQUIRED", message=notice + prerequisite)
+            if prerequisite:
+                return DiskInventorySyncResult(mode=mode, state="MULTIPATH_REQUIRED", message=notice + prerequisite)
             if mode == DiskInventorySyncMode.multipath:
                 # disk.multipath_sync is synchronous and returns null on success.
                 await self._run_disk_inventory_sync_command(
@@ -6892,25 +6886,25 @@ class InventoryService(
         if loaded_slot_entries is None and self.slot_detail_store is not None:
             loaded_slot_entries = self.slot_detail_store.load_all()
 
-        resolved_enclosure_id = normalize_text(selected_enclosure_id)
+        resolved_enclosure_id = resolve_physical_mapping_scope(normalize_text(selected_enclosure_id))
         # Route tests build this service without __init__, so the snapshot
         # cache may be absent here.
         snapshots = getattr(self, "_cache", {})
         default_key = getattr(self, "_canonical_default_enclosure_id", None) or SNAPSHOT_NO_ENCLOSURE_KEY
         default_snapshot = snapshots.get(default_key)
         if resolved_enclosure_id is None and default_snapshot is not None:
-            resolved_enclosure_id = normalize_text(default_snapshot.selected_enclosure_id)
+            resolved_enclosure_id = resolve_physical_mapping_scope(normalize_text(default_snapshot.selected_enclosure_id))
 
         candidate_enclosure_ids = {
             enclosure_id
             for snapshot in snapshots.values()
-            if (enclosure_id := normalize_text(snapshot.selected_enclosure_id)) is not None
+            if (enclosure_id := resolve_physical_mapping_scope(normalize_text(snapshot.selected_enclosure_id))) is not None
         }
         cache_candidates: dict[tuple[str, int], SmartCacheKey] = {}
         for cache_key in self._smart_cache:
             if cache_key[0] != self.system.id or cache_key[1] != self.system.truenas.platform:
                 continue
-            enclosure_id = normalize_text(cache_key[2])
+            enclosure_id = resolve_physical_mapping_scope(normalize_text(cache_key[2]))
             if enclosure_id is None or enclosure_id == UNSCOPED_KEY:
                 continue
             candidate_enclosure_ids.add(enclosure_id)
@@ -6936,11 +6930,14 @@ class InventoryService(
             # appliance's observation (#1207).
             if not self._slot_detail_entry_is_bound_here(entry, binding=binding):
                 continue
-            enclosure_id = normalize_text(entry.enclosure_id)
+            raw_enclosure_id = normalize_text(entry.enclosure_id)
+            enclosure_id = resolve_physical_mapping_scope(raw_enclosure_id)
             if enclosure_id is None or enclosure_id == UNSCOPED_KEY:
                 continue
             candidate_enclosure_ids.add(enclosure_id)
-            if entry.slot in requested_slots:
+            if entry.slot in requested_slots and (
+                (enclosure_id, entry.slot) not in persisted_candidates or raw_enclosure_id == enclosure_id
+            ):
                 persisted_candidates[(enclosure_id, entry.slot)] = entry
 
         if resolved_enclosure_id is None and len(candidate_enclosure_ids) == 1:
