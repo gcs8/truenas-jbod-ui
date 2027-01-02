@@ -21,6 +21,7 @@ from typing import Any, Callable
 from unittest.mock import patch
 
 import history_service.store as store_module
+from history_service import restore_damaged_history
 from history_service.config import HistorySettings
 from history_service.segment_catalog import activation_pending_path
 from history_service.segment_rotation import recover_pending_rotation
@@ -836,6 +837,17 @@ os._exit(0)
         aside.chmod(0o660)
         self._restore()
         self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
+
+    def test_damage_without_the_sqlite_heading_counts(self) -> None:
+        """Segmented History still asks, in a writable copy if it has an open log. Not every finding starts with "***"."""
+        with closing(sqlite3.connect(self.live)) as db, db:
+            self.assertFalse(restore_damaged_history._reports_damage(db))
+            db.execute("PRAGMA writable_schema=1")
+            db.execute("UPDATE sqlite_master SET sql=replace(sql, 'value_integer INTEGER', "
+                       "'value_integer INTEGER CHECK (value_integer < 0)') WHERE name='metric_samples'")
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertRegex(db.execute("PRAGMA quick_check(1)").fetchone()[0], "^CHECK constraint failed")
+            self.assertTrue(restore_damaged_history._reports_damage(db))
 
     def test_every_earlier_database_is_set_aside_with_its_journal(self) -> None:
         healthy = self.live.read_bytes()
