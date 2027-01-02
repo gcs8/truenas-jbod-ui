@@ -18,7 +18,7 @@ class SetupReasonTests(unittest.TestCase):
     def test_a_refusal_after_saving_gives_the_checks_reason(self) -> None:
         root, payload, _ = self.host.scale_fixture()
         for drift, words in (
-            ({"roles": ["FULL_ADMIN"]}, "without full admin access"), ({"groups": [44]}, "without full admin access"),
+            ({"roles": ["FULL_ADMIN"]}, "FULL_ADMIN role"), ({"groups": [44]}, "without group sudo grants"),
             ({"sudo_commands_nopasswd": ["/opt/bin/other"]}, "Offending commands: other"),
             # These reasons say that nothing was changed. That is no longer true here.
             ({"roles": None}, "Unable to verify TrueNAS SCALE sudo policy"), ({"groups": [77]}, "Unable to verify TrueNAS SCALE sudo policy"),
