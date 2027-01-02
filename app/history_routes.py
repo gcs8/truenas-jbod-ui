@@ -39,8 +39,11 @@ from app.route_support import (
     HistoryScopesProxyRequest,
 )
 from app.services.history_backend import (
+    HISTORY_BACKEND_FAILURE_DETAIL,
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
+    HistoryBackendResponseError,
+    HistoryBackendUnavailableError,
 )
 from app.services.storage_view_bays import storage_view_history_bay
 from app.services.truenas_ws import TrueNASAPIError
@@ -140,6 +143,14 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             result = await history_backend.refresh(payload.mode)
         except HistoryBackendPolicyError as exc:
             raise HTTPException(status_code=exc.status_code, detail="The history service refused this request. Check the history service log.") from exc
+        except HistoryBackendBusyError as exc:
+            raise HTTPException(status_code=503, detail="History is busy. Try again shortly.", headers={"Retry-After": "5"}) from exc
+        except HistoryBackendResponseError as exc:
+            if exc.status_code == 409:
+                raise HTTPException(status_code=409, detail="History refresh could not start because collection is already running, paused, or on standby.") from exc
+            raise HTTPException(status_code=503, detail=HISTORY_BACKEND_FAILURE_DETAIL, headers={"Retry-After": "5"}) from exc
+        except HistoryBackendUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=HISTORY_BACKEND_FAILURE_DETAIL, headers={"Retry-After": "5"}) from exc
         return JSONResponse(result)
 
     history_scopes_request_schema = HistoryScopesProxyRequest.model_json_schema()
