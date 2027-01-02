@@ -1195,29 +1195,35 @@ def _open_sftp_session(client: paramiko.SSHClient, timeout: float) -> paramiko.S
     channel.settimeout(timeout)
     timed_out = threading.Event()
 
+    def close_quietly() -> None:
+        try:
+            channel.close()
+        except (OSError, EOFError, paramiko.SSHException):
+            pass
+
     def give_up() -> None:
         timed_out.set()
-        channel.close()  # wakes invoke_subsystem, which has no timeout of its own
+        close_quietly()  # wakes invoke_subsystem, which has no timeout of its own
 
     watchdog = threading.Timer(timeout, give_up)
     watchdog.daemon = True
     watchdog.start()
     try:
         channel.invoke_subsystem("sftp")
-    except paramiko.SSHException:
-        channel.close()
+    except (paramiko.SSHException, OSError, EOFError):
+        close_quietly()
         if timed_out.is_set():
             raise TimeoutError(f"SFTP subsystem did not start within {timeout:g} s.") from None
         raise
     finally:
         watchdog.cancel()
     if timed_out.is_set():
-        channel.close()
+        close_quietly()
         raise TimeoutError(f"SFTP subsystem did not start within {timeout:g} s.")
     try:
         return paramiko.SFTPClient(channel)
     except BaseException:
-        channel.close()
+        close_quietly()
         raise
 
 
