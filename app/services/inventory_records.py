@@ -15,6 +15,8 @@ SERIAL_LUNID_IDENTIFIER_REGEX = re.compile(r"^\{\$?serial_lunid\}\$?(?P<identifi
 
 
 def parse_size_to_bytes(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     if isinstance(value, int):
         return value
     text = normalize_value_text(value)

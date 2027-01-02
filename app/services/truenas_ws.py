@@ -1673,7 +1673,7 @@ class TrueNASWebsocketClient:
             return {
                 str(key): value
                 for key, value in temperatures.items()
-                if isinstance(value, int) and not (self.config.platform == "core" and isinstance(value, bool))
+                if isinstance(value, int) and not isinstance(value, bool)
             }
         return {}
 

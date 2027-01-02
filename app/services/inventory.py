@@ -13747,7 +13747,7 @@ class InventoryService(
                             continue  # "00" is no bay in either form.
                         return numeric - 1
                     return numeric
-            if isinstance(value, int) and value >= 0:
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 return value
         return None
 
@@ -13755,7 +13755,7 @@ class InventoryService(
     def _extract_quantastor_int(payload: dict[str, Any], *keys: str) -> int | None:
         for key in keys:
             value = payload.get(key)
-            if isinstance(value, int):
+            if isinstance(value, int) and not isinstance(value, bool):
                 return value
             if isinstance(value, float):
                 return int(value)
@@ -13810,7 +13810,7 @@ class InventoryService(
 
     @staticmethod
     def _extract_quantastor_temperature(value: Any) -> int | None:
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool):
             return value
         if isinstance(value, str):
             match = re.search(r"(-?\d+)", value)
@@ -13822,7 +13822,7 @@ class InventoryService(
     def _extract_quantastor_bytes(payload: dict[str, Any], *keys: str) -> int | None:
         for key in keys:
             value = payload.get(key)
-            if isinstance(value, int):
+            if isinstance(value, int) and not isinstance(value, bool):
                 return value
             if isinstance(value, float):
                 return int(value)
