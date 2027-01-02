@@ -408,6 +408,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     async def run_retained_thread_worker(
         function: Any,
         *args: Any,
+        on_committed: Any = None,
         **kwargs: Any,
     ) -> Any:
         operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
@@ -420,9 +421,13 @@ def build_router(admin_settings: Any) -> APIRouter:
                 except asyncio.CancelledError:
                     continue
             if not operation.cancelled():
-                operation.exception()
+                if operation.exception() is None and on_committed is not None:
+                    on_committed(operation.result())
             raise cancellation
-        return operation.result()
+        result = operation.result()
+        if on_committed is not None:
+            on_committed(result)
+        return result
 
     def expected_backup_encryption_mode(request: Request) -> str:
         mode = request.headers.get("X-Backup-Expected-Encryption", "")
@@ -673,11 +678,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             confirm_unpaused=confirm_unpaused,
         )
 
-    async def report_restored(result: dict[str, Any], maintenance: Any, subject: str) -> JSONResponse:
+    def finalize_restored(outcome: tuple[dict[str, Any], Any], subject: str) -> None:
+        _, maintenance = outcome
         history_changed()
         restore_examinations.history_changed()
         record_config_change("backup.restore", subject)
-        settings = reload_app_settings()
         runtime_service = get_runtime_service()
         impacted = tuple(
             key for key in admin_settings.clean_backup_targets
@@ -687,11 +692,14 @@ def build_router(admin_settings: Any) -> APIRouter:
             key for key in maintenance.restarted_containers
             if key in impacted
         )
-        await asyncio.to_thread(runtime_service.clear_restart_required, restarted)
-        await asyncio.to_thread(
-            runtime_service.mark_restart_required,
-            tuple(key for key in impacted if key not in restarted),
+        runtime_service.clear_restart_required(restarted)
+        runtime_service.mark_restart_required(
+            tuple(key for key in impacted if key not in restarted)
         )
+
+    async def report_restored(result: dict[str, Any], maintenance: Any) -> JSONResponse:
+        settings = reload_app_settings()
+        runtime_service = get_runtime_service()
         serialized_systems = serialize_systems(settings)
         return JSONResponse(
             {
@@ -789,6 +797,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 try:
                     result, maintenance = await run_retained_thread_worker(
                         admitted_import,
+                        on_committed=lambda outcome: finalize_restored(outcome, "system backup import"),
                     )
                 except RestoreUndone as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -816,7 +825,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 except (ValueError, DockerRuntimeError, HistoryStartupError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-                return await report_restored(result, maintenance, "system backup import")
+                return await report_restored(result, maintenance)
             finally:
                 archive_path.unlink(missing_ok=True)
                 archive_path.parent.rmdir()
@@ -845,6 +854,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             result, maintenance = await run_retained_thread_worker(
                 get_maintenance_service().settle_interrupted_restore, get_history_store(), choice,
                 confirm_unpaused=payload.get("confirm_unpaused") is True,
+                on_committed=lambda outcome: finalize_restored(outcome, f"interrupted restore: {choice}"),
             )
         except HistoryWriteLockBusy as exc:
             raise HTTPException(status_code=409, detail="History is busy. Nothing was changed. Try again in a minute.") from exc
@@ -854,7 +864,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         # Its unencrypted work folder is no longer needed.
         await asyncio.to_thread(clean_up_after_killed_jobs)
-        return await report_restored(result, maintenance, f"interrupted restore: {choice}")
+        return await report_restored(result, maintenance)
 
     @router.post("/api/admin/esxi-host-prep/upload")
     async def upload_esxi_host_prep_package(
