@@ -38,13 +38,33 @@ def _register_retention_functions(store_module: ModuleType, connection: sqlite3.
     # so text that does not decode reaches here instead of failing the
     # statement; like any other text that is not a time, it has none.
     encoding = connection.execute("PRAGMA encoding").fetchone()[0]
+    cached_fn: Any = None
+    cache: dict[bytes | str, str | None] = {}
 
     def utc_instant(value: object) -> str | None:
+        nonlocal cached_fn
+        fn = store_module._history_utc_instant
+        if isinstance(value, (bytes, str)) and len(value) <= 64:
+            if fn is not cached_fn:
+                cache.clear()
+                cached_fn = fn
+            if value in cache:
+                return cache[value]
+            try:
+                text = value.decode(encoding) if isinstance(value, bytes) else value
+            except UnicodeDecodeError:
+                result = None
+            else:
+                result = fn(text)
+            if len(cache) >= 1024:
+                cache.clear()
+            cache[value] = result
+            return result
         try:
             text = value.decode(encoding) if isinstance(value, bytes) else value
         except UnicodeDecodeError:
             return None
-        return store_module._history_utc_instant(text)
+        return fn(text)
 
     connection.create_function("_history_utc_instant", 1, utc_instant, deterministic=True)
 
