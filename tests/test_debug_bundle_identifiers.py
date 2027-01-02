@@ -757,7 +757,7 @@ class DebugBundleIdentifierTests(unittest.TestCase):
     def test_an_id_of_an_event_that_else_only_a_transport_address_holds(self) -> None:
         """A transport address is replaced in its own field only, but a note can name the ID of the event."""
         disk_id = "5000c5" + "0a" * 5
-        for value in (disk_id, f"0x{disk_id}", f"naa.{disk_id}"):
+        for value in (disk_id, f"0x{disk_id}", f"naa.{disk_id}", f"diskid/DISK-0x{disk_id}"):
             for event_first in (True, False):
                 with self.subTest(value, event_first=event_first):
                     scrubber = DebugScrubber()

@@ -281,6 +281,10 @@ class IdentifierSearch:
     def _how_to_find(self, plain: str) -> bool | None:
         """None: too ordinary to search for. True: also inside a longer word."""
         _, spelling, kind = self._known[plain]
+        if (kind in _ONLY_IN_ITS_FIELD or (kind == "identifier" and plain in self._shelves)) and (
+            whole := self._same.get(plain)
+        ) in self._known:
+            _, spelling, kind = self._known[whole]
         core = _NOT_ALNUM.sub("", plain)
         if (
             kind in _ONLY_IN_ITS_FIELD
