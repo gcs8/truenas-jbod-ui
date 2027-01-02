@@ -149,8 +149,12 @@ def sibling(target: Path, kind: Literal["previous", "restore", "mismatch"], atte
 
 
 def before_restore(target: Path, attempt_id: str) -> Path:
-    """Where the earlier segmented History stays after the restore ``attempt_id``. Nothing removes it."""
-    return target.with_name(f"{target.name}.before-restore-{attempt_id}")
+    """Where the earlier segmented History stays after the restore ``attempt_id``. Nothing removes it.
+
+    A very long folder name is cut, because a file name can have 255 bytes.
+    """
+    name = os.fsencode(target.name)[:255 - len(f".before-restore-{attempt_id}")]
+    return target.with_name(f"{os.fsdecode(name)}.before-restore-{attempt_id}")
 
 
 def _fsync_directory(folder: Path) -> None:

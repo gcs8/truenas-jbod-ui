@@ -525,6 +525,8 @@ os._exit(0)
                     self.assertIn(str(database), said)
                     self.assertIn(str(segments), said)
                     self.assertEqual(set(self.notices(target).values()), {None})
+        for name in ("s" * 210, "\u00e9" * 105):  # Longer, and the restore's own names don't fit.
+            self.assertEqual(len(os.fsencode(restore_marker.before_restore(Path(name), "0" * 32).name)), 255)
 
     def test_admin_refuses_a_restore_that_would_delete_backups(self) -> None:
         target = self.install("segmented")

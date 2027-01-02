@@ -582,8 +582,10 @@ really damaged, the restore also keeps the damaged database as
 when you no longer need them.
 
 After an interrupted restore, the next run makes no new copy, because the files can be
-a mix. The copies of the first run stay. A restore that Admin started makes none. With
-segmented History such a run keeps the earlier History under another name, as Admin does.
+a mix. The copies of the first run stay. A restore that Admin started makes none.
+
+With segmented History, each run also keeps the earlier History under another name, as
+Admin does, and prints the names. So the volume needs room for both until you delete it.
 
 **Keep the backup folder apart from the History segments.** A restore replaces the
 whole segments folder. The command refuses to restore if the two lie in one another.

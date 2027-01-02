@@ -185,10 +185,9 @@ def restore(backup: str | None, *, apply: bool) -> None:
         print(blocked or f"Nothing was changed.\n\n{HOW_TO_STOP}")
         return
 
-    def keep_earlier_state(interrupted: bool) -> bool:
+    def keep_earlier_state(interrupted: bool) -> None:
         restore_marker.remove_unneeded_work_folders(*folders)
         _keep_current_state(service, settings, interrupted)
-        return not interrupted
 
     restore_marker.require_none_running(*folders)
     digest = service.preflight_import_bundle_file(archive, passphrase=passphrase, expected_encrypted=True)

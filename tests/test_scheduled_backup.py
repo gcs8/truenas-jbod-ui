@@ -1663,11 +1663,13 @@ class KubernetesBackupTests(unittest.TestCase):
         source = segmented("alpha")
         self.run_job(source, scheduled_backup_main.main)
         backup, alpha = str(next((source / "backups").glob("jbod-*.enc"))), files(source / "history/segments")
-        for damage in ("database", "segment", "catalog", "only a segment left"):
+        for damage in ("none, but a file that no backup holds", "database", "segment", "catalog", "only a segment left"):
             with self.subTest(damage=damage):
                 used = segmented("beta")
                 database, catalog = used / "history/history.db", used / "history/segments/catalog.json"
-                if damage == "database":
+                if damage.startswith("none"):
+                    (used / "history/segments/.v1-rollback.sqlite3").write_bytes(b"only here")
+                elif damage == "database":
                     database.write_bytes(b"damaged")
                 elif damage == "segment":
                     next((used / "history/segments").glob("segment-*")).unlink()
@@ -1680,9 +1682,14 @@ class KubernetesBackupTests(unittest.TestCase):
                 before = files(used / "history")
                 said = self.run_job(used, restore_backup_main.main, backup, "--apply")
                 self.assertEqual(files(used / "history/segments"), alpha)
-                kept, = (used / "history").glob("history-before-restore-*")
-                self.assertEqual(files(kept), before)
-                self.assertIn(str(kept), said)
+                renamed, = (used / "history").glob("segments.before-restore-*")
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in renamed.iterdir()},
+                    {Path(name).name: data for name, data in before.items() if name.startswith("segments/")})
+                self.assertIn(str(renamed), said)
+                for kept in (used / "history").glob("history-before-restore-*"):
+                    self.assertEqual(files(kept), before)
+                    self.assertIn(str(kept), said)
 
         used = segmented("beta")
         inside, link = used / "history/segments/backups", used / "backups/link"
