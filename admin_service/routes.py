@@ -1226,6 +1226,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 "system_id": system_id,
                 "deleted_label": deleted_label,
                 "systems": serialize_systems(refreshed_settings),
+                "profiles": serialize_profiles(refreshed_settings),
                 "default_system_id": next_default_id,
                 "history_purge": history_purge,
             },
