@@ -455,7 +455,7 @@ class InventorySourceCollectionMixin:
 
         for enclosure in ssh_data.ses_enclosures:
             enclosure.ssh_host = tagged_host
-            for slot in enclosure.slots.values():
+            for slot in (*enclosure.slots.values(), *enclosure.unmapped_slots):
                 tagged_targets: list[dict[str, Any]] = []
                 for item in slot.control_targets:
                     if not isinstance(item, dict):
@@ -527,10 +527,21 @@ class InventorySourceCollectionMixin:
                 for payload, other_enclosure in matching_overlays:
                     if not _facade._ses_enclosures_share_identity(primary_enclosure, other_enclosure):
                         continue
-                    supplemental_candidates[slot] = {
-                        "ses_targets": payload.get("ses_targets", []),
-                        "identify_active": payload.get("identify_active", False),
-                    }
+                    incoming_targets = payload.get("ses_targets") or []
+                    incoming_active = bool(payload.get("identify_active", False))
+                    existing = supplemental_candidates.get(slot)
+                    if existing is None:
+                        supplemental_candidates[slot] = {
+                            "ses_targets": list(incoming_targets),
+                            "identify_active": incoming_active,
+                        }
+                    else:
+                        existing["ses_targets"] = _facade._merge_control_targets(
+                            existing["ses_targets"],
+                            incoming_targets,
+                            strict=False,
+                        )
+                        existing["identify_active"] = bool(existing["identify_active"]) or incoming_active
             if supplemental_candidates:
                 authoritative.ses_slot_candidates = _facade.merge_slot_candidate_maps(
                     authoritative.ses_slot_candidates,
