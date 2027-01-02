@@ -9562,7 +9562,7 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
         ]
 
     async def test_core_snapshot_exposes_extra_ssh_enclosure_as_peer_live_option(self) -> None:
-        def fake_parse_ssh_outputs(_outputs, slot_count, enclosure_filter, selected_enclosure_id=None, **_kwargs):
+        def fake_parse_ssh_outputs(_outputs, slot_count, enclosure_filter, selected_enclosure_id=None):
             enclosures = self._build_core_ses_enclosures()
             slot_candidates, selected_meta = build_slot_candidates_from_ses_enclosures(
                 enclosures,
@@ -9638,7 +9638,7 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(option.id == "3061686369656d30" for option in snapshot.enclosures))
 
     async def test_core_snapshot_selects_extra_ssh_enclosure_with_24_bay_profile(self) -> None:
-        def fake_parse_ssh_outputs(_outputs, slot_count, enclosure_filter, selected_enclosure_id=None, **_kwargs):
+        def fake_parse_ssh_outputs(_outputs, slot_count, enclosure_filter, selected_enclosure_id=None):
             enclosures = self._build_core_ses_enclosures()
             slot_candidates, selected_meta = build_slot_candidates_from_ses_enclosures(
                 enclosures,

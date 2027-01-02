@@ -1767,7 +1767,6 @@ class InventoryService(
         # One number instead of a record per retired id, so an appliance that
         # reports new enclosure ids on every read cannot grow this state.
         self._led_targets_retired_at_sequence = -1
-        self._zero_based_ses_enclosures: set[str] = set()
         self._smart_cache: dict[SmartCacheKey, SmartSummaryView] = {}
         self._smart_cache_until: dict[SmartCacheKey, datetime] = {}
         self._smart_cache_failed: dict[SmartCacheKey, str] = {}
@@ -1964,7 +1963,6 @@ class InventoryService(
         }
         self._scale_preferred_ses_host = previous._scale_preferred_ses_host
         self._quantastor_preferred_ses_host = previous._quantastor_preferred_ses_host
-        self._zero_based_ses_enclosures = set(getattr(previous, "_zero_based_ses_enclosures", ()))
         if self._ssh_budget is not previous._ssh_budget:
             self._optional_ssh_backoff_until.update(previous._optional_ssh_backoff_until)
         if not keep_snapshots:
@@ -6266,8 +6264,6 @@ class InventoryService(
                     del self._core_light_fallbacks[bay]
             else:
                 confirmation["warning"] = f"Bay {slot_view.slot_label}: the locate light may still be on."
-        if disk_notice and action == LedAction.clear:
-            confirmation.update(confirmed=False, identify_active=None)
 
         if invalidate_snapshot:
             self.invalidate_physical_enclosure_snapshot_cache(
@@ -6276,6 +6272,8 @@ class InventoryService(
                 invalidate_source_bundle=True,
             )
         notice = slot_view.led_notices.get(reading or "") if requested_active else None
+        if disk_notice:  # Only Clear gets here.
+            confirmation.update(confirmed=False, identify_active=None)
         warning = " ".join(filter(None, (notice or confirmation.get("warning"), disk_notice)))
         return {
             "slot": slot_view.slot,
@@ -9165,15 +9163,6 @@ class InventoryService(
             parse_smart_test_results(raw_data.smart_test_results),
         )
 
-    def _parse_ssh_outputs(self, *args: Any, **kwargs: Any) -> ParsedSSHData:
-        zero_based = self.__dict__.setdefault("_zero_based_ses_enclosures", set())
-        parsed = parse_ssh_outputs(*args, **kwargs, zero_based_enclosures=zero_based)
-        for enclosure in parsed.ses_enclosures:
-            slot0 = enclosure.slots.get(0) if 1 in enclosure.slots else None  # Without bay 1, the 0 can be a misread 1.
-            if (enc_id := normalize_text(enclosure.enclosure_id)) and slot0 and slot0.slot_number_source != "ses_element_id_fallback":
-                zero_based.add(enc_id)
-        return parsed
-
     def _parsed_ssh_data_for_enclosure(
         self,
         source_bundle: InventorySourceBundle,
@@ -9181,8 +9170,8 @@ class InventoryService(
     ) -> ParsedSSHData:
         cache_key = selected_enclosure_id
         if cache_key is None:
-            return InventoryService._parse_ssh_outputs(
-                self, source_bundle.ssh_outputs,
+            return parse_ssh_outputs(
+                source_bundle.ssh_outputs,
                 self.settings.layout.slot_count,
                 self.system.truenas.enclosure_filter,
                 selected_enclosure_id=None,
@@ -9192,8 +9181,8 @@ class InventoryService(
             and cache_key in self._canonical_enclosure_options
         )
         if not retain_parsed:
-            return InventoryService._parse_ssh_outputs(
-                self, source_bundle.ssh_outputs,
+            return parse_ssh_outputs(
+                source_bundle.ssh_outputs,
                 self.settings.layout.slot_count,
                 self.system.truenas.enclosure_filter,
                 selected_enclosure_id=cache_key,
@@ -9206,8 +9195,8 @@ class InventoryService(
         cached = source_bundle.parsed_ssh_data_by_enclosure.get(cache_key)
         if cached is not None:
             return cached
-        parsed = InventoryService._parse_ssh_outputs(
-            self, source_bundle.ssh_outputs,
+        parsed = parse_ssh_outputs(
+            source_bundle.ssh_outputs,
             self.settings.layout.slot_count,
             self.system.truenas.enclosure_filter,
             selected_enclosure_id=cache_key,
@@ -13011,8 +13000,8 @@ class InventoryService(
             if join_result is not None and join_result.ok:
                 outputs[join_command] = join_result.stdout
 
-            parsed = InventoryService._parse_ssh_outputs(
-                self, outputs,
+            parsed = parse_ssh_outputs(
+                outputs,
                 self.settings.layout.slot_count,
                 None,
                 None,
@@ -14354,7 +14343,7 @@ class InventoryService(
         if not enclosure.enclosure_id:
             return None
         slot_numbers = sorted(enclosure.slots) if enclosure.slots else []
-        slot_base = 0 if getattr(enclosure, "slot_base", None) == 0 or (slot_numbers and slot_numbers[0] == 0) else 1
+        slot_base = 0 if slot_numbers and slot_numbers[0] == 0 else 1
         slot_count = slot_numbers[-1] - slot_base + 1 if slot_numbers else 0
         return EnclosureOption(
             id=enclosure.enclosure_id,

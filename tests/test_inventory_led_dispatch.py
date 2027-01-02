@@ -192,112 +192,45 @@ class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTe
                 self.assertIn(warning or "", reply.get("warning", ""))
                 self.assertNotIn("SER-C", str(reply))
 
-    async def test_ses_bay_zero_invalid_keeps_slot_base_and_guards_stale_identify_and_clear(self) -> None:
-        endpoint = next(route.endpoint for route in routes.build_router().routes if getattr(route, "path", "") == "/api/slots/{slot}/led")
-        shelf, shelf_one = "5" + "e" * 7 + "0" * 6 + "24", "5" + "e" * 7 + "0" * 6 + "25"
-        ok_sources = {"api": SourceStatus(enabled=True, ok=True), "ssh": SourceStatus(enabled=True, ok=True)}
+    async def test_a_page_from_before_the_bay_numbers_moved_lights_nothing(self) -> None:
+        """A shelf that counts from 0 loses its first bay, so all numbers move by one (#2336)."""
+        shelf = "5" + "e" * 7 + "0" * 6 + "24"
 
-        def make_sg_bundle(shelf_id: str, *, base: int, first_state: str) -> tuple[str, InventorySourceBundle]:
-            lines = ["  ExampleCo Shelf 0001", sg_aes_header(shelf_id).rstrip("\n"), "  Element type: Array device slot, subenclosure id: 0 [ti=0]"]
+        def bundle(first_valid: bool) -> InventorySourceBundle:
+            lines = ["  ExampleCo Shelf 0001", sg_aes_header(shelf).rstrip("\n"), "  Element type: Array device slot, subenclosure id: 0 [ti=0]"]
             disks = []
-            for idx in range(24):
-                pos = (idx % 6) * 4 + idx // 6
-                bay = pos + base
-                if pos == 0 and first_state == "missing":
-                    continue
-                lines.append(f"    Element index: {idx} eiioe=0")
-                if pos == 0 and first_state == "invalid":
+            for index in range(24):
+                bay = (index % 6) * 4 + index // 6  # With elements in bay order, the parser would know the first one.
+                lines.append(f"    Element index: {index} eiioe=0")
+                if bay == 0 and not first_valid:
                     lines.append("      flagged as invalid (no further information)")
                     continue
-                sas = "0" if (pos == 0 and first_state == "empty") else f"5eeeee000000{bay:04d}"
+                sas = f"5eeeee000000{bay:04d}"
                 lines.append(
                     f"      Transport protocol: SAS\n      number of phys: 1, not all phys: 0, device slot number: {bay}\n"
-                    f"      phy index: 0\n        SAS device type: {'no SAS device attached' if sas == '0' else 'end device'}\n        SAS address: 0x{sas}"
+                    f"      phy index: 0\n        SAS device type: end device\n        SAS address: 0x{sas}"
                 )
-                if sas != "0":
-                    disks.append({"name": f"sd{chr(97 + pos)}", "serial": f"SANITIZED-DISK-{chr(65 + pos)}", "lunid": sas})
-            aes = "\n".join(lines) + "\n"
-            return aes, InventorySourceBundle(TrueNASRawData([], disks, [], {}, []), {"sg_ses -p aes /dev/sg27": aes}, True, [], ok_sources, ParsedSSHData(), ParsedSSHData())
-
-        def make_core_bundle(shelf_id: str, *, include_zero: bool) -> InventorySourceBundle:
-            lines = ["ses0:", "  Enclosure Name: ExampleCo Shelf 0001", f"  Enclosure ID: {shelf_id}"]
-            disks = []
-            for pos in range(0 if include_zero else 1, 24):
-                lines.append(f"  Element {pos}, Type: Array Device Slot\n    Status: OK (0x01 0x00 0x00 0x00)\n    Description: Slot{pos:02d}\n    Device Names: da{pos}")
-                disks.append({"name": f"da{pos}", "serial": f"SANITIZED-DISK-{chr(65 + pos)}"})
-            return InventorySourceBundle(TrueNASRawData([], disks, [], {}, []), {"sesutil map": "\n".join(lines) + "\n"}, True, [], ok_sources, ParsedSSHData(), ParsedSSHData())
-
-        def make_service(tmp: str, shelf_id: str, base: int, first_state: str, *, platform: str = "scale", host: str = "host.example.test"):
-            aes, bundle = make_sg_bundle(shelf_id, base=base, first_state=first_state)
-            system = SystemConfig(id=f"{platform}-test", truenas=TrueNASConfig(platform=platform), ssh=SSHConfig(enabled=True, host=host))
-            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), AsyncMock(), tmp)
-            service.require_bootstrap_writes, service.schedule_led_snapshot_refresh = Mock(return_value=None), Mock()
-            service._get_inventory_source_bundle = AsyncMock(return_value=bundle)
-            ec_text = "\n".join([
-                f"  ExampleCo Shelf 0001\n  Primary enclosure logical identifier (hex): {shelf_id}\nEnclosure status diagnostic page:\n  Element type: Array device slot, subenclosure id: 0 [ti=0]",
-                *(f"    Element {i} descriptor:\n      Predicted failure=0, Disabled=0, Swap=0, status: OK\n      Ident=0" for i in range(24)),
-            ]) + "\n"
-            cmds: list[str] = []
-
-            async def fake_ssh(cmd: str, *_a: object, **_k: object) -> SSHCommandResult:
-                cmds.append(cmd)
-                return SSHCommandResult(command=cmd, ok=True, exit_code=0, stdout=aes if " -p aes " in cmd else ec_text if " -p ec " in cmd else "")
-
-            service._run_ssh_command = fake_ssh
-            return service, cmds
-
-        async def call_led(service, shelf_id: str, slot: int, action: LedAction, shown: str | None):
-            registry = Mock(get_service=Mock(return_value=service))
-            with patch.object(routes, "get_inventory_registry", return_value=registry):
-                try:
-                    resp = await endpoint(request=Request({"type": "http"}), slot=slot, system_id=service.system.id, enclosure_id=shelf_id, payload=LedRequest(action=action, shown_serial=shown))
-                    return resp.status_code, json.loads(resp.body), None
-                except HTTPException as exc:
-                    return exc.status_code, {"detail": exc.detail}, exc.headers
+                disks.append({"name": f"sd{chr(97 + bay)}", "serial": f"SANITIZED-DISK-{chr(65 + bay)}", "lunid": sas})
+            sources = {name: SourceStatus(enabled=True, ok=True) for name in ("api", "ssh")}
+            return InventorySourceBundle(
+                TrueNASRawData([], disks, [], {}, []), {"sg_ses -p aes /dev/sg27": "\n".join(lines) + "\n"},
+                True, [], sources, ParsedSSHData(), ParsedSSHData(),
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
-            # SCALE: warm 0-based permuted shelf keeps 0-based numbering when bay 0 turns invalid or missing; 1-based stays 1-based.
-            service, _ = make_service(tmp, shelf, 0, "occupied")
-            snap0 = await service.get_snapshot(selected_enclosure_id=shelf)
-            self.assertEqual((len(snap0.slots), snap0.slots[1].serial, snap0.slots[1].raw_status.get("ses_slot_number")), (24, "SANITIZED-DISK-B", 1))
-            for state in ("invalid", "missing"):
-                service._get_inventory_source_bundle = AsyncMock(return_value=make_sg_bundle(shelf, base=0, first_state=state)[1])
-                snap_warm = await service.get_snapshot(selected_enclosure_id=shelf, force_refresh=True)
-                self.assertEqual((len(snap_warm.slots), snap_warm.slots[0].serial, snap_warm.slots[1].serial, snap_warm.slots[1].raw_status.get("ses_slot_number")), (24, None, "SANITIZED-DISK-B", 1))
-            for state in ("occupied", "empty", "invalid", "missing"):
-                snap_1 = await make_service(tmp, shelf_one, 1, state)[0].get_snapshot(selected_enclosure_id=shelf_one)
-                self.assertEqual((snap_1.slots[1].serial, snap_1.slots[1].raw_status.get("ses_slot_number")), ("SANITIZED-DISK-B", 2))
-
-            # QuantaStor overlay path and CORE sesutil map keep the remembered 0-based numbering the same way.
-            qs_svc, _ = make_service(tmp, shelf, 0, "occupied", platform="quantastor")
-            for state in ("occupied", "invalid", "missing"):
-                overlay, _ = await qs_svc._fetch_sg_ses_host_overlay(
-                    "host.example.test", ["/dev/sg27"], failure_prefix="Quantastor SSH SES",
-                    command_results=[SSHCommandResult(command="sudo -n /usr/bin/sg_ses -p aes /dev/sg27", ok=True, exit_code=0, stdout=make_sg_bundle(shelf, base=0, first_state=state)[0])],
-                )
-                self.assertEqual(overlay.ses_slot_candidates[1]["ses_slot_number"], 1)
-            core_svc, _ = make_service(tmp, shelf, 0, "occupied", platform="core")
-            for include_zero in (True, False):
-                core_svc._get_inventory_source_bundle = AsyncMock(return_value=make_core_bundle(shelf, include_zero=include_zero))
-                core_snap = await core_svc.get_snapshot(selected_enclosure_id=shelf, force_refresh=True)
-                self.assertEqual((len(core_snap.slots), core_snap.slots[1].serial, core_snap.slots[1].raw_status.get("ses_slot_number")), (24, "SANITIZED-DISK-B", 1))
-
-            # Settings change to another host must not inherit the old shelf's remembered base.
-            reloaded, _ = make_service(tmp, shelf, 0, "invalid", host="other.example.test")
-            reloaded.adopt_caches_from(service, keep_snapshots=False)
-            self.assertEqual((await reloaded.get_snapshot(selected_enclosure_id=shelf)).slots[1].serial, "SANITIZED-DISK-C")
-
-            # Cold start after restart: cold and stale Identify are refused before any command; stale Clear runs unconfirmed with notice; fresh Clear confirms off.
-            cold_svc, cold_cmds = make_service(tmp, shelf, 0, "invalid")
-            self.assertEqual((await call_led(cold_svc, shelf, 1, LedAction.identify, "SANITIZED-DISK-B"))[0::2] + (cold_cmds,), (400, {"X-LED-Dispatch": "not-started"}, []))
-            self.assertEqual((await cold_svc.get_snapshot(selected_enclosure_id=shelf)).slots[1].serial, "SANITIZED-DISK-C")
-            code, body, headers = await call_led(cold_svc, shelf, 1, LedAction.identify, "SANITIZED-DISK-B")
-            self.assertEqual((code, headers, cold_cmds), (400, {"X-LED-Dispatch": "not-started"}, []))
-            self.assertIn("so no light was turned on", str(body["detail"]))
-            code, body, _ = await call_led(cold_svc, shelf, 1, LedAction.clear, "SANITIZED-DISK-B")
-            self.assertEqual((code, body["confirmed"], body["identify_active"]), (200, False, None))
-            self.assertIn("so the light may still be on", str(body.get("warning")))
-            self.assertTrue(any("--dev-slot-num=2 --clear=ident" in c for c in cold_cmds))
-            code, body, _ = await call_led(cold_svc, shelf, 1, LedAction.clear, "SANITIZED-DISK-C")
-            self.assertEqual((code, body["confirmed"], body["identify_active"]), (200, True, False))
-            self.assertNotIn("warning", body)
+            system = SystemConfig(
+                id="scale-test", truenas=TrueNASConfig(platform="scale"), ssh=SSHConfig(enabled=True, host="host.example.test"),
+            )
+            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), AsyncMock(), tmp)
+            service.require_bootstrap_writes, service.schedule_led_snapshot_refresh = Mock(return_value=None), Mock()
+            service._run_ssh_command = AsyncMock(return_value=SSHCommandResult(command="sg_ses", ok=True, exit_code=0))
+            shown = []
+            for first_valid in (True, False):
+                service._get_inventory_source_bundle = AsyncMock(return_value=bundle(first_valid))
+                snapshot = await service.get_snapshot(selected_enclosure_id=shelf, force_refresh=True)
+                shown.append(next(view.serial for view in snapshot.slots if view.slot == 1))
+            self.assertNotEqual(shown[0], shown[1])
+            with self.assertRaises(TrueNASAPIError) as refused:
+                await service.set_slot_led(1, LedAction.identify, shelf, shown_serial=shown[0])
+            self.assertIn("so no light was turned on", str(refused.exception))
+            service._run_ssh_command.assert_not_awaited()

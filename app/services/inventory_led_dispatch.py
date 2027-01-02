@@ -192,7 +192,6 @@ class InventoryLedDispatchMixin:
         for key in tuple(self._core_light_fallbacks):
             if key[0] in enclosure_ids:
                 del self._core_light_fallbacks[key]
-        getattr(self, "_zero_based_ses_enclosures", set()).difference_update(enclosure_ids)
         for enclosure_id in enclosure_ids:
             self._led_slot_target_sequences.pop(enclosure_id, None)
         self._led_targets_retired_at_sequence = max(self._led_targets_retired_at_sequence, request_sequence)

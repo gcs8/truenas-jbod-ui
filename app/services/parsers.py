@@ -342,7 +342,6 @@ class SESMapEnclosure:
     # number, counted by contributing SES path.
     unplaced_sysfs_bindings_by_ses_device: dict[str, int] = field(default_factory=dict)
     ssh_host: str | None = None
-    slot_base: int | None = None
 
 
 @dataclass(slots=True)
@@ -2299,7 +2298,7 @@ def _infer_ses_slot_count(enclosure: SESMapEnclosure) -> int:
     if not enclosure.slots:
         return 0
     slot_numbers = sorted(enclosure.slots)
-    slot_base = 0 if enclosure.slot_base == 0 or slot_numbers[0] == 0 else 1
+    slot_base = 0 if slot_numbers[0] == 0 else 1
     return slot_numbers[-1] - slot_base + 1
 
 
@@ -2318,7 +2317,8 @@ def _apply_inferred_ses_profile(enclosure: SESMapEnclosure) -> None:
         enclosure,
         slot_count,
     )
-    enclosure.enclosure_label = inferred_label if enclosure.profile_id or slot_count not in {30, 60} else None
+    if enclosure.profile_id or slot_count not in {30, 60}:
+        enclosure.enclosure_label = inferred_label
 
 
 def _infer_scale_enclosure_profile(
@@ -2492,7 +2492,6 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
         target.layout_rows = target.layout_rows or enclosure.layout_rows
         target.layout_columns = target.layout_columns or enclosure.layout_columns
         target.slot_layout = target.slot_layout or enclosure.slot_layout
-        target.slot_base = 0 if target.slot_base == 0 or enclosure.slot_base == 0 else None
         if target.enclosure_id:
             enclosure_ids.setdefault(target.enclosure_id, key)
             shelf_index.identified.add(candidate_positions[key])
@@ -3081,7 +3080,7 @@ def build_slot_candidates_from_ses_enclosures(
         if slot_numbers:
             min_slot = slot_numbers[0]
             max_slot = slot_numbers[-1]
-            slot_base = 0 if enclosure.slot_base == 0 or min_slot == 0 else 1
+            slot_base = 0 if min_slot == 0 else 1
             for slot_number, slot in sorted(enclosure.slots.items()):
                 combined_slot = offset + slot_number - slot_base
                 if combined_slot < 0 or combined_slot >= slot_count:
@@ -4319,7 +4318,6 @@ def parse_ssh_outputs(
     selected_enclosure_id: str | None = None,
     *,
     enclosure_sysfs_slots: dict[str, dict[int, list[str]]] | None = None,
-    zero_based_enclosures: set[str] | frozenset[str] = frozenset(),
 ) -> ParsedSSHData:
     """Parse one set of SSH command outputs.
 
@@ -4468,9 +4466,6 @@ def parse_ssh_outputs(
             _apply_enclosure_sysfs_device_names(parsed.ses_enclosures, enclosure_sysfs_slots)
         for enclosure in parsed.ses_enclosures:
             _flag_degraded_ses_sas_addresses(enclosure)
-            if enclosure.slots and 0 not in enclosure.slots and normalize_text(enclosure.enclosure_id) in zero_based_enclosures:
-                enclosure.slot_base = 0
-                _apply_inferred_ses_profile(enclosure)
     if parsed.ses_enclosures or ses_map_output or ses_show_output:
         ses_candidates, ses_meta = build_slot_candidates_from_ses_enclosures(
             parsed.ses_enclosures,
