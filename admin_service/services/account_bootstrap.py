@@ -741,7 +741,7 @@ class ServiceAccountBootstrapService:
             if payload.install_sudo_rules:
                 lines.extend(self._linux_sudo_checks())
             else:
-                lines.extend(['sudoers_dir=', 'sudo_mode=exact', 'export LC_ALL=C'])
+                lines.extend(["sudoers_dir=", *self._linux_sudo_mode_probe()])
             lines.extend([
                 f'sudoers_path="$sudoers_dir/{self._sudoers_filename(user)}"',
                 'policy_check=$(mktemp)',
@@ -1481,15 +1481,39 @@ print(str(user["id"]) + ":" + home)
         ]
 
     @staticmethod
-    def _linux_sudo_checks() -> list[str]:
-        # Support only direct, unquoted includedir directives in the conventional
-        # Linux root policy, not arbitrary include graphs. The default visudo
-        # report must confirm the root and final file, not just fragment syntax.
+    def _linux_sudo_mode_probe() -> list[str]:
         patterns = "\n".join((*LINUX_SG_SES_SUDO_COMMANDS, *SMARTCTL_SUDO_COMMANDS, *LINUX_NVME_SUDO_COMMANDS))
         patterns = patterns.replace(r"\,", ",")
         return [
-            "  sudoers_dir=",
             f"  managed_patterns={shlex.quote(patterns)}",
+            "  export LC_ALL=C",
+            # LC_ALL=C. Compare numeric components, including patch levels.
+            # A newer front end cannot add regex support to an older plugin.
+            r"""  banner=$(timeout 3 sudo -V 2>/dev/null) || banner=
+  release=$(printf '%s\n' "$banner" | awk '
+    function consider(version,    v,i,key) {
+      if (version !~ /^[0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?$/) { bad=1; return }
+      split(version, v, /[.p]/)
+      for (i in v) if (length(v[i]) > 4) { bad=1; return }
+      key=sprintf("v%04d.%04d.%04d.%04d", v[1], v[2], v[3], v[4])
+      if (!oldest || key < oldest) { oldest=key; selected=version }
+    }
+    NR == 1 { if (/^Sudo version / && NF == 3) consider($3); else bad=1 }
+    /^Sudoers policy plugin version / { if (NF == 5) consider($5); else bad=1 }
+    END { if (!bad && selected) print selected ":" (oldest >= "v0001.0009.0010.0000" ? "regex" : "exact") }
+  ')
+  release=${release:-unknown:exact}
+  sudo_version=${release%:*}
+  sudo_mode=${release#*:}""",
+        ]
+
+    @classmethod
+    def _linux_sudo_checks(cls) -> list[str]:
+        # Support only direct, unquoted includedir directives in the conventional
+        # Linux root policy, not arbitrary include graphs. The default visudo
+        # report must confirm the root and final file, not just fragment syntax.
+        return [
+            "  sudoers_dir=",
             "  export LC_ALL=C",
             f"  command -v visudo >/dev/null 2>&1 || {_refusal_command('sudo_visudo_required')}",
             f"  command -v timeout >/dev/null 2>&1 || {_refusal_command('sudo_timeout_required')}",
@@ -1514,24 +1538,7 @@ print(str(user["id"]) + ":" + home)
             f"  [ -n \"$sudoers_dir\" ] || {_refusal_command('sudo_includedir_missing')}",
             '  target="$sudoers_dir/truenas-jbod-ui-$svc_user"',
             '  [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || ' + _refusal_command("sudo_file_type"),
-            # LC_ALL=C. Compare numeric components, including patch levels.
-            # A newer front end cannot add regex support to an older plugin.
-            r"""  banner=$(timeout 3 sudo -V 2>/dev/null) || banner=
-  release=$(printf '%s\n' "$banner" | awk '
-    function consider(version,    v,i,key) {
-      if (version !~ /^[0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?$/) { bad=1; return }
-      split(version, v, /[.p]/)
-      for (i in v) if (length(v[i]) > 4) { bad=1; return }
-      key=sprintf("v%04d.%04d.%04d.%04d", v[1], v[2], v[3], v[4])
-      if (!oldest || key < oldest) { oldest=key; selected=version }
-    }
-    NR == 1 { if (/^Sudo version / && NF == 3) consider($3); else bad=1 }
-    /^Sudoers policy plugin version / { if (NF == 5) consider($5); else bad=1 }
-    END { if (!bad && selected) print selected ":" (oldest >= "v0001.0009.0010.0000" ? "regex" : "exact") }
-  ')
-  release=${release:-unknown:exact}
-  sudo_version=${release%:*}
-  sudo_mode=${release#*:}""",
+            *cls._linux_sudo_mode_probe(),
         ]
 
     @staticmethod
