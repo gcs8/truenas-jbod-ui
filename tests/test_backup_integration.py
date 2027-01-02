@@ -4074,13 +4074,15 @@ class PolicyEditorTests(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), before)
 
     def test_locked_fields_show_the_effective_environment_value(self) -> None:
-        env = {"BACKUP_FULL_SCHEDULE": "0 4 * * *", "BACKUP_CONFIG_LOCAL_KEEP": "9"}
+        env = {"BACKUP_FULL_SCHEDULE": "0 4 * * *", "BACKUP_CONFIG_LOCAL_KEEP": "9", "BACKUP_CONFIG_ENABLED": "1"}
         view = self.view(env)
         self.assertEqual(view["classes"]["full"]["values"]["schedule"], "0 4 * * *")
         self.assertEqual(view["classes"]["full"]["locked"]["schedule"], "BACKUP_FULL_SCHEDULE")
         self.assertEqual(view["classes"]["config"]["values"]["local_keep"], 9)
         # Posting the displayed value back for a locked field is not an edit.
-        self.save({"revision": view["revision"], "classes": {"full": {"schedule": "0 4 * * *"}}}, env)
+        self.save({"revision": view["revision"], "classes": {"full": {"schedule": "0 4 * * *"}, "config": {"enabled": True}}}, env)
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "BACKUP_CONFIG_ENABLED"):
+            self.save({"revision": self.view(env)["revision"], "classes": {"config": {"enabled": False}}}, env)
 
     def test_inline_credentials_and_file_paths_in_values_are_refused(self) -> None:
         for key in ("password", "secret_access_key", "private_key_file"):
