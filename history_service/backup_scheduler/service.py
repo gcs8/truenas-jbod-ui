@@ -37,7 +37,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import local as _ThreadLocal
@@ -1547,18 +1547,34 @@ class BackupScheduler:
         local_path = self._local_path(record)
         for target in self.policy.enabled_targets():
             at = _iso(self._clock()) or ""
+            existing = any(item.name == record.name for item in self.catalog.list(location=target.target_id))
             try:
                 self._target_disks().require(target)
                 with self._open_configured_target(target) as remote:
                     stored = remote.put(local_path, record.name)
-                    if not stored.verified:
-                        try:
-                            remote.delete(record.name)
-                        except Exception:  # noqa: BLE001 - cleanup must not mask the verify failure
-                            logger.warning("Unverified remote backup copy on %s could not be removed.", target.target_id)
-                        raise RuntimeError("remote copy could not be verified")
-                if stored.size != record.size or stored.sha256 != record.sha256:
-                    raise RuntimeError("remote copy does not match the local archive")
+                    mismatch = stored.size != record.size or stored.sha256 != record.sha256
+                    if not stored.verified or mismatch:
+                        cleaned = False
+                        if not existing:
+                            try:
+                                remote.delete(record.name)
+                                cleaned = True
+                            except Exception:  # noqa: BLE001 - cleanup must not mask the failure
+                                logger.warning("Rejected remote backup copy on %s could not be removed.", target.target_id)
+                        if not cleaned and not existing:
+                            try:
+                                quarantined = self._remote_record(record, target, replace(stored, verified=False))
+                                self._catalog_remote(
+                                    record, quarantined, upload_check=stored.upload_check,
+                                    upload_provider=target.settings.provider,
+                                )
+                            except Exception:  # noqa: BLE001 - keep target failure isolated
+                                logger.warning("Rejected remote backup copy on %s could not be catalogued.", target.target_id)
+                        raise RuntimeError(
+                            "remote copy does not match the local archive"
+                            if mismatch
+                            else "remote copy could not be verified"
+                        )
                 remote_record = self._remote_record(record, target, stored)
                 self._catalog_remote(
                     record, remote_record, upload_check=stored.upload_check, upload_provider=target.settings.provider
@@ -1566,6 +1582,7 @@ class BackupScheduler:
                 self._record_target(target.target_id, record.backup_class, RunRecord(at=at, ok=True, artifact_id=remote_record.artifact_id))
             except ArchivePublicationUncertainError as exc:
                 remote_record = self._remote_record(record, target, exc.stored, preserved=True)
+                catalogued_id: str | None = None
                 try:
                     if remote_record.size != record.size or remote_record.sha256 != record.sha256:
                         raise RuntimeError("uncertain remote copy does not match the local archive")
@@ -1575,6 +1592,7 @@ class BackupScheduler:
                         upload_check=exc.stored.upload_check,
                         upload_provider=target.settings.provider,
                     )
+                    catalogued_id = remote_record.artifact_id
                 except Exception as catalog_exc:  # noqa: BLE001 - keep target failure isolated
                     logger.warning(
                         "Uncertain remote backup copy to %s could not be catalogued (%s).",
@@ -1592,7 +1610,7 @@ class BackupScheduler:
                         at=at,
                         ok=False,
                         detail=describe_error(exc),
-                        artifact_id=remote_record.artifact_id,
+                        artifact_id=catalogued_id,
                     ),
                 )
                 failures.append(target.target_id)

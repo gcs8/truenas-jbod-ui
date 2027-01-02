@@ -129,6 +129,48 @@ class UncertainPublicationRecordsItsProviderTests(backup_fixtures.SchedulerTestB
             with self.subTest(view=name):
                 self.assertEqual(view["upload_check"], "provider_checksum_or_readback")
 
+    def test_mismatched_remote_upload_is_cleaned_quarantined_or_preserves_existing_copy(self) -> None:
+        from dataclasses import replace
+
+        for mode in ("clean", "refuse-delete", "keep-existing"):
+            with self.subTest(mode=mode):
+                deletes: list[str] = []
+                remote_dir = self.remote_root / f"nas-{mode}"
+
+                class MismatchTarget(LocalDirectoryTarget):
+                    def put(self, local_path, name):
+                        stored = super().put(local_path, name)
+                        return replace(stored, sha256="0" * 64)
+
+                    def delete(self, name):
+                        deletes.append(name)
+                        if mode == "refuse-delete":
+                            raise PermissionError("cleanup refused")
+                        return super().delete(name)
+
+                scheduler = self.make({"full": {"enabled": True}, "targets": [backup_fixtures.TARGET]})
+                self.addCleanup(scheduler.close)
+                scheduler._open_target = lambda _s, d=remote_dir: contextlib.nullcontext(MismatchTarget(d))
+                record = scheduler.run_now("full")
+                if mode == "keep-existing":
+                    scheduler.catalog.add(replace(record, artifact_id="good-remote", location="nas"))
+                    deletes.clear()
+                    (remote_dir / record.name).parent.mkdir(parents=True, exist_ok=True)
+                    (remote_dir / record.name).write_bytes(b"good")
+                    self.assertEqual(scheduler._ship(record), ["nas"])
+                    self.assertEqual(deletes, [])
+                    self.assertTrue((remote_dir / record.name).exists())
+                elif mode == "clean":
+                    self.assertEqual(deletes, [record.name])
+                    self.assertFalse((remote_dir / record.name).exists())
+                    self.assertEqual(scheduler.catalog.list(location="nas"), [])
+                else:
+                    self.assertEqual(deletes, [record.name])
+                    self.assertTrue((remote_dir / record.name).exists())
+                    (quarantined,) = scheduler.catalog.list(location="nas")
+                    self.assertFalse(quarantined.verified)
+                    self.assertEqual(quarantined.sha256, "0" * 64)
+
 
 if __name__ == "__main__":
     unittest.main()
