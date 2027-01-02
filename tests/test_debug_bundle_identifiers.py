@@ -661,6 +661,17 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                 scrubber = DebugScrubber()
                 scrubber.scrub_payload({"device_name": name, "model": model})
                 self.assertEqual(scrubber.sweep(note), note)
+        for event_first in (True, False):
+            with self.subTest(known_serial_with_model=event_first):
+                scrubber = DebugScrubber()
+                learn = [
+                    lambda: scrubber.scrub_payload({"serial": "SYNZL003", "model": "Model SYNZL003"}),
+                    lambda: scrubber._event_value("slot_identity_changed", "ata-Fake_SYNZL003", scrubber._learn, learning=True),
+                ]
+                for step in reversed(learn) if event_first else learn:
+                    step()
+                alias = scrubber.sweep({"serial": "SYNZL003"})["serial"]
+                self.assertEqual(scrubber.sweep("bay 1: SYNZL003 failed"), f"bay 1: {alias} failed")
 
     def test_the_order_of_reading_changes_nothing(self) -> None:
         """Also when a serial number is written like a wrapped ID: a note with the plain form gets the same alias."""
@@ -724,10 +735,29 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     self.assertEqual(event == device, whole)
                     self.assertEqual(scrubber.sweep(f"bay 3: {serial}, ok"), f"bay 3: {event}, ok")
 
+    def test_two_serials_that_differ_only_by_0x_keep_two_aliases_with_an_event(self) -> None:
+        """A bay swap between 0x12345678 and 12345678 stays visible in History."""
+        for event_first in (True, False):
+            with self.subTest(event_first=event_first):
+                scrubber = DebugScrubber()
+                learn = [
+                    lambda: scrubber.scrub_payload([{"serial": "0x12345678"}, {"serial": "12345678"}]),
+                    lambda: [scrubber._event_value("slot_identity_changed", v, scrubber._learn, learning=True)
+                             for v in ("0x12345678", "12345678")],
+                ]
+                for step in reversed(learn) if event_first else learn:
+                    step()
+                old = scrubber._scrub_event("slot_identity_changed", "0x12345678")
+                new = scrubber._scrub_event("slot_identity_changed", "12345678")
+                self.assertNotEqual(old, new)
+                self.assertEqual(scrubber.sweep({"serial": "0x12345678"})["serial"], old)
+                self.assertEqual(scrubber.sweep({"serial": "12345678"})["serial"], new)
+                self.assertEqual(scrubber.sweep("bay 0x12345678 -> 12345678"), f"bay {old} -> {new}")
+
     def test_an_id_of_an_event_that_else_only_a_transport_address_holds(self) -> None:
         """A transport address is replaced in its own field only, but a note can name the ID of the event."""
         disk_id = "5000c5" + "0a" * 5
-        for value in (disk_id, f"0x{disk_id}", f"naa.{disk_id}"):
+        for value in (disk_id, f"0x{disk_id}", f"naa.{disk_id}", f"diskid/DISK-0x{disk_id}"):
             for event_first in (True, False):
                 with self.subTest(value, event_first=event_first):
                     scrubber = DebugScrubber()
@@ -739,6 +769,25 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     self.assertNotIn(disk_id, event)
                     self.assertEqual(scrubber.sweep(f"removed {disk_id}"), f"removed {event}")
                     self.assertNotIn(disk_id, str(scrubber.sweep({"transport_address": f"0x{disk_id}"})))
+
+    def test_an_event_with_a_shelf_id_makes_that_id_searched_in_notes(self) -> None:
+        shelf_id = "50030480" + "11223344"
+        plain = DebugScrubber()
+        plain.scrub_payload({"enclosure_identifier": shelf_id, "identifiers": [shelf_id]})
+        self.assertEqual(plain.sweep(f"shelf {shelf_id}"), f"shelf {shelf_id}")
+        for value in (shelf_id, f"0x{shelf_id}", f"naa.{shelf_id}"):
+            for event_first in (True, False):
+                with self.subTest(value, event_first=event_first):
+                    scrubber = DebugScrubber()
+                    learn = [
+                        lambda: scrubber._event_value("slot_identity_changed", value, scrubber._learn, learning=True),
+                        lambda: scrubber.scrub_payload({"enclosure_identifier": shelf_id, "identifiers": [shelf_id]}),
+                    ]
+                    for step in learn if event_first else reversed(learn):
+                        step()
+                    event = scrubber._scrub_event("slot_identity_changed", value)
+                    self.assertNotIn(shelf_id, event)
+                    self.assertEqual(scrubber.sweep(f"removed {shelf_id}"), f"removed {event}")
 
     def test_file_names_and_files_that_are_not_utf8(self) -> None:
         if shutil.which("7z") is None:

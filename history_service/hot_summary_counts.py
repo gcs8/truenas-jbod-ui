@@ -342,6 +342,8 @@ class HotSystemSummaryCounts:
         if int(triggers) != 2:
             raise _Uncacheable("row count triggers missing")
         expected_total = int(counter[0])
+        if expected_total > (MAX_CACHED_CHUNKS << self.chunk_bits):
+            raise _Uncacheable("too many rows for hot summary chunk cache")
         sequence_value = int(sequence[0]) if sequence is not None and sequence[0] is not None else 0
         high = connection.execute(f"SELECT MAX(id) FROM {table_name}").fetchone()[0]
         low = connection.execute(f"SELECT MIN(id) FROM {table_name}").fetchone()[0]
