@@ -41,6 +41,7 @@ from app.route_support import (
 from app.services.history_backend import (
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
+    HistoryBackendStorageUnavailableError,
 )
 from app.services.storage_view_bays import storage_view_history_bay
 from app.services.truenas_ws import TrueNASAPIError
@@ -138,6 +139,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
         history_backend = routes.get_history_backend()
         try:
             result = await history_backend.refresh(payload.mode)
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(status_code=exc.status_code, detail="The history service refused this request. Check the history service log.") from exc
         return JSONResponse(result)
@@ -191,6 +194,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             )
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(status_code=exc.status_code, detail="The history service refused this request. Check the history service log.") from exc
         except (HistoryRequestShapeError, HistoryBudgetExceeded, ValueError) as exc:
@@ -294,6 +299,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             )
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(
                 status_code=exc.status_code,
@@ -382,6 +389,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             ) if scopes else {}
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
+        except HistoryBackendStorageUnavailableError:
+            return routes._history_unavailable_response()
         except HistoryBackendPolicyError as exc:
             raise HTTPException(
                 status_code=exc.status_code,
