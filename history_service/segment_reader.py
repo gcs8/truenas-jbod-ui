@@ -1034,9 +1034,9 @@ class SegmentedHistoryReader:
                         connection, path, opened_identity=opened_identity,
                     )
                     table_rows = tuple(
-                        (key, {"system_id": system_id, "system_label": label, "row_count": count})
+                        (key, {"system_id": system_id, "system_label": label, "row_count": count, "label_time": seen})
                         for table_name, key in SUMMARY_TABLE_KEYS
-                        for system_id, (count, label, _seen) in sorted(
+                        for system_id, (count, label, seen) in sorted(
                             hot_table_counts[table_name].items(),
                             key=lambda item: sqlite_order(item[0]),
                         )
@@ -1078,10 +1078,9 @@ class SegmentedHistoryReader:
                             "metric_rollup_count": 0,
                         },
                     )
-                    # Hot counts visit current slots first, then historical
-                    # tables. Never replace their label with a sealed one.
+                    # Hot current slots are visited first, so they win a tie.
                     if row["system_label"]:
-                        stamp = float("inf") if path == self.hot_path else row["label_time"] or 0
+                        stamp = row["label_time"] or 0
                         if stamp > label_times.get(system_id, float("-inf")):
                             label_times[system_id] = stamp
                             summary["system_label"] = row["system_label"]

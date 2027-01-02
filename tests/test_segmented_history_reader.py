@@ -3399,6 +3399,19 @@ class HistorySystemSummaryLayoutContractTests(unittest.TestCase):
             after = self._by_system(store.list_history_system_summaries())["system-a"]
             self.assertEqual(after, {**before, "system_label": "A new name"})
 
+    def test_removed_system_name_uses_newest_hot_table_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.sqlite3"
+            self._populate(source)
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute("INSERT INTO slot_events (observed_at, system_id, system_label, enclosure_key, slot, slot_label, event_type, details_json) VALUES ('2025-01-03T06:00:00+00:00', 'removed', 'Zebra Old', 'enclosure-1', 1, 'slot-1', 'state', '{}')")
+                db.execute("INSERT INTO metric_samples (observed_at, system_id, system_label, enclosure_key, slot, slot_label, metric_name, value_integer, disk_identity_key) VALUES ('2025-01-04T06:00:00+00:00', 'removed', 'Alpha New', 'enclosure-1', 1, 'slot-1', 'temperature', 30, 'disk-a')")
+            hot, _, catalog = self._segmented_root(root, source)
+            expected = self._by_system(HistoryStore(str(source), initialize=False).list_history_system_summaries())["removed"]
+            segmented = HistoryStore(str(hot), initialize=False, segment_catalog_path=catalog)
+            self.assertEqual((expected["system_label"], self._by_system(segmented.list_history_system_summaries())["removed"], self._by_system(segmented._segmented_reader().list_history_system_summaries())["removed"]), ("Alpha New", expected, expected))
+
     def test_segmented_and_unsegmented_summaries_have_the_same_shape_and_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
