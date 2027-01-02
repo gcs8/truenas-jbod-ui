@@ -9167,11 +9167,10 @@ class InventoryService(
 
     def _parse_ssh_outputs(self, *args: Any, **kwargs: Any) -> ParsedSSHData:
         zero_based = self.__dict__.setdefault("_zero_based_ses_enclosures", set())
-        if zero_based:
-            kwargs["zero_based_enclosures"] = zero_based
-        parsed = parse_ssh_outputs(*args, **kwargs)
+        parsed = parse_ssh_outputs(*args, **kwargs, zero_based_enclosures=zero_based)
         for enclosure in parsed.ses_enclosures:
-            if (enc_id := normalize_text(enclosure.enclosure_id)) and (slot0 := enclosure.slots.get(0)) and slot0.slot_number_source != "ses_element_id_fallback":
+            slot0 = enclosure.slots.get(0) if 1 in enclosure.slots else None  # Without bay 1, the 0 can be a misread 1.
+            if (enc_id := normalize_text(enclosure.enclosure_id)) and slot0 and slot0.slot_number_source != "ses_element_id_fallback":
                 zero_based.add(enc_id)
         return parsed
 
