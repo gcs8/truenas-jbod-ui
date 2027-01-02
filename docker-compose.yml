@@ -193,6 +193,8 @@ services:
       BACKUP_TARGETS_JSON: '${BACKUP_TARGETS_JSON:-}'
       BACKUP_ARCHIVE_PASSPHRASE_FILE: ${BACKUP_ARCHIVE_PASSPHRASE_FILE:-}
       SCHEDULED_BACKUP_PASSPHRASE_FILE: ${SCHEDULED_BACKUP_PASSPHRASE_FILE:-}
+      # A restore is refused if it would delete the backups in this folder.
+      SCHEDULED_BACKUP_DIR: ${SCHEDULED_BACKUP_DIR:-}
       # The status of both backup jobs shows whether an earlier History is missing.
       SCHEDULED_BACKUP_STATUS_FILE: ${SCHEDULED_BACKUP_STATUS_FILE:-}
       BACKUP_ARCHIVE_STATUS_FILE: /app/backup-status/backup-archive.json

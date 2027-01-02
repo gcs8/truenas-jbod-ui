@@ -1012,6 +1012,9 @@ class ContainerResourceContractTests(unittest.TestCase):
                 for name in ("SCHEDULED_BACKUP_STATUS_FILE", "BACKUP_ARCHIVE_STATUS_FILE", "HISTORY_SQLITE_PATH"):
                     self.assertEqual(admin["environment"][name], history["environment"][name])
                 self.assertIn("./backup-status:/app/backup-status:ro", admin["volumes"])
+                # Admin must check the folder the backup job really uses before a restore (#2322).
+                name = "SCHEDULED_BACKUP_DIR"
+                self.assertEqual(admin["environment"][name], services["enclosure-backup"]["environment"][name])
 
     def test_backup_scheduler_uses_the_history_service_backup_path_overrides(self) -> None:
         for compose_name in ("docker-compose.yml", "docker-compose.dev.yml"):

@@ -457,20 +457,20 @@ os._exit(0)
                     target.service().export_bundle(packaging="tar.zst", included_paths=[HISTORY_DB_KEY])
                 self.assertEqual(str(raised.exception), store_backup.RESTORE_AGAIN)
 
-    def test_segmented_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
-        for suffix in ("-wal", "-journal"):
-            with self.subTest(suffix=suffix):
-                target = self.install("segmented")
+    def test_a_retry_keeps_the_main_file_with_its_damaged_log(self) -> None:
+        for kind, suffix in (("segmented", "-wal"), ("segmented", "-journal"), ("ordinary", "-wal"), ("ordinary", "-journal")):
+            with self.subTest(kind=kind, suffix=suffix):
+                target = self.install(kind)
                 self.damage_log_only(target, suffix)
                 before = {p.name: p.read_bytes() for p in target.history.glob("history.db*")
                           if p.name.endswith((".db", "-wal", "-shm", "-journal"))}
                 # Only count the evidence renames. The main file moves last.
-                self.assertIsNotNone(self.killed(target, "segmented", len(before), calls=()))
+                self.assertIsNotNone(self.killed(target, kind, len(before), calls=()))
                 record, = target.history.glob("*.damaged-before-restore-*.pending")
                 stem = record.with_suffix("")
                 self.assertTrue(Path(f"{stem}{suffix}").exists())
                 self.assertEqual(target.database.read_bytes(), before["history.db"])
-                result = self.restore(target, "segmented")
+                result = self.restore(target, kind)
                 expected = {p.replace("history.db", str(stem)): data for p, data in before.items()}
                 self.assertCountEqual(database_files(result), expected)
                 for path, data in expected.items():

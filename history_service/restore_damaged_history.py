@@ -1,7 +1,8 @@
 """Let a FULL restore replace a history database that cannot be snapshotted.
 
-A healthy database, or one SQLite can recover, never gets here. Anything else is
-renamed, never copied or deleted, and the incoming database takes its place.
+A healthy database, or one SQLite can recover, never gets here, unless collection is
+paused for damage: the app can find damage that the check here does not (#2322).
+Anything else is renamed, never copied or deleted, and the incoming database takes its place.
 """
 
 from __future__ import annotations
@@ -234,6 +235,25 @@ def _unfinished(main: Path) -> Path | None:
     return None
 
 
+def _is_recorded(record: Path, info: os.stat_result) -> bool:
+    """Whether the record was made for this file. A rename does not change the answer."""
+    expected = repr(_unmoved_identity(info)).encode()
+    try:
+        with open_regular_file(record, private=True, invalid="Invalid restore record") as (descriptor, _):
+            return os.read(descriptor, len(expected) + 1) == expected
+    except (OSError, ValueError):
+        return False
+
+
+def _set_without_its_database(main: Path, checked: os.stat_result | None) -> Path | None:
+    """The set of a restore killed between the log and the database, if the live file is that database."""
+    stem = _unfinished(main)
+    if stem is None or checked is None or not _is_recorded(Path(f"{stem}.pending"), checked):
+        return None
+    taken = any(path_entry_exists(f"{stem}{suffix}") and path_entry_exists(f"{main}{suffix}") for suffix in _SUFFIXES)
+    return None if taken else stem
+
+
 def _pending_files(records: list[Path]) -> list[str]:
     return [str(p) for record in records for p in _present(record.with_suffix(""))]
 
@@ -258,8 +278,13 @@ def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, Da
     interrupted = pending_restore(main)
     # SQLite refuses a sidecar that is a link. Leave that to it, and never move one.
     linked = any(_is_special(path) for path in present if path != main)
-    if interrupted or (present and not linked and (checked is None or _is_damaged(main, directory.parent))):
-        return None, DamagedHistory(store, checked)
+    if interrupted or (present and not linked and (
+        checked is None or store.read_collection_pause()[0] or _is_damaged(main, directory.parent)
+    )):
+        damage = DamagedHistory(store, checked)
+        if stem := _set_without_its_database(main, checked):
+            damage.stem = str(stem)  # Its log has moved already. The two stay one set.
+        return None, damage
     try:
         return (store._create_rollback_snapshot(directory) if checked else None), None
     except sqlite3.DatabaseError as error:
@@ -363,11 +388,9 @@ class DamagedHistory:
         # Only one pending move, with the same file (rename changes ctime).
         try:
             record, = (p for p in self.main.parent.iterdir() if _is_record(self.main, p.name))
-            with open_regular_file(record, private=True, invalid="Invalid restore record") as (fd, _):
-                info = record.with_suffix("").lstat()
-                expected = repr(_unmoved_identity(info)).encode()
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and os.read(fd, len(expected) + 1) == expected:
-                    return info
+            info = record.with_suffix("").lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _is_recorded(record, info):
+                return info
         except (OSError, ValueError):
             pass
         return None

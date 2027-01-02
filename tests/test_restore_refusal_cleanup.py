@@ -1120,15 +1120,15 @@ os._exit(0)
         self._restore()
         self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
 
-    def test_only_a_damaged_database_is_set_aside_with_its_journal(self) -> None:
+    def test_only_a_damaged_or_paused_database_is_set_aside_with_its_journal(self) -> None:
         healthy = self.live.read_bytes()
         with closing(sqlite3.connect(self.live)) as db:
             # A page the interrupted write does not touch, so no journal repairs it.
             page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='slot_events'").fetchone()
         for mode in ("DELETE", "TRUNCATE", "PERSIST"):
             for finished in (True, False):
-                for damaged in (False, True):
-                    with self.subTest(mode=mode, finished=finished, damaged=damaged):
+                for state in ("sound", "damaged", "paused"):
+                    with self.subTest(mode=mode, finished=finished, state=state):
                         for sidecar in self.root.glob("live.db-*"):
                             sidecar.unlink()
                         self.live.write_bytes(healthy)
@@ -1143,14 +1143,17 @@ if sys.argv[3] == 'True':
     db.execute('COMMIT')
 os._exit(0)
 """, self.live, mode, str(finished)], check=True, timeout=30)
-                        if damaged:
+                        if state == "paused":
+                            self.store.collection_pause_marker_path.touch()  # Without a time it can't be read, and counts.
+                        if state == "damaged":
                             with self.live.open("r+b") as stream:
                                 stream.seek((page - 1) * 4096)
                                 stream.write(b"X" * 64)
                         files = [_digest(path) for path in (self.live, Path(f"{self.live}-journal")) if path.exists()]
                         self.assertEqual(len(files), 1 if mode == "DELETE" and finished else 2)
                         kept = self._restore()
-                        self.assertEqual([_digest(Path(path)) for path in kept], files if damaged else [])
+                        self.assertEqual([_digest(Path(path)) for path in kept], [] if state == "sound" else files)
+                        self.store.clear_collection_pause()
 
     def test_without_space_for_the_check_an_open_log_is_set_aside_unopened(self) -> None:
         for suffix, magic in (("-journal", b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"), ("-wal", b"\x37\x7f\x06\x82")):
