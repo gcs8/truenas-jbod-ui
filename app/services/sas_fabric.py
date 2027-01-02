@@ -682,6 +682,7 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
         controllers=controllers,
         unit_data=graph_unit_data,
         selected_enclosure_keys=selected_enclosure_keys,
+        command_failures=command_failures,
     )
     mpr_trace_index = _build_mpr_trace_index(
         unit_data=graph_unit_data,
@@ -2003,12 +2004,13 @@ def _parse_mpr_unit_payload(outputs: dict[str, str], prefix: str) -> dict[str, A
         for subcommand in _MPR_LIST_HEADINGS
     }
     if rejected_device_rows:
-        # A device row that was not understood: the rows kept are not the whole list.
         payload["lists"]["devices"] = "unreadable"
-    if rejected_mpr_expander_headers(replies["expanders"] or ""):
-        # An expander header that was not admitted: the expanders kept are
-        # not the whole list (#1416).
+    rejected_expander_headers = rejected_mpr_expander_headers(replies["expanders"] or "")
+    if rejected_expander_headers:
         payload["lists"]["expanders"] = "unreadable"
+    payload["list_parse_reasons"] = _sas_fabric_core._mpr_list_parse_reasons(
+        payload["lists"], rejected_device_rows, rejected_expander_headers, failed,
+    )
     return payload
 
 

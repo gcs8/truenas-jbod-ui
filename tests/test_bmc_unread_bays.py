@@ -41,9 +41,9 @@ GENERIC = "synthetic-generic-6"
 WEB_DOWN = {"/cgi/login.cgi": 503}
 
 
-def storcli_reply(slots: list[int], *, complete: bool = True) -> str:
-    rows = [{"EID:Slt": f"252:{slot}", "DID": slot, "State": "JBOD", "Size": "1 TB", "Intf": "SAS", "Med": "HDD",
-             "Model": "SYN-DISK", "SN": f"SANITIZED-{slot}"} for slot in slots]
+def storcli_reply(slots: list[int], *, complete: bool = True, failed: set[int] = frozenset()) -> str:
+    rows = [{"EID:Slt": f"252:{slot}", "DID": slot, "State": "Failed" if slot in failed else "JBOD", "Size": "1 TB",
+             "Intf": "SAS", "Med": "HDD", "Model": "SYN-DISK", "SN": f"SANITIZED-{slot}"} for slot in slots]
     response = {"Drive Information": rows, **({} if complete else {"Physical Drives": len(slots) + 1})}
     return json.dumps({"Controllers": [{"Command Status": {"Controller": 0, "Status": "Success"}, "Response Data": response}]})
 
@@ -54,7 +54,7 @@ class BmcHost(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def build(self, platform: str, bmc: FakeBMC | None, *, storcli: list[int] | None = None, profile: str = FATTWIN,
+    def build(self, platform: str, bmc: FakeBMC | None, *, storcli: list[int] | None = None, profile: str | None = FATTWIN,
               complete: bool = True):
         if bmc is not None:
             self.addCleanup(bmc.close)
@@ -434,7 +434,7 @@ class BmcHistoryTests(BmcHistoryHost):
         gap = {f"{DRIVES} (1,0)": 500}
         for name, platform, storcli, fail, skipped in (
             ("esxi, BMC down", "esxi", [], {**WEB_DOWN, "/redfish/v1/Systems/1": 503}, "bmc_untrusted"),
-            ("esxi, BMC down, RAID card lists some", "esxi", [0, 1], WEB_DOWN, "bmc_untrusted"),
+            ("esxi, BMC down, RAID card lists some", "esxi", [0, 1], WEB_DOWN, None),
             ("esxi, second controller fails", "esxi", [], gap, None),
             ("ipmi, second controller fails", "ipmi", [], gap, None),
         ):
@@ -462,6 +462,71 @@ class BmcHistoryTests(BmcHistoryHost):
         bays, snapshot = await self.read(service)
         self.assertEqual((bays, snapshot.sources["bmc"].ok), ("DDDDDD", False))
         self.assertIsNone(scope_skip_reason(json.loads(snapshot.model_dump_json())))
+
+    async def test_a_layout_guessed_from_the_bmc_stays_while_the_bmc_cannot_be_read(self) -> None:
+        down = {**WEB_DOWN, "/redfish/v1/Systems/1": 503}
+        redfish = [{"Name": f"Physical Drive {slot}", "Model": "SYN-DISK"} for slot in (0, 1)]
+        for name, platform, storcli, fail, stays in (
+            ("esxi, BMC down", "esxi", [0, 1], down, True),
+            ("esxi, page fails, Redfish lists disks without serials", "esxi", [0, 1], WEB_DOWN, False),
+            ("ipmi, page fails, Redfish lists disks without serials", "ipmi", None, WEB_DOWN, False),
+        ):
+            with self.subTest(name):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                bmc = FakeBMC([[0, 1], [2, 3, 4, 5, 6, 7]], redfish_devices=None if stays else redfish)
+                service = self.build(platform, bmc, storcli=storcli, profile=None)
+                _bays, before = await self.read(service)
+                self.assertEqual(before.selected_enclosure_id, FATTWIN)
+                bmc.fail = fail
+                bays, during = await self.read(service)
+                self.assertEqual(during.selected_enclosure_id == FATTWIN, stays)
+                if stays:
+                    self.assertEqual(bays, "DD????")
+                # A complete answer for another chassis ends the guess.
+                bmc.fail, bmc.controllers = {}, [[0, 1]]
+                _bays, after = await self.read(service)
+                self.assertNotEqual(after.selected_enclosure_id, FATTWIN)
+
+    async def test_raid_card_failure_is_recorded_while_the_bmc_is_down(self) -> None:
+        bmc = FakeBMC([[0, 1], [2, 3, 4, 5, 6, 7]])
+        service = self.build("esxi", bmc, storcli=[0, 1], profile=None)
+        store = HistoryStore(str(self.root / "history.db"))
+        collector = HistoryCollector(HistorySettings(sqlite_path=str(self.root / "history.db")), store)
+
+        async def run_pass() -> dict:
+            snapshot = await service.get_snapshot(force_refresh=True)
+            views = await service.get_storage_view_runtime(snapshot=snapshot)
+            inventory = json.loads(snapshot.model_dump_json())
+            replies = {"/api/inventory": inventory, "/api/storage-views": json.loads(views.model_dump_json())}
+
+            def reply(path, _params=None, _method="GET", body=None, *_args):
+                if path.endswith("smart-batch"):
+                    slots = json.loads(body.decode()).get("slots") or [] if isinstance(body, (bytes, bytearray)) else []
+                    return {"summaries": [
+                        {"slot": slot, "summary": json.loads(service._build_esxi_smart_summary(bay).model_dump_json())}
+                        for slot in slots if (bay := next((item for item in snapshot.slots if item.slot == slot), None))
+                    ]}
+                return replies.get(path, {"summaries": []})
+
+            with patch.object(collector, "_fetch_json_sync", side_effect=reply):
+                await collector.run_once(force_fast=True, force_slow=False, include_due_intervals=False)
+            return inventory
+
+        await run_pass()
+        self.assertEqual(collector._failed_disks.summary()[0], 0)
+        bmc.fail = {**WEB_DOWN, "/redfish/v1/Systems/1": 503}
+        service.ssh_probe.run_planned_commands.return_value = [
+            SSHCommandResult(command=STORCLI, ok=True, stdout=storcli_reply([0, 1], failed={0}), exit_code=0),
+        ]
+        during = await run_pass()
+        self.assertEqual(during["selected_enclosure_id"], FATTWIN)
+        self.assertIsNone(scope_skip_reason(during))
+        self.assertEqual(collector._failed_disks.summary()[0], 1)
+        self.assertEqual(store.get_slot_state("synthetic", FATTWIN, 0).state, "fault")
+        self.assertEqual((store.get_slot_state("synthetic", FATTWIN, 2).present,
+                          store.get_slot_state("synthetic", FATTWIN, 2).serial), (True, "SANITIZED-2"))
+        self.assertEqual([e for s in range(6) for e in store.list_slot_events("synthetic", FATTWIN, s)
+                          if e["event_type"] == "slot_identity_changed"], [])
 
 
 if __name__ == "__main__":

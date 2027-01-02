@@ -1070,6 +1070,64 @@ def _mpr_ambiguous_handles(devices: Mapping[str, list[dict[str, Any]]]) -> set[s
     return {handle for handle, found in devices.items() if len(found) > 1 or found[0]["conflict"]}
 
 
+_MPR_NOT_ALLOWED_REASONS = frozenset({"permission_denied", "sudo_password_required"})
+_MPR_LIST_ORDER = ("expanders", "enclosures", "devices")
+
+
+def _mpr_list_parse_reasons(
+    lists: Mapping[str, str],
+    rejected_device_rows: int,
+    rejected_expander_headers: int,
+    failed: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Per-list unread reasons derived from the parsed reply itself (no raw text or addresses)."""
+    reasons: dict[str, dict[str, Any]] = {}
+    for subcommand in _MPR_LIST_ORDER:
+        state = lists.get(subcommand)
+        if state in {"read", "empty"}:
+            continue
+        if subcommand == "devices" and rejected_device_rows > 0:
+            reasons[subcommand] = {"reason": "rejected_rows", "rejected_rows": rejected_device_rows}
+        elif subcommand == "expanders" and rejected_expander_headers > 0:
+            reasons[subcommand] = {"reason": "rejected_rows", "rejected_rows": rejected_expander_headers}
+        elif state == "unreadable":
+            reasons[subcommand] = {"reason": "unreadable"}
+        elif subcommand in failed:
+            reasons[subcommand] = {"reason": "failed"}
+    return reasons
+
+
+def _mpr_unit_list_reasons(
+    unit: int,
+    payload: Mapping[str, Any],
+    command_failures: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Per-list unread reasons for one unit, combining parse results and command failures."""
+    lists = payload.get("lists") or {}
+    reasons: dict[str, dict[str, Any]] = {
+        subcommand: dict(detail)
+        for subcommand, detail in (payload.get("list_parse_reasons") or {}).items()
+        if lists.get(subcommand) not in {"read", "empty"}
+    }
+    if not command_failures or unit < 0:
+        return reasons  # Commands without a unit number share one context, so nobody knows which of them failed.
+    controller_name = _mpr_controller_name_for_unit(unit)
+    for subcommand in _MPR_LIST_ORDER:
+        if lists.get(subcommand) in {"read", "empty"} or subcommand in reasons:
+            continue
+        matches = [
+            item for item in command_failures
+            if item.get("controller") == controller_name and item.get("context") == f"sas_fabric_mprutil_{subcommand}"
+        ] or [
+            item for item in command_failures
+            if item.get("controller") == controller_name and item.get("context") == "sas_fabric_mprutil_all"
+        ]
+        if matches:
+            not_allowed = any(item.get("reason") in _MPR_NOT_ALLOWED_REASONS for item in matches)
+            reasons[subcommand] = {"reason": "not_allowed" if not_allowed else "failed"}
+    return reasons
+
+
 def _add_mpr_infrastructure(
     *,
     nodes: dict[str, SasFabricNode],
@@ -1077,6 +1135,7 @@ def _add_mpr_infrastructure(
     controllers: list[dict[str, Any]],
     unit_data: dict[int, dict[str, Any]],
     selected_enclosure_keys: set[str] | None = None,
+    command_failures: list[dict[str, Any]] | None = None,
 ) -> None:
     controller_ids_by_unit = _mpr_controller_ids_by_unit(controllers)
     selected_keys = selected_enclosure_keys or set()
@@ -1096,6 +1155,7 @@ def _add_mpr_infrastructure(
         # published ambiguity and lane admission all consume this same index.
         handle_devices = _mpr_handle_devices(payload)
         ambiguous_handles = _mpr_ambiguous_handles(handle_devices)
+        list_reasons = _mpr_unit_list_reasons(unit, payload, command_failures)
         for controller in controllers:
             states = _mpr_adapter_handle_states(
                 controller.get("phy_rows"), payload, handle_devices,
@@ -1106,6 +1166,8 @@ def _add_mpr_infrastructure(
                 # Which replies were read, and every handle the unit's read
                 # records show naming two devices, travel with the HBA itself.
                 controller["mpr_lists"] = dict(payload["lists"])
+                if list_reasons:
+                    controller["mpr_list_reasons"] = dict(list_reasons)
                 ambiguous = sorted(ambiguous_handles)
                 if ambiguous:
                     controller["ambiguous_device_handles"] = ambiguous
