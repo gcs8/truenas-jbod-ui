@@ -170,7 +170,7 @@ class IdentifierSearch:
                     if event or kind != "serial":
                         unwrapped = self._unwrapped(text)
                         extra = {unwrapped, _ungrouped(unwrapped)}
-                        keys |= (extra - self._serials.keys()) | {self._key(kind, text)}
+                        keys |= {key for key in extra if key not in self._serials} | {self._key(kind, text)}
                     for key in keys:
                         known[key] = min(known.get(key, entry), entry)
                     if kind != "device" and text.isupper():
