@@ -3458,10 +3458,7 @@ class InventoryService(
             if cleared:
                 self._invalidate_sas_fabric_cache()
             if cleared and kind_name == "enclosure":
-                self.invalidate_physical_enclosure_snapshot_cache(
-                    reason="save_enclosure_alias",
-                    enclosure_id=object_text,
-                )
+                self.invalidate_snapshot_cache(reason="save_enclosure_alias")
             return {"ok": cleared, "cleared": cleared, "alias": None}
 
         alias = self.sas_fabric_alias_store.save_alias(
@@ -3482,10 +3479,7 @@ class InventoryService(
         )
         self._invalidate_sas_fabric_cache()
         if kind_name == "enclosure":
-            self.invalidate_physical_enclosure_snapshot_cache(
-                reason="save_enclosure_alias",
-                enclosure_id=object_text,
-            )
+            self.invalidate_snapshot_cache(reason="save_enclosure_alias")
         return {"ok": True, "cleared": False, "alias": alias.model_dump(mode="json")}
 
     async def get_storage_view_candidates(
