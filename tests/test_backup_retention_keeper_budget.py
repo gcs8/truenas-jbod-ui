@@ -994,6 +994,7 @@ class AdminCleanupNoAnswerTests(SchedulerTestBase):
 
         class Unavailable:
             status = 503
+            length = 0
 
             def read(self, *_args):
                 return b'{"detail": "The backup scheduler service is not available."}'
