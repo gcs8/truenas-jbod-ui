@@ -1389,7 +1389,7 @@ os._exit(0)
                 paused = datetime(2025, 1, 3, tzinfo=timezone.utc)
                 if first == "pause":
                     store.record_collection_pause(paused)
-                self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+                self.assertIsNotNone(self.killed(target, "ordinary", ".runtime-overrides.yaml.restore-"))
                 if first == "interruption":
                     store.record_collection_pause(paused)
                 self.assertTrue(store.read_collection_pause()[0])
