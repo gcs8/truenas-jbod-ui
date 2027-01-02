@@ -16219,7 +16219,9 @@ class InventoryService(
             # Keep the shelf the device reported at discovery for the locate
             # session's shelf check (#926).
             target_shelf = normalize_text(item.get("enclosure_id"))
-            if target_shelf:
+            if item.get("enclosure_id_conflict"):
+                target_payload["enclosure_id_conflict"] = True
+            elif target_shelf:
                 target_payload["enclosure_id"] = target_shelf
             ses_targets.append(target_payload)
         raw_control_slot = raw_slot_status.get("ses_slot_number")
@@ -16255,7 +16257,7 @@ class InventoryService(
             device_enclosure_ids = self._core_ses_device_enclosure_ids(ssh_data)
             for target in ses_targets:
                 target_enclosure_id = device_enclosure_ids.get((normalize_text(target.get("ssh_host")), target["ses_device"]))
-                if target_enclosure_id:
+                if target_enclosure_id and not target.get("enclosure_id_conflict"):
                     target["enclosure_id"] = target_enclosure_id
         core_ses_target_invalid = bool(
             self.system.truenas.platform == "core"
@@ -16601,7 +16603,7 @@ class InventoryService(
             reported = parse_sesutil_map_enclosure_ids(preflight.stdout)
             # The device must still be listed and report the shelf it was found
             # on (or, for a shelf with no ID, still report none).
-            if target_device not in reported or reported[target_device] != expected_shelf:
+            if action_target.get("enclosure_id_conflict") or target_device not in reported or reported[target_device] != expected_shelf:
                 raise self._led_target_moved(slot_view, not_dispatched=True)
             return [action_command, readback_command]
 
@@ -16636,7 +16638,7 @@ class InventoryService(
             enclosure = enclosure_by_device.get(device)
             observed = None
             # A path counts only while its device reports the target's shelf.
-            if enclosure is not None and reported_shelves.get(device) == normalize_text(target.get("enclosure_id")):
+            if not target.get("enclosure_id_conflict") and enclosure is not None and reported_shelves.get(device) == normalize_text(target.get("enclosure_id")):
                 # Match the element id only. enclosure.slots is keyed by the
                 # bay number parsed from each description, so indexing it by
                 # element id would read another bay's LED when the target
@@ -16731,7 +16733,7 @@ class InventoryService(
                             preflight,
                             not_dispatched=not locate_attempted,
                         )
-                    if parse_sg_ses_enclosure_logical_id(preflight.stdout) != normalize_text(target.get("enclosure_id")):
+                    if target.get("enclosure_id_conflict") or parse_sg_ses_enclosure_logical_id(preflight.stdout) != normalize_text(target.get("enclosure_id")):
                         raise self._led_target_moved(slot_view, not_dispatched=not locate_attempted)
                 return commands
 

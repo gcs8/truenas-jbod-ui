@@ -2775,7 +2775,6 @@ def _add_control_targets(
     *,
     strict: bool = True,
 ) -> list[dict[str, Any]]:
-    conflicting: set[tuple[Any, ...]] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -2792,15 +2791,19 @@ def _add_control_targets(
         # locate session reads the device again and acts only if it still
         # reports this shelf (#926).
         enclosure_id = normalize_text(item.get("enclosure_id"))
+        disputed = bool(item.get("enclosure_id_conflict"))
         existing = by_pair.get(pair)
         if existing is not None:
-            if enclosure_id and pair not in conflicting:
+            if disputed:
+                existing.pop("enclosure_id", None)
+                existing["enclosure_id_conflict"] = True
+            elif enclosure_id and not existing.get("enclosure_id_conflict"):
                 if existing.get("enclosure_id") is None:
                     existing["enclosure_id"] = enclosure_id
                 elif existing["enclosure_id"] != enclosure_id:
                     # One device element seen with two shelves: trust neither.
                     existing.pop("enclosure_id", None)
-                    conflicting.add(pair)
+                    existing["enclosure_id_conflict"] = True
             continue
         payload = {
             "ses_device": pair[1],
@@ -2811,7 +2814,9 @@ def _add_control_targets(
         }
         if pair[0]:
             payload["ssh_host"] = pair[0]
-        if enclosure_id:
+        if disputed:
+            payload["enclosure_id_conflict"] = True
+        elif enclosure_id:
             payload["enclosure_id"] = enclosure_id
         by_pair[pair] = payload
         merged.append(payload)

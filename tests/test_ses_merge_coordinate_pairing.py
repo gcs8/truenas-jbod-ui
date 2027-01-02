@@ -512,6 +512,34 @@ class SGSESConnectionPairingTests(unittest.TestCase):
                 self.assertIsNone(slot.sas_address)
                 self.assertTrue(slot.sas_address_conflict)
 
+    def test_disputed_control_target_enclosure_id_stays_disputed_across_merges(self) -> None:
+        from app.services import parsers
+
+        def target(enclosure_id: str | None) -> dict[str, object]:
+            item: dict[str, object] = {"ssh_host": "host-a", "ses_device": "/dev/sg5", "ses_element_id": 3, "ses_slot_number": 3}
+            if enclosure_id is not None:
+                item["enclosure_id"] = enclosure_id
+            return item
+
+        for perm in (
+            ("shelf-a", "shelf-b", "shelf-c"),
+            ("shelf-b", "shelf-a", "shelf-a"),
+            ("shelf-c", "shelf-a", "shelf-b"),
+        ):
+            for split in (1, 2):
+                by_pair: dict[tuple[object, ...], dict[str, object]] = {}
+                merged = parsers._add_control_targets([], by_pair, [target(s) for s in perm[:split]])
+                merged = parsers._add_control_targets(merged, by_pair, [target(s) for s in perm[split:]])
+                self.assertNotIn("enclosure_id", merged[0])
+                self.assertTrue(merged[0].get("enclosure_id_conflict"))
+                remerged = parsers._merge_control_targets([target("shelf-d")], merged)
+                self.assertNotIn("enclosure_id", remerged[0])
+                self.assertTrue(remerged[0].get("enclosure_id_conflict"))
+
+        resolved = parsers._merge_control_targets([target(None)], [target("shelf-a")])
+        self.assertEqual(resolved[0].get("enclosure_id"), "shelf-a")
+        self.assertNotIn("enclosure_id_conflict", resolved[0])
+
 
 if __name__ == "__main__":
     unittest.main()
