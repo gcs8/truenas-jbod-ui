@@ -8696,8 +8696,7 @@
         state.profiles = payload.profiles;
         renderProfilePreview();
         renderProfileCatalog();
-        // It rewrites First bay number: leave that alone while someone types in it.
-        if (!elements.profileBuilderFirstBay || document.activeElement !== elements.profileBuilderFirstBay) renderProfileBuilder();
+        if (!elements.profileBuilderFirstBay || document.activeElement !== elements.profileBuilderFirstBay) renderProfileBuilder();  // It rewrites the field.
       }
 
       if (deletingLoadedSystem && ownsDraft) {
