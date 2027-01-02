@@ -5284,18 +5284,13 @@ class SasFabricInventoryProbeTests(unittest.TestCase):
 
     def test_core_dmesg_probe_upgrades_legacy_dmesg_only_command(self) -> None:
         service = self._service()
-
-        commands = service._core_mpr_dmesg_probe_commands(
-            [
-                SSHCommandResult(
-                    command="dmesg -a | egrep '^(mpr[0-9]+:|\\(da[0-9]+:mpr[0-9]+:)' | tail -n 400",
-                    ok=True,
-                    stdout="",
-                )
-            ]
-        )
-
-        self.assertEqual(commands, [CORE_MPR_DMESG_EVENTS_COMMAND])
+        seed = SSHCommandResult(command="sudo -n /usr/sbin/mprutil show adapters", ok=True, stdout="")
+        legacy = SSHCommandResult(command="dmesg -a | egrep '^(mpr[0-9]+:|\\(da[0-9]+:mpr[0-9]+:)' | tail -n 400", ok=True, stdout="")
+        self.assertEqual(service._core_mpr_dmesg_probe_commands([legacy]), [CORE_MPR_DMESG_EVENTS_COMMAND])
+        planned = service._ssh_inventory_enrichment_probe_commands([seed, legacy])
+        self.assertEqual(planned.count(CORE_MPR_DMESG_EVENTS_COMMAND), 1)
+        messages = SSHCommandResult(command=CORE_MPR_DMESG_EVENTS_COMMAND, ok=True, stdout="")
+        self.assertNotIn(CORE_MPR_DMESG_EVENTS_COMMAND, service._ssh_inventory_enrichment_probe_commands([seed, legacy, messages]))
 
     def test_core_pci_slot_probe_adds_optional_slot_mapping_commands(self) -> None:
         service = self._service()

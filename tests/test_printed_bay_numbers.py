@@ -288,6 +288,63 @@ class OtherPrintedNumberTests(unittest.TestCase):
         # Disks without a bay print "Disk 8".
         self.assertEqual(service.printed_bay(7, "virtual-system:synthetic", guess=True), "08")
 
+    def test_offline_copy_numbers_earlier_bays_like_the_live_page(self) -> None:
+        import asyncio
+        from datetime import datetime, timezone
+        from app.models.domain import InventorySnapshot, SlotView
+        from app.route_support import templates
+        from app.services.snapshot_export import EXPORT_HISTORY_CACHE, EXPORT_RENDER_CACHE, SnapshotExportService
+
+        service = self.service(enclosure_profiles={SHELF: LAYOUT, "shelf-retired": LAYOUT})
+        registry = self.registry(service.settings)
+        registry._services["synthetic"] = service
+        raw_hist = {
+            "configured": True, "available": True, "slot": 3, "system_id": "synthetic", "enclosure_id": SHELF,
+            "metrics": {"temperature_c": []}, "events": [], "sample_counts": {}, "latest_values": {},
+            "disk_history": {
+                "followed": True,
+                "homes": [
+                    {"system_id": "synthetic", "enclosure_id": SHELF, "slot": 2, "slot_label": "02", "sample_count": 3},
+                    {"system_id": "synthetic", "enclosure_id": "shelf-retired", "slot": 2, "slot_label": "02", "sample_count": 1},
+                    {"system_id": "synthetic", "enclosure_id": "shelf-unknown", "slot": 2, "slot_label": "02", "sample_count": 2},
+                ],
+                "current_home": {"system_id": "synthetic", "enclosure_id": SHELF, "slot": 3, "slot_label": "03", "sample_count": 4},
+            },
+        }
+        live = _number_history_homes(json.loads(json.dumps(raw_hist)), registry)["disk_history"]
+        self.assertEqual([h["slot_label"] for h in live["homes"]], ["03", "03", "02"])
+        self.assertEqual(live["current_home"]["slot_label"], "04")
+        self.addCleanup(EXPORT_HISTORY_CACHE.clear)
+        self.addCleanup(EXPORT_RENDER_CACHE.clear)
+
+        class Backend:
+            configured = True
+            async def get_status(self): return {"available": True}
+            async def get_scope_history(self, **_kwargs): return {3: json.loads(json.dumps(raw_hist))}
+
+        snap = InventorySnapshot(
+            collected_at=datetime.now(timezone.utc), refresh_interval_seconds=60,
+            selected_system_id="synthetic", selected_system_label="Synthetic", selected_system_platform="core",
+            selected_enclosure_id=SHELF, selected_enclosure_label=SHELF,
+            enclosures=[EnclosureOption(id=SHELF, label=SHELF, rows=1, columns=4, slot_count=4, profile_id=LAYOUT)],
+            slots=[SlotView(slot=3, slot_label="04", row_index=0, column_index=3, present=True, state="healthy", serial="SANITIZED-A")],
+            layout_rows=[[0, 1, 2, 3]],
+        )
+        req = MagicMock()
+        req.url_for = lambda _name, path="": f"/static/{path}"
+        for redact, printed_bay in ((False, registry.printed_bay), (True, registry.printed_bay), (False, None)):
+            with self.subTest(redact=redact, has_callback=printed_bay is not None):
+                EXPORT_HISTORY_CACHE.clear()
+                EXPORT_RENDER_CACHE.clear()
+                exporter = SnapshotExportService(service.settings, Backend(), templates, printed_bay=printed_bay)
+                rendered = asyncio.run(exporter.build_enclosure_snapshot_html(
+                    request=req, snapshot=snap, selected_slot=3, history_window_hours=24, io_chart_mode="rate",
+                    redact_sensitive=redact,
+                ))
+                offline = next(iter(rendered.history_cache.values()))["disk_history"]
+                self.assertEqual([h["slot_label"] for h in offline["homes"]], [h["slot_label"] for h in live["homes"]])
+                self.assertEqual(offline["current_home"]["slot_label"], live["current_home"]["slot_label"])
+
     def test_esxi_member_titles_follow_the_bay_only_where_the_controller_counts_the_same(self) -> None:
         bays = [SimpleNamespace(slot=slot, slot_label=f"{slot + 1:02d}", raw_status={"storcli_slot": key})
                 for slot, key in ((0, "252:0"), (1, "252:7"), (2, None))]

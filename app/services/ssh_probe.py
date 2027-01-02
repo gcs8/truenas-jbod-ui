@@ -2084,6 +2084,8 @@ class SSHProbe:
                         break
                 if not received:
                     _cancel.cancelled.wait(min(0.01, max(0, deadline.until - time.monotonic())))
+            if exit_code < 0:
+                raise ConnectionResetError("SSH connection closed before the command returned an exit status.")
             output = output_bytes.decode("utf-8", errors="replace")
             error = error_bytes.decode("utf-8", errors="replace")
             result = SSHCommandResult(
