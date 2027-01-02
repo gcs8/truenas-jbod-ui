@@ -1903,6 +1903,7 @@ class InventoryHelpersTests(unittest.TestCase):
                 probe.commands,
                 [
                     "esxcli storage core device smart get -d naa.5000cca07316765c",
+                    "esxcli storage core device smart get -d vml.02000000005000cca07316765c483732343041",
                 ],
             )
 

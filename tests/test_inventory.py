@@ -8839,18 +8839,20 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
             service._run_ssh_command = AsyncMock(
                 return_value=SSHCommandResult(command="legacy", ok=False, exit_code=1)
             )
-            seen_batches: list[list[str]] = []
-
-            async def run_batches(commands: list[str]) -> list[SSHCommandResult]:
-                seen_batches.append(list(commands))
-                return [SSHCommandResult(command=cmd, ok=False, exit_code=1) for cmd in commands]
-
-            service._run_ssh_commands = AsyncMock(side_effect=run_batches)
+            service._run_ssh_commands = AsyncMock(
+                return_value=[
+                    SSHCommandResult(command="first", ok=False, exit_code=1),
+                    SSHCommandResult(command="second", ok=False, exit_code=1),
+                ]
+            )
 
             await service._fetch_esxi_host_smart_summary(slot)
 
-            self.assertEqual(len(seen_batches), 2)
-            self.assertEqual([len(batch) for batch in seen_batches], [1, 1])
+            service._run_ssh_commands.assert_awaited_once()
+            esxi_batch = service._run_ssh_commands.await_args
+            self.assertIsNotNone(esxi_batch)
+            assert esxi_batch is not None
+            self.assertEqual(len(esxi_batch.args[0]), 2)
             service._run_ssh_command.assert_not_awaited()
 
     async def test_background_smart_refresh_uses_a_shallow_slot_copy(self) -> None:

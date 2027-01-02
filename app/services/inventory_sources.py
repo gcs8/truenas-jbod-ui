@@ -343,7 +343,7 @@ class InventorySourceCollectionMixin:
       ``_optional_ssh_backoff_key``, ``_fetch_quantastor_cli_overlay``, ``_fetch_quantastor_ses_overlay``,
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
-      ``_int_like``, ``_run_ssh_planned_commands``,
+      ``_int_like``, ``_run_ssh_commands``,
       and on the class ``_local_failure_sentence``;
     - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
       from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
@@ -598,16 +598,25 @@ class InventorySourceCollectionMixin:
             return None
 
         logical_block_size = slot_view.logical_block_size or self._int_like(raw_drive.get("logical_block_size"))
-        commands = [
-            shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name])
+        device_commands = [
+            (
+                device_name,
+                shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name]),
+            )
             for device_name in self._esxi_host_smart_device_candidates(slot_view, raw_drive)
         ]
-        if not commands:
-            return None
-
-        def parse_result(result: SSHCommandResult | None) -> SmartSummaryView | None:
-            if result is None or not result.stdout.strip():
-                return None
+        results = {
+            result.command: result
+            for result in await self._run_ssh_commands(
+                [command for _device_name, command in device_commands]
+            )
+        }
+        for _device_name, command in device_commands:
+            result = results.get(command)
+            if result is None:
+                continue
+            if not result.stdout.strip():
+                continue
             summary = SmartSummaryView.model_validate(
                 parse_esxcli_smart_get(result.stdout, logical_block_size)
             )
@@ -616,31 +625,7 @@ class InventorySourceCollectionMixin:
             if raw_drive.get("virtual_drive_names"):
                 # ESXi sees the RAID volume here; its health is not this disk's (#2072).
                 summary.smart_health_status = summary.smart_health_words = None
-            return summary if summary.available else None
-
-        parsed_by_command: dict[str, SmartSummaryView | None] = {}
-
-        def planner(results: list[SSHCommandResult]) -> list[str]:
-            result_by_command = {result.command: result for result in results}
-            for command in commands:
-                result = result_by_command.get(command)
-                if result is None:
-                    return [command]
-                if command not in parsed_by_command:
-                    parsed_by_command[command] = parse_result(result)
-                if parsed_by_command[command] is not None:
-                    return []
-            return []
-
-        planned_results = await self._run_ssh_planned_commands(planner, initial_commands=commands[:1])
-        result_by_command = {result.command: result for result in planned_results}
-        for command in commands:
-            summary = (
-                parsed_by_command[command]
-                if command in parsed_by_command
-                else parse_result(result_by_command.get(command))
-            )
-            if summary is not None:
+            if summary.available:
                 return summary
         return None
 
