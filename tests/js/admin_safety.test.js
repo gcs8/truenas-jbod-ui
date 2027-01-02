@@ -540,7 +540,7 @@ test("duplicate restore calls share one file read and pending operation", async 
     BACKUP_TRANSFER_TIMEOUT_MS: 1800000,
     fetch: (url, options) => {requests.push({url, options}); return new Promise((_resolve, fail) => {reject = fail;});},
   });
-  const names = ["importBackup", "syncBackupControls", "describeBackupRestoreFailure", "fetchWithTimeout", "requestTimeoutError", "clearFieldError"];
+  const names = ["importBackup", "syncBackupControls", "describeBackupRestoreFailure", "fetchOrReportStopped", "sessionRemainingMs", "fetchWithTimeout", "requestTimeoutError", "clearFieldError"];
   if (source.includes("function runImportBackup(")) names.push("runImportBackup", "runBackupOperation");
   const api = load(names, bindings);
   const first = api.importBackup(), second = api.importBackup();
@@ -559,7 +559,7 @@ test("busy backup and debug exports coalesce and stay disabled through control s
     let reject, posts = 0;
     const bindings = controls();
     Object.assign(bindings, {fetch: () => {posts++; return new Promise((_resolve, fail) => {reject = fail;});}, readOptionalSecretValue: () => null, setBanner() {}, refreshState: async () => {}, readJsonResponse: async () => null, BACKUP_TRANSFER_TIMEOUT_MS: 1800000});
-    const api = load([operation, "syncBackupControls", "fetchWithTimeout", "requestTimeoutError", "readDownloadOrError", ...(source.includes(`function run${operation[0].toUpperCase() + operation.slice(1)}(`) ? [`run${operation[0].toUpperCase() + operation.slice(1)}`, "runBackupOperation"] : [])], bindings);
+    const api = load([operation, "syncBackupControls", "fetchOrReportStopped", "sessionRemainingMs", "fetchWithTimeout", "requestTimeoutError", "readDownloadOrError", ...(source.includes(`function run${operation[0].toUpperCase() + operation.slice(1)}(`) ? [`run${operation[0].toUpperCase() + operation.slice(1)}`, "runBackupOperation"] : [])], bindings);
     const first = api[operation](); const second = api[operation]();
     await Promise.resolve();
     api.syncBackupControls();

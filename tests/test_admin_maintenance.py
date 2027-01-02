@@ -1111,6 +1111,33 @@ class DockerControlTimeoutTests(unittest.TestCase):
 
         self.assertEqual(service.pending_restart_keys, {"ui"})
 
+    def test_start_and_restart_preserve_concurrent_restart_marks(self) -> None:
+        import threading
+
+        for action in ("start_container", "restart_container"):
+            with self.subTest(action=action):
+                service = self._service(30)
+                service.mark_restart_required(("ui", "history"))
+                entered, release = threading.Event(), threading.Event()
+
+                def hold(*_args: Any, **_kwargs: Any) -> bytes:
+                    entered.set()
+                    release.wait(2)
+                    return b""
+
+                with patch.object(service, "_request", side_effect=hold):
+                    worker = threading.Thread(target=getattr(service, action), args=("ui",))
+                    worker.start()
+                    self.assertTrue(entered.wait(2))
+                    service.mark_restart_required(("ui",))
+                    release.set()
+                    worker.join(2)
+
+                self.assertEqual(service.pending_restart_keys, {"ui", "history"})
+                with patch.object(service, "_request", return_value=b""):
+                    getattr(service, action)("ui")
+                self.assertEqual(service.pending_restart_keys, {"history"})
+
     def test_request_normalizes_http_client_exceptions(self) -> None:
         service = self._service(30)
         errors = (
