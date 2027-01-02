@@ -29,6 +29,7 @@ from app.services.parsers import (
 
 if TYPE_CHECKING:
     from app.services.inventory import DiskRecord
+    from app.services.supermicro_bmc import BMCInventory
 
 BMC_POSITION_KEYS = (
     "bmc_controller_id", "bmc_physical_index", "bmc_slot_number", "bmc_enclosure_id", "bmc_identify_active",
@@ -381,8 +382,12 @@ class BayLights:
         api_shelves: Iterable[dict[str, Any]] = (),
         ses_shelves: Iterable[SESMapEnclosure] | None = None,
         other_shelves: Collection[str] | None = None,
+        bmc_inventory: BMCInventory | None = None,
     ) -> None:
         self._matched, self._other_shelves = any(bay.get("ses_targets") for bay in bays.values()), other_shelves
+        counts = Counter(pos for d in (bmc_inventory.drives if bmc_inventory else ())
+                         for pos in _bmc_positions(d.controller_id, d.physical_index, d.slot_number, d.enclosure_id))
+        self._shared_bmc_positions = {pos for pos, n in counts.items() if n > 1}
         self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
         self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
         self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
@@ -467,12 +472,15 @@ class BayLights:
         return read
 
     def _mark_other_bays(self, views: Iterable[SlotView]) -> None:
-        """Identify must not light a disk that this bay didn't read itself while another bay or shelf reads it."""
+        """Identify must not light a disk read on another bay, or a BMC position reported for two disks."""
         lit = [view for view in views if view.led_backend == "supermicro_bmc"]
         elsewhere = self._read_elsewhere() if lit else set()
         for view in lit:
             disk, readings = self.placed.get(view.slot, self.shown.get(view.slot)), self.readings.get(view.slot, [])
             view.lights_other_bay = id(disk) in elsewhere and {reading.mapping_source for reading in readings} <= SLOT_NUMBERS
+            view.shared_bmc_position = any(pos in self._shared_bmc_positions for pos in _bmc_positions(
+                *(view.raw_status.get(key) for key in BMC_POSITION_KEYS[:4]),
+            ))
 
     def _read_anywhere(self) -> set[int]:
         """Every disk that any API row or SES bay of this system places, on this shelf or another."""
@@ -557,6 +565,20 @@ class BayLights:
 
 def _position(drive: DiskRecord) -> tuple[Any, Any]:
     return drive.raw.get("bmc_controller_id"), drive.raw.get("bmc_physical_index")
+
+
+def _bmc_positions(controller: Any, index: Any, bay: Any, shelf: Any) -> list[tuple[Any, ...]]:
+    if type(controller) is not int:
+        return []
+    return [pos for ok, pos in ((type(index) is int, (controller, index)), (type(bay) is int, (controller, "bay", bay, shelf))) if ok]
+
+
+def identify_refusal_reason(view: SlotView) -> str | None:
+    if view.lights_other_bay:
+        return f"Bay {view.slot_label} couldn't be read, and another bay or shelf reports its disk, so no light was turned on."
+    if view.shared_bmc_position:
+        return f"Bay {view.slot_label}: the BMC reports the same position for two disks, so no light was turned on."
+    return None
 
 
 def led_readback_result(

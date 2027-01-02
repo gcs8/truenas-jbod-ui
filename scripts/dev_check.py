@@ -91,6 +91,7 @@ CI_SOURCE_GATE_WORKFLOW_COMMANDS: Mapping[str, str] = {
             "node --check app/static/sas_fabric_topology_ui.js",
             "node --check app/static/sas_fabric_topology_evidence.js",
             "node --check app/static/sas_fabric_topology.js",
+            "node --check app/static/sas_fabric_transport.js",
             "node --check admin_service/static/admin_elements.js",
             "node --check admin_service/static/admin.js",
             "node --check admin_service/static/admin_profile_model.js",
@@ -660,6 +661,13 @@ def validate_ci_source_gate_contract(root: Path) -> None:
         or frozenset(CI_SOURCE_GATE_WORKFLOW_COMMANDS) != CI_SOURCE_GATES
     ):
         raise PlanError("CI source gate validator contract drift")
+    ci_js_paths = {
+        line.removeprefix("node --check ")
+        for line in CI_SOURCE_GATE_WORKFLOW_COMMANDS["javascript-syntax"].splitlines()
+        if line.startswith("node --check ") and not line.endswith('"$spec"')
+    }
+    if ci_js_paths != set(FIXED_JAVASCRIPT_PATHS):
+        raise PlanError("CI source gate validator contract drift: javascript-syntax paths")
 
     lines = workflow.splitlines()
     for match in matches:
