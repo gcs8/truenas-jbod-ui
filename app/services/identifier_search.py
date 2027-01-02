@@ -155,8 +155,11 @@ class IdentifierSearch:
                     # The smallest spelling, so that every bundle has the same alias.
                     entry = (_KIND_ORDER.get(kind, len(_KIND_ORDER)), text, kind)
                     keys = {plain}
+                    extra: set[str] = set()
                     if event or kind != "serial":
-                        keys |= {self._unwrapped(text), _ungrouped(self._unwrapped(text)), self._key(kind, text)}
+                        unwrapped = self._unwrapped(text)
+                        extra = {unwrapped, _ungrouped(unwrapped)}
+                        keys |= (extra - self._serials.keys()) | {self._key(kind, text)}
                     for key in keys:
                         known[key] = min(known.get(key, entry), entry)
                     spelling = _lower(text) if kind == "serial" else _PATH_PREFIX.sub("", _lower(text), count=1)

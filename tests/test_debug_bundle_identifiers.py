@@ -724,6 +724,25 @@ class DebugBundleIdentifierTests(unittest.TestCase):
                     self.assertEqual(event == device, whole)
                     self.assertEqual(scrubber.sweep(f"bay 3: {serial}, ok"), f"bay 3: {event}, ok")
 
+    def test_two_serials_that_differ_only_by_0x_keep_two_aliases_with_an_event(self) -> None:
+        """A bay swap between 0x12345678 and 12345678 stays visible in History."""
+        for event_first in (True, False):
+            with self.subTest(event_first=event_first):
+                scrubber = DebugScrubber()
+                learn = [
+                    lambda: scrubber.scrub_payload([{"serial": "0x12345678"}, {"serial": "12345678"}]),
+                    lambda: [scrubber._event_value("slot_identity_changed", v, scrubber._learn, learning=True)
+                             for v in ("0x12345678", "12345678")],
+                ]
+                for step in reversed(learn) if event_first else learn:
+                    step()
+                old = scrubber._scrub_event("slot_identity_changed", "0x12345678")
+                new = scrubber._scrub_event("slot_identity_changed", "12345678")
+                self.assertNotEqual(old, new)
+                self.assertEqual(scrubber.sweep({"serial": "0x12345678"})["serial"], old)
+                self.assertEqual(scrubber.sweep({"serial": "12345678"})["serial"], new)
+                self.assertEqual(scrubber.sweep("bay 0x12345678 -> 12345678"), f"bay {old} -> {new}")
+
     def test_an_id_of_an_event_that_else_only_a_transport_address_holds(self) -> None:
         """A transport address is replaced in its own field only, but a note can name the ID of the event."""
         disk_id = "5000c5" + "0a" * 5
